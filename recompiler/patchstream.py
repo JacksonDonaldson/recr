@@ -1,8 +1,9 @@
-"""Encode changes to file-backed virtual addresses as a patch stream."""
+"""Build a patch stream and its matching file image."""
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from itertools import groupby
 from typing import TYPE_CHECKING
 
@@ -51,9 +52,16 @@ def _mapped_spans(
                 yield lower, file_offset + lower - address, upper - lower
 
 
-def encode_patchstream(
+@dataclass(frozen=True)
+class PatchOutput:
+    stream: bytes
+    image: bytearray
+    changed_ranges: list[tuple[int, int]]
+
+
+def build_patch_output(
     original: bytes, image: Binary, word_size: int, ranges: Iterable[tuple[int, int]],
-) -> bytes:
+) -> PatchOutput:
     modified = image.image_bytes()
     if len(modified) != len(original):
         raise ValueError("cannot encode a patch stream for a change in image size")
@@ -61,6 +69,8 @@ def encode_patchstream(
     terminator = b"\xff" * word_size
     max_word = int.from_bytes(terminator, "little")
     stream = bytearray()
+    patched_image = bytearray(original)
+    changed_ranges = []
     for address, file_offset, size in _mapped_spans(image, ranges):
         end = file_offset + size
         before, after = original[file_offset:end], modified[file_offset:end]
@@ -76,10 +86,14 @@ def encode_patchstream(
                     raise ValueError(f"cannot encode patch at {start:#x}. This address is the patch stream terminator")
                 if length > max_word or start + length - 1 > max_word:
                     raise ValueError(f"cannot encode {length} patch bytes at {start:#x} with {word_size}-byte words")
+                replacement = after[offset:offset + length]
                 stream.extend(start.to_bytes(word_size, "little"))
                 stream.extend(length.to_bytes(word_size, "little"))
-                stream.extend(after[offset:offset + length])
+                stream.extend(replacement)
+                patch_offset = file_offset + offset
+                patched_image[patch_offset:patch_offset + length] = replacement
+                changed_ranges.append((start, length))
             offset += length
 
     stream.extend(terminator)
-    return bytes(stream)
+    return PatchOutput(bytes(stream), patched_image, changed_ranges)

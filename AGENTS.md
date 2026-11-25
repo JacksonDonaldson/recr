@@ -146,10 +146,13 @@ Implemented:
   pass the termination check. Recr applies `invalid-function-extent` to this
   warning and rejects a hook targeting such an extent.
   `--patchstream FILE` (`-p FILE`) writes an additional output for ELF and raw
-  images. It includes extension writes and the function rewrites and shared
-  blocks needed to reclaim their space. Each record stores the address and
-  byte count as little-endian ISA words, followed by the changed bytes. A
-  single all-`0xff` address word terminates the stream.
+  images. The output binary applies the same changes as replaying the stream
+  on the original image. These include extension writes and the function
+  rewrites and shared blocks needed to reclaim their space. The receipt lists
+  these modified ranges and reports no cleared ranges in this mode.
+  Each stream record stores the address and byte count as little-endian ISA
+  words, followed by the changed bytes. A single all-`0xff` address word
+  terminates the stream.
 - `recr <manifest.yaml> [<functions.xml>] <hooks.rec>` also accepts static
   raw images. The manifest names the image, gives disjoint virtual regions
   with permissions, and lists entry points to preserve. Regions without a

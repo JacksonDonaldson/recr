@@ -20,7 +20,7 @@ from optimizers.outliner import FunctionRewrite
 from recr import main
 from recompiler.compiler import compile_rec, rewrite_hooks
 from recompiler.exports import Exports, Segment
-from recompiler.patchstream import encode_patchstream, select_patch_ranges
+from recompiler.patchstream import build_patch_output, select_patch_ranges
 from recompiler.placement import Object, Section, Space, _Image, place
 from recompiler.target import X86_64
 
@@ -122,17 +122,25 @@ def test_recr_writes_elf_and_patchstream_together(input_image, tmp_path):
     patch = tmp_path / "hooked.patch"
     before = binary.read_bytes()
     assert main([*args, "-o", str(output), "-r", str(receipt), "--patchstream", str(patch)]) == 0
-    replay, full, original = Binary(binary), Binary(output), Binary(binary)
-    _apply_patchstream(replay, patch.read_bytes(), "Q")
-    freed = yaml.safe_load(receipt.read_text())["freed"]
+    assert _apply_patchstream(Binary(binary), patch.read_bytes(), "Q") == output.read_bytes()
+    full_output, full_receipt = tmp_path / "full", tmp_path / "full.yaml"
+    assert main([*args, "-o", str(full_output), "-r", str(full_receipt)]) == 0
+    full, minimal, original = Binary(full_output), Binary(output), Binary(binary)
+    freed = yaml.safe_load(full_receipt.read_text())["freed"]
     assert freed
     for region in freed:
         start, length = region["address"], region["length"]
         assert full.read(start, length) == b"\xff" * length
-        assert replay.read(start, length) == original.read(start, length)
-    replay_path = tmp_path / "replayed"
-    replay.write_to_disk(replay_path)
-    assert subprocess.check_output([replay_path]) == subprocess.check_output([output])
+        assert minimal.read(start, length) == original.read(start, length)
+    assert full_output.read_bytes() != output.read_bytes()
+    minimal_receipt = yaml.safe_load(receipt.read_text())
+    assert minimal_receipt["freed"] == []
+    described = set()
+    for region in minimal_receipt["modified"]:
+        offset = original.virtual_to_file(region["address"])
+        described.update(range(offset, offset + region["length"]))
+    assert described == {i for i, (old, new) in enumerate(zip(before, output.read_bytes())) if old != new}
+    assert subprocess.check_output([output]) == subprocess.check_output([full_output])
     assert binary.read_bytes() == before
 
 
@@ -160,14 +168,20 @@ def test_patchstream_reserves_the_all_ones_address(tmp_path: Path) -> None:
     path.write_bytes(before)
     image = RawBinary(path, [Region(0xFFFFFFFE, 0, len(before), 6)])
     ranges = [(0xFFFFFFFE, 0x100000000)]
-    assert encode_patchstream(before, image, 4, ranges) == bytes.fromhex("ffffffff")
+    unchanged = build_patch_output(before, image, 4, ranges)
+    assert unchanged.stream == bytes.fromhex("ffffffff")
+    assert unchanged.image == before
+    assert unchanged.changed_ranges == []
 
     image.write(0xFFFFFFFE, b"\x01\xff")
-    assert encode_patchstream(before, image, 4, ranges) == bytes.fromhex("feffffff 02000000 01ff ffffffff")
+    patched = build_patch_output(before, image, 4, ranges)
+    assert patched.stream == bytes.fromhex("feffffff 02000000 01ff ffffffff")
+    assert patched.image == b"\x01\xff"
+    assert patched.changed_ranges == [(0xFFFFFFFE, 2)]
 
     image.write(0xFFFFFFFE, b"\x00")
     with pytest.raises(ValueError, match="patch stream terminator"):
-        encode_patchstream(before, image, 4, ranges)
+        build_patch_output(before, image, 4, ranges)
 
 
 def test_patchstream_follows_shared_blocks_in_reclaimed_tails() -> None:

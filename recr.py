@@ -8,6 +8,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import shutil
 import sys
 from tempfile import TemporaryDirectory
 import xml.etree.ElementTree as ET
@@ -25,7 +26,7 @@ from parsers.yaml import EXTENSIONS as YAML_EXTENSIONS
 from recompiler import compaction_cache, riscv
 from recompiler.compiler import HOOK_PREFIX, compile_rec, rewrite_hooks
 from recompiler.exports import Exports, read_exports
-from recompiler.patchstream import encode_patchstream, select_patch_ranges
+from recompiler.patchstream import build_patch_output, select_patch_ranges
 from recompiler.placement import Fragment, Object, Space, place
 from recompiler.raw import FUNCTION_OUTSIDE_EXECUTABLE_RANGE, SKIP_SHORT_FUNCTIONS, RawInput, read_raw_input
 from recompiler.target import Target
@@ -387,7 +388,7 @@ def _build(
                 f"cannot apply {len(fragment.data)} extension bytes at {fragment.address:#x} in {args.binary}. {exc}"
             ) from exc
 
-    stream = None
+    patch_output = None
     if original_bytes is not None:
         used_trampolines = [fragment for hook, fragment in zip(hooks, trampolines) if hook.name in imports]
         ranges = select_patch_ranges(
@@ -395,35 +396,46 @@ def _build(
              for fragment in (*used_trampolines, *placed, *patches) if fragment.data),
             rewrites,
         )
-        stream = encode_patchstream(original_bytes, image, isa.pointer_size, ranges)
+        patch_output = build_patch_output(original_bytes, image, isa.pointer_size, ranges)
 
     destination = args.output
     try:
         with ExitStack() as stack:
             output_dir = stack.enter_context(TemporaryDirectory(prefix=".recr-", dir=args.output.parent))
             pending = Path(output_dir) / "output"
-            image.write_to_disk(pending)
+            if patch_output is None:
+                image.write_to_disk(pending)
+            else:
+                pending.write_bytes(patch_output.image)
+                shutil.copymode(args.binary, pending)
             outputs = [(pending, args.output)]
-            if stream is not None:
+            if patch_output is not None:
                 destination = args.patchstream
                 patch_dir = stack.enter_context(TemporaryDirectory(prefix=".recr-", dir=destination.parent))
                 pending_patch = Path(patch_dir) / "patchstream"
-                pending_patch.write_bytes(stream)
+                pending_patch.write_bytes(patch_output.stream)
                 outputs.append((pending_patch, destination))
             for pending, destination in outputs:
                 os.replace(pending, destination)
     except OSError as exc:
         raise ValueError(f"cannot write recr output to {destination}. {exc}") from exc
     if args.receipt is not None:
-        freed = [FreeSpace(Address.absolute(s.start), s.end - s.start) for s in space.ranges]
-        modified = [
-            FreeSpace(Address.absolute(entry["address"]), entry["length"])
-            for entry in receipt.get("modified", [])
-        ]
-        modified.extend(
-            FreeSpace(Address.absolute(item.address), len(item.data))
-            for item in (*trampolines, *placed, *patches)
-        )
+        if patch_output is None:
+            freed = [FreeSpace(Address.absolute(s.start), s.end - s.start) for s in space.ranges]
+            modified = [
+                FreeSpace(Address.absolute(entry["address"]), entry["length"])
+                for entry in receipt.get("modified", [])
+            ]
+            modified.extend(
+                FreeSpace(Address.absolute(item.address), len(item.data))
+                for item in (*trampolines, *placed, *patches)
+            )
+        else:
+            freed = []
+            modified = [
+                FreeSpace(Address.absolute(address), length)
+                for address, length in patch_output.changed_ranges
+            ]
         try:
             args.receipt.write_text(codezip._render_receipt(freed, modified), encoding="utf-8")
         except OSError as exc:
@@ -464,7 +476,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("re_file", type=Path, nargs="?", metavar="EXPORT", help="Ghidra XML function export")
     parser.add_argument("rec", type=Path, metavar="REC", help=".re.c source file")
     parser.add_argument("-o", "--output", type=Path)
-    parser.add_argument("-p", "--patchstream", type=Path, metavar="FILE", help="also write virtual-address patches to FILE")
+    parser.add_argument(
+        "-p", "--patchstream", type=Path, metavar="FILE",
+        help="write minimal virtual-address patches to FILE and apply those same changes to the output binary",
+    )
     parser.add_argument("-r", "--receipt", type=Path)
     parser.add_argument("--isa")
     parser.add_argument("--cc", default=os.environ.get("CC"), help="GCC executable or command")

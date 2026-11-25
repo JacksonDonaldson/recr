@@ -252,9 +252,14 @@ def test_recr_reuses_raw_compaction_across_hook_edits(
     patch = tmp_path / "stream"
     assert main([*args, "-p", str(patch)]) == 0
     assert compactions == 1
-    assert output.read_bytes() == initial_output
-    assert receipt.read_bytes() == initial_receipt
     replay = _apply_patchstream(read_raw_input(manifest).binary, patch.read_bytes(), "Q")
+    assert output.read_bytes() == replay
+    minimal_receipt = yaml.safe_load(receipt.read_text())
+    assert minimal_receipt["freed"] == []
+    modified = {item["address"] for item in minimal_receipt["modified"]}
+    assert (base + 0x20 in modified) == uses_tail
+    assert base + 0x40 not in modified
+    assert base + 0x60 not in modified
     assert replay[0] == 0xe9
     for start in (0x20, 0x40, 0x60):
         expected = initial_output[start:start + len(sequence)] if uses_tail and start == 0x20 else sequence
@@ -453,10 +458,8 @@ def test_recr_patchstream_hooks_raw_image(firmware: Firmware, tmp_path: Path) ->
     assert main([*args, "-p", str(patch)]) == 0
     raw = read_raw_input(firmware.manifest)
     replay = _apply_patchstream(raw.binary, patch.read_bytes(), "Q")
-    assert replay != output.read_bytes()
-    replay_path = tmp_path / "replayed.bin"
-    replay_path.write_bytes(replay)
-    assert firmware.run(replay_path, tmp_path / "replayed") == 24
+    assert replay == output.read_bytes()
+    assert firmware.run(output, tmp_path / "hooked") == 24
     assert firmware.binary.read_bytes() == before
 
 
