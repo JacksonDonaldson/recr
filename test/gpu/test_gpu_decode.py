@@ -20,6 +20,7 @@ from isa import create_isa
 from isa.isa import ISA
 from isa.x86_64 import X86_64ISA
 from optimizers import outliner
+from test.optimizers.test_riscv_outliner import fixture_builder
 
 
 class _ImageBinary:
@@ -627,3 +628,127 @@ def test_cuda_outline_conflicts_match_cpu(cuda_device_name: str, monkeypatch: py
 
     monkeypatch.setattr(gpu, "outline_conflicts", fail)
     assert outliner._prepare_window_conflicts([match] * 64, isa, index) == {}
+
+
+def test_cuda_outline_stack_slots_match_cpu(
+    cuda_device_name: str, red_zone_object: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test.optimizers.test_outliner import _load_red_zone_functions
+    from uplifter import Uplifter
+
+    isa = X86_64ISA()
+    _, functions = _load_red_zone_functions(isa, red_zone_object)
+    sites = [(function.basic_blocks[0], function.basic_blocks[0].instructions, 1, 5)
+             for function in functions.values()]
+
+    prefix = bytes.fromhex("48894424f0 90 4889da 31c9")
+    for suffix, expected in (
+        ("75f3 c3", True),                  # Back edge to the reordered call.
+        ("7501 c3 488b4424f8 c3", False),   # One successor reads the slot.
+        ("7501 c3 ebfe", True),             # Same stack state on a successor loop.
+        ("894424f8 488b4424f8 c3", False),  # Partial write leaves the slot live.
+        ("4883ec08 58 c3", False),          # POP reads the slot after SUB.
+        ("50 58 c3", True),                 # PUSH overwrites the entire slot.
+        ("488d4424f8 c3", False),           # LEA lets the stack address escape.
+        ("48894424f8 488b4424f8 c3", True),  # Covering write kills the slot.
+        ("90" * 257 + "c3", True),          # Instruction budget forces CPU fallback.
+    ):
+        data = prefix + bytes.fromhex(suffix)
+        function = Function("stack_slot", -1, 0x1000, len(data))
+        uplifter = Uplifter("x86_64", _ImageBinary(data, 0x1000))
+        uplifter.isa = isa
+        uplifter.uplift_function(function)
+        block = function.basic_blocks[0]
+        items = block.instructions
+        reordered = [items[0], items[1], items[3], items[2], *items[4:]]
+        site = (block, reordered, 1, 2)
+        assert isa.can_outline_region(function, *site) is expected
+        sites.append(site)
+
+    expected = [isa.can_outline_region(site[0].containing_function, *site)
+                for site in sites]
+    actual_verdicts = []
+    gpu_check = gpu.outline_stack_slots
+
+    def record(rows, orders, requests):
+        verdicts = gpu_check(rows, orders, requests)
+        actual_verdicts.extend(verdicts)
+        return verdicts
+
+    monkeypatch.setattr(gpu, "outline_stack_slots", record)
+    check = isa.outline_region_checker()
+    assert check(sites) == expected
+    assert set(actual_verdicts) == {True, False, None}
+
+    def fail(*args):
+        raise gpu.BackendError("simulated stack-slot batch failure")
+
+    monkeypatch.setattr(gpu, "outline_stack_slots", fail)
+    assert check(sites) == expected
+
+
+def test_riscv_cuda_outline_link_liveness(
+    cuda_device_name: str, fixture_builder, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from isa.riscv.liveness import live_block_exits, solve_link_graph, summarize_link_graph
+
+    names = tuple(f"subject_{i}" for i in range(8))
+    functions_source = "\n".join(
+        f"""
+        {name}:
+            add a0,a0,a1
+            beq a1,zero,1f
+            addi {"t0" if i % 2 == 0 else "a2"},zero,42
+            j 2f
+        1:  beq a2,zero,1b
+            addi t0,zero,7
+        2:  add a0,a0,t0
+            ret
+        {name}_end:
+        """
+        for i, name in enumerate(names)
+    )
+    # A long chain needs more rounds than the device budget, even though
+    # threads can process several CFG rows each.
+    chain = "\nlong_chain:\n" + "j 1f\n1:\n" * 130 + "add a0,a0,t0\nret\nlong_chain_end:\n"
+    _, uplifter, functions = fixture_builder(functions_source + chain, (*names, "long_chain"))
+    isa = uplifter.isa
+    expected_exits = {}
+    for name, function in functions.items():
+        expected_exits[name] = live_block_exits(function, isa._definitely_writes_link)
+        rows = summarize_link_graph(function, isa._definitely_writes_link)
+        assert rows is not None
+        assert isa._live_exit_addresses(function, solve_link_graph(rows)) == expected_exits[name]
+
+    launch = gpu.riscv_link_liveness
+    batches = []
+
+    def record(rows, offsets):
+        results = launch(rows, offsets)
+        batches.append((list(offsets), results))
+        return results
+
+    monkeypatch.setattr(gpu, "riscv_link_liveness", record)
+    isa.prepare_outline_liveness(tuple(functions.values()))
+    [(offsets, batch)] = batches
+    assert len(offsets) == len(functions) + 1
+    assert set(batch[:offsets[-2]]) == {0, 1}
+    assert set(batch[offsets[-2]:]) == {2}
+
+    def check():
+        for name, function in functions.items():
+            assert isa._outline_liveness[id(function)][1] == expected_exits[name]
+        for i, name in enumerate(names):
+            function = functions[name]
+            block = function.basic_blocks[0]
+            assert isa.can_outline_region(function, block, block.instructions, 0, 1) is (i % 2 == 0)
+
+    check()
+
+    def fail(*args):
+        raise gpu.BackendError("simulated RISC-V liveness batch failure")
+
+    monkeypatch.setattr(gpu, "riscv_link_liveness", fail)
+    isa._outline_liveness.clear()
+    isa.prepare_outline_liveness(tuple(functions.values()))
+    check()

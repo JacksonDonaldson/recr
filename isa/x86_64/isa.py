@@ -8,9 +8,12 @@ different stack pointer.
 
 from __future__ import annotations
 
+from array import array
 from collections import deque
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, AbstractSet, Iterator
+from enum import IntEnum
+from functools import partial
+from typing import TYPE_CHECKING, AbstractSet, Callable, Iterator, Sequence
 
 from ir import (
     Address,
@@ -18,6 +21,7 @@ from ir import (
     Instruction,
     InstructionType,
     JumpRange,
+    StateSpace,
     StateSpaceKind,
 )
 from isa.isa import DecodedFlow, ISA
@@ -43,6 +47,63 @@ class _StackDisplacement:
     offset: int
     size: int
     value: int
+
+
+# Values shared with the stack-slot walker in gpu/kernels.cu.
+class _StackOp(IntEnum):
+    KEEP = 0
+    ADJUST = 1
+    PUSH = 2
+    POP = 3
+    POP_FRAME = 4
+    LEAVE = 5
+    SET_FRAME = 6
+    RESTORE_STACK = 7
+    CLEAR_FRAME = 8
+    UNKNOWN = 9
+
+
+@dataclass(frozen=True, slots=True)
+class _StackAccess:
+    ranges: list[tuple[str, int, int]] | None
+    reads: bool
+    writes: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _StackWalk:
+    block: "BasicBlock"
+    instructions: list[Instruction]
+    window_start: int
+    window_end: int
+    rsp: int
+    rbp: int | None
+
+
+@dataclass(slots=True)
+class _PackedStackFunction:
+    rows: array
+    by_start: dict[int, int]
+    positions: dict[int, int]
+
+
+class _StackFlags(IntEnum):
+    READS = 1
+    WRITES = 2
+    UNTRACKED = 4
+    DEFER = 8
+    RETURN = 16
+    CALL = 32
+    HAS_SUCCESSORS = 64
+    FAR_RETURN = 128
+
+
+# Stack rows contain an operation, amount, access base/displacement/width,
+# flags, and up to two successor indices (all int32). The site records start
+# with their function's row offset and the reordered block's bounds.
+_STACK_ROW_WORDS = 8
+_STACK_UNKNOWN_RBP = -(1 << 31)
+_StackRegion = tuple["BasicBlock", list[Instruction], int, int]
 
 
 class X86_64ISA(ISA):
@@ -138,6 +199,11 @@ class X86_64ISA(ISA):
         self._outline_states: dict[
             int, dict[int, set[tuple[int, int | None]]] | None
         ] = {}
+        self._stack_access_cache: dict[
+            tuple[bytes, tuple[StateSpace, ...], tuple[StateSpace, ...]], _StackAccess
+        ] = {}
+        self._stack_operation_cache: dict[tuple[bytes, bool], tuple[_StackOp, int]] = {}
+        self._near_returns: dict[bytes, bool] = {}
 
     def disassemble(self, binary: "Binary", address: int) -> Instruction:
         data = self._read_instruction_bytes(binary, address)
@@ -486,44 +552,167 @@ class X86_64ISA(ISA):
         window_start: int,
         window_length: int,
     ) -> bool:
-        """Return whether the outline call cannot clobber a live stack value.
+        """Prove the outline call's return-address slot is dead on every path."""
+        walks = self._stack_walks(function, block, instructions, window_start, window_length)
+        return walks is not None and all(self._region_stays_clear(function, walk) for walk in walks)
 
-        The call pushes its return address at ``[rsp - pointer_size, rsp)``.
-        The function must not read that slot after the call, and the moved
-        window itself must neither read nor write it.  The search follows every
-        control-flow path until a covering write, a call at the same stack
-        depth, or a return makes the slot dead.
-        """
+    def _stack_walks(
+        self,
+        function: "Function",
+        block: "BasicBlock",
+        instructions: list[Instruction],
+        window_start: int,
+        window_length: int,
+    ) -> list[_StackWalk] | None:
+        """Check the prefix and window, then return one walk per entry state."""
         key = id(function)
         red_zone = self._outline_red_zone.get(key)
         if red_zone is None:
             red_zone = self.uses_red_zone(function)
             self._outline_red_zone[key] = red_zone
         if not red_zone:
-            return True
+            return []
         if not function.basic_blocks:
-            return False
+            return None
 
         if key not in self._outline_states:
             self._outline_states[key] = self._block_entry_states(function)
         states = self._outline_states[key]
-        if states is None:
-            return False
-        entry_states = states.get(block.start_location.value)
+        entry_states = states and states.get(block.start_location.value)
         if not entry_states:
-            return False
-        return all(
-            self._outline_site_is_safe(
-                function,
-                block,
-                instructions,
-                window_start,
-                window_length,
-                rsp_delta,
-                rbp_delta,
-            )
-            for rsp_delta, rbp_delta in entry_states
-        )
+            return None
+
+        walks = []
+        for rsp, rbp in entry_states:
+            walk = self._outline_site_walk(block, instructions, window_start, window_length, rsp, rbp)
+            if walk is None:
+                return None
+            walks.append(walk)
+        return walks
+
+    def outline_region_checker(self) -> Callable[[Sequence[_StackRegion]], list[bool]] | None:
+        """Create a batched checker with a CFG cache scoped to one planning pass."""
+        import gpu
+
+        if not gpu.available():
+            return None
+        return partial(self._check_outline_regions, {})
+
+    def _check_outline_regions(
+        self,
+        packed: dict[int, _PackedStackFunction],
+        sites: Sequence[_StackRegion],
+    ) -> list[bool]:
+        import gpu
+
+        results = [True] * len(sites)
+        jobs = []
+        for index, (block, instructions, start, length) in enumerate(sites):
+            function = block.containing_function
+            assert function is not None
+            walks = self._stack_walks(function, block, instructions, start, length)
+            if walks is None:
+                results[index] = False
+            else:
+                jobs.extend((index, function, walk) for walk in walks)
+
+        # Small groups cost less to walk on the CPU than to upload and launch.
+        if len(jobs) < 16:
+            for index, function, walk in jobs:
+                results[index] = results[index] and self._region_stays_clear(function, walk)
+            return results
+
+        rows = array("i")
+        orders = array("i")
+        requests = array("i")
+        offsets: dict[int, int] = {}
+        submitted = []
+        for index, function, walk in jobs:
+            if not results[index]:
+                continue
+            # The original terminator provides this block's successor list.
+            if (
+                walk.window_end == len(walk.instructions)
+                or walk.instructions[-1] is not walk.block.instructions[-1]
+                or not _STACK_UNKNOWN_RBP < walk.rsp < 1 << 31
+                or (walk.rbp is not None and not _STACK_UNKNOWN_RBP < walk.rbp < 1 << 31)
+            ):
+                results[index] = self._region_stays_clear(function, walk)
+                continue
+            key = id(function)
+            if key not in packed:
+                packed[key] = self._pack_stack_function(function)
+            graph = packed[key]
+            if key not in offsets:
+                offsets[key] = len(rows) // _STACK_ROW_WORDS
+                rows.extend(graph.rows)
+            start = graph.by_start[walk.block.start_location.value]
+            # Run the reordered block at its original indices so a back edge
+            # can recognize the call even if its first instruction moved.
+            order = -1
+            if walk.instructions is not walk.block.instructions:
+                order = len(orders)
+                orders.extend(graph.positions[id(item)] for item in walk.instructions)
+            requests.extend((
+                offsets[key], start, start + len(walk.instructions),
+                start + walk.window_start, start + walk.window_end, order, walk.rsp, _STACK_UNKNOWN_RBP if walk.rbp is None else walk.rbp,
+            ))
+            submitted.append((index, function, walk))
+
+        try:
+            verdicts = gpu.outline_stack_slots(rows, orders, requests) if submitted else ()
+        except gpu.BackendError:
+            verdicts = (None,) * len(submitted)
+        for (index, function, walk), verdict in zip(submitted, verdicts, strict=True):
+            if results[index]:
+                results[index] = self._region_stays_clear(function, walk) if verdict is None else verdict
+        return results
+
+    def _pack_stack_function(self, function: "Function") -> _PackedStackFunction:
+        """Pack stack transfers and block successors using function-local indices."""
+        by_start = {}
+        positions = {}
+        offset = 0
+        for block in function.basic_blocks:
+            by_start[block.start_location.value] = offset
+            offset += len(block.instructions)
+
+        rows = array("i")
+        for block in function.basic_blocks:
+            for index, instruction in enumerate(block.instructions):
+                positions[id(instruction)] = len(rows) // _STACK_ROW_WORDS
+                operation, amount = self._stack_operation(instruction)
+                access = self._stack_access(instruction)
+                flags = (_StackFlags.READS if access.reads else 0) | (_StackFlags.WRITES if access.writes else 0)
+                base = displacement = width = 0
+                if access.ranges is None:
+                    flags |= _StackFlags.UNTRACKED  # Alias or unknown stack operand.
+                elif len(access.ranges) > 1:
+                    flags |= _StackFlags.DEFER  # Defer uncommon multi-access instructions.
+                elif access.ranges:
+                    register, displacement, width = access.ranges[0]
+                    base = 1 if register == "RSP" else 2
+                if instruction.type is InstructionType.RET:
+                    flags |= _StackFlags.RETURN
+                    if not self._is_near_return(instruction):
+                        flags |= _StackFlags.FAR_RETURN
+                elif instruction.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT):
+                    flags |= _StackFlags.CALL
+                successors = [-1, -1]
+                if index == len(block.instructions) - 1 or instruction.type is InstructionType.BRANCH:
+                    flags |= _StackFlags.HAS_SUCCESSORS
+                    targets = instruction.flows_to
+                    if 0 < len(targets) <= 2 and all(
+                        target.kind is AddressKind.ABSOLUTE and target.value in by_start for target in targets
+                    ):
+                        successors[:len(targets)] = [by_start[target.value] for target in targets]
+                    elif len(targets) > 2:
+                        flags |= _StackFlags.DEFER
+                if any(not -(1 << 31) <= value < 1 << 31 for value in (amount, displacement, width)):
+                    flags |= _StackFlags.DEFER
+                    amount = displacement = width = 0
+                rows.extend((operation, amount, base, displacement, width, flags, *successors))
+        return _PackedStackFunction(rows, by_start, positions)
 
     def _block_entry_states(
         self, function: "Function"
@@ -595,16 +784,15 @@ class X86_64ISA(ISA):
 
         return states
 
-    def _outline_site_is_safe(
+    def _outline_site_walk(
         self,
-        function: "Function",
         block: "BasicBlock",
         instructions: list[Instruction],
         window_start: int,
         window_length: int,
         rsp_delta: int,
         rbp_delta: int | None,
-    ) -> bool:
+    ) -> _StackWalk | None:
         current_rsp = rsp_delta
         current_rbp = rbp_delta
         for instruction in instructions[:window_start]:
@@ -612,25 +800,23 @@ class X86_64ISA(ISA):
                 instruction, current_rsp, current_rbp
             )
             if effect is None:
-                return False
+                return None
             current_rsp, current_rbp = effect
 
         site_rsp = current_rsp
         if site_rsp % self.pointer_size:
             # Sites whose stack pointers differ by a partial pointer could
             # have partially overlapping return-address slots.
-            return False
+            return None
         region_start = site_rsp - self.pointer_size
         region_end = site_rsp
 
         for instruction in instructions[
             window_start : window_start + window_length
         ]:
-            if self._creates_stack_alias(instruction):
-                return False
-            accesses = self._stack_memory_accesses(instruction)
+            accesses = self._stack_access(instruction).ranges
             if accesses is None:
-                return False
+                return None
             for base, displacement, width in accesses:
                 start, end = self._access_range(
                     base,
@@ -640,44 +826,30 @@ class X86_64ISA(ISA):
                     current_rbp,
                 )
                 if start is None:
-                    return False
+                    return None
                 if self._overlaps(
                     start, end, region_start, region_end
                 ):
-                    return False
+                    return None
             effect = self._stack_effect(
                 instruction, current_rsp, current_rbp
             )
             if effect is None:
-                return False
+                return None
             current_rsp, current_rbp = effect
 
         # The call restores RSP.  The window cannot modify RSP, but its RBP
         # changes persist after the shared block returns.
-        return self._region_stays_clear(
-            function,
-            block,
-            instructions,
-            window_start,
-            window_length,
-            site_rsp,
-            current_rbp,
-            region_start,
-            region_end,
+        return _StackWalk(
+            block, instructions, window_start, window_start + window_length, site_rsp, current_rbp,
         )
 
-    def _region_stays_clear(
-        self,
-        function: "Function",
-        start_block: "BasicBlock",
-        start_instructions: list[Instruction],
-        window_start: int,
-        window_length: int,
-        site_rsp: int,
-        rbp_delta: int | None,
-        region_start: int,
-        region_end: int,
-    ) -> bool:
+    def _region_stays_clear(self, function: "Function", walk: _StackWalk) -> bool:
+        start_block = walk.block
+        start_instructions = walk.instructions
+        window_start = walk.window_start
+        site_rsp = region_end = walk.rsp
+        region_start = site_rsp - self.pointer_size
         by_start = {
             block.start_location.value: block
             for block in function.basic_blocks
@@ -688,9 +860,9 @@ class X86_64ISA(ISA):
             [
                 (
                     start_instructions,
-                    window_start + window_length,
+                    walk.window_end,
                     site_rsp,
-                    rbp_delta,
+                    walk.rbp,
                     True,
                 )
             ]
@@ -715,15 +887,11 @@ class X86_64ISA(ISA):
                 visited.add(key)
 
                 instruction = instructions[index]
-                if self._creates_stack_alias(instruction):
+                access = self._stack_access(instruction)
+                if access.ranges is None:
                     return False
-                accesses = self._stack_memory_accesses(instruction)
-                if accesses is None:
-                    return False
-                reads = self._reads_memory(instruction)
-                writes = self._writes_memory(instruction)
                 terminated = False
-                for base, displacement, width in accesses:
+                for base, displacement, width in access.ranges:
                     start, end = self._access_range(
                         base,
                         displacement,
@@ -737,7 +905,7 @@ class X86_64ISA(ISA):
                         start, end, region_start, region_end
                     ):
                         continue
-                    if reads or not writes:
+                    if access.reads or not access.writes:
                         return False
                     if start <= region_start and end >= region_end:
                         # The slot is overwritten before any read, so the
@@ -755,7 +923,7 @@ class X86_64ISA(ISA):
                         region_end,
                     ):
                         return False
-                    if self._mnemonic(instruction) not in ("RET", "RETN"):
+                    if not self._is_near_return(instruction):
                         return False
                     break
 
@@ -773,12 +941,11 @@ class X86_64ISA(ISA):
                 if effect is None:
                     return False
                 if effect != (rsp_delta, rbp_delta):
-                    mnemonic = self._mnemonic(instruction)
-                    if mnemonic == "PUSH" and rsp_delta == site_rsp:
+                    operation, _ = self._stack_operation(instruction)
+                    if operation is _StackOp.PUSH and rsp_delta == site_rsp:
                         break
                     if (
-                        mnemonic is not None
-                        and mnemonic.startswith("POP")
+                        operation in (_StackOp.POP, _StackOp.POP_FRAME)
                         and self._overlaps(
                             rsp_delta,
                             rsp_delta + self.pointer_size,
@@ -787,7 +954,7 @@ class X86_64ISA(ISA):
                         )
                     ):
                         return False
-                    if mnemonic == "LEAVE" and (
+                    if operation is _StackOp.LEAVE and (
                         rbp_delta is None
                         or self._overlaps(
                             rbp_delta,
@@ -863,6 +1030,25 @@ class X86_64ISA(ISA):
                 (block.instructions, 0, rsp_delta, rbp_delta, False)
             )
         return True
+
+    def _stack_access(self, instruction: Instruction) -> _StackAccess:
+        key = instruction.original_data, tuple(instruction.modifies), tuple(instruction.depends_on)
+        access = self._stack_access_cache.get(key)
+        if access is None:
+            reads = self._reads_memory(instruction)
+            writes = self._writes_memory(instruction)
+            ranges = None if self._creates_stack_alias(instruction) else self._stack_memory_accesses(instruction)
+            access = _StackAccess(ranges, reads, writes)
+            if len(self._stack_access_cache) >= 8192:
+                self._stack_access_cache.clear()
+            self._stack_access_cache[key] = access
+        return access
+
+    def _is_near_return(self, instruction: Instruction) -> bool:
+        data = instruction.original_data
+        if data not in self._near_returns:
+            self._near_returns[data] = self._mnemonic(instruction) in ("RET", "RETN")
+        return self._near_returns[data]
 
     def _stack_memory_accesses(
         self, instruction: Instruction
@@ -1360,63 +1546,79 @@ class X86_64ISA(ISA):
         rsp_delta: int,
         rbp_delta: int | None,
     ) -> tuple[int, int | None] | None:
-        """Return the stack state after ``instruction``.
-
-        ``None`` means the instruction changes the stack pointer in a way this
-        analyzer does not model.
-        """
-        modifies_rsp = self._modifies_register(instruction, "RSP")
-        modifies_rbp = self._modifies_register(instruction, "RBP")
-        if not modifies_rsp and not modifies_rbp:
+        """Apply the instruction's stack transfer to the symbolic offsets."""
+        operation, amount = self._stack_operation(instruction)
+        if operation is _StackOp.KEEP:
             return rsp_delta, rbp_delta
+        if operation in (_StackOp.ADJUST, _StackOp.PUSH, _StackOp.POP):
+            return rsp_delta + amount, rbp_delta
+        if operation is _StackOp.POP_FRAME:
+            return rsp_delta + amount, None
+        if operation is _StackOp.SET_FRAME:
+            return rsp_delta, rsp_delta
+        if operation is _StackOp.CLEAR_FRAME:
+            return rsp_delta, None
+        if rbp_delta is not None:
+            if operation is _StackOp.RESTORE_STACK:
+                return rbp_delta, rbp_delta
+            if operation is _StackOp.LEAVE:
+                return rbp_delta + amount, None
+        return None
 
+    def _stack_operation(self, instruction: Instruction) -> tuple[_StackOp, int]:
         if instruction.type in (
-            InstructionType.CALL,
-            InstructionType.CALL_INDIRECT,
-            InstructionType.OUTLINE_RESULT_CALL,
-            InstructionType.RET,
+            InstructionType.CALL, InstructionType.CALL_INDIRECT,
+            InstructionType.OUTLINE_RESULT_CALL, InstructionType.RET,
         ):
             # Calls restore RSP when they return; returns end the block.
-            return rsp_delta, rbp_delta
+            return _StackOp.KEEP, 0
+        modifies_rsp = self._modifies_register(instruction, "RSP")
+        if not modifies_rsp and not self._modifies_register(instruction, "RBP"):
+            return _StackOp.KEEP, 0
+        key = instruction.original_data, modifies_rsp
+        transfer = self._stack_operation_cache.get(key)
+        if transfer is None:
+            transfer = self._decode_stack_operation(instruction, modifies_rsp)
+            if len(self._stack_operation_cache) >= 4096:
+                self._stack_operation_cache.clear()
+            self._stack_operation_cache[key] = transfer
+        return transfer
 
+    def _decode_stack_operation(self, instruction: Instruction, modifies_rsp: bool) -> tuple[_StackOp, int]:
         try:
             resolved = self._resolve(instruction)
         except _NotAdjustable:
-            return None
+            return _StackOp.UNKNOWN, 0
         mnemonic = self._sleigher.spec.mnemonic(resolved).upper()
         data = instruction.original_data
         info = self._opcode_info(data)
         if info is None:
-            return None
+            return _StackOp.UNKNOWN, 0
         rex_w, rex_b, rex_r, has_66, opcode_index, opcode = info
 
         if mnemonic == "PUSH":
             if has_66:
-                return None
-            return rsp_delta - self.pointer_size, rbp_delta
+                return _StackOp.UNKNOWN, 0
+            return _StackOp.PUSH, -self.pointer_size
         if mnemonic.startswith("POP"):
             if has_66:
-                return None
+                return _StackOp.UNKNOWN, 0
             if opcode == 0x5C and not rex_b:
                 # pop rsp takes its new value from memory.
-                return None
-            new_rbp = rbp_delta
-            if opcode == 0x5D and not rex_b:
-                new_rbp = None
-            return rsp_delta + self.pointer_size, new_rbp
+                return _StackOp.UNKNOWN, 0
+            operation = _StackOp.POP_FRAME if opcode == 0x5D and not rex_b else _StackOp.POP
+            return operation, self.pointer_size
         if mnemonic == "LEAVE":
-            if rbp_delta is None:
-                return None
-            return rbp_delta + self.pointer_size, None
+            return _StackOp.LEAVE, self.pointer_size
         if mnemonic == "ENTER":
-            return None
+            return _StackOp.UNKNOWN, 0
 
         if opcode in (0x89, 0x8B) and rex_w and not has_66:
             if opcode_index + 1 >= len(data):
-                return None
+                return _StackOp.UNKNOWN, 0
             modrm = data[opcode_index + 1]
             if modrm >> 6 != 3:
-                return None
+                return _StackOp.UNKNOWN, 0
             if opcode == 0x8B:
                 destination = (modrm >> 3) & 7
                 source = modrm & 7
@@ -1433,47 +1635,43 @@ class X86_64ISA(ISA):
                     source += 8
             if destination == 5 and source == 4:
                 # mov rbp, rsp
-                return rsp_delta, rsp_delta
+                return _StackOp.SET_FRAME, 0
             if destination == 4 and source == 5:
                 # mov rsp, rbp
-                if rbp_delta is None:
-                    return None
-                return rbp_delta, rbp_delta
+                return _StackOp.RESTORE_STACK, 0
             if destination == 4:
-                return None
+                return _StackOp.UNKNOWN, 0
             if destination == 5:
-                return rsp_delta, None
+                return _StackOp.CLEAR_FRAME, 0
 
         if mnemonic in ("SUB", "ADD") and opcode in (0x83, 0x81):
             if not rex_w or has_66 or rex_b or rex_r:
-                return None
+                return _StackOp.UNKNOWN, 0
             modrm_index = opcode_index + 1
             if modrm_index >= len(data):
-                return None
+                return _StackOp.UNKNOWN, 0
             modrm = data[modrm_index]
             if modrm >> 6 != 3 or (modrm & 7) != 4:
-                return None
+                return _StackOp.UNKNOWN, 0
             operation = (modrm >> 3) & 7
             if mnemonic == "SUB" and operation != 5:
-                return None
+                return _StackOp.UNKNOWN, 0
             if mnemonic == "ADD" and operation != 0:
-                return None
+                return _StackOp.UNKNOWN, 0
             immediate_index = modrm_index + 1
             immediate_size = 1 if opcode == 0x83 else 4
             if immediate_index + immediate_size > len(data):
-                return None
+                return _StackOp.UNKNOWN, 0
             amount = int.from_bytes(
                 data[immediate_index : immediate_index + immediate_size],
                 "little",
                 signed=True,
             )
-            if mnemonic == "SUB":
-                return rsp_delta - amount, rbp_delta
-            return rsp_delta + amount, rbp_delta
+            return _StackOp.ADJUST, -amount if mnemonic == "SUB" else amount
 
         if modifies_rsp:
-            return None
-        return rsp_delta, None
+            return _StackOp.UNKNOWN, 0
+        return _StackOp.CLEAR_FRAME, 0
 
     @staticmethod
     def _modifies_register(

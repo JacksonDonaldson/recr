@@ -43,6 +43,7 @@ _OUTLINE_WINDOW_CACHE_SIZE = 65536
 _CUDA_MIN_SIGNATURES = 1024
 _CUDA_MAX_PAIRS_PER_BATCH = 1 << 18
 _CUDA_MIN_WINDOW_INSTRUCTIONS = 4096
+_CUDA_STACK_LOOKAHEAD = 256
 
 
 @dataclass(frozen=True)
@@ -814,30 +815,67 @@ def _select_plans(
     index: _InstructionIndex,
 ) -> list[_ReplacementPlan]:
     """Choose non-overlapping matches and build their replacement plans."""
+    from isa import RISCV32ISA, RISCV64ISA, X86_64ISA
+
     conflicts = _prepare_window_conflicts(matches, isa, index)
+    check_regions = isa.outline_region_checker() if isinstance(isa, X86_64ISA) else None
+    check_region = isa.can_outline_region
+    if isinstance(isa, (RISCV32ISA, RISCV64ISA)):
+        check_region = isa.indexed_outline_checker()
+        isa.prepare_outline_liveness(
+            block.containing_function for match in matches for block in match.blocks
+            if block.containing_function is not None
+        )
+    batch_end = 0
+    safety: dict[tuple[int, tuple[bytes, ...]], bool] = {}
 
     @lru_cache(maxsize=4096)
     def instruction_positions(position: int) -> dict[int, int]:
         return {id(item): offset for offset, item in enumerate(index.blocks[position].instructions)}
 
     @lru_cache(maxsize=_OUTLINE_WINDOW_CACHE_SIZE)
-    def cached_window(position: int, order: tuple[bytes, ...]) -> _OutlineWindow | None:
+    def reordered_window(position: int, order: tuple[bytes, ...]) -> _OutlineWindow | None:
         encodings = index.instructions[position]
-        return _outline_window(
+        return _reordered_window(
             index.blocks[position], [encodings[key] for key in order], isa,
             positions=instruction_positions(position),
             conflicts=conflicts.get(position),
         )
 
     def find_window(block: BasicBlock, order: tuple[bytes, ...]) -> _OutlineWindow | None:
-        return cached_window(index.positions[id(block)], order)
+        position = index.positions[id(block)]
+        window = reordered_window(position, order)
+        if window is None:
+            return None
+        key = position, order
+        if key not in safety:
+            if len(safety) >= _OUTLINE_WINDOW_CACHE_SIZE:
+                safety.clear()
+            safety[key] = check_region(
+                block.containing_function, block, window.instructions, window.start, len(window.selected),
+            )
+        return window if safety[key] else None
 
     selected: list[_ReplacementPlan] = []
     deferred: list[_ReplacementPlan] = []
     used: set[int] = set()
-    for match in matches:
+    for offset, match in enumerate(matches):
         if any(id(block) in used for block in match.blocks):
             continue
+        if check_regions is not None and offset >= batch_end:
+            batch_end, keys = _lookahead_stack_windows(matches, index, isa, used, offset)
+            pending = {}
+            for position, order in keys:
+                if (position, order) in safety:
+                    continue
+                window = reordered_window(position, order)
+                if window is not None:
+                    pending[position, order] = (
+                        index.blocks[position], window.instructions, window.start, len(window.selected),
+                    )
+            if len(safety) + len(pending) > _OUTLINE_WINDOW_CACHE_SIZE:
+                safety.clear()
+            safety.update(zip(pending, check_regions(tuple(pending.values())), strict=True))
         plan = try_generate_replacement_bytes(match, isa, index=index, find_window=find_window)
         if plan is None:
             continue
@@ -856,6 +894,35 @@ def _select_plans(
         selected.append(plan)
         used.update(id(block) for block in plan.match.blocks)
     return selected
+
+
+def _lookahead_stack_windows(
+    matches: list[BasicBlockMatch], index: _InstructionIndex, isa: "ISA",
+    used: set[int], start: int,
+) -> tuple[int, dict[tuple[int, tuple[bytes, ...]], None]]:
+    """Collect a bounded set of windows without committing any source sites."""
+    keys: dict[tuple[int, tuple[bytes, ...]], None] = {}
+    call_length = isa.call_instruction_length()
+    ret_length = isa.ret_instruction_length()
+    budget = _CUDA_STACK_LOOKAHEAD
+    for offset in range(start, len(matches)):
+        match = matches[offset]
+        if len(match.blocks) > budget:
+            # A single oversized match uses the ordinary on-demand checker.
+            return max(start + 1, offset), keys
+        budget -= len(match.blocks)
+        if any(id(block) in used for block in match.blocks):
+            continue
+        by_order: dict[tuple[bytes, ...], list[int]] = {}
+        for block in match.blocks:
+            position = index.positions[id(block)]
+            order = tuple(encoding for encoding in index.instructions[position] if encoding in match.encodings)
+            if len(order) == len(match.encodings):
+                by_order.setdefault(order, []).append(position)
+        for order, positions in by_order.items():
+            if _outline_savings(match.common_length, len(positions), call_length, ret_length) > 0:
+                keys.update(dict.fromkeys((position, order) for position in positions))
+    return len(matches), keys
 
 
 def _prepare_window_conflicts(
@@ -904,6 +971,17 @@ def _prepare_window_conflicts(
 
 def _outline_window(
     block: BasicBlock, selected: list[Instruction], isa: "ISA",
+) -> _OutlineWindow | None:
+    window = _reordered_window(block, selected, isa)
+    if window is None or not isa.can_outline_region(
+        block.containing_function, block, window.instructions, window.start, len(selected),
+    ):
+        return None
+    return window
+
+
+def _reordered_window(
+    block: BasicBlock, selected: list[Instruction], isa: "ISA",
     *, positions: dict[int, int] | None = None, conflicts: tuple[int, ...] | None = None,
 ) -> _OutlineWindow | None:
     function = block.containing_function
@@ -925,8 +1003,6 @@ def _outline_window(
         instructions = _reorder_window(block.instructions, indices, selected, isa, conflicts=conflicts)
         if instructions is None:
             return None
-    if not isa.can_outline_region(function, block, instructions, start, len(selected)):
-        return None
     return _OutlineWindow(instructions, start, selected)
 
 

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from array import array
 from bisect import bisect_right
-from collections.abc import Iterator, Sequence, Set
+from collections.abc import Callable, Iterable, Iterator, Sequence, Set
 from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
@@ -13,7 +14,9 @@ from typing import TYPE_CHECKING
 from isa.isa import DecodedFlow, ISA
 from isa.riscv.cuda_states import StateBatch, state_spaces, state_tables
 from isa.riscv.encoding import COMPRESSED_JUMP, JUMP, UPPER, relative_immediate, sign_extend
-from isa.riscv.liveness import link_live_before, live_block_exits
+from isa.riscv.liveness import (
+    KEEP, LIVE, LinkRow, link_transfer, live_block_exits, solve_link_graph, summarize_link_graph,
+)
 from isa.riscv.references import scan
 from isa.riscv.sleigher import RISCVSlaSpec
 from isa.sleigher.sla import ResolvedConstructor
@@ -26,6 +29,10 @@ if TYPE_CHECKING:
 
 _WORD = Struct("<I")
 _DOUBLEWORD = Struct("<Q")
+_CUDA_MIN_BLOCKS_PER_FUNCTION = 4
+_CUDA_MAX_BLOCKS_PER_FUNCTION = 1024
+_CUDA_MIN_LINK_BATCH_BLOCKS = 32
+_CUDA_MAX_LINK_BATCH_BLOCKS = 8192
 _ORDINARY_COMPRESSED = frozenset({
     "c.add", "c.addi", "c.addi16sp", "c.addi4spn", "c.addiw", "c.addw",
     "c.and", "c.andi", "c.li", "c.lui", "c.mv", "c.or", "c.slli", "c.srai",
@@ -378,6 +385,68 @@ class _RISCVISA(ISA):
     def can_reorder_across(self, instruction: Instruction) -> bool:
         return instruction.type is InstructionType.NOP or self._ordinary_instruction(instruction)
 
+    @staticmethod
+    def _has_reservation(lists: tuple[list[Instruction], ...]) -> bool:
+        # An inserted jump can break a constrained LR/SC loop's forward progress.
+        return any(
+            item.length == 4 and item.original_data[0] & 0x7F == 0x2F
+            and item.original_data[3] >> 3 in (2, 3)
+            for items in lists for item in items
+        )
+
+    @staticmethod
+    def _live_exit_addresses(function: Function, verdicts: Sequence[int]) -> set[int]:
+        return {block.start_location.value for block, live in zip(function.basic_blocks, verdicts, strict=True) if live}
+
+    def prepare_outline_liveness(self, functions: Iterable[Function]) -> None:
+        """Cache liveness for a bounded batch of CFGs in match priority order."""
+        import gpu
+
+        if not gpu.available():
+            return
+        candidates = {}
+        block_count = 0
+        for function in functions:
+            key = id(function)
+            if key in candidates or key in self._outline_liveness:
+                continue
+            count = len(function.basic_blocks)
+            if not _CUDA_MIN_BLOCKS_PER_FUNCTION <= count <= _CUDA_MAX_BLOCKS_PER_FUNCTION:
+                continue
+            if block_count + count > _CUDA_MAX_LINK_BATCH_BLOCKS:
+                break
+            candidates[key] = function
+            block_count += count
+        if block_count < _CUDA_MIN_LINK_BATCH_BLOCKS:
+            return
+
+        graphs: list[tuple[Function, tuple[list[Instruction], ...], list[LinkRow]]] = []
+        rows = array("i")
+        offsets = array("i", [0])
+        for function in candidates.values():
+            lists = tuple(block.instructions for block in function.basic_blocks)
+            if self._has_reservation(lists):
+                self._outline_liveness[id(function)] = lists, None
+                continue
+            graph = summarize_link_graph(function, self._definitely_writes_link)
+            if graph is None:
+                continue
+            for row in graph:
+                rows.extend(row)
+            offsets.append(offsets[-1] + len(graph))
+            graphs.append((function, lists, graph))
+        if not graphs:
+            return
+        try:
+            result = gpu.riscv_link_liveness(rows, offsets)
+        except gpu.BackendError:
+            result = b""
+        for index, (function, lists, graph) in enumerate(graphs):
+            verdicts: Sequence[int] = result[offsets[index]:offsets[index + 1]]
+            if not verdicts or 2 in verdicts:
+                verdicts = solve_link_graph(graph)
+            self._outline_liveness[id(function)] = lists, self._live_exit_addresses(function, verdicts)
+
     def can_outline_region(
         self, function: Function, block: BasicBlock, instructions: list[Instruction],
         window_start: int, window_length: int,
@@ -385,30 +454,46 @@ class _RISCVISA(ISA):
         window_end = window_start + window_length
         if any(not self.is_outlinable(item) for item in instructions[window_start:window_end]):
             return False
-        lists = tuple(item.instructions for item in function.basic_blocks)
         cached = self._outline_liveness.get(id(function))
-        if cached is None or len(cached[0]) != len(lists) or any(
-            old is not new for old, new in zip(cached[0], lists)
+        if cached is not None and (
+            len(cached[0]) != len(function.basic_blocks)
+            or any(old is not new.instructions for old, new in zip(cached[0], function.basic_blocks))
         ):
-            # An inserted jump can break the forward-progress guarantees of
-            # a constrained LR/SC loop, even though it leaves RAM unchanged.
-            has_reservation = any(
-                item.length == 4 and item.original_data[0] & 0x7F == 0x2F
-                and item.original_data[3] >> 3 in (2, 3)
-                for items in lists for item in items
-            )
-            exits = None if has_reservation else live_block_exits(
-                function, self._definitely_writes_link,
-            )
-            self._outline_liveness[id(function)] = lists, exits
+            del self._outline_liveness[id(function)]
+        return self._can_outline_indexed_region(function, block, instructions, window_start, window_length)
+
+    def indexed_outline_checker(self) -> Callable[[Function, BasicBlock, list[Instruction], int, int], bool]:
+        """Start a planning pass over unchanged CFGs and indexed instructions."""
+        self._outline_liveness.clear()
+        return self._can_outline_indexed_region
+
+    def _can_outline_indexed_region(
+        self, function: Function, block: BasicBlock, instructions: list[Instruction],
+        window_start: int, window_length: int,
+    ) -> bool:
+        # The outliner's index has already verified the selected instructions.
+        # Only the suffix depends on the window produced by reordering.
+        key = id(function)
+        if key not in self._outline_liveness:
+            lists = tuple(block.instructions for block in function.basic_blocks)
+            if self._has_reservation(lists):
+                exits = None
+            else:
+                graph = summarize_link_graph(function, self._definitely_writes_link)
+                exits = (
+                    live_block_exits(function, self._definitely_writes_link)
+                    if graph is None else self._live_exit_addresses(function, solve_link_graph(graph))
+                )
+            self._outline_liveness[key] = lists, exits
         else:
-            exits = cached[1]
+            exits = self._outline_liveness[key][1]
         if exits is None:
             return False
-        live = block.start_location.value in exits
-        for item in reversed(instructions[window_end:]):
-            live = link_live_before(item, live, self._definitely_writes_link)
-        return not live
+        for item in instructions[window_start + window_length:]:
+            transfer = link_transfer(item, self._definitely_writes_link)
+            if transfer != KEEP:
+                return transfer != LIVE
+        return block.start_location.value not in exits
 
     def add_extra_stack_space(self, instruction: Instruction, pointer_size: int) -> Instruction:
         # JAL sets t0 without pushing a return address.

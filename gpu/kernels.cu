@@ -1268,6 +1268,215 @@ __global__ void outline_conflicts_kernel(const uint64_t *rows, int count, uint64
     out[index] = mask;
 }
 
+// Row layout and stack operations are shared with isa/x86_64/isa.py.
+enum StackOp { KEEP, ADJUST, PUSH, POP, POP_FRAME, LEAVE, SET_FRAME,
+               RESTORE_STACK, CLEAR_FRAME, UNKNOWN };
+enum StackFlags { READS = 1, WRITES = 2, UNTRACKED = 4, DEFER = 8, RETURN = 16,
+                  CALL = 32, HAS_SUCCESSORS = 64, FAR_RETURN = 128 };
+enum StackVerdict : uint8_t { SLOT_LIVE, SLOT_DEAD, SLOT_CPU };
+
+struct StackPosition {
+    int pc;
+    int64_t rsp;
+    int64_t rbp;
+};
+
+__device__ bool slot_overlaps(int64_t start, int64_t end, int64_t site_rsp) {
+    return start < site_rsp && site_rsp - 8 < end;
+}
+
+__device__ StackVerdict check_stack_slot(const int32_t *rows, const int32_t *orders,
+                                         const int32_t *site) {
+    rows += (size_t)site[0] * 8;
+    int block_start = site[1], block_end = site[2];
+    int window_start = site[3], window_end = site[4], order = site[5];
+    int64_t site_rsp = site[6];
+    const int64_t unknown_rbp = INT64_MIN;
+
+    // Only block entries and the initial suffix enter the worklist. A path
+    // through the reordered window again stops at its call.
+    StackPosition pending[16];
+    StackPosition visited[32];
+    int pending_count = 1, visited_count = 0, steps = 0;
+    pending[0] = {window_end, site_rsp, site[7] == INT32_MIN ? unknown_rbp : site[7]};
+
+    while (pending_count) {
+        StackPosition state = pending[--pending_count];
+        bool seen = false;
+        for (int i = 0; i < visited_count; ++i) {
+            const StackPosition &prior = visited[i];
+            if (prior.pc == state.pc && prior.rsp == state.rsp && prior.rbp == state.rbp) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) {
+            continue;
+        }
+        if (visited_count == 32) {
+            return SLOT_CPU;
+        }
+        visited[visited_count++] = state;
+
+        for (int pc = state.pc; ; ++pc) {
+            if (++steps > 256) {
+                return SLOT_CPU;
+            }
+            if (pc == window_start) {
+                if (state.rsp != site_rsp) {
+                    return SLOT_LIVE;
+                }
+                break;
+            }
+
+            int index = pc;
+            if (order >= 0 && pc >= block_start && pc < block_end) {
+                index = orders[(size_t)order + pc - block_start];
+            }
+            const int32_t *row = rows + (size_t)index * 8;
+            int op = row[0], amount = row[1], base = row[2], flags = row[5];
+            if (flags & DEFER) {
+                return SLOT_CPU;
+            }
+            if (flags & UNTRACKED) {
+                return SLOT_LIVE;
+            }
+            if (base) {
+                int64_t origin = base == 1 ? state.rsp : state.rbp;
+                if (origin == unknown_rbp) {
+                    return SLOT_LIVE;
+                }
+                int64_t start = origin + row[3];
+                int64_t end = start + row[4];
+                if (slot_overlaps(start, end, site_rsp)) {
+                    if ((flags & READS) || !(flags & WRITES)) {
+                        return SLOT_LIVE;
+                    }
+                    if (start <= site_rsp - 8 && end >= site_rsp) {
+                        break;
+                    }
+                }
+            }
+            if (flags & RETURN) {
+                if ((flags & FAR_RETURN) || slot_overlaps(state.rsp, state.rsp + 8, site_rsp)) {
+                    return SLOT_LIVE;
+                }
+                break;
+            }
+            if (flags & CALL) {
+                if (state.rsp != site_rsp) {
+                    return SLOT_LIVE;
+                }
+                break;
+            }
+            if (op == PUSH && state.rsp == site_rsp) {
+                break;
+            }
+            if ((op == POP || op == POP_FRAME) &&
+                slot_overlaps(state.rsp, state.rsp + 8, site_rsp)) {
+                return SLOT_LIVE;
+            }
+            if (op == LEAVE && (state.rbp == unknown_rbp ||
+                slot_overlaps(state.rbp, state.rbp + 8, site_rsp))) {
+                return SLOT_LIVE;
+            }
+            switch (op) {
+                case KEEP: break;
+                case ADJUST:
+                case PUSH:
+                case POP: state.rsp += amount; break;
+                case POP_FRAME: state.rsp += amount; state.rbp = unknown_rbp; break;
+                case LEAVE: state.rsp = state.rbp + amount; state.rbp = unknown_rbp; break;
+                case SET_FRAME: state.rbp = state.rsp; break;
+                case RESTORE_STACK:
+                    if (state.rbp == unknown_rbp) {
+                        return SLOT_LIVE;
+                    }
+                    state.rsp = state.rbp;
+                    break;
+                case CLEAR_FRAME: state.rbp = unknown_rbp; break;
+                default: return SLOT_LIVE;
+            }
+            if (flags & HAS_SUCCESSORS) {
+                if (row[6] < 0) {
+                    return SLOT_LIVE;
+                }
+                int count = row[7] < 0 ? 1 : 2;
+                if (pending_count + count > 16) {
+                    return SLOT_CPU;
+                }
+                if (count == 2) {
+                    pending[pending_count++] = {row[7], state.rsp, state.rbp};
+                }
+                pending[pending_count++] = {row[6], state.rsp, state.rbp};
+                break;
+            }
+        }
+    }
+    return SLOT_DEAD;
+}
+
+__global__ void outline_stack_slots_kernel(const int32_t *rows, const int32_t *orders,
+                                            const int32_t *sites, int count, uint8_t *out) {
+    int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index < count) {
+        out[index] = check_stack_slot(rows, orders, sites + (size_t)index * 8);
+    }
+}
+
+// One CUDA block owns a function. Rows contain its transfer, open-exit
+// flag, and up to two function-local successor indices.
+constexpr int LINK_MAX_BLOCKS = 1024;
+constexpr int LINK_MAX_ROUNDS = 64;
+
+__device__ bool link_live_after(const int32_t *row, const uint8_t *entries) {
+    return row[1] || (row[2] >= 0 && entries[row[2]]) || (row[3] >= 0 && entries[row[3]]);
+}
+
+__global__ void riscv_link_liveness_kernel(
+    const int32_t *rows, const int32_t *offsets, uint8_t *result
+) {
+    int start = offsets[blockIdx.x];
+    int count = offsets[blockIdx.x + 1] - start;
+    rows += (size_t)start * 4;
+    result += start;
+    if (count > LINK_MAX_BLOCKS) {
+        for (int i = threadIdx.x; i < count; i += blockDim.x) {
+            result[i] = 2;
+        }
+        return;
+    }
+
+    __shared__ uint8_t entries[2][LINK_MAX_BLOCKS];
+    for (int i = threadIdx.x; i < count; i += blockDim.x) {
+        entries[0][i] = 0;
+    }
+    __syncthreads();
+
+    // Liveness is monotone, starting with the least solution (all dead).
+    // Publish exits only after every entry reaches the fixed point.
+    int current = 0;
+    for (int round = 0; round < LINK_MAX_ROUNDS; ++round) {
+        bool changed = false;
+        for (int i = threadIdx.x; i < count; i += blockDim.x) {
+            const int32_t *row = rows + (size_t)i * 4;
+            bool live = row[0] == 1 || (row[0] == 0 && link_live_after(row, entries[current]));
+            entries[1 - current][i] = live;
+            changed |= live != entries[current][i];
+        }
+        if (!__syncthreads_or(changed)) {
+            for (int i = threadIdx.x; i < count; i += blockDim.x) {
+                result[i] = link_live_after(rows + (size_t)i * 4, entries[current]);
+            }
+            return;
+        }
+        current = 1 - current;
+    }
+    for (int i = threadIdx.x; i < count; i += blockDim.x) {
+        result[i] = 2;
+    }
+}
+
 // ------------------------------------------------------------------- host API
 
 struct Handle {
@@ -1283,6 +1492,68 @@ static Env make_env(const Handle *handle);
 static void launch_1d(int count, int *blocks, int *threads) {
     *threads = 256;
     *blocks = (count + *threads - 1) / *threads;
+}
+
+extern "C" int codezip_riscv_link_liveness(
+    const int32_t *rows, int count, const int32_t *offsets, int functions, uint8_t *out
+) {
+    size_t row_bytes = (size_t)count * 4 * sizeof(int32_t);
+    size_t offset_bytes = ((size_t)functions + 1) * sizeof(int32_t);
+    int32_t *device = nullptr;
+    cudaError_t error = cudaMalloc((void **)&device, row_bytes + offset_bytes + count);
+    if (error != cudaSuccess) {
+        return (int)error;
+    }
+    int32_t *d_offsets = device + (size_t)count * 4;
+    uint8_t *d_out = (uint8_t *)(d_offsets + functions + 1);
+    error = cudaMemcpy(device, rows, row_bytes, cudaMemcpyHostToDevice);
+    if (error == cudaSuccess) {
+        error = cudaMemcpy(d_offsets, offsets, offset_bytes, cudaMemcpyHostToDevice);
+    }
+    if (error == cudaSuccess) {
+        riscv_link_liveness_kernel<<<functions, 128>>>(device, d_offsets, d_out);
+        error = cudaGetLastError();
+    }
+    if (error == cudaSuccess) {
+        error = cudaMemcpy(out, d_out, count, cudaMemcpyDeviceToHost);
+    }
+    cudaFree(device);
+    return (int)error;
+}
+
+extern "C" int codezip_outline_stack_slots(
+    const int32_t *rows, int row_words, const int32_t *orders, int order_words,
+    const int32_t *sites, int count, uint8_t *out
+) {
+    size_t row_bytes = (size_t)row_words * sizeof(int32_t);
+    size_t order_bytes = (size_t)order_words * sizeof(int32_t);
+    size_t site_bytes = (size_t)count * 8 * sizeof(int32_t);
+    int32_t *device = nullptr;
+    cudaError_t error = cudaMalloc((void **)&device, row_bytes + order_bytes + site_bytes + count);
+    if (error != cudaSuccess) {
+        return (int)error;
+    }
+    int32_t *d_orders = device + row_words;
+    int32_t *d_sites = d_orders + order_words;
+    uint8_t *d_out = (uint8_t *)(d_sites + (size_t)count * 8);
+    error = cudaMemcpy(device, rows, row_bytes, cudaMemcpyHostToDevice);
+    if (error == cudaSuccess && order_words) {
+        error = cudaMemcpy(d_orders, orders, order_bytes, cudaMemcpyHostToDevice);
+    }
+    if (error == cudaSuccess) {
+        error = cudaMemcpy(d_sites, sites, site_bytes, cudaMemcpyHostToDevice);
+    }
+    if (error == cudaSuccess) {
+        int blocks, threads;
+        launch_1d(count, &blocks, &threads);
+        outline_stack_slots_kernel<<<blocks, threads>>>(device, d_orders, d_sites, count, d_out);
+        error = cudaGetLastError();
+    }
+    if (error == cudaSuccess) {
+        error = cudaMemcpy(out, d_out, count, cudaMemcpyDeviceToHost);
+    }
+    cudaFree(device);
+    return (int)error;
 }
 
 extern "C" int codezip_outline_conflicts(const uint64_t *rows, int count, uint64_t *out) {

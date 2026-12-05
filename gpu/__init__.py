@@ -1,4 +1,4 @@
-"""Optional CUDA acceleration for whole-image instruction decoding.
+"""Optional CUDA acceleration for instruction decoding and outlining.
 
 The backend is optional: :func:`available` reports whether a device and a CUDA
 compiler are present, and every caller has a CPU path.  Nothing here changes
@@ -25,7 +25,9 @@ from gpu.backend import (
     library,
     outline_conflicts,
     outline_intersections,
+    outline_stack_slots,
     prepare,
+    riscv_link_liveness,
 )
 from gpu.tables import GpuTables, build_tables
 
@@ -49,7 +51,9 @@ __all__ = [
     "device_name",
     "outline_conflicts",
     "outline_intersections",
+    "outline_stack_slots",
     "prepare",
+    "riscv_link_liveness",
 ]
 
 

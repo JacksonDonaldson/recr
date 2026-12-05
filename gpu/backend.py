@@ -210,6 +210,20 @@ class Library:
         ]
         lib.codezip_outline_conflicts.restype = ctypes.c_int
 
+        lib.codezip_outline_stack_slots.argtypes = [
+            ctypes.POINTER(ctypes.c_int32), ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int32), ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int32), ctypes.c_int,
+            ctypes.POINTER(ctypes.c_uint8),
+        ]
+        lib.codezip_outline_stack_slots.restype = ctypes.c_int
+
+        lib.codezip_riscv_link_liveness.argtypes = [
+            ctypes.POINTER(ctypes.c_int32), ctypes.c_int, ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int, ctypes.POINTER(ctypes.c_uint8),
+        ]
+        lib.codezip_riscv_link_liveness.restype = ctypes.c_int
+
     def device_name(self) -> str | None:
         buffer = ctypes.create_string_buffer(256)
         count = self.lib.codezip_probe(buffer, len(buffer))
@@ -312,6 +326,37 @@ def outline_conflicts(rows: array) -> tuple[int, ...]:
     if code != 0:
         raise BackendError(f"CUDA outline dependency check failed. {driver.error(code)}")
     return tuple(out)
+
+
+def outline_stack_slots(rows: array, orders: array, sites: array) -> tuple[bool | None, ...]:
+    """Return dead-slot verdicts, with None for walks deferred to the CPU."""
+    if not sites:
+        return ()
+    driver = library()
+    count = len(sites) // 8
+    out = (ctypes.c_uint8 * count)()
+    code = driver.lib.codezip_outline_stack_slots(
+        _pointer(ctypes.c_int32, rows), len(rows), _pointer(ctypes.c_int32, orders), len(orders),
+        _pointer(ctypes.c_int32, sites), count, out,
+    )
+    if code != 0:
+        raise BackendError(f"CUDA outline stack check failed. {driver.error(code)}")
+    return tuple(None if value == 2 else value == 1 for value in out)
+
+
+def riscv_link_liveness(rows: array, offsets: array) -> bytes:
+    """Solve batched RISC-V block graphs, returning 2 for deferred exits."""
+    count = offsets[-1]
+    if not count:
+        return b""
+    driver = library()
+    out = (ctypes.c_uint8 * count)()
+    code = driver.lib.codezip_riscv_link_liveness(
+        _pointer(ctypes.c_int32, rows), count, _pointer(ctypes.c_int32, offsets), len(offsets) - 1, out,
+    )
+    if code != 0:
+        raise BackendError(f"CUDA RISC-V link liveness failed. {driver.error(code)}")
+    return bytes(out)
 
 
 @dataclass(frozen=True)

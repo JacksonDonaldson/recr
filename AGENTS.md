@@ -241,9 +241,13 @@ Implemented:
   read it before a covering store, a call or push at the same stack depth, or a
   return. Unmodeled stack updates, unknown RBP state, indirect flows, calls at
   a different stack depth, RSP/RBP aliases, and sites whose stack pointer is
-  not pointer-aligned are rejected. The red-zone verdict and block-entry
-  states are cached per function for the planning pass. The outliner drops
-  only the unsafe source sites and recomputes the match's savings.
+  not pointer-aligned are rejected. The planning pass caches red-zone
+  verdicts and block-entry states, shares decoded stack effects between the
+  CPU and CUDA, and packs each participating function's CFG once. CUDA
+  walks batches of reordered successor paths. The CPU checks small batches,
+  unsupported walks, and walks that exceed the device's traversal limits.
+  The outliner preserves greedy match order, drops unsafe source sites, and
+  recomputes the match's savings.
 - `isa/riscv/` implements little-endian RV32 and RV64 with Ghidra 12.2 SLEIGH.
   It decodes standard and compressed instructions, tracks ABI register, RAM,
   CSR and reservation state, relocates direct branches and calls, and
@@ -261,9 +265,11 @@ Implemented:
   State batches apply to one image revision. Uplift continues on the CPU
   while the CUDA compiler runs.
   Outlining uses the alternate link register t0 without adjusting the stack.
-  Backward CFG liveness checks the reordered suffix at every site, and functions with
-  LR/SC are excluded. GNU binutils fixtures check state, malformed input,
-  relocation, link liveness, and exact CLI output.
+  The outliner summarizes basic-block transfers and batches upcoming CFGs
+  on CUDA. The CPU solves small or deferred graphs, falls back to
+  instruction-level analysis for interior edges, and checks each reordered
+  suffix. Functions with LR/SC are excluded. GNU binutils fixtures check
+  state, malformed input, relocation, link liveness, and exact CLI output.
 - `isa/sleigher/` parses the packed `.sla` directly: address spaces, symbols,
   constructors, decision trees, context changes, and P-code templates. The
   x86-64 decoder recovers modified and source register/flag/memory states,
@@ -427,8 +433,9 @@ Implemented:
   when their binary and script hashes match, so only changed inputs are
   rebuilt or re-exported.
   The standalone freed-byte breakdown is `pcre2test` 519 bytes in 60 ranges
-  and `pcre2grep` 2161 bytes in 51 ranges (2680 bytes total). CPU and CUDA
-  outline matching agree byte for byte on both outputs and receipts. Before
+  and `pcre2grep` 2161 bytes in 51 ranges (2680 bytes total), the same counts
+  before and after CUDA stack-slot checking. Both images and receipts match
+  byte for byte across the CPU and CUDA outlining paths. Before
   fallthrough extents were skipped, the counts were 515 and 2146 bytes (2661 total).
   The pre-red-zone baseline was 360 and 2105 bytes (2465 total).
   Switch jump tables are uplifted conservatively as unresolved local flow, so
@@ -438,7 +445,8 @@ Implemented:
   and the plain and UTF corpus. RV64 frees 1640 bytes in 177 ranges from
   `pcre2test` and 2652 bytes in 90 ranges from `pcre2grep` (4292 total).
   CPU and CUDA paths for scanning, scalar decoding, and outlining produce
-  byte-identical images and receipts for both RV64 inputs.
+  byte-identical images and receipts for both RV64 inputs, including with
+  CUDA link-register liveness enabled.
   Before fallthrough extents were skipped, `pcre2grep` freed 2654 bytes in
   91 ranges (4294 total).
   The RV64 pre-outlining counts were 112 and 2056 bytes (2168 total).
