@@ -16,6 +16,8 @@ import yaml
 
 import cache
 import codezip
+import gpu
+from gpu import backend as cuda_backend
 import recr
 from recr import main
 from recompiler import riscv
@@ -100,6 +102,64 @@ def firmware(request: pytest.FixtureRequest, tmp_path: Path) -> Firmware:
 
 def test_built_static_raw_fixture_runs(firmware: Firmware, tmp_path: Path) -> None:
     assert firmware.run(firmware.binary, tmp_path / "original") == 14
+
+
+@pytest.mark.parametrize("firmware", ["x86_64"], indirect=True)
+def test_required_cuda_checks_availability_even_with_saved_compaction(
+    firmware: Firmware, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
+    monkeypatch.setattr(cache, "CACHE_ROOT", tmp_path / "cache")
+    monkeypatch.setattr(codezip, "prepare_cuda", lambda: None)
+
+    def unavailable():
+        raise gpu.BackendError("test CUDA device unavailable")
+
+    monkeypatch.setattr(cuda_backend, "library", unavailable)
+    output, receipt, patch = (tmp_path / name for name in ("output", "receipt", "patch"))
+    args = [str(firmware.manifest), str(HOOK), "-o", str(output), "-r", str(receipt), "-p", str(patch)]
+    assert main([*args, "--cuda"]) == 1
+    assert "--cuda requires CUDA. test CUDA device unavailable" in capsys.readouterr().err
+    assert not any(path.exists() for path in (output, receipt, patch))
+
+    assert main(args) == 0
+    expected = [path.read_bytes() for path in (output, receipt, patch)]
+
+    def unexpected_compaction(*args, **kwargs):
+        pytest.fail("expected saved raw compaction")
+
+    monkeypatch.setattr(codezip, "run_pipeline", unexpected_compaction)
+    assert main([*args, "--cuda"]) == 1
+    assert "--cuda requires CUDA. test CUDA device unavailable" in capsys.readouterr().err
+    assert [path.read_bytes() for path in (output, receipt, patch)] == expected
+
+    monkeypatch.setattr(cuda_backend, "library", object)
+    assert main([*args, "--cuda"]) == 0
+    assert [path.read_bytes() for path in (output, receipt, patch)] == expected
+
+
+@pytest.mark.parametrize("firmware", ["riscv64"], indirect=True)
+def test_required_cuda_reports_failed_scan_instead_of_resuming_on_cpu(
+    firmware: Firmware, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
+    monkeypatch.setattr(cache, "CACHE_ROOT", tmp_path / "cache")
+    monkeypatch.setattr(codezip, "prepare_cuda", lambda: None)
+    monkeypatch.setattr(cuda_backend, "library", object)
+
+    class FailingDevice:
+        def __init__(self, tables, image, segments):
+            pass
+
+        def scan_pointers(self, start, count, entries, *, pointer_size):
+            raise gpu.BackendError("CUDA pointer scan failed in test")
+
+    monkeypatch.setattr(gpu, "Device", FailingDevice)
+    output = tmp_path / "output"
+    args = [str(firmware.manifest), str(HOOK), "-o", str(output)]
+    assert main([*args, "--cuda"]) == 1
+    assert "CUDA pointer scan failed in test" in capsys.readouterr().err
+    assert not output.exists()
+    assert main(args) == 0
+    assert output.exists()
 
 
 @pytest.mark.parametrize("firmware", ["x86_64"], indirect=True)

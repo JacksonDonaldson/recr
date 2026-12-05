@@ -9,11 +9,13 @@ from __future__ import annotations
 from itertools import chain
 from pathlib import Path
 from random import Random
+import subprocess
 from threading import Event
 
 import pytest
 
 import gpu
+import recr
 from binary.binary import Binary
 from binary.raw import RawBinary, Region
 from ir import Address, AddressKind, BasicBlock, Function, Instruction, InstructionType, StateSpace, StateSpaceKind
@@ -22,6 +24,7 @@ from isa.isa import ISA
 from isa.x86_64 import X86_64ISA
 from optimizers import outliner
 from test.optimizers.test_riscv_outliner import fixture_builder
+from test.test_recr import FIXTURES, input_image
 
 
 class _ImageBinary:
@@ -58,6 +61,20 @@ def cuda_device_name() -> str:
     if name is None:
         pytest.fail(f"CUDA backend unavailable: {gpu.build_error()}", pytrace=False)
     return name
+
+
+def test_recr_runs_fresh_compaction_with_required_cuda(
+    cuda_device_name: str, input_image: tuple[Path, Path], tmp_path: Path,
+) -> None:
+    binary, export = input_image
+    output = tmp_path / "hooked"
+    receipt = tmp_path / "receipt.yaml"
+    assert recr.main([
+        str(binary), str(export), str(FIXTURES / "sample.rec"),
+        "--cuda", "-o", str(output), "-r", str(receipt),
+    ]) == 0
+    assert b"min_int just got called" in subprocess.check_output([output])
+    assert receipt.is_file()
 
 
 def _decode_range(isa: X86_64ISA, binary, start: int, end: int):

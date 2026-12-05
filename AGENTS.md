@@ -176,6 +176,9 @@ Implemented:
   `recr --cold-cache` starts a fresh process, bypasses saved compaction and
   SLEIGH state, and rebuilds CUDA in a disposable directory with its driver
   cache disabled.
+  `recr --cuda` requires a usable backend and a completed CUDA scan during
+  fresh compaction. CUDA failures abort the build. Saved raw compaction can
+  be reused after checking CUDA availability.
   Functions and C declarations come from the manifest or one parsed Ghidra export.
   Functions shorter than the target's instruction alignment or extending
   outside one file-backed executable region are skipped with warnings. Recr
@@ -454,8 +457,8 @@ Implemented:
   rebuilt or re-exported.
   The standalone freed-byte breakdown is `pcre2test` 519 bytes in 60 ranges
   and `pcre2grep` 2161 bytes in 51 ranges (2680 bytes total), the same counts
-  before and after CUDA stack-slot checking, table reuse, and the RISC-V build
-  optimizations. Both images and
+  before and after CUDA stack-slot checking, table reuse, the RISC-V build
+  optimizations, and `recr --cuda` support. Both images and
   receipts match byte for byte across the CPU and CUDA outlining paths. Before
   fallthrough extents were skipped, the counts were 515 and 2146 bytes (2661 total).
   The pre-red-zone baseline was 360 and 2105 bytes (2465 total).

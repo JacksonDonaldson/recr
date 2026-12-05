@@ -20,6 +20,7 @@ import yaml
 from binary.binary import Binary
 import cache
 import codezip
+import gpu
 from input_parser import ParseError, ParseResult, parse_re_file
 from ir import Address, AddressKind, FreeSpace, Function, Instruction, InstructionType
 from isa.isa import ISA
@@ -306,6 +307,7 @@ def _trampoline_at(hook: Hook, address: int, isa: ISA, target: Target) -> Fragme
 def _compact(
     options: argparse.Namespace, parsed: ParseResult, raw: RawInput | None,
     protected: frozenset[int], warnings: WarningOptions, hooks: list[Hook],
+    *, cuda: bool = False,
 ) -> tuple[compaction_cache.Receipt, list[FunctionRewrite]]:
     def warn_extent(start: int, covered_end: int, message: str) -> None:
         for hook in hooks:
@@ -317,6 +319,8 @@ def _compact(
     if raw is not None and path is not None:
         cached = compaction_cache.load(path)
         if cached is not None:
+            if cuda and (error := gpu.build_error()) is not None:
+                raise gpu.BackendError(f"--cuda requires CUDA. {error}")
             for event in cached.warnings:
                 if isinstance(event, str):
                     warnings.emit(event)
@@ -338,12 +342,13 @@ def _compact(
 
     rewrites: list[FunctionRewrite] = []
     receipt: compaction_cache.Receipt | None = {} if raw is not None else None
-    if codezip.run_pipeline(
-        options, protected_entries=protected, binary=raw.binary if raw is not None else None,
-        parsed=parsed, warn=warn, warn_invalid_extent=warn_invalid_extent, outline_rewrites=rewrites,
-        in_memory_receipt=receipt,
-    ):
-        raise ValueError(f"codezip could not prepare {options.binary} using {options.re_file}. See the compaction errors above")
+    with gpu.require_cuda(cuda):
+        if codezip.run_pipeline(
+            options, protected_entries=protected, binary=raw.binary if raw is not None else None,
+            parsed=parsed, warn=warn, warn_invalid_extent=warn_invalid_extent, outline_rewrites=rewrites,
+            in_memory_receipt=receipt,
+        ):
+            raise ValueError(f"codezip could not prepare {options.binary} using {options.re_file}. See the compaction errors above")
     if receipt is None:
         receipt = yaml.safe_load(options.receipt.read_text(encoding="utf-8"))
     if raw is not None and path is not None:
@@ -466,7 +471,7 @@ def _build(
     ])
 
     original_bytes = image.image_bytes() if args.patchstream else None
-    receipt, rewrites = _compact(options, parsed, raw, protected, warnings, hooks)
+    receipt, rewrites = _compact(options, parsed, raw, protected, warnings, hooks, cuda=args.cuda)
     free = [(item["address"], item["length"]) for item in receipt["freed"]]
     space = Space(free, exports)
     if raw is None:
@@ -603,6 +608,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cc", default=os.environ.get("CC"), help="GCC executable or command")
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--cold-cache", action="store_true", help="build from scratch without reading or writing saved build caches")
+    parser.add_argument("--cuda", action="store_true", help="require a usable CUDA backend and a CUDA scan during fresh compaction")
     parser.add_argument("-v", "--verbose", action="store_true")
     args, interspersed = parser.parse_known_intermixed_args(argv)
     warnings = WarningOptions(
@@ -650,7 +656,7 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"recr patch stream must use a separate path from the inputs, output, and receipt. {args.patchstream} aliases one of them")
         with TemporaryDirectory(prefix="recr-") as directory:
             _build(args, compiler_flags, Path(directory), raw, warnings)
-    except (ValueError, OSError, ParseError, ELFError, ET.ParseError, WarningError) as exc:
+    except (ValueError, OSError, ParseError, ELFError, ET.ParseError, WarningError, gpu.BackendError) as exc:
         print(f"recr: {exc}", file=sys.stderr)
         return 1
     return 0

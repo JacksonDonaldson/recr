@@ -545,7 +545,8 @@ def _find_indexed_matches(index: _InstructionIndex, isa: ISA) -> Iterator[BasicB
     batch_size = max(1, min(128, _CUDA_MAX_PAIRS_PER_BATCH // row_count))
     try:
         matcher = gpu.OutlineMatcher(rows, row_count, batch_size)
-    except gpu.BackendError:
+    except gpu.BackendError as exc:
+        gpu.fail_on_fallback(exc)
         matcher = None
     try:
         for start in range(0, len(index.blocks), batch_size):
@@ -555,9 +556,10 @@ def _find_indexed_matches(index: _InstructionIndex, isa: ISA) -> Iterator[BasicB
                 anchors = ({index.block_signatures[position] for position in positions} & eligible) - scores.keys()
                 try:
                     groups = _cuda_match_groups(matcher, ordered, anchors, call_length)
-                except gpu.BackendError:
+                except gpu.BackendError as exc:
                     matcher.close()
                     matcher = None
+                    gpu.fail_on_fallback(exc)
             for position in positions:
                 block = index.blocks[position]
                 if not block.used_for_outlining:
@@ -1195,7 +1197,8 @@ def _prepare_window_conflicts(
         ranges[position] = (start, len(rows) // 4)
     try:
         masks = gpu.outline_conflicts(rows)
-    except gpu.BackendError:
+    except gpu.BackendError as exc:
+        gpu.fail_on_fallback(exc)
         return {}
     return {position: masks[start:end] for position, (start, end) in ranges.items()}
 

@@ -263,7 +263,8 @@ class X86_64ISA(ISA):
             device = gpu.Device(
                 self.tables().blob, binary.image_bytes(), segments
             )
-        except (gpu.BackendError, ValueError):
+        except (gpu.BackendError, ValueError) as exc:
+            gpu.fail_on_fallback(exc)
             return None
 
         self._gpu_device = device
@@ -661,7 +662,8 @@ class X86_64ISA(ISA):
 
         try:
             verdicts = gpu.outline_stack_slots(rows, orders, requests) if submitted else ()
-        except gpu.BackendError:
+        except gpu.BackendError as exc:
+            gpu.fail_on_fallback(exc)
             verdicts = (None,) * len(submitted)
         for (index, function, walk), verdict in zip(submitted, verdicts, strict=True):
             if results[index]:

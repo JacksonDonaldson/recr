@@ -11,6 +11,8 @@ from __future__ import annotations
 from array import array
 from collections.abc import Collection, Iterator
 from concurrent.futures import Future
+from contextlib import contextmanager
+from contextvars import ContextVar
 import ctypes
 from dataclasses import dataclass
 import hashlib
@@ -41,6 +43,47 @@ KIND_NONE = 3
 
 class BackendError(RuntimeError):
     """Raised when the CUDA backend cannot be built or used."""
+
+
+@dataclass
+class _RequiredRun:
+    scanned: bool = False
+
+
+_required_run: ContextVar[_RequiredRun | None] = ContextVar("required_cuda_run", default=None)
+
+
+@contextmanager
+def require_cuda(enabled: bool) -> Iterator[None]:
+    """Require a successful CUDA scan before returning from this build."""
+    if not enabled:
+        yield
+        return
+    run = _RequiredRun()
+    token = _required_run.set(run)
+    try:
+        yield
+        if not run.scanned:
+            fail_on_fallback(build_error() or "the build did not run a CUDA scan")
+    finally:
+        _required_run.reset(token)
+
+
+def fail_on_fallback(reason: str | Exception) -> None:
+    """Report a failed CUDA path if the caller requested CUDA."""
+    if _required_run.get() is not None:
+        if isinstance(reason, BackendError):
+            raise reason
+        error = BackendError(f"--cuda requires CUDA. {reason}")
+        if isinstance(reason, Exception):
+            raise error from reason
+        raise error
+
+
+def _record_scan() -> None:
+    run = _required_run.get()
+    if run is not None:
+        run.scanned = True
 
 
 def _nvcc_version(nvcc: str) -> str:
@@ -277,12 +320,18 @@ def library() -> Library:
             raise BackendError(_library_error)
         try:
             path = build_library() if _library_build is None else _library_build.result()
-            candidate = Library(path)
+            try:
+                candidate = Library(path)
+            except (OSError, AttributeError) as exc:
+                raise BackendError(f"cannot load the CUDA kernel library {path}. {exc}") from exc
             if candidate.device_name() is None:
                 raise BackendError("no CUDA device is available")
         except BackendError as exc:
             _library_error = str(exc)
             raise
+        except OSError as exc:
+            _library_error = f"cannot prepare the CUDA kernel library. {exc}"
+            raise BackendError(_library_error) from exc
         _library = candidate
         return candidate
 
@@ -510,6 +559,7 @@ class Device:
         )
         if code != 0:
             raise BackendError(f"CUDA instruction decode failed for {count} addresses from {start:#x}. {self._library.error(code)}")
+        _record_scan()
         return bytes(status), bytes(types), bytes(length), targets, bytes(kinds)
 
     def scan_pointers(
@@ -532,6 +582,7 @@ class Device:
             )
         if code != 0:
             raise BackendError(f"CUDA RISC-V state decode failed for {size} bytes from {start:#x}. {self._library.error(code)}")
+        _record_scan()
         return bytes(effects)
 
     def scan_riscv_flow_candidates(
@@ -566,4 +617,5 @@ class Device:
             if code != 0:
                 scan = "RISC-V flow" if control_flow else "pointer"
                 raise BackendError(f"CUDA {scan} scan failed for {count} addresses from {start:#x}. {self._library.error(code)}")
+            _record_scan()
             return [(hits[index * 2], hits[index * 2 + 1]) for index in range(written.value)]

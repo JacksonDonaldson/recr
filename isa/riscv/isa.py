@@ -182,7 +182,8 @@ class _RISCVISA(ISA):
                     effects = device.riscv_states(address, len(data), tables.root, self.context, recipes, self.xlen)
                     self._state_starts.append(address)
                     self._state_batches.append(StateBatch(address, data, effects, transfers))
-        except (gpu.BackendError, ValueError):
+        except (gpu.BackendError, ValueError) as exc:
+            gpu.fail_on_fallback(exc)
             return
 
     def decode_flows(self, binary: Binary, address: int) -> DecodedFlow:
@@ -319,8 +320,10 @@ class _RISCVISA(ISA):
             try:
                 tables = self._state_tables[0].blob if self._state_tables is not None else None
                 device = gpu.Device(tables, binary.image_bytes(), segments)
-            except gpu.BackendError:
-                pass
+            except gpu.BackendError as exc:
+                gpu.fail_on_fallback(exc)
+        else:
+            gpu.fail_on_fallback("overlapping image mappings cannot be scanned with CUDA")
         self._cuda_image = (binary, revision, device)
         return device
 
@@ -332,6 +335,8 @@ class _RISCVISA(ISA):
 
         # Device addresses are signed and pointer reads can look seven bytes ahead.
         if not 0 <= start < end <= (1 << 63) - 7:
+            if start < end:
+                gpu.fail_on_fallback(f"the scan range [{start:#x}, {end:#x}) exceeds CUDA address limits")
             return
         device = self.device(binary)
         if device is None:
@@ -345,8 +350,9 @@ class _RISCVISA(ISA):
                     hits = device.scan_riscv_flow_candidates(position, count, entries, self.pointer_size)
                 else:
                     hits = device.scan_pointers(position, count, entries, pointer_size=self.pointer_size)
-            except gpu.BackendError:
+            except gpu.BackendError as exc:
                 self._cuda_image = (binary, binary.image_revision(), None)
+                gpu.fail_on_fallback(exc)
                 return
             yield position + count, sorted(hits)
 
@@ -444,7 +450,8 @@ class _RISCVISA(ISA):
             return
         try:
             result = gpu.riscv_link_liveness(rows, offsets)
-        except gpu.BackendError:
+        except gpu.BackendError as exc:
+            gpu.fail_on_fallback(exc)
             result = b""
         for index, (function, lists, graph) in enumerate(graphs):
             verdicts: Sequence[int] = result[offsets[index]:offsets[index + 1]]

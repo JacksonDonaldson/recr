@@ -17,7 +17,7 @@ import logging
 from pathlib import Path
 
 from binary.binary import Binary
-from gpu import BackendError, prepare as prepare_cuda
+from gpu import BackendError, fail_on_fallback, prepare as prepare_cuda
 from input_parser import ParseError, parse_re_file
 from ir import FreeSpace, Function
 from isa import ISA_REGISTRY
@@ -199,6 +199,8 @@ def run_pipeline(
             failures += 1
             LOGGER.error("failed to uplift %s at %#x in %s. %s", function.name, function.start_address, args.binary, exc)
         except Exception as exc:  # noqa: BLE001 - report every function
+            if isinstance(exc, BackendError):
+                fail_on_fallback(exc)
             failures += 1
             LOGGER.error("failed to uplift %s at %#x in %s. %s: %s", function.name, function.start_address, args.binary, type(exc).__name__, exc)
 
@@ -222,6 +224,8 @@ def run_pipeline(
     try:
         uplifter.build_xrefs()
     except (ValueError, BackendError) as exc:
+        if isinstance(exc, BackendError):
+            fail_on_fallback(exc)
         LOGGER.error("failed to recover cross-references in %s using %s. %s", args.binary, isa_name, exc)
         return 1
     preserved_ranges = rejected_ranges
@@ -240,6 +244,8 @@ def run_pipeline(
             preserved_ranges, fallthrough_targets=fallthrough_targets,
         )
     except (ValueError, BackendError) as exc:
+        if isinstance(exc, BackendError):
+            fail_on_fallback(exc)
         LOGGER.error("failed to recover references from preserved code ranges in %s. %s", args.binary, exc)
         return 1
 

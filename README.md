@@ -116,6 +116,12 @@ recr ./a.out ./functions.xml ./hooks.rec -o ./a.out.recr -- -Iinclude -Llib -lex
 Use `recr --cold-cache` for a fresh build with saved compaction, SLEIGH, and
 CUDA caches bypassed. Any rebuilt CUDA library stays in a temporary directory.
 
+Use `recr --cuda` to require a usable CUDA backend. Fresh compaction must
+complete a CUDA scan, and failures of CUDA operations abort the build. Small
+batches and instruction forms handled by the CPU remain eligible. Reusing a
+saved raw-image compaction checks CUDA availability and skips compaction.
+Combine `--cuda` with `--cold-cache` to require a fresh CUDA scan.
+
 Use `-p FILE` or `--patchstream FILE` to also save a binary patch stream for
 an ELF or raw image. The stream contains the extension and the rewrites it
 needs to use reclaimed space. With `-p`, the output binary is byte-for-byte
