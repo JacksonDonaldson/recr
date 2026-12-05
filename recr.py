@@ -21,13 +21,14 @@ import codezip
 from input_parser import ParseError, ParseResult, parse_re_file
 from ir import Address, AddressKind, FreeSpace, Function, Instruction, InstructionType
 from isa.isa import ISA
+from isa.riscv.encoding import UPPER, relative_immediate
 from optimizers.outliner import FunctionRewrite
 from parsers.yaml import EXTENSIONS as YAML_EXTENSIONS
-from recompiler import compaction_cache, riscv
+from recompiler import compaction_cache
 from recompiler.compiler import HOOK_PREFIX, compile_rec, rewrite_hooks
 from recompiler.exports import Exports, read_exports
 from recompiler.patchstream import build_patch_output, select_patch_ranges
-from recompiler.placement import Fragment, Object, Space, place
+from recompiler.placement import Fragment, Object, Space, place, validate_relocations
 from recompiler.raw import FUNCTION_OUTSIDE_EXECUTABLE_RANGE, SKIP_SHORT_FUNCTIONS, RawInput, read_raw_input
 from recompiler.target import Target
 from uplifter import FunctionExtentError, Uplifter
@@ -76,6 +77,15 @@ class Hook:
     @property
     def size(self) -> int:
         return self.resume - self.start
+
+
+@dataclass(frozen=True)
+class TrampolineWindow:
+    size: int
+    return_bounds: tuple[int, int]
+    bounds: tuple[int, int]
+    alignment: int
+    residue: int
 
 
 def _select_hook_function(
@@ -167,28 +177,98 @@ def _hook(
     return Hook(name, start, tuple(stolen), pad)
 
 
-def _trampoline(hook: Hook, space: Space, isa: ISA, target: Target) -> Fragment:
+def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow:
     return_offset = len(hook.landing_pad) + hook.size
     size = return_offset + target.jump_size
     lower, upper = isa.jump_displacement_range().sources(hook.resume)
-    bounds = lower - return_offset, upper - return_offset
+    lower, upper = return_bounds = lower - return_offset, upper - return_offset
+    alignment = target.alignment
+    unchanged_base = hook.start - len(hook.landing_pad)
+    if target.machine == "EM_RISCV":
+        for instruction in hook.instructions:
+            word = int.from_bytes(instruction.original_data, "little")
+            immediate = relative_immediate(word, instruction.length, target.bits)
+            if immediate is None:
+                continue
+            if immediate is UPPER:
+                alignment = UPPER.alignment
+            if immediate.width < target.bits:
+                # A return within JAL reach keeps the change of PC too small
+                # for the signed displacement to wrap at XLEN.
+                limit = 1 << (immediate.width - 1)
+                base = unchanged_base + immediate.decode(word)
+                lower = max(lower, base - (limit - immediate.alignment))
+                upper = min(upper, base + limit)
+    residue = unchanged_base % alignment if alignment > target.alignment else 0
+    if residue % target.alignment:
+        upper = lower - 1
+    return TrampolineWindow(size, return_bounds, (lower, upper), alignment, residue)
+
+
+def _trampoline(hook: Hook, space: Space, isa: ISA, target: Target) -> Fragment:
+    window = _trampoline_window(hook, isa, target)
     failure = None
-    for index, address in space.candidates(size, target.alignment, 5, bounds=bounds, near=hook.start, endpoints=True):
+    for index, address in space.candidates(
+        window.size, window.alignment, 5, bounds=window.bounds, near=hook.start,
+        endpoints=True, residue=window.residue,
+    ):
         try:
             fragment = _trampoline_at(hook, address, isa, target)
         except ValueError as exc:
             if failure is None:
                 failure = exc
             continue
-        space.take(index, address, size)
+        space.take(index, address, window.size)
         return fragment
+    if failure is None and (window.bounds != window.return_bounds or window.alignment != target.alignment):
+        # A candidate that meets only the return constraints can explain
+        # which entry instruction ruled out the remaining range.
+        candidate = next(space.candidates(
+            window.size, target.alignment, 5, bounds=window.return_bounds, near=hook.start,
+        ), None)
+        if candidate is not None:
+            index, address = candidate
+            try:
+                fragment = _trampoline_at(hook, address, isa, target)
+            except ValueError as exc:
+                failure = exc
+            else:
+                space.take(index, address, window.size)
+                return fragment
     if failure is not None:
         raise ValueError(f"no encodable trampoline placement for hook {hook.name!r}. {failure}") from failure
     raise ValueError(
-        f"insufficient cleared executable space for {hook.name!r} trampoline ({size} contiguous bytes) "
+        f"insufficient cleared executable space for {hook.name!r} trampoline ({window.size} contiguous bytes) "
         f"within jump range of its return to {hook.resume:#x}. "
-        f"The trampoline {space.describe_capacity(target.alignment, 5, bounds)}"
+        f"The trampoline {space.describe_capacity(target.alignment, 5, window.return_bounds)}"
     )
+
+
+def _check_trampoline_space(
+    hooks: list[Hook], parsed: ParseResult, exports: Exports, protected: frozenset[int], isa: ISA,
+) -> None:
+    if not hooks:
+        return
+    # Function removal and outlining only free bytes from unprotected
+    # function extents. Xrefs and decode checks can shrink this upper bound.
+    possible = Space([
+        (function.start_address, function.length)
+        for function in parsed.functions if function.start_address not in protected
+    ], exports)
+    errors = []
+    for hook in hooks:
+        window = _trampoline_window(hook, isa, exports.target)
+        if next(possible.spans(window.size, window.alignment, 5, window.bounds, residue=window.residue), None) is not None:
+            continue
+        lower, upper = window.bounds
+        errors.append(
+            f"no possible trampoline placement for hook {hook.name!r} before compaction. "
+            f"Needs {window.size} contiguous file-backed executable bytes in an unprotected function, "
+            f"starting in [{lower:#x}, {upper:#x}] at an address congruent to "
+            f"{window.residue:#x} modulo {window.alignment:#x}"
+        )
+    if errors:
+        raise ValueError("\n  ".join(errors))
 
 
 def _trampoline_at(hook: Hook, address: int, isa: ISA, target: Target) -> Fragment:
@@ -284,36 +364,56 @@ def _build(
     except UnicodeDecodeError as exc:
         raise ValueError(f"cannot read hook source {args.rec} as UTF-8. Invalid bytes at offset {exc.start:#x}") from exc
     rewritten, names = rewrite_hooks(source)
-    uplifter = Uplifter(target.isa, original)
-    isa = uplifter.isa
-    hooks = []
+    selected: dict[str, Function] = {}
+    hook_errors: dict[str, str] = {}
     ignored_entries: dict[str, int] = {}
     declarations = dict(exports.declarations)
     for name in names:
-        function, ignored = _select_hook_function(name, exports.functions.get(name, []), warnings)
+        try:
+            function, ignored = _select_hook_function(name, exports.functions.get(name, []), warnings)
+        except (ValueError, WarningError) as exc:
+            hook_errors[name] = str(exc)
+            continue
         declaration = exports.function_declarations.get((name, function.start_address))
         if declaration is None:
             if args.re_file.suffix.lower() in YAML_EXTENSIONS:
-                raise ValueError(
+                hook_errors[name] = (
                     f"raw manifest has no declaration for hook {name!r}. "
                     "Add a C function prototype to its 'declaration' field."
                 )
-            raise ValueError(
-                f"Ghidra XML export has no usable prototype for {function.name!r} at {function.start_address:#x}. "
-                "Ghidra does not always include function prototypes in exports. "
-                "When editing the function in Ghidra, select 'Commit all return/parameter details' "
-                "and export the XML again."
-            )
+            else:
+                hook_errors[name] = (
+                    f"Ghidra XML export has no usable prototype for {function.name!r} at {function.start_address:#x}. "
+                    "Ghidra does not always include function prototypes in exports. "
+                    "When editing the function in Ghidra, select 'Commit all return/parameter details' "
+                    "and export the XML again."
+                )
+            continue
         declarations[name] = declaration
-        hooks.append(_hook(name, function, original, uplifter, exports, parsed.switch_case_ranges))
+        selected[name] = function
         if ignored is not None:
             ignored_entries[name] = ignored.start_address
-    if len({hook.start for hook in hooks}) != len(hooks):
-        aliases: dict[int, list[str]] = {}
-        for hook in hooks:
-            aliases.setdefault(hook.start, []).append(hook.name)
-        shared = ", ".join(f"{', '.join(names)} at {address:#x}" for address, names in aliases.items() if len(names) > 1)
-        raise ValueError(f"multiple hooks alias the same function entry. Conflicting hooks are {shared}")
+    if hook_errors and not selected:
+        raise ValueError("\n  ".join(hook_errors.values()))
+
+    uplifter = Uplifter(target.isa, original)
+    isa = uplifter.isa
+    hooks = []
+    aliases: dict[int, list[str]] = {}
+    for name, function in selected.items():
+        try:
+            hook = _hook(name, function, original, uplifter, exports, parsed.switch_case_ranges)
+        except ValueError as exc:
+            hook_errors[name] = str(exc)
+            continue
+        hooks.append(hook)
+        aliases.setdefault(hook.start, []).append(name)
+    errors = [hook_errors[name] for name in names if name in hook_errors]
+    shared = ", ".join(f"{', '.join(group)} at {address:#x}" for address, group in aliases.items() if len(group) > 1)
+    if shared:
+        errors.append(f"multiple hooks alias the same function entry. Conflicting hooks are {shared}")
+    if errors:
+        raise ValueError("\n  ".join(errors))
 
     compiled = compile_rec(
         args.rec.resolve(), rewritten, names, declarations,
@@ -323,10 +423,11 @@ def _build(
         extension = Object.read(compiled, target)
     except (ELFError, OSError, ValueError) as exc:
         raise ValueError(f"cannot load compiled extension for {args.rec}. {exc}") from exc
+    errors = []
     for name in names:
         hook = extension.symbols.get(HOOK_PREFIX + name)
         if hook is None or not extension.sections[hook.section].flags & 4:
-            raise ValueError(f"{args.rec} must define a function body for hook {name!r} using @{name}")
+            errors.append(f"{args.rec} must define a function body for hook {name!r} using @{name}")
 
     imports = {}
     for name in sorted(extension.imports()):
@@ -339,15 +440,16 @@ def _build(
                 if relocation.symbol.name == name and relocation.symbol.section == "SHN_UNDEF"
             )
             site = relocation.describe(section, "import")
-            raise ValueError(f"cannot resolve {site} using {args.re_file}. {exc}") from exc
-    if target.machine == "EM_RISCV":
-        # Imports of hooked functions resolve to trampolines whose addresses
-        # are assigned after compaction.
-        fixed_imports = {name: address for name, address in imports.items() if name not in names}
-        riscv.validate_fixed_hi20(extension, fixed_imports, target.bits)
+            errors.append(f"cannot resolve {site} using {args.re_file}. {exc}")
+    # Imports of hooked functions resolve to trampolines placed after compaction.
+    fixed_imports = {name: address for name, address in imports.items() if name not in selected}
+    errors.extend(validate_relocations(extension, fixed_imports, target))
+    if errors:
+        raise ValueError("\n  ".join(errors))
     protected = frozenset((*imports.values(), *(f.start_address for name in names for f in exports.functions[name])))
     if raw is not None:
         protected |= raw.protected_entries
+    _check_trampoline_space(hooks, parsed, exports, protected, isa)
     compacted = directory / "compacted"
     receipt_path = directory / "codezip.yaml"
     options = codezip.build_arg_parser().parse_args([
@@ -362,11 +464,18 @@ def _build(
     space = Space(free, exports)
     image = original if raw is not None else Binary(compacted)
     trampolines = []
+    trampoline_errors: list[str] = []
     for hook in hooks:
-        trampoline = _trampoline(hook, space, isa, target)
+        try:
+            trampoline = _trampoline(hook, space, isa, target)
+        except ValueError as exc:
+            trampoline_errors.append(str(exc))
+            continue
         if hook.name in imports:
             imports[hook.name] = trampoline.address
         trampolines.append(trampoline)
+    if trampoline_errors:
+        raise ValueError("\n  ".join(trampoline_errors))
     entries = {extension.symbols[HOOK_PREFIX + hook.name]: hook.start for hook in hooks}
     placed = place(extension, space, imports, isa, target, hook_entries=entries)
     patches = []

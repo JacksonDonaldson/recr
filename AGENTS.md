@@ -126,13 +126,23 @@ Implemented:
   Code can span disjoint ranges.
   Writable data requires writable cleared space. GCC accepts flags, objects,
   and static libraries.
-  Recr checks fixed RISC-V HI20 relocations before compaction. RISC-V
-  placement checks JAL reach, relinks ELF immediates, and keeps
+  Recr reports hook metadata and entry-window errors together before GCC.
+  After compilation it collects missing hook bodies, unresolved imports,
+  unsupported fixups, missing RISC-V PC-relative anchors, and out-of-range
+  fixed absolute relocations before compaction. RISC-V placement checks JAL
+  reach, relinks ELF immediates, and keeps
   AUIPC/JALR call pairs together. The RISC-V tests run the RV64 sample and
   execute hooked RV64 and RV32 ELF fixtures under QEMU.
   Recr constrains trampoline returns, hook entries, and split-section
   continuation jumps to the ISA's fixed-width jump range before allocation.
-  Candidate trampolines also pass relocation checks before consuming space.
+  An upper bound from unprotected file-backed function extents rejects
+  impossible trampoline placements before compaction. The trampoline search
+  checks RISC-V PC-relative reach and finds interior slots with the required
+  `AUIPC` address congruence. Candidates pass relocation checks before consuming
+  space. Recr reports trampoline placement failures together and also
+  collects final ELF fixup failures after assigning section addresses.
+  Validation and placement errors leave the output, receipt, and patch stream
+  untouched.
   Relocation errors identify the section offset, symbol, and encoding limit
   when known. Placement errors report permissions, alignment, and available
   cleared space. Hook errors identify conflicting entries or reference addresses.
@@ -389,7 +399,8 @@ Implemented:
   when their binary and script hashes match, so only changed inputs are
   rebuilt or re-exported.
   The current standalone freed-byte breakdown is `pcre2test` 519 bytes in 60 ranges and
-  `pcre2grep` 2161 bytes in 51 ranges (2680 bytes total). Before fallthrough
+  `pcre2grep` 2161 bytes in 51 ranges (2680 bytes total), verified before and
+  after trampoline placement gained RISC-V PC-relative constraints. Before fallthrough
   extents were skipped, the counts were 515 and 2146 bytes (2661 total).
   The pre-red-zone baseline was 360 and 2105 bytes (2465 total).
   Switch jump tables are uplifted conservatively as unresolved local flow, so

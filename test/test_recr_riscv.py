@@ -56,6 +56,48 @@ def test_trampoline_placement_checks_reach_from_the_return_instruction(offset):
     assert slot + 4 - (1 << 20) == hook.resume
 
 
+@pytest.mark.parametrize("size", [0x1000, 0x8fe, 0x8fc], ids=["interior", "at-end", "too-short"])
+def test_trampoline_finds_an_interior_auipc_placement(size: int) -> None:
+    isa = create_isa("riscv64")
+    target = raw_target("riscv64", {"march": "rv64ic", "abi": "lp64"})
+    original = 0xb0005346
+    instruction = isa.disassemble(_Image(bytes.fromhex("97 97 2e 00")), 0)
+    instruction.address = original
+    hook = Hook("transform", original, (instruction,), b"")
+    segment = Segment(0xb0003a50, size, size, 5)
+    space = Space([(segment.start, segment.size)], Exports({}, {}, {}, [segment], [], set(), target))
+
+    if size == 0x8fc:
+        before = space.ranges.copy()
+        with pytest.raises(ValueError, match="It must be a multiple of 0x1000"):
+            _trampoline(hook, space, isa, target)
+        assert space.ranges == before
+        return
+
+    trampoline = _trampoline(hook, space, isa, target)
+
+    assert trampoline.address == 0xb0004346
+    assert trampoline.data == bytes.fromhex("97 a7 2e 00 6f 10 00 00")
+    assert trampoline.address + 0x2ea000 == original + 0x2e9000
+
+
+def test_rv32_trampoline_can_wrap_the_auipc_displacement() -> None:
+    isa = create_isa("riscv32")
+    target = raw_target("riscv32", {"march": "rv32i", "abi": "ilp32"})
+    original, slot = 0x400000, 0x3ff000
+    instruction = isa.disassemble(_Image(bytes.fromhex("97 f7 ff 7f")), 0)
+    instruction.address = original
+    hook = Hook("transform", original, (instruction,), b"")
+    segment = Segment(slot, 8, 8, 5)
+    space = Space([(slot, 8)], Exports({}, {}, {}, [segment], [], set(), target))
+
+    trampoline = _trampoline(hook, space, isa, target)
+
+    assert trampoline.address == slot
+    assert trampoline.data[:4] == bytes.fromhex("97 07 00 80")
+    assert (slot - 0x80000000) & 0xffffffff == original + 0x7ffff000
+
+
 def test_split_riscv_hook_uses_reachable_first_and_continuation_fragments():
     isa = create_isa("riscv64")
     target = raw_target("riscv64", {"march": "rv64ic", "abi": "lp64"})

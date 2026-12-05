@@ -25,6 +25,7 @@ ALIGN, RVC_BRANCH, RVC_JUMP, RELAX, PCREL32 = 43, 44, 45, 51, 57
 
 CALL_PAIRS = frozenset((CALL, CALL_PLT))
 BRANCH_RELOCS = frozenset((BRANCH_RELOC, JAL, RVC_BRANCH, RVC_JUMP))
+ABSOLUTE_WIDTHS = {ABS32: 4, ABS64: 8}
 _IMMEDIATES = {
     BRANCH_RELOC: BRANCH, JAL: JUMP, RVC_BRANCH: COMPRESSED_BRANCH, RVC_JUMP: COMPRESSED_JUMP,
 }
@@ -103,33 +104,40 @@ def _encode_upper(word: int, value: int, xlen: int, *, absolute: bool = False) -
     return UPPER.encode(word, high, label=label), low
 
 
-def validate_fixed_hi20(object_: Object, imports: dict[str, int], xlen: int) -> None:
-    """Reject absolute upper immediates whose targets are fixed before placement."""
-    for section in object_.sections.values():
-        for relocation in section.relocations:
-            if relocation.kind != HI20:
-                continue
-            symbol = relocation.symbol
-            if symbol.section == "SHN_ABS":
-                address = symbol.offset
-            elif symbol.section == "SHN_UNDEF" and symbol.name in imports:
-                address = imports[symbol.name]
-            else:
-                continue
-            try:
-                _encode_upper(0, address + relocation.addend, xlen, absolute=True)
-            except ValueError as exc:
-                hint = ""
-                if symbol.section == "SHN_UNDEF" and xlen == 64:
-                    hint = (
-                        "\n  Try passing -- -mcmodel=medany to recr to generate PC-relative references. "
-                        "The symbol must still be within reach of the placed code."
-                    )
-                site = relocation.describe(section, relocation_name(relocation.kind))
-                raise ValueError(
-                    f"{site} resolves to {address + relocation.addend:#x} "
-                    f"and cannot encode an absolute RV{xlen} address.\n  {exc}.{hint}"
-                ) from exc
+def _pcrel_anchor(object_: Object, relocation: Relocation) -> tuple[Section, Relocation]:
+    anchor = relocation.symbol
+    offset = anchor.offset + relocation.addend
+    section = object_.sections.get(anchor.section)
+    if section is not None:
+        for high in section.relocations:
+            if high.offset == offset and high.kind == PCREL_HI20:
+                return section, high
+    name = section.name if section is not None else f"section {anchor.section}"
+    raise ValueError(f"RISC-V PCREL_LO12 is missing its R_RISCV_PCREL_HI20 anchor at {name}+{offset:#x}")
+
+
+def validate_relocation(object_: Object, relocation: Relocation, value: int | None, xlen: int) -> None:
+    """Check RISC-V fixups whose constraints do not depend on placement."""
+    kind = relocation.kind
+    if kind == RELAX or (kind not in _RELOCATION_NAMES and not 33 <= kind <= 40):
+        raise ValueError(f"unsupported RISC-V relocation {kind}")
+    if kind in (PCREL_LO12_I, PCREL_LO12_S):
+        _pcrel_anchor(object_, relocation)
+    if kind != HI20 or value is None:
+        return
+
+    try:
+        _encode_upper(0, value, xlen, absolute=True)
+    except ValueError as exc:
+        hint = ""
+        if relocation.symbol.section == "SHN_UNDEF" and xlen == 64:
+            hint = (
+                "\n  Try passing -- -mcmodel=medany to recr to generate PC-relative references. "
+                "The symbol must still be within reach of the placed code."
+            )
+        raise ValueError(
+            f"resolves to {value:#x} and cannot encode an absolute RV{xlen} address.\n  {exc}.{hint}"
+        ) from exc
 
 
 def _patch_low(section: Section, address: int, value: int, store: bool) -> None:
@@ -161,25 +169,16 @@ def apply(
             )
         return
     if kind in (PCREL_LO12_I, PCREL_LO12_S):
-        anchor = relocation.symbol
-        offset = anchor.offset + relocation.addend
-        anchor_section = object_.sections.get(anchor.section)
-        high = next((
-            candidate for candidate in anchor_section.relocations
-            if candidate.offset == offset and candidate.kind == PCREL_HI20
-        ), None) if anchor_section is not None else None
-        if high is None:
-            anchor_name = anchor_section.name if anchor_section is not None else f"section {anchor.section}"
-            raise ValueError(f"RISC-V PCREL_LO12 is missing its R_RISCV_PCREL_HI20 anchor at {anchor_name}+{offset:#x}")
-        value = resolve(high.symbol, high.addend) - anchor_section.address(offset)
+        anchor_section, high = _pcrel_anchor(object_, relocation)
+        value = resolve(high.symbol, high.addend) - anchor_section.address(high.offset)
         _patch_low(section, place, value, kind == PCREL_LO12_S)
         return
 
     value = resolve(relocation.symbol, relocation.addend)
-    if kind in (ABS32, ABS64, PCREL32):
+    if kind in ABSOLUTE_WIDTHS or kind == PCREL32:
         if kind == PCREL32:
             value = sign_extend((value - place) & 0xFFFFFFFF, 32) if xlen == 32 else value - place
-        section.write_word(place, value, 8 if kind == ABS64 else 4, signed=kind == PCREL32)
+        section.write_word(place, value, ABSOLUTE_WIDTHS.get(kind, 4), signed=kind == PCREL32)
     elif kind in BRANCH_RELOCS:
         if offset in section.promoted_branches:
             place += section.promoted_branches[offset]
@@ -201,11 +200,11 @@ def apply(
             else:
                 detail = f"cannot reach {value:#x} from {place:#x} with an AUIPC-based reference"
             raise ValueError(f"{detail}. {exc}") from exc
-        section.write_word(place, patched, 4)
         if kind in CALL_PAIRS:
             if section.address(offset + 4) != place + 4:
                 raise ValueError(f"split AUIPC/JALR pair at {place:#x}. Both instructions must stay adjacent")
             _patch_low(section, place + 4, low, False)
+        section.write_word(place, patched, 4)
     elif kind in (LO12_I, LO12_S):
         _patch_low(section, place, value, kind == LO12_S)
     elif 33 <= kind <= 40:  # ADD8 through ADD64, SUB8 through SUB64.

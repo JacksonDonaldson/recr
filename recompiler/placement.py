@@ -20,6 +20,11 @@ from recompiler.target import X86_64, Target
 
 
 _X86_RELOCATION_NAMES = {value: name for name, value in ENUM_RELOC_TYPE_x64.items()}
+# R_X86_64_64, PC32, PLT32, 32, 32S, and PC64.
+_X86_RELOCATION_FORMATS = {
+    1: (8, False, False), 2: (4, True, True), 4: (4, True, True),
+    10: (4, False, False), 11: (4, True, False), 24: (8, True, True),
+}
 
 
 @dataclass(frozen=True)
@@ -156,6 +161,48 @@ class Object:
         }
 
 
+def _relocation_name(kind: int, target: Target) -> str:
+    if target.machine == "EM_RISCV":
+        return riscv.relocation_name(kind)
+    return _X86_RELOCATION_NAMES.get(kind, f"x86-64 relocation type {kind}")
+
+
+def validate_relocations(object_: Object, imports: dict[str, int], target: Target) -> list[str]:
+    """Report invalid fixups that can be diagnosed before allocating space."""
+    errors = []
+    for section in object_.sections.values():
+        for relocation in section.relocations:
+            symbol = relocation.symbol
+            value = (
+                symbol.offset if symbol.section == "SHN_ABS"
+                else imports.get(symbol.name) if symbol.section == "SHN_UNDEF"
+                else None
+            )
+            if value is not None:
+                value += relocation.addend
+            try:
+                if target.machine == "EM_RISCV":
+                    riscv.validate_relocation(object_, relocation, value, target.bits)
+                    width, signed = riscv.ABSOLUTE_WIDTHS.get(relocation.kind), False
+                else:
+                    if relocation.kind not in _X86_RELOCATION_FORMATS:
+                        raise ValueError(f"unsupported x86-64 relocation {relocation.kind}")
+                    size, signed, relative = _X86_RELOCATION_FORMATS[relocation.kind]
+                    width = None if relative else size
+            except ValueError as exc:
+                site = relocation.describe(section, _relocation_name(relocation.kind, target))
+                errors.append(f"{site} {exc}")
+                continue
+            if value is not None and width is not None:
+                try:
+                    value.to_bytes(width, "little", signed=signed)
+                except OverflowError:
+                    field = "signed" if signed else "unsigned"
+                    site = relocation.describe(section, _relocation_name(relocation.kind, target))
+                    errors.append(f"{site} resolves to {value:#x}, outside the {field} {width * 8}-bit range")
+    return errors
+
+
 def _symbol(entry) -> Symbol:
     return Symbol(entry.name, entry["st_shndx"], entry["st_value"])
 
@@ -210,6 +257,7 @@ class Space:
 
     def spans(
         self, size: int, align: int, flags: int, bounds: tuple[int, int] | None,
+        *, residue: int = 0,
     ) -> Iterator[tuple[int, int, int]]:
         """Yield each eligible range and its inclusive aligned start bounds."""
         for index, region in enumerate(self.ranges):
@@ -218,18 +266,21 @@ class Space:
             lower, upper = region.start, region.end - size
             if bounds is not None:
                 lower, upper = max(lower, bounds[0]), min(upper, bounds[1])
-            first, last = self.aligned(lower, align), upper // align * align
+            first = self.aligned(lower - residue, align) + residue
+            last = (upper - residue) // align * align + residue
             if first <= last:
                 yield index, first, last
 
     def candidates(
         self, size: int, align: int, flags: int, *, bounds: tuple[int, int] | None = None,
-        near: int | None = None, endpoints: bool = False,
+        near: int | None = None, endpoints: bool = False, residue: int = 0,
     ) -> Iterator[tuple[int, int]]:
         candidates = []
-        for index, first, last in self.spans(size, align, flags, bounds):
+        for index, first, last in self.spans(size, align, flags, bounds, residue=residue):
             region = self.ranges[index]
-            start = self.nearest(first, last, align, near)
+            start = first if near is None else (
+                self.nearest(first - residue, last - residue, align, near - residue) + residue
+            )
             starts = {start, first, last} if endpoints else (start,)
             # Preserve writable and larger ranges for objects that need them.
             excess = (region.flags & ~flags).bit_count()
@@ -488,6 +539,7 @@ def place(
     def resolve(symbol: Symbol, addend: int) -> int:
         return _symbol_address(object_, symbol, addend, imports)
 
+    errors = []
     for _, section in sections:
         for relocation in section.relocations:
             try:
@@ -496,11 +548,10 @@ def place(
                 else:
                     _apply_x86(object_, section, relocation, imports, isa)
             except ValueError as exc:
-                kind = (
-                    riscv.relocation_name(relocation.kind) if target.machine == "EM_RISCV"
-                    else _X86_RELOCATION_NAMES.get(relocation.kind, f"x86-64 relocation type {relocation.kind}")
-                )
-                raise ValueError(f"{relocation.describe(section, kind)} failed. {exc}") from exc
+                site = relocation.describe(section, _relocation_name(relocation.kind, target))
+                errors.append(f"{site} failed. {exc}")
+    if errors:
+        raise ValueError("\n  ".join(errors))
     return [fragment for _, section in sections for fragment in section.fragments]
 
 
@@ -520,12 +571,9 @@ def _apply_x86(
     object_: Object, section: Section, relocation: Relocation,
     imports: dict[str, int], isa: ISA,
 ) -> None:
-    # R_X86_64_64, PC32, PLT32, 32, 32S, and PC64.
-    formats = {1: (8, False, False), 2: (4, True, True), 4: (4, True, True),
-               10: (4, False, False), 11: (4, True, False), 24: (8, True, True)}
-    if relocation.kind not in formats:
+    if relocation.kind not in _X86_RELOCATION_FORMATS:
         raise ValueError(f"unsupported x86-64 relocation {relocation.kind} in {section.name}")
-    width, signed, relative = formats[relocation.kind]
+    width, signed, relative = _X86_RELOCATION_FORMATS[relocation.kind]
     offset = relocation.offset
     if section.instruction_addresses:
         starts = [start for start in section.instruction_addresses if start <= offset]

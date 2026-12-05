@@ -14,8 +14,10 @@ import yaml
 
 import cache
 import codezip
+import recr
 from recr import main
-from recompiler.placement import Space
+from recompiler import riscv
+from recompiler.placement import Object, Relocation, Section, Space, Symbol
 from recompiler.raw import read_raw_input
 from test.test_recr import _apply_patchstream
 from test.test_recr_riscv import RISCV64_CC, _qemu_command
@@ -117,6 +119,150 @@ def test_recr_places_riscv_hook_and_trampoline_in_reach(firmware: Firmware, tmp_
     assert firmware.run(output, tmp_path / "hooked") == 24
     assert output.read_bytes()[offset:] == b"\xff" * len(data)
     assert any(item["address"] == far for item in yaml.safe_load(receipt.read_text())["freed"])
+
+
+@pytest.mark.parametrize("early", [False, True], ids=["after-xrefs", "before-compaction"])
+def test_recr_reports_each_failed_trampoline(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, early: bool,
+) -> None:
+    monkeypatch.setattr(cache, "CACHE_ROOT", tmp_path / "cache")
+    image, manifest, source = (tmp_path / name for name in ("image.bin", "image.yaml", "hooks.rec"))
+    output, receipt, stream = (tmp_path / name for name in ("output", "receipt", "patchstream"))
+    base = 0x400000
+    ret = bytes.fromhex("67 80 00 00")
+    auipc = bytes.fromhex("97 97 2e 00")
+    nop = bytes.fromhex("13 00 00 00")
+    data = auipc + ret + nop + ret + auipc + ret + nop * 31 + ret
+    # This range looks promising before xref recovery, which finds the pointer
+    # to it in the read-only region and keeps it out of the receipt.
+    retained = nop * 7 + ret
+    pointer = (base + 0x1000).to_bytes(8, "little")
+    image.write_bytes(data + retained + pointer)
+    manifest.write_text(yaml.safe_dump({
+        "binary": image.name,
+        "isa": "riscv64",
+        "riscv": {"march": "rv64ic", "abi": "lp64"},
+        "entry_points": [base + 0x1000] if early else [],
+        "regions": [
+            dict(start_address=base, file_offset=0, length=len(data), permissions="rx"),
+            dict(start_address=base + 0x1000, file_offset=len(data), length=len(retained), permissions="rx"),
+            dict(start_address=base + 0x2000, file_offset=len(data) + len(retained), length=8, permissions="r"),
+        ],
+        "functions": {
+            "core_4": dict(start_address=base, length=8, declaration="void core_4(void);"),
+            "valid": dict(start_address=base + 8, length=8, declaration="void valid(void);"),
+            "core_2": dict(start_address=base + 16, length=8, declaration="void core_2(void);"),
+            "spare": dict(start_address=base + 24, length=128),
+            "retained": dict(start_address=base + 0x1000, length=len(retained)),
+        },
+    }))
+    source.write_text("void @core_4(void) {}\nvoid @valid(void) {}\nvoid @core_2(void) {}\n")
+    for destination in (output, receipt, stream):
+        destination.write_bytes(b"previous contents")
+
+    if early:
+        def unexpected_compaction(*args, **kwargs):
+            pytest.fail("impossible trampoline placement should fail before compaction")
+
+        monkeypatch.setattr(codezip, "run_pipeline", unexpected_compaction)
+
+    assert main([
+        str(manifest), str(source), "--cc", shlex.join(RISCV64_CC),
+        "-o", str(output), "-r", str(receipt), "-p", str(stream),
+    ]) == 1
+
+    errors = capsys.readouterr().err.splitlines()
+    assert len(errors) == 2
+    for error, name in zip(errors, ("core_4", "core_2")):
+        if early:
+            assert f"no possible trampoline placement for hook {name!r} before compaction" in error
+            assert "congruent to" in error
+        else:
+            assert f"no encodable trampoline placement for hook {name!r}" in error
+            assert f"cannot relocate entry instruction of {name!r}" in error
+            assert "It must be a multiple of 0x1000" in error
+    for destination in (output, receipt, stream):
+        assert destination.read_bytes() == b"previous contents"
+
+
+def test_recr_reports_invalid_hooks_before_compiling(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image, manifest, source = (tmp_path / name for name in ("image.bin", "image.yaml", "hooks.rec"))
+    output, receipt = tmp_path / "output", tmp_path / "receipt"
+    image.write_bytes(bytes.fromhex("b8 00 00 00 00 c3 c3"))
+    manifest.write_text(yaml.safe_dump({
+        "binary": image.name,
+        "isa": "x86_64",
+        "regions": [dict(start_address=0x400000, file_offset=0, length=7)],
+        "functions": {
+            "untyped": dict(start_address=0x400000, length=6),
+            "tiny": dict(start_address=0x400006, length=1, declaration="void tiny(void);"),
+        },
+    }))
+    source.write_text("void @absent(void) {}\nint @untyped(void) { return 0; }\nvoid @tiny(void) {}\n")
+    output.write_bytes(b"previous output")
+    receipt.write_bytes(b"previous receipt")
+
+    def unexpected_compiler(*args, **kwargs):
+        pytest.fail("hook validation should fail before compilation")
+
+    monkeypatch.setattr(recr, "compile_rec", unexpected_compiler)
+    assert main([str(manifest), str(source), "-o", str(output), "-r", str(receipt)]) == 1
+    diagnostics = capsys.readouterr().err
+    assert "hook 'absent' must match exactly one original function" in diagnostics
+    assert "raw manifest has no declaration for hook 'untyped'" in diagnostics
+    assert "hook 'tiny' at 0x400006 has no 5-byte entry window" in diagnostics
+    assert output.read_bytes() == b"previous output"
+    assert receipt.read_bytes() == b"previous receipt"
+
+
+def test_recr_reports_import_and_relocation_errors_before_compaction(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image, manifest, source = (tmp_path / name for name in ("image.bin", "image.yaml", "extension.rec"))
+    output, receipt = tmp_path / "output", tmp_path / "receipt"
+    image.write_bytes(bytes.fromhex("67 80 00 00"))
+    manifest.write_text(yaml.safe_dump({
+        "binary": image.name,
+        "isa": "riscv64",
+        "riscv": {"march": "rv64i", "abi": "lp64"},
+        "regions": [dict(start_address=0x400000, file_offset=0, length=4)],
+    }))
+    source.write_text("int marker;\n")
+    output.write_bytes(b"previous output")
+    receipt.write_bytes(b"previous receipt")
+
+    unresolved = Symbol("missing", "SHN_UNDEF", 0)
+    oversized = Symbol("oversized", "SHN_ABS", 0x100000000)
+    section = Section(".text", bytes(32), 6, 4, [
+        Relocation(0, riscv.ABS64, unresolved, 0),
+        Relocation(8, riscv.ABS64, Symbol("other_missing", "SHN_UNDEF", 0), 0),
+        Relocation(16, riscv.PCREL_LO12_I, Symbol("", 1, 16), 0),
+        Relocation(20, 255, oversized, 0),
+        Relocation(24, riscv.ABS32, oversized, 0),
+        Relocation(28, riscv.HI20, oversized, 0),
+    ])
+    extension = Object({1: section}, {})
+
+    def unexpected_compaction(*args, **kwargs):
+        pytest.fail("fixed relocation failures should be reported before compaction")
+
+    monkeypatch.setattr(Object, "read", lambda *_: extension)
+    monkeypatch.setattr(codezip, "run_pipeline", unexpected_compaction)
+    assert main([
+        str(manifest), str(source), "--cc", shlex.join(RISCV64_CC),
+        "-o", str(output), "-r", str(receipt),
+    ]) == 1
+    diagnostics = capsys.readouterr().err
+    assert "undefined exported symbol 'missing'" in diagnostics
+    assert "undefined exported symbol 'other_missing'" in diagnostics
+    assert "missing its R_RISCV_PCREL_HI20 anchor at .text+0x10" in diagnostics
+    assert "unsupported RISC-V relocation 255" in diagnostics
+    assert "R_RISCV_32 at .text+0x18 for symbol 'oversized' resolves to 0x100000000" in diagnostics
+    assert "R_RISCV_HI20 at .text+0x1c for symbol 'oversized' resolves to 0x100000000" in diagnostics
+    assert output.read_bytes() == b"previous output"
+    assert receipt.read_bytes() == b"previous receipt"
 
 
 @pytest.mark.parametrize("failure", ["unreachable", "overrun", "fallthrough", "decode"])
@@ -374,12 +520,15 @@ def test_recr_checks_fixed_riscv_hi20_before_compaction(
 
     layout["regions"][1]["start_address"] = 0xb0200c44
     layout["symbols"]["counter"]["address"] = 0xb0200c44
+    layout["symbols"]["other"] = dict(address=0xb0200c48, declaration="extern volatile int other;")
     manifest.write_text(yaml.safe_dump(layout))
+    hook.write_text("int @transform(int value) { return value + counter + other; }\n")
     medany_output, medany_receipt = output.read_bytes(), receipt.read_bytes()
     assert main([*args, "--", "-mcmodel=medany"]) == 1
     diagnostic = capsys.readouterr().err
     assert "R_RISCV_PCREL_HI20 at .text.__recr_hook_transform+" in diagnostic
     assert "for symbol 'counter' failed. cannot reach 0xb0200c44 from 0x" in diagnostic
+    assert "for symbol 'other' failed. cannot reach 0xb0200c48 from 0x" in diagnostic
     assert "Rounded AUIPC displacement" in diagnostic
     assert output.read_bytes() == medany_output
     assert receipt.read_bytes() == medany_receipt
