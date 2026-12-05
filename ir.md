@@ -100,6 +100,7 @@ ISA contract:
     class ISA:
         supports_outlining: bool
         function disassemble(binary, address) -> Instruction
+        function prepare_disassembly(binary, functions)
         function decode_flows(binary, address) -> DecodedFlow
         function decode_range(binary, start, end) -> Iterator[DecodedFlow | None]
         function decode_control_flow_range(binary, start, end)
@@ -211,6 +212,10 @@ ISA contract:
         the instruction that materializes or consumes the address. For example,
         RISC-V uses LUI or AUIPC to form a base and a separate instruction to
         apply the signed low offset. A scanner may overestimate references.
+
+        prepare_disassembly can batch work for upcoming disassemble calls over
+        the supplied function extents. Disassembly results and errors match
+        decoding without this hint. A cached result applies to one image revision.
 
         disassemble fills flows_to:
             straight-line instruction: [address + length]

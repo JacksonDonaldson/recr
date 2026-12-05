@@ -21,7 +21,11 @@ from gpu.backend import (
     Device,
     Segment,
     build_error,
+    build_pending,
     library,
+    outline_conflicts,
+    outline_intersections,
+    prepare,
 )
 from gpu.tables import GpuTables, build_tables
 
@@ -40,8 +44,12 @@ __all__ = [
     "Segment",
     "available",
     "build_error",
+    "build_pending",
     "build_tables",
     "device_name",
+    "outline_conflicts",
+    "outline_intersections",
+    "prepare",
 ]
 
 

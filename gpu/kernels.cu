@@ -140,6 +140,7 @@ struct Frame {
 };
 
 struct Resolution {
+    int constructor;
     int length;
     int type_class;
     int has_rel;
@@ -650,9 +651,11 @@ __device__ bool is_build_operand(
     return false;
 }
 
+// Keep one resolver body for the flow and state kernels. Inlining it into
+// both duplicates the decision-tree interpreter in the initial CUDA build.
 // Returns 0 on success, 1 when undecodable, 2 when the address needs Python.
-__device__ int resolve_full(
-    const Env *env, int root, uint64_t context, Resolution *out
+__device__ __noinline__ int resolve_full(
+    const Env *env, int root, uint64_t context, Resolution *out, int recipes = -1
 ) {
     const int32_t *t = env->tables;
     Frame stack[MAX_DEPTH];
@@ -660,6 +663,9 @@ __device__ int resolve_full(
     int status = start_frame(env, &stack[0], root, 0, context, 0);
     if (status != 0) {
         return status;
+    }
+    if (recipes >= 0 && !t[recipes + stack[0].ctor * 4]) {
+        return 2;
     }
 
     for (;;) {
@@ -725,6 +731,7 @@ __device__ int resolve_full(
 
         --sp;
         if (sp < 0) {
+            out->constructor = frame->ctor;
             out->length = length;
             out->type_class = frame->type_class;
             out->has_rel = frame->has_rel;
@@ -920,13 +927,13 @@ __device__ __forceinline__ int contiguous_span(
 }
 
 __device__ __forceinline__ int find_entry(
-    const int64_t *entries, int count, int64_t value
+    const uint64_t *entries, int count, uint64_t value
 ) {
     int low = 0;
     int high = count - 1;
     while (low <= high) {
         int middle = low + ((high - low) >> 1);
-        int64_t candidate = entries[middle];
+        uint64_t candidate = entries[middle];
         if (candidate == value) {
             return middle;
         }
@@ -1028,66 +1035,237 @@ __global__ void decode_range_kernel(
     out_kinds[i * 2 + 1] = kinds[1];
 }
 
+__device__ void record_hit(
+    uint64_t *hits, int *counter, uint64_t address, uint64_t value
+) {
+    int slot = atomicAdd(counter, 1);
+    hits[slot * 2] = address;
+    hits[slot * 2 + 1] = value;
+}
+
+__device__ uint32_t little_endian_word(const uint8_t *buffer) {
+    return (uint32_t)buffer[0] | (uint32_t)buffer[1] << 8 |
+           (uint32_t)buffer[2] << 16 | (uint32_t)buffer[3] << 24;
+}
+
+__device__ unsigned riscv_state_id(uint32_t word, unsigned field) {
+    unsigned bits = (field >> 5) & 7;
+    return (field >> 8) + ((word >> (field & 31)) & ((1u << bits) - 1));
+}
+
+__global__ void riscv_states_kernel(
+    const Env env, int64_t start, int size, int root, uint64_t context,
+    int recipes, int xlen, uint32_t *out
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= size / 2) {
+        return;
+    }
+    out[i] = 0;
+    int offset = i * 2;
+    int64_t address = start + offset;
+    uint8_t window[MAX_INSTRUCTION_LENGTH] = {};
+    if ((xlen == 32 && (uint64_t)address > UINT32_MAX) ||
+        !read_bytes(&env, address, 2, window) || (window[0] & 0x1f) == 0x1f) {
+        return;
+    }
+    int length = (window[0] & 3) == 3 ? 4 : 2;
+    if (length == 4 && (offset + 4 > size ||
+                        (xlen == 32 && (uint64_t)address + 2 > UINT32_MAX) ||
+                        !read_bytes(&env, address + 2, 2, window + 2))) {
+        return;
+    }
+    uint32_t word = little_endian_word(window);
+    // Match the scalar decoder's extra reserved compressed forms.
+    if (length == 2 && ((word >> 7) & 31) == 0 &&
+        ((word & 0xe003) == 0x4002 ||
+         (xlen == 64 && ((word & 0xe003) == 0x6002 || (word & 0xe003) == 0x2001)))) {
+        return;
+    }
+
+    Env local = env;
+    local.win = window;
+    Resolution resolved;
+    if (resolve_full(&local, root, context, &resolved, recipes) != 0 || resolved.length != length) {
+        return;
+    }
+    const int32_t *recipe = env.tables + recipes + resolved.constructor * 4;
+    unsigned write = riscv_state_id(word, recipe[1]);
+    unsigned first = riscv_state_id(word, recipe[2]);
+    unsigned second = riscv_state_id(word, recipe[3]);
+    if (first == second) {
+        second = 0;
+    }
+    out[i] = length | recipe[0] << 3 | write << 6 | first << 12 | second << 18;
+}
+
 __global__ void scan_pointers_kernel(
     const Env env,
     int64_t start,
     int count,
-    const int64_t *entries,
+    const uint64_t *entries,
     int nentries,
-    int64_t *hits,
-    int *counter,
-    int max_hits
+    int pointer_size,
+    uint64_t *hits,
+    int *counter
 ) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) {
         return;
     }
     int64_t address = start + i;
-    uint8_t buffer[8];
-
-    if (read_bytes(&env, address, 8, buffer)) {
-        uint64_t value = 0;
-        for (int k = 7; k >= 0; --k) {
-            value = (value << 8) | buffer[k];
-        }
-        int index = find_entry(entries, nentries, (int64_t)value);
-        if (index >= 0) {
-            int slot = atomicAdd(counter, 1);
-            if (slot < max_hits) {
-                hits[slot * 2] = address;
-                hits[slot * 2 + 1] = entries[index];
-            }
-        }
-        // A 64-bit reading whose high half is zero is the same address as its
-        // 32-bit reading; the reference implementation keeps one value.
-        int index32 = (value & 0xFFFFFFFFull) == value
-                          ? -1
-                          : find_entry(entries, nentries,
-                                       (int64_t)(value & 0xFFFFFFFFull));
-        if (index32 >= 0) {
-            int slot = atomicAdd(counter, 1);
-            if (slot < max_hits) {
-                hits[slot * 2] = address;
-                hits[slot * 2 + 1] = entries[index32];
-            }
-        }
+    uint8_t buffer[4];
+    if (!read_bytes(&env, address, 4, buffer)) {
         return;
     }
-
-    if (read_bytes(&env, address, 4, buffer)) {
-        uint64_t value = 0;
-        for (int k = 3; k >= 0; --k) {
-            value = (value << 8) | buffer[k];
-        }
-        int index = find_entry(entries, nentries, (int64_t)value);
-        if (index >= 0) {
-            int slot = atomicAdd(counter, 1);
-            if (slot < max_hits) {
-                hits[slot * 2] = address;
-                hits[slot * 2 + 1] = entries[index];
-            }
+    uint32_t low = little_endian_word(buffer);
+    if (find_entry(entries, nentries, low) >= 0) {
+        record_hit(hits, counter, address, low);
+    }
+    if (pointer_size == 8 && read_bytes(&env, address + 4, 4, buffer)) {
+        uint32_t high = little_endian_word(buffer);
+        // A zero high word would duplicate the 32-bit hit.
+        uint64_t wide = (uint64_t)high << 32 | low;
+        if (high && find_entry(entries, nentries, wide) >= 0) {
+            record_hit(hits, counter, address, wide);
         }
     }
+}
+
+__device__ int32_t riscv_signed(uint32_t value, unsigned bits) {
+    uint32_t sign = 1u << (bits - 1);
+    return (int32_t)(value ^ sign) - (int32_t)sign;
+}
+
+// Match the split immediates in isa/riscv/encoding.py. The host validates
+// every candidate with SLEIGH, including reserved encodings of these forms.
+__device__ bool riscv_direct_target(
+    uint32_t word, int length, uint64_t address, uint64_t mask, uint64_t *target
+) {
+    int32_t offset;
+    if (length == 4) {
+        switch (word & 0x7f) {
+        case 0x63:  // B-type branches
+            offset = riscv_signed(((word >> 7) & 0x1e) | ((word >> 20) & 0x7e0) |
+                                  ((word << 4) & 0x800) | ((word >> 19) & 0x1000), 13);
+            break;
+        case 0x6f:  // JAL
+            offset = riscv_signed(((word >> 20) & 0x7fe) | ((word >> 9) & 0x800) |
+                                  (word & 0xff000) | ((word >> 11) & 0x100000), 21);
+            break;
+        case 0x67:  // JALR with the zero register as the base
+            if ((word >> 15) & 31) {
+                return false;
+            }
+            *target = (uint64_t)riscv_signed(word >> 20, 12) & mask & ~1ull;
+            return true;
+        default:
+            return false;
+        }
+    } else {
+        if ((word & 3) != 1) {
+            return false;
+        }
+        unsigned funct3 = word >> 13;
+        if (funct3 >= 6) {  // C.BEQZ / C.BNEZ
+            offset = riscv_signed(((word >> 2) & 0x6) | ((word >> 7) & 0x18) |
+                                  ((word << 3) & 0x20) | ((word << 1) & 0xc0) |
+                                  ((word >> 4) & 0x100), 9);
+        } else if (funct3 == 5 || (funct3 == 1 && mask == UINT32_MAX)) {  // C.J / RV32 C.JAL
+            offset = riscv_signed(((word >> 2) & 0xe) | ((word >> 7) & 0x10) |
+                                  ((word << 3) & 0x20) | ((word >> 1) & 0x40) |
+                                  ((word << 1) & 0x80) | ((word >> 1) & 0x300) |
+                                  ((word << 2) & 0x400) | ((word >> 1) & 0x800), 12);
+        } else {
+            return false;
+        }
+    }
+    *target = (address + offset) & mask;
+    return true;
+}
+
+__global__ void scan_riscv_flow_kernel(
+    const Env env, int64_t start, int count,
+    const uint64_t *entries, int nentries, uint64_t mask, uint64_t *hits, int *counter
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int offset = i * 2 + (start & 1);
+    if (offset >= count) {
+        return;
+    }
+    int64_t address = start + offset;
+    uint8_t buffer[4] = {};
+    if ((uint64_t)address > mask || !read_bytes(&env, address, 2, buffer) ||
+        (buffer[0] & 0x1f) == 0x1f) {
+        return;
+    }
+    int length = (buffer[0] & 3) == 3 ? 4 : 2;
+    if (length == 4 && ((uint64_t)address + 2 > mask ||
+                        !read_bytes(&env, address + 2, 2, buffer + 2))) {
+        return;
+    }
+    uint32_t word = little_endian_word(buffer);
+    uint64_t target;
+    // Conditional branches report fallthrough. Some other decoded flows can
+    // also report a reference when their fallthrough wraps at XLEN.
+    if (find_entry(entries, nentries, (address + length) & mask) >= 0 ||
+        (riscv_direct_target(word, length, address, mask, &target) &&
+         find_entry(entries, nentries, target) >= 0)) {
+        record_hit(hits, counter, address, word);
+    }
+}
+
+// The row table starts with offsets, followed by sorted encoding IDs. Each
+// encoding ID carries the instruction length in its low byte.
+__global__ void outline_intersections_kernel(
+    const uint32_t *rows, int row_count, const uint32_t *anchors, int call_length,
+    uint64_t *hits, int *counter
+) {
+    int other = blockIdx.x * blockDim.x + threadIdx.x;
+    if (other >= row_count) {
+        return;
+    }
+    uint32_t anchor = anchors[blockIdx.y];
+    uint32_t begin = rows[anchor];
+    uint32_t end = rows[anchor + 1];
+    uint32_t right = rows[other];
+    uint32_t right_end = rows[other + 1];
+    unsigned shared_bytes = 0;
+    uint64_t mask = 0;
+    for (uint32_t left = begin; left < end && right < right_end; ++left) {
+        uint32_t encoding = rows[left];
+        while (right < right_end && rows[right] < encoding) {
+            ++right;
+        }
+        if (right < right_end && rows[right] == encoding) {
+            mask |= 1ull << (left - begin);
+            shared_bytes += encoding & 0xff;
+            ++right;
+        }
+    }
+    if (shared_bytes > (unsigned)call_length) {
+        uint64_t pair = (uint64_t)anchor << 32 | (uint32_t)other;
+        record_hit(hits, counter, pair, mask);
+    }
+}
+
+__global__ void outline_conflicts_kernel(const uint64_t *rows, int count, uint64_t *out) {
+    int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= count) {
+        return;
+    }
+    const uint64_t *instruction = rows + index * 4;
+    int position = (int)instruction[0];
+    const uint64_t *block = instruction - position * 4;
+    uint64_t mask = 0;
+    for (int earlier = 0; earlier < position; ++earlier) {
+        const uint64_t *gap = block + earlier * 4;
+        if (instruction[1] || gap[1] ||
+            (gap[3] & (instruction[2] | instruction[3])) || (gap[2] & instruction[3])) {
+            mask |= 1ull << earlier;
+        }
+    }
+    out[index] = mask;
 }
 
 // ------------------------------------------------------------------- host API
@@ -1100,9 +1278,108 @@ struct Handle {
     int64_t image_len;
 };
 
+static Env make_env(const Handle *handle);
+
 static void launch_1d(int count, int *blocks, int *threads) {
     *threads = 256;
     *blocks = (count + *threads - 1) / *threads;
+}
+
+extern "C" int codezip_outline_conflicts(const uint64_t *rows, int count, uint64_t *out) {
+    uint64_t *d_rows = nullptr;
+    uint64_t *d_out = nullptr;
+    size_t out_bytes = (size_t)count * sizeof(uint64_t);
+    size_t row_bytes = out_bytes * 4;
+    cudaError_t error = cudaMalloc((void **)&d_rows, row_bytes);
+    if (error == cudaSuccess) {
+        error = cudaMemcpy(d_rows, rows, row_bytes, cudaMemcpyHostToDevice);
+    }
+    if (error == cudaSuccess) {
+        error = cudaMalloc((void **)&d_out, out_bytes);
+    }
+    if (error == cudaSuccess) {
+        int blocks, threads;
+        launch_1d(count, &blocks, &threads);
+        outline_conflicts_kernel<<<blocks, threads>>>(d_rows, count, d_out);
+        error = cudaGetLastError();
+    }
+    if (error == cudaSuccess) {
+        error = cudaMemcpy(out, d_out, out_bytes, cudaMemcpyDeviceToHost);
+    }
+    cudaFree(d_out);
+    cudaFree(d_rows);
+    return (int)error;
+}
+
+extern "C" int codezip_riscv_states(
+    void *opaque, int64_t start, int size, int root, uint64_t context,
+    int recipes, int xlen, uint32_t *out
+) {
+    Handle *handle = (Handle *)opaque;
+    if (handle == nullptr || handle->tables == nullptr || start % 2 || size < 2) {
+        return (int)cudaErrorInvalidValue;
+    }
+    uint32_t *device = nullptr;
+    size_t bytes = (size_t)(size / 2) * sizeof(uint32_t);
+    cudaError_t error = cudaMalloc((void **)&device, bytes);
+    if (error == cudaSuccess) {
+        int blocks, threads;
+        launch_1d(size / 2, &blocks, &threads);
+        riscv_states_kernel<<<blocks, threads>>>(
+            make_env(handle), start, size, root, context, recipes, xlen, device);
+        error = cudaGetLastError();
+    }
+    if (error == cudaSuccess) {
+        error = cudaMemcpy(out, device, bytes, cudaMemcpyDeviceToHost);
+    }
+    cudaFree(device);
+    return (int)error;
+}
+
+extern "C" int codezip_outline_intersections(
+    const uint32_t *rows, int row_words, int row_count,
+    const uint32_t *anchors, int anchor_count, int call_length,
+    uint64_t *hits, int *out_count
+) {
+    size_t row_bytes = (size_t)row_words * sizeof(uint32_t);
+    size_t anchor_bytes = (size_t)anchor_count * sizeof(uint32_t);
+    size_t hit_bytes = (size_t)row_count * anchor_count * 2 * sizeof(uint64_t);
+    uint32_t *d_rows = nullptr;
+    uint64_t *d_hits = nullptr;
+    int *d_counter = nullptr;
+    cudaError_t error = cudaMalloc((void **)&d_rows, row_bytes + anchor_bytes);
+    if (error == cudaSuccess) {
+        error = cudaMemcpy(d_rows, rows, row_bytes, cudaMemcpyHostToDevice);
+    }
+    if (error == cudaSuccess) {
+        error = cudaMemcpy(d_rows + row_words, anchors, anchor_bytes, cudaMemcpyHostToDevice);
+    }
+    if (error == cudaSuccess) {
+        error = cudaMalloc((void **)&d_hits, hit_bytes);
+    }
+    if (error == cudaSuccess) {
+        error = cudaMalloc((void **)&d_counter, sizeof(int));
+    }
+    if (error == cudaSuccess) {
+        error = cudaMemset(d_counter, 0, sizeof(int));
+    }
+    if (error == cudaSuccess) {
+        int blocks, threads;
+        launch_1d(row_count, &blocks, &threads);
+        outline_intersections_kernel<<<dim3(blocks, anchor_count), threads>>>(
+            d_rows, row_count, d_rows + row_words, call_length, d_hits, d_counter);
+        error = cudaGetLastError();
+    }
+    if (error == cudaSuccess) {
+        error = cudaMemcpy(out_count, d_counter, sizeof(int), cudaMemcpyDeviceToHost);
+    }
+    if (error == cudaSuccess && *out_count) {
+        error = cudaMemcpy(hits, d_hits, (size_t)*out_count * 2 * sizeof(uint64_t), cudaMemcpyDeviceToHost);
+    }
+    cudaFree(d_counter);
+    cudaFree(d_hits);
+    cudaFree(d_rows);
+    return (int)error;
 }
 
 static Env make_env(const Handle *handle) {
@@ -1146,32 +1423,34 @@ extern "C" int codezip_open(
     int nsegs,
     void **out_handle
 ) {
-    if (tables == nullptr || image == nullptr || segs == nullptr ||
-        out_handle == nullptr || tables_length <= 0 || image_length < 0 ||
-        nsegs <= 0) {
+    if (tables_length < 0 || (tables_length && tables == nullptr) ||
+        image == nullptr || image_length < 0 || segs == nullptr ||
+        out_handle == nullptr || nsegs <= 0) {
         return (int)cudaErrorInvalidValue;
     }
-    // Resolution recurses through nested subtables and operand definitions, so
-    // the default 1 KiB device stack is far too small.
-    cudaDeviceSetLimit(cudaLimitStackSize, 1 << 16);
 
-    Handle *handle = new Handle();
+    Handle *handle = new Handle{};
     handle->nsegs = nsegs;
     handle->image_len = image_length;
     size_t tables_bytes = (size_t)tables_length * sizeof(int32_t);
     size_t segs_bytes = (size_t)nsegs * sizeof(Seg);
 
-    cudaError_t error = cudaMalloc((void **)&handle->tables, tables_bytes);
-    if (error == cudaSuccess) {
-        error = cudaMemcpy(
-            handle->tables, tables, tables_bytes, cudaMemcpyHostToDevice);
+    cudaError_t error = cudaSuccess;
+    if (tables_length) {
+        // SLEIGH resolution recurses through nested subtables and operands.
+        cudaDeviceSetLimit(cudaLimitStackSize, 1 << 16);
+        error = cudaMalloc((void **)&handle->tables, tables_bytes);
+        if (error == cudaSuccess) {
+            error = cudaMemcpy(
+                handle->tables, tables, tables_bytes, cudaMemcpyHostToDevice);
+        }
     }
-    if (error == cudaSuccess) {
+    if (error == cudaSuccess && image_length) {
         error = cudaMalloc((void **)&handle->image, (size_t)image_length);
-    }
-    if (error == cudaSuccess) {
-        error = cudaMemcpy(
-            handle->image, image, (size_t)image_length, cudaMemcpyHostToDevice);
+        if (error == cudaSuccess) {
+            error = cudaMemcpy(
+                handle->image, image, (size_t)image_length, cudaMemcpyHostToDevice);
+        }
     }
     if (error == cudaSuccess) {
         error = cudaMalloc((void **)&handle->segs, segs_bytes);
@@ -1247,7 +1526,7 @@ extern "C" int codezip_decode_range(
     uint8_t *out_kinds
 ) {
     Handle *handle = (Handle *)opaque;
-    if (handle == nullptr || count < 0 || avail == nullptr ||
+    if (handle == nullptr || handle->tables == nullptr || count < 0 || avail == nullptr ||
         out_status == nullptr || out_type == nullptr ||
         out_length == nullptr || out_targets == nullptr ||
         out_kinds == nullptr) {
@@ -1336,40 +1615,45 @@ extern "C" int codezip_decode_range(
     return (int)error;
 }
 
-extern "C" int codezip_scan_pointers(
+extern "C" int codezip_scan_references(
     void *opaque,
     int64_t start,
     int count,
-    const int64_t *entries,
+    const uint64_t *entries,
     int nentries,
-    int64_t *hits,
+    int pointer_size,
+    bool riscv_flow,
+    uint64_t *hits,
     int *out_count,
     int max_hits
 ) {
     Handle *handle = (Handle *)opaque;
+    int parcels = count / 2 + ((count & 1) && !(start & 1));
+    int64_t capacity = riscv_flow ? parcels : (int64_t)count * (pointer_size == 8 ? 2 : 1);
     if (handle == nullptr || count < 0 || entries == nullptr ||
-        nentries <= 0 || hits == nullptr || out_count == nullptr) {
+        nentries <= 0 || (pointer_size != 4 && pointer_size != 8) ||
+        hits == nullptr || out_count == nullptr || max_hits < capacity) {
         return (int)cudaErrorInvalidValue;
     }
-    if (count == 0) {
+    if (capacity == 0) {
         *out_count = 0;
         return 0;
     }
     Env env = make_env(handle);
 
-    int64_t *d_entries = nullptr;
-    int64_t *d_hits = nullptr;
+    uint64_t *d_entries = nullptr;
+    uint64_t *d_hits = nullptr;
     int *d_counter = nullptr;
     cudaError_t error = cudaMalloc(
-        (void **)&d_entries, (size_t)nentries * sizeof(int64_t));
+        (void **)&d_entries, (size_t)nentries * sizeof(uint64_t));
     if (error == cudaSuccess) {
         error = cudaMemcpy(
-            d_entries, entries, (size_t)nentries * sizeof(int64_t),
+            d_entries, entries, (size_t)nentries * sizeof(uint64_t),
             cudaMemcpyHostToDevice);
     }
     if (error == cudaSuccess) {
         error = cudaMalloc(
-            (void **)&d_hits, (size_t)max_hits * 2 * sizeof(int64_t));
+            (void **)&d_hits, (size_t)capacity * 2 * sizeof(uint64_t));
     }
     if (error == cudaSuccess) {
         error = cudaMalloc((void **)&d_counter, sizeof(int));
@@ -1381,10 +1665,16 @@ extern "C" int codezip_scan_pointers(
     if (error == cudaSuccess) {
         int blocks = 0;
         int threads = 0;
-        launch_1d(count, &blocks, &threads);
-        scan_pointers_kernel<<<blocks, threads>>>(
-            env, start, count, d_entries, nentries, d_hits, d_counter,
-            max_hits);
+        if (riscv_flow) {
+            launch_1d(parcels, &blocks, &threads);
+            uint64_t mask = pointer_size == 4 ? UINT32_MAX : UINT64_MAX;
+            scan_riscv_flow_kernel<<<blocks, threads>>>(
+                env, start, count, d_entries, nentries, mask, d_hits, d_counter);
+        } else {
+            launch_1d(count, &blocks, &threads);
+            scan_pointers_kernel<<<blocks, threads>>>(
+                env, start, count, d_entries, nentries, pointer_size, d_hits, d_counter);
+        }
         error = cudaGetLastError();
     }
     if (error == cudaSuccess) {
@@ -1392,9 +1682,8 @@ extern "C" int codezip_scan_pointers(
             out_count, d_counter, sizeof(int), cudaMemcpyDeviceToHost);
     }
     if (error == cudaSuccess && *out_count > 0) {
-        int written = (*out_count < max_hits) ? *out_count : max_hits;
         error = cudaMemcpy(
-            hits, d_hits, (size_t)written * 2 * sizeof(int64_t),
+            hits, d_hits, (size_t)*out_count * 2 * sizeof(uint64_t),
             cudaMemcpyDeviceToHost);
     }
 

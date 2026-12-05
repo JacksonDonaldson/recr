@@ -7,8 +7,10 @@ function remover.  Unwind information is intentionally out of scope for now.
 
 from __future__ import annotations
 
+from array import array
+from collections import Counter
+from collections.abc import Callable, Iterator
 import logging
-from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import TYPE_CHECKING
@@ -38,6 +40,9 @@ LOGGER = logging.getLogger(__name__)
 _CANONICAL_ADDRESS = 0
 _MAX_MATCHES_PER_BLOCK = 10
 _OUTLINE_WINDOW_CACHE_SIZE = 65536
+_CUDA_MIN_SIGNATURES = 1024
+_CUDA_MAX_PAIRS_PER_BATCH = 1 << 18
+_CUDA_MIN_WINDOW_INSTRUCTIONS = 4096
 
 
 @dataclass(frozen=True)
@@ -246,20 +251,15 @@ def extract_instruction_regions(
     result = ExtractionResult()
     seen: set[tuple[frozenset[int], frozenset[bytes]]] = set()
 
-    for function in functions:
-        for block in function.basic_blocks:
-            if block.used_for_outlining:
-                continue
-
-            for match in find_basic_block_matches(block, index, isa, cache):
-                signature = (
-                    frozenset(id(match_block) for match_block in match.blocks),
-                    match.encodings,
-                )
-                if signature in seen:
-                    continue
-                seen.add(signature)
-                result.matches.append(match)
+    for match in _find_indexed_matches(index, isa):
+        signature = (
+            frozenset(id(match_block) for match_block in match.blocks),
+            match.encodings,
+        )
+        if signature in seen:
+            continue
+        seen.add(signature)
+        result.matches.append(match)
 
     result.matches.sort(key=_match_sort_key)
     if not result.matches:
@@ -417,11 +417,118 @@ def relink_in_instructions(
     return result
 
 
+def _find_indexed_matches(index: _InstructionIndex, isa: ISA) -> Iterator[BasicBlockMatch]:
+    """Find matches in block order, using CUDA for large signature sets."""
+    import gpu
+
+    row_count = len(index.signatures)
+    # Sparse postings let the CPU skip most comparisons. Avoid all-pairs
+    # scans when even the sum of posting pair counts is small.
+    use_cuda = (
+        _CUDA_MIN_SIGNATURES <= row_count <= _CUDA_MAX_PAIRS_PER_BATCH
+        and sum(len(posting) ** 2 for posting in index.postings.values()) * 32 >= row_count ** 2
+        and len(index.lengths) <= 1 << 24
+        and max(index.lengths.values(), default=0) <= 255
+        and row_count + 1 + sum(map(len, index.signatures)) < 1 << 31
+        and gpu.available()
+    )
+    if not use_cuda:
+        for block in index.blocks:
+            if not block.used_for_outlining:
+                yield from find_basic_block_matches(block, index, isa)
+        return
+
+    encodings = {
+        key: number << 8 | index.lengths[key]
+        for number, key in enumerate(sorted(index.lengths))
+    }
+    ordered = [tuple(sorted(signature)) for signature in index.signatures]
+    call_length = isa.call_instruction_length()
+    eligible = {
+        signature for signature, keys in enumerate(ordered)
+        if len(keys) <= 64 and sum(index.lengths[key] for key in keys) > call_length
+    }
+    rows = array("I", [0]) * (row_count + 1)
+    for signature, keys in enumerate(ordered):
+        rows[signature] = len(rows)
+        rows.extend(encodings[key] for key in keys)
+    rows[row_count] = len(rows)
+
+    batch_size = max(1, min(128, _CUDA_MAX_PAIRS_PER_BATCH // row_count))
+    for start in range(0, len(index.blocks), batch_size):
+        positions = range(start, min(start + batch_size, len(index.blocks)))
+        groups = {}
+        if use_cuda:
+            anchors = {index.block_signatures[position] for position in positions} & eligible
+            try:
+                groups = _cuda_match_groups(rows, ordered, anchors, call_length)
+            except gpu.BackendError:
+                use_cuda = False
+        for position in positions:
+            block = index.blocks[position]
+            if not block.used_for_outlining:
+                yield from find_basic_block_matches(
+                    block, index, isa, groups=groups.get(index.block_signatures[position]),
+                )
+
+
+def _cuda_match_groups(
+    rows: array, ordered: list[tuple[bytes, ...]], anchors: set[int], call_length: int,
+) -> dict[int, dict[frozenset[bytes], list[int]]]:
+    from gpu import outline_intersections
+
+    masks: dict[int, dict[int, list[int]]] = {anchor: {} for anchor in anchors}
+    for anchor, candidate, mask in outline_intersections(
+        rows, len(ordered), array("I", sorted(anchors)), call_length,
+    ):
+        masks[anchor].setdefault(mask, []).append(candidate)
+    return {
+        anchor: {_encodings_from_mask(ordered[anchor], mask): signatures
+                 for mask, signatures in groups.items()}
+        for anchor, groups in masks.items()
+    }
+
+
+def _encodings_from_mask(ordered: tuple[bytes, ...], mask: int) -> frozenset[bytes]:
+    encodings = []
+    while mask:
+        bit = mask & -mask
+        encodings.append(ordered[bit.bit_length() - 1])
+        mask ^= bit
+    return frozenset(encodings)
+
+
+def _cpu_match_groups(
+    index: _InstructionIndex, outlinable: dict[bytes, Instruction],
+    anchor: frozenset[bytes], call_length: int,
+) -> dict[frozenset[bytes], list[int]]:
+    postings = index.postings
+    lengths = index.lengths
+    encodings_with_postings = [encoding for encoding in outlinable if encoding in postings]
+    remaining = sum(lengths[encoding] for encoding in encodings_with_postings)
+    candidates: set[int] = set()
+    # Any profitable group must share more bytes than the call costs. Once
+    # the unvisited encodings fit in that budget, they cannot introduce a
+    # profitable candidate. Visit rare encodings first to keep the union small.
+    for encoding in sorted(encodings_with_postings, key=lambda key: len(postings[key])):
+        if remaining <= call_length:
+            break
+        candidates.update(postings[encoding])
+        remaining -= lengths[encoding]
+
+    groups: dict[frozenset[bytes], list[int]] = {}
+    for signature in candidates:
+        common = anchor & index.signatures[signature]
+        groups.setdefault(common, []).append(signature)
+    return groups
+
+
 def find_basic_block_matches(
     block: BasicBlock,
     instruction_index: _InstructionIndex,
     isa: "ISA",
-    cache: dict[int, bytes | None] | None = None,
+    cache: dict[int, bytes | None] | None = None, *,
+    groups: dict[frozenset[bytes], list[int]] | None = None,
 ) -> list[BasicBlockMatch]:
     """Return the most profitable sets of blocks that could share instructions.
 
@@ -438,28 +545,13 @@ def find_basic_block_matches(
         if position is None
         else instruction_index.instructions[position]
     )
-    postings = instruction_index.postings
     lengths = instruction_index.lengths
-    encodings_with_postings = [encoding for encoding in outlinable if encoding in postings]
-    remaining = sum(lengths[encoding] for encoding in encodings_with_postings)
-    candidates: set[int] = set()
-    # Any profitable group must share more bytes than the call costs. Once
-    # the unvisited encodings fit in that budget, they cannot introduce a
-    # profitable candidate. Visit rare encodings first to keep the union small.
-    for encoding in sorted(encodings_with_postings, key=lambda key: len(postings[key])):
-        if remaining <= call_length:
-            break
-        candidates.update(postings[encoding])
-        remaining -= lengths[encoding]
-
     anchor_encodings = (
         frozenset(outlinable) if position is None
         else instruction_index.signatures[instruction_index.block_signatures[position]]
     )
-    groups: dict[frozenset[bytes], list[int]] = {}
-    for signature in candidates:
-        common = anchor_encodings & instruction_index.signatures[signature]
-        groups.setdefault(common, []).append(signature)
+    if groups is None:
+        groups = _cpu_match_groups(instruction_index, outlinable, anchor_encodings, call_length)
 
     encoding_order = {encoding: offset for offset, encoding in enumerate(outlinable)}
     matches: list[tuple[BasicBlockMatch, int, int]] = []
@@ -647,10 +739,19 @@ def convert_basic_block_to_given_instruction_order_and_minimize_instruction_dist
 
 def _reorder_window(
     items: list[Instruction], indices: list[int], selected: list[Instruction], isa: ISA | None,
+    *, conflicts: tuple[int, ...] | None = None,
 ) -> list[Instruction] | None:
     first, last = indices[0], indices[-1]
     if last - first + 1 == len(selected):
         return items
+    if conflicts is not None:
+        targets = sum(1 << index for index in indices)
+        gap_mask = ((1 << (last + 1)) - (1 << first)) & ~targets
+        if any(conflicts[index] & gap_mask for index in indices):
+            return None
+        return items[:first] + selected + [
+            items[index] for index in range(first + 1, last) if gap_mask & (1 << index)
+        ] + items[last + 1:]
     targets = set(indices)
     gaps: list[Instruction] = []
     gap_writes: set[StateSpace] = set()
@@ -713,6 +814,8 @@ def _select_plans(
     index: _InstructionIndex,
 ) -> list[_ReplacementPlan]:
     """Choose non-overlapping matches and build their replacement plans."""
+    conflicts = _prepare_window_conflicts(matches, isa, index)
+
     @lru_cache(maxsize=4096)
     def instruction_positions(position: int) -> dict[int, int]:
         return {id(item): offset for offset, item in enumerate(index.blocks[position].instructions)}
@@ -723,6 +826,7 @@ def _select_plans(
         return _outline_window(
             index.blocks[position], [encodings[key] for key in order], isa,
             positions=instruction_positions(position),
+            conflicts=conflicts.get(position),
         )
 
     def find_window(block: BasicBlock, order: tuple[bytes, ...]) -> _OutlineWindow | None:
@@ -754,9 +858,53 @@ def _select_plans(
     return selected
 
 
+def _prepare_window_conflicts(
+    matches: list[BasicBlockMatch], isa: ISA, index: _InstructionIndex,
+) -> dict[int, tuple[int, ...]]:
+    """Compute reusable dependencies for blocks considered by many matches."""
+    import gpu
+
+    if len(matches) < 64 or not gpu.available():
+        return {}
+    visits = Counter(
+        index.positions[id(block)] for match in matches for block in match.blocks
+        if 8 <= len(block.instructions) <= 64
+    )
+    positions = [position for position, count in visits.items() if count >= 4]
+    if sum(len(index.blocks[position].instructions) for position in positions) < _CUDA_MIN_WINDOW_INSTRUCTIONS:
+        return {}
+
+    rows = array("Q")
+    ranges = {}
+    for position in positions:
+        instructions = index.blocks[position].instructions
+        state_ids = dict.fromkeys(
+            state for instruction in instructions
+            for states in (instruction.modifies, instruction.depends_on) for state in states
+        )
+        if len(state_ids) > 64:
+            continue
+        bits = {state: 1 << number for number, state in enumerate(state_ids)}
+        start = len(rows) // 4
+        for offset, instruction in enumerate(instructions):
+            reads = 0
+            for state in instruction.depends_on:
+                reads |= bits[state]
+            writes = 0
+            for state in instruction.modifies:
+                writes |= bits[state]
+            rows.extend((offset, not _can_reorder(instruction, isa), reads, writes))
+        ranges[position] = (start, len(rows) // 4)
+    try:
+        masks = gpu.outline_conflicts(rows)
+    except gpu.BackendError:
+        return {}
+    return {position: masks[start:end] for position, (start, end) in ranges.items()}
+
+
 def _outline_window(
     block: BasicBlock, selected: list[Instruction], isa: "ISA",
-    *, positions: dict[int, int] | None = None,
+    *, positions: dict[int, int] | None = None, conflicts: tuple[int, ...] | None = None,
 ) -> _OutlineWindow | None:
     function = block.containing_function
     if function is None:
@@ -774,7 +922,7 @@ def _outline_window(
         # appear in the block. Only the intervening instructions can move.
         indices = [positions[id(item)] for item in selected]
         start = indices[0]
-        instructions = _reorder_window(block.instructions, indices, selected, isa)
+        instructions = _reorder_window(block.instructions, indices, selected, isa, conflicts=conflicts)
         if instructions is None:
             return None
     if not isa.can_outline_region(function, block, instructions, start, len(selected)):

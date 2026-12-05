@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Set
+from bisect import bisect_right
+from collections.abc import Iterator, Sequence, Set
 from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
@@ -10,6 +11,7 @@ from struct import Struct
 from typing import TYPE_CHECKING
 
 from isa.isa import DecodedFlow, ISA
+from isa.riscv.cuda_states import StateBatch, state_spaces, state_tables
 from isa.riscv.encoding import COMPRESSED_JUMP, JUMP, UPPER, relative_immediate, sign_extend
 from isa.riscv.liveness import link_live_before, live_block_exits
 from isa.riscv.references import scan
@@ -18,6 +20,7 @@ from isa.sleigher.sla import ResolvedConstructor
 from ir import Address, AddressKind, BasicBlock, Function, Instruction, InstructionType, JumpRange, StateSpace, StateSpaceKind
 
 if TYPE_CHECKING:
+    import gpu
     from binary.binary import Binary
 
 
@@ -39,6 +42,8 @@ def _load_spec(filename: str) -> RISCVSlaSpec:
 
 class _RISCVISA(ISA):
     supports_outlining = True
+    _RANGE_CHUNK = 1 << 20
+    _CUDA_STATE_MIN_BYTES = 1 << 14
     _sla_filename: str
     _mxl: int
 
@@ -47,6 +52,13 @@ class _RISCVISA(ISA):
         self.context = self.spec.build_context({"MXL": self._mxl})
         self.xlen = self.pointer_size * 8
         self.address_mask = (1 << self.xlen) - 1
+        self._cuda_image: tuple[Binary, int, gpu.Device | None] | None = None
+        self._decode_image: tuple[Binary, int] | None = None
+        self._decode_regions: list[tuple[int, int]] = []
+        self._state_batches: list[StateBatch] = []
+        self._state_starts: list[int] = []
+        self._state_spaces = state_spaces(self.pointer_size)
+        self._state_tables: tuple[gpu.GpuTables, int] | None = None
         self._link = StateSpace(StateSpaceKind.REGISTER, "t0", self.pointer_size)
         # Relocation normally follows a can_encode check with the same fields.
         self._checked_encoding = lru_cache(maxsize=1)(self._encode_fields)
@@ -93,8 +105,73 @@ class _RISCVISA(ISA):
         raise ValueError(f"invalid RISC-V instruction at {address:#x}: {data.hex()}")
 
     def disassemble(self, binary: Binary, address: int) -> Instruction:
+        image = self._decode_image
+        if image is not None and image[0] is binary and image[1] == binary.image_revision():
+            if self._decode_regions:
+                self._prepare_cuda_states(binary, address)
+            index = bisect_right(self._state_starts, address) - 1
+            if index >= 0:
+                instruction = self._state_batches[index].instruction(address, self.address_mask, self._state_spaces)
+                if instruction is not None:
+                    return instruction
         data = self._read_instruction(binary, address)
         return self.spec.make_instruction(data, address, self._resolve(data, address), self.context)
+
+    def prepare_disassembly(self, binary: Binary, functions: Sequence[Function]) -> None:
+        self._decode_image = None
+        self._decode_regions.clear()
+        self._state_batches.clear()
+        self._state_starts.clear()
+        if sum(function.length for function in functions) < self._CUDA_STATE_MIN_BYTES:
+            return
+
+        # Coalesce nearby extents to amortize launches. Unmapped spans can
+        # still use the per-instruction decoder with its normal diagnostics.
+        for function in sorted(functions, key=lambda item: item.start_address):
+            start = (function.start_address + 1) & ~1
+            end = min(function.start_address + function.length, self.address_mask + 1, (1 << 63) - 8) & ~1
+            if start < 0 or end <= start:
+                continue
+            if self._decode_regions and start <= self._decode_regions[-1][1] + 64:
+                previous, previous_end = self._decode_regions[-1]
+                self._decode_regions[-1] = previous, max(end, previous_end)
+            else:
+                self._decode_regions.append((start, end))
+        self._decode_image = (binary, binary.image_revision())
+
+    def _prepare_cuda_states(self, binary: Binary, address: int) -> None:
+        import gpu
+
+        # Continue CPU uplift while a cold run builds the kernel library.
+        if gpu.build_pending():
+            return
+        regions, self._decode_regions = self._decode_regions, []
+        first = address & ~1
+        regions = [(max(start, first), end) for start, end in regions if end > first]
+        if (sum(end - start for start, end in regions) < self._CUDA_STATE_MIN_BYTES
+                or not gpu.available()):
+            self._decode_image = None
+            return
+        try:
+            if self._state_tables is None:
+                self._state_tables = state_tables(self.spec)
+                self._cuda_image = None
+            tables, recipes = self._state_tables
+            device = self.device(binary)
+            if device is None:
+                self._decode_image = None
+                return
+            for start, end in regions:
+                for address in range(start, end, self._RANGE_CHUNK):
+                    stop = min(end, address + self._RANGE_CHUNK)
+                    data = self._read_scan_range(binary, address, stop)
+                    if data is None:
+                        continue
+                    effects = device.riscv_states(address, len(data), tables.root, self.context, recipes, self.xlen)
+                    self._state_starts.append(address)
+                    self._state_batches.append(StateBatch(address, data, effects))
+        except (gpu.BackendError, ValueError):
+            return
 
     def decode_flows(self, binary: Binary, address: int) -> DecodedFlow:
         data = self._read_instruction(binary, address)
@@ -149,6 +226,12 @@ class _RISCVISA(ISA):
     ) -> Iterator[tuple[int, int]]:
         if not targets or start >= end:
             return
+        for start, candidates in self._cuda_batches(binary, start, end, targets, control_flow=True):
+            for address, word in candidates:
+                length = 4 if word & 3 == 3 else 2
+                yield from self._flow_references(word.to_bytes(length, "little"), address, targets)
+        if start >= end:
+            return
         data = self._read_scan_range(binary, start, end)
         mask = self.address_mask
         if data is None or start < 0 or end - 1 > mask:
@@ -187,15 +270,73 @@ class _RISCVISA(ISA):
                 if destination not in targets:
                     continue
 
-            raw = data[offset:offset + length]
-            try:
-                flow = self.spec.decode_flow(raw, address, self._resolve(raw, address))
-            except ValueError:
-                continue
-            if flow.type not in (InstructionType.ARITHMETIC, InstructionType.NOP):
-                yield from flow.references(targets)
+            yield from self._flow_references(data[offset:offset + length], address, targets)
 
         yield from super().iter_control_flow_references(binary, bulk_end, end, targets)
+
+    def _flow_references(
+        self, raw: bytes, address: int, targets: Set[int],
+    ) -> Iterator[tuple[int, int]]:
+        try:
+            flow = self.spec.decode_flow(raw, address, self._resolve(raw, address))
+        except ValueError:
+            return
+        if flow.type not in (InstructionType.ARITHMETIC, InstructionType.NOP):
+            yield from flow.references(targets)
+
+    def device(self, binary: Binary) -> gpu.Device | None:
+        """Return the current CUDA image when its mappings can be scanned there."""
+        import gpu
+
+        if not hasattr(binary, "mapped_segments") or not gpu.available():
+            return None
+        revision = binary.image_revision()
+        cached = self._cuda_image
+        if cached is not None and cached[0] is binary and cached[1] == revision:
+            return cached[2]
+
+        self._cuda_image = None
+        segments = sorted(
+            (gpu.Segment(*values) for values in binary.mapped_segments()),
+            key=lambda segment: segment.virtual_address,
+        )
+        device = None
+        # ELF resolves overlapping mappings according to its last read.
+        if all(left.virtual_address + left.memory_size <= right.virtual_address
+               for left, right in zip(segments, segments[1:])):
+            try:
+                tables = self._state_tables[0].blob if self._state_tables is not None else None
+                device = gpu.Device(tables, binary.image_bytes(), segments)
+            except gpu.BackendError:
+                pass
+        self._cuda_image = (binary, revision, device)
+        return device
+
+    def _cuda_batches(
+        self, binary: Binary, start: int, end: int, targets: Set[int], *, control_flow: bool,
+    ) -> Iterator[tuple[int, list[tuple[int, int]]]]:
+        """Yield each completed batch's end and hits so the CPU can resume on failure."""
+        import gpu
+
+        # Device addresses are signed and pointer reads can look seven bytes ahead.
+        if not 0 <= start < end <= (1 << 63) - 7:
+            return
+        device = self.device(binary)
+        if device is None:
+            return
+
+        entries = sorted(targets)
+        for position in range(start, end, self._RANGE_CHUNK):
+            count = min(self._RANGE_CHUNK, end - position)
+            try:
+                if control_flow:
+                    hits = device.scan_riscv_flow_candidates(position, count, entries, self.pointer_size)
+                else:
+                    hits = device.scan_pointers(position, count, entries, pointer_size=self.pointer_size)
+            except gpu.BackendError:
+                self._cuda_image = (binary, binary.image_revision(), None)
+                return
+            yield position + count, sorted(hits)
 
     @staticmethod
     def _read_scan_range(binary: Binary, start: int, end: int) -> bytes | None:
@@ -388,6 +529,10 @@ class _RISCVISA(ISA):
         self, binary: Binary, start: int, end: int, targets: Set[int],
     ) -> Iterator[tuple[int, int]]:
         if not targets or start >= end:
+            return
+        for start, hits in self._cuda_batches(binary, start, end, targets, control_flow=False):
+            yield from hits
+        if start >= end:
             return
         data = self._read_scan_range(binary, start, end)
         if data is None:

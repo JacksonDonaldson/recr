@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, AbstractSet, ClassVar, Iterator
+from typing import TYPE_CHECKING, AbstractSet, ClassVar, Iterator, Sequence
 
 from ir import Address, AddressKind, Instruction, InstructionType, JumpRange
 
@@ -51,6 +51,9 @@ class ISA(ABC):
     def disassemble(self, binary: "Binary", address: int) -> Instruction:
         """Decode one instruction at ``address`` and fill in its dependencies."""
         raise NotImplementedError
+
+    def prepare_disassembly(self, binary: "Binary", functions: Sequence["Function"]) -> None:
+        """Optionally batch decoding for the supplied function extents."""
 
     @abstractmethod
     def decode_flows(self, binary: "Binary", address: int) -> DecodedFlow:

@@ -19,6 +19,12 @@ state uses ABI names. RAM, CSR accesses, and atomic reservations are tracked
 separately. Instructions with absent P-code, including most vector forms in
 the pinned spec, have opaque state effects.
 
+For large function sets, CUDA batches SLEIGH resolution and state recovery
+for common scalar arithmetic and integer memory operations, including
+compressed forms. Results are valid for the current image revision. The
+scalar CPU decoder handles other forms and keeps running during a cold CUDA
+build. Per-address decode diagnostics are preserved for malformed inputs.
+
 Relocation preserves the absolute destinations of direct jumps and branches.
 It preserves the value of an AUIPC result when the new PC leaves that value
 encodable in the original instruction width. The encoder rejects relocation
@@ -36,9 +42,14 @@ Functions with LR/SC are excluded to preserve reservation progress guarantees.
 
 ## Cross-references
 
-The pipeline scans raw pointer values and direct control flow and runs the
-RISC-V address-construction scan at every aligned offset in each mapped range,
-including data. The address scan tracks constants through LUI, AUIPC, immediate
+The pipeline scans raw pointers at every byte and checks direct control flow
+and address construction at every aligned offset in each mapped range. With
+a CUDA compiler and device, RV32 and RV64 batch the pointer scan and search
+standard and compressed instruction parcels for possible direct references on
+the GPU. SLEIGH validates each candidate on the CPU. The CPU scan handles
+unsupported mappings and resumes at the first unfinished batch if CUDA fails.
+
+The CPU tracks address constants through LUI, AUIPC, immediate
 and register arithmetic, compressed forms, loads, and indirect jumps. It also
 uses the ELF global pointer symbol or the conventional startup sequence that
 initializes GP. The scan follows linear instruction sequences. References
@@ -51,9 +62,13 @@ its scope.
 fixtures. Tests check instruction boundaries against GNU objdump, register and
 memory effects against independently specified results, branch relocations
 against GNU-linked bytes, and every proper prefix of the assembled corpus.
-The full RV64 pipeline also runs the pcre2 suite and pcre2grep corpus under QEMU.
+The CUDA tests compare RV32 and RV64 scans with the scalar decoder and cover
+pointer widths, address wrapping, malformed parcels, mapping boundaries, and
+CPU fallback after a failed batch. The full RV64 pipeline also runs the pcre2
+suite and pcre2grep corpus under QEMU.
 
 ```sh
 python -m pytest -q test/isa/test_riscv.py
+python -m pytest -q test/gpu -k 'riscv or rv32'
 make -C test e2e-riscv
 ```

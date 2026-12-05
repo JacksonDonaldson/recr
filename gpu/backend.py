@@ -9,6 +9,8 @@ no device is available; callers fall back to the CPU path.
 from __future__ import annotations
 
 from array import array
+from collections.abc import Iterator
+from concurrent.futures import Future
 import ctypes
 from dataclasses import dataclass
 import hashlib
@@ -16,6 +18,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+from threading import Lock, Thread
 
 import cache
 
@@ -47,15 +50,34 @@ def _nvcc_version(nvcc: str) -> str:
     return result.stdout or result.stderr
 
 
+def _native_architecture(nvcc: str) -> str | None:
+    """Use the CUDA device's machine code when nvcc supports its architecture."""
+    try:
+        driver = ctypes.CDLL("libcuda.so.1")
+    except OSError:
+        return None
+    device = ctypes.c_int()
+    major, minor = ctypes.c_int(), ctypes.c_int()
+    if (driver.cuInit(0) or driver.cuDeviceGet(ctypes.byref(device), 0)
+            or driver.cuDeviceComputeCapability(ctypes.byref(major), ctypes.byref(minor), device)):
+        return None
+    architecture = f"sm_{major.value}{minor.value}"
+    supported = subprocess.run([nvcc, "--list-gpu-code"], capture_output=True, text=True, check=False)
+    return architecture if architecture in supported.stdout.split() else None
+
+
 def build_library() -> Path:
     """Compile the kernel library, reusing a cached build when possible."""
     nvcc = shutil.which("nvcc")
     if nvcc is None:
         raise BackendError("nvcc was not found on PATH")
 
+    architecture = _native_architecture(nvcc)
     digest = hashlib.sha256()
     digest.update(SOURCE.read_bytes())
     digest.update(_nvcc_version(nvcc).encode())
+    if architecture is not None:
+        digest.update(architecture.encode())
     output_dir = CACHE_ROOT / digest.hexdigest()[:20]
     output = output_dir / "libcodezip_cuda.so"
     if output.exists():
@@ -65,6 +87,7 @@ def build_library() -> Path:
     temporary = output_dir / f".{os.getpid()}.so"
     command = [
         nvcc,
+        *([f"--gpu-architecture={architecture}"] if architecture else []),
         "-O3",
         "-std=c++17",
         "-shared",
@@ -83,7 +106,7 @@ def build_library() -> Path:
             timeout=BUILD_TIMEOUT,
             check=False,
         )
-    except OSError as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         raise BackendError(f"cannot run nvcc: {exc}") from exc
     if result.returncode != 0:
         temporary.unlink(missing_ok=True)
@@ -149,17 +172,43 @@ class Library:
         ]
         lib.codezip_decode_range.restype = ctypes.c_int
 
-        lib.codezip_scan_pointers.argtypes = [
+        lib.codezip_scan_references.argtypes = [
             ctypes.c_void_p,
             ctypes.c_int64,
             ctypes.c_int,
-            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_uint64),
             ctypes.c_int,
-            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int,
+            ctypes.c_bool,
+            ctypes.POINTER(ctypes.c_uint64),
             ctypes.POINTER(ctypes.c_int),
             ctypes.c_int,
         ]
-        lib.codezip_scan_pointers.restype = ctypes.c_int
+        lib.codezip_scan_references.restype = ctypes.c_int
+
+        lib.codezip_outline_intersections.argtypes = [
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        lib.codezip_outline_intersections.restype = ctypes.c_int
+
+        lib.codezip_riscv_states.argtypes = [
+            ctypes.c_void_p, ctypes.c_int64, ctypes.c_int, ctypes.c_int,
+            ctypes.c_uint64, ctypes.c_int, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.codezip_riscv_states.restype = ctypes.c_int
+
+        lib.codezip_outline_conflicts.argtypes = [
+            ctypes.POINTER(ctypes.c_uint64), ctypes.c_int, ctypes.POINTER(ctypes.c_uint64),
+        ]
+        lib.codezip_outline_conflicts.restype = ctypes.c_int
 
     def device_name(self) -> str | None:
         buffer = ctypes.create_string_buffer(256)
@@ -175,24 +224,51 @@ class Library:
 
 _library: Library | None = None
 _library_error: str | None = None
+_library_build: Future[Path] | None = None
+_library_lock = Lock()
+
+
+def prepare() -> None:
+    """Start compiling the CUDA kernels while the pipeline does CPU work."""
+    global _library_build
+    with _library_lock:
+        if _library_build is not None or _library is not None or _library_error is not None:
+            return
+        pending: Future[Path] = Future()
+        _library_build = pending
+
+        def build() -> None:
+            try:
+                pending.set_result(build_library())
+            except Exception as exc:
+                pending.set_exception(exc)
+
+        Thread(target=build, name="codezip-cuda-build", daemon=True).start()
 
 
 def library() -> Library:
     """Return the compiled library, building it on first use."""
     global _library, _library_error
-    if _library is not None:
-        return _library
-    if _library_error is not None:
-        raise BackendError(_library_error)
-    try:
-        candidate = Library(build_library())
-        if candidate.device_name() is None:
-            raise BackendError("no CUDA device is available")
-    except BackendError as exc:
-        _library_error = str(exc)
-        raise
-    _library = candidate
-    return _library
+    with _library_lock:
+        if _library is not None:
+            return _library
+        if _library_error is not None:
+            raise BackendError(_library_error)
+        try:
+            path = build_library() if _library_build is None else _library_build.result()
+            candidate = Library(path)
+            if candidate.device_name() is None:
+                raise BackendError("no CUDA device is available")
+        except BackendError as exc:
+            _library_error = str(exc)
+            raise
+        _library = candidate
+        return candidate
+
+
+def build_pending() -> bool:
+    """Return whether the background CUDA build is still in progress."""
+    return _library_build is not None and not _library_build.done()
 
 
 def build_error() -> str | None:
@@ -202,6 +278,40 @@ def build_error() -> str | None:
     except BackendError as exc:
         return str(exc)
     return None
+
+
+def outline_intersections(
+    rows: array, row_count: int, anchors: array, call_length: int,
+) -> Iterator[tuple[int, int, int]]:
+    """Yield anchor ID, candidate ID, and the anchor's shared-encoding mask."""
+    if not anchors:
+        return
+    driver = library()
+    hits = (ctypes.c_uint64 * (len(anchors) * row_count * 2))()
+    written = ctypes.c_int()
+    code = driver.lib.codezip_outline_intersections(
+        _pointer(ctypes.c_uint32, rows), len(rows), row_count,
+        _pointer(ctypes.c_uint32, anchors), len(anchors), call_length,
+        hits, ctypes.byref(written),
+    )
+    if code != 0:
+        raise BackendError(f"CUDA outline matching failed. {driver.error(code)}")
+    for index in range(0, written.value * 2, 2):
+        pair = hits[index]
+        yield pair >> 32, pair & 0xffffffff, hits[index + 1]
+
+
+def outline_conflicts(rows: array) -> tuple[int, ...]:
+    """Return masks of preceding instructions that each position cannot cross."""
+    if not rows:
+        return ()
+    driver = library()
+    count = len(rows) // 4
+    out = (ctypes.c_uint64 * count)()
+    code = driver.lib.codezip_outline_conflicts(_pointer(ctypes.c_uint64, rows), count, out)
+    if code != 0:
+        raise BackendError(f"CUDA outline dependency check failed. {driver.error(code)}")
+    return tuple(out)
 
 
 @dataclass(frozen=True)
@@ -217,7 +327,7 @@ class Device:
 
     def __init__(
         self,
-        tables: array,
+        tables: array | None,
         image: bytes,
         segments: list[Segment],
     ) -> None:
@@ -231,9 +341,7 @@ class Device:
         self._image = image
         self._segments = segments
 
-        table_array = ctypes.cast(
-            _pointer(ctypes.c_uint32, tables), ctypes.POINTER(ctypes.c_uint32)
-        )
+        table_array = _pointer(ctypes.c_uint32, tables) if tables is not None else None
         image_array = ctypes.cast(
             ctypes.c_char_p(image), ctypes.POINTER(ctypes.c_uint8)
         )
@@ -247,7 +355,7 @@ class Device:
 
         code = self._library.lib.codezip_open(
             table_array,
-            len(tables),
+            len(tables) if tables is not None else 0,
             image_array,
             len(image),
             segment_array,
@@ -318,27 +426,57 @@ class Device:
         return bytes(status), bytes(types), bytes(length), targets, bytes(kinds)
 
     def scan_pointers(
-        self, start: int, count: int, entries: list[int]
+        self, start: int, count: int, entries: list[int], *, pointer_size: int = 8,
     ) -> list[tuple[int, int]]:
         """Return ``(address, target)`` for pointer readings of known entries."""
+        return self._scan_references(start, count, entries, pointer_size, control_flow=False)
+
+    def riscv_states(
+        self, start: int, size: int, root: int, context: int, recipes: int, xlen: int,
+    ) -> bytes:
+        """Return one packed scalar-state result per aligned parcel in a span."""
+        count = size // 2
+        if count <= 0:
+            return b""
+        effects = (ctypes.c_uint32 * count)()
+        code = self._library.lib.codezip_riscv_states(
+            self._handle, start, size, root, context, recipes, xlen, effects,
+        )
+        if code != 0:
+            raise BackendError(f"CUDA RISC-V state decode failed for {size} bytes from {start:#x}. {self._library.error(code)}")
+        return bytes(effects)
+
+    def scan_riscv_flow_candidates(
+        self, start: int, count: int, entries: list[int], pointer_size: int,
+    ) -> list[tuple[int, int]]:
+        """Return ``(address, word)`` for parcels that could reference an entry."""
+        return self._scan_references(start, count, entries, pointer_size, control_flow=True)
+
+    def _scan_references(
+        self, start: int, count: int, entries: list[int], pointer_size: int, *,
+        control_flow: bool,
+    ) -> list[tuple[int, int]]:
         if count <= 0 or not entries:
             return []
-        ordered = sorted(set(entries))
-        values = array("q", ordered)
-        maximum = count * 2
-        hits = (ctypes.c_int64 * (maximum * 2))()
+        values = array("Q", sorted({entry for entry in entries if 0 <= entry < 1 << 64}))
+        if not values:
+            return []
+        maximum = count if control_flow or pointer_size == 4 else count * 2
+        hits = (ctypes.c_uint64 * (maximum * 2))()
         written = ctypes.c_int(0)
-        code = self._library.lib.codezip_scan_pointers(
+        code = self._library.lib.codezip_scan_references(
             self._handle,
             start,
             count,
-            _pointer(ctypes.c_int64, values),
-            len(ordered),
+            _pointer(ctypes.c_uint64, values),
+            len(values),
+            pointer_size,
+            control_flow,
             hits,
             ctypes.byref(written),
             maximum,
         )
         if code != 0:
-            raise BackendError(f"CUDA pointer scan failed for {count} addresses from {start:#x}. {self._library.error(code)}")
-        total = min(written.value, maximum)
-        return [(hits[index * 2], hits[index * 2 + 1]) for index in range(total)]
+            scan = "RISC-V flow" if control_flow else "pointer"
+            raise BackendError(f"CUDA {scan} scan failed for {count} addresses from {start:#x}. {self._library.error(code)}")
+        return [(hits[index * 2], hits[index * 2 + 1]) for index in range(written.value)]

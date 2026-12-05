@@ -1,4 +1,4 @@
-"""The CUDA range decoder must agree with the per-address CPU decoder.
+"""The CUDA scans and outliner must agree with the CPU implementations.
 
 Every test here compares against the CPU implementation, so a wrong kernel is
 a test failure rather than a silently different binary.
@@ -7,13 +7,19 @@ a test failure rather than a silently different binary.
 from __future__ import annotations
 
 from pathlib import Path
+from random import Random
+from threading import Event
 
 import pytest
 
 import gpu
 from binary.binary import Binary
-from ir import AddressKind, InstructionType
+from binary.raw import RawBinary, Region
+from ir import Address, AddressKind, BasicBlock, Function, Instruction, InstructionType, StateSpace, StateSpaceKind
+from isa import create_isa
+from isa.isa import ISA
 from isa.x86_64 import X86_64ISA
+from optimizers import outliner
 
 
 class _ImageBinary:
@@ -331,3 +337,293 @@ def test_pointer_scan_falls_back_without_cuda(
     )
 
     assert accelerated == fallback
+
+
+@pytest.mark.parametrize("xlen", [32, 64])
+def test_riscv_control_flow_candidates_match_scalar(xlen: int, cuda_device_name: str) -> None:
+    isa = create_isa(f"riscv{xlen}")
+    data = b"".join(parcel.to_bytes(2, "little") for parcel in range(1 << 16))
+    # Use an odd image base but put every parcel on an even address.
+    binary = _ImageBinary(b"\0" + data, 0x1001)
+    end = binary.base + len(data)
+    targets = {0, (1 << xlen) - 4, *range(binary.base + 1, end, 46)}
+    device = isa.device(binary)
+    assert device is not None
+    for start, stop in ((binary.base, end + 1), (binary.base + 2, binary.base + 9)):
+        expected = list(ISA.iter_control_flow_references(isa, binary, start, stop, targets))
+        assert expected == list(isa.iter_control_flow_references(binary, start, stop, targets))
+        assert isa.device(binary) is device
+
+
+@pytest.mark.parametrize("xlen", [32, 64])
+def test_riscv_cuda_reads_across_scan_end_and_validates_candidates(xlen: int, cuda_device_name: str) -> None:
+    isa = create_isa(f"riscv{xlen}")
+    # A taken branch, a JALR with rs1=zero, a reserved branch, and a truncated JAL.
+    binary = _ImageBinary(bytes.fromhex("63040000 6700d0ff 63240000 ef00"), 0x1000)
+    far = (1 << xlen) - 4
+    targets = {0x1008, 0x1010, far}
+    device = isa.device(binary)
+    assert device is not None
+    assert (0x1008, 0x2463) in device.scan_riscv_flow_candidates(0x1000, 14, sorted(targets), xlen // 8)
+    assert list(isa.iter_control_flow_references(binary, 0x1000, 0x1006, targets)) == [
+        (0x1000, 0x1008), (0x1004, far),
+    ]
+    assert list(isa.iter_control_flow_references(binary, 0x1008, 0x100e, targets)) == []
+    assert isa.device(binary) is device
+
+
+def test_rv32_cuda_control_flow_wraps_at_xlen(cuda_device_name: str) -> None:
+    isa = create_isa("riscv32")
+    binary = _ImageBinary(bytes.fromhex("ef008000 13000000"), 0xfffffffc)
+    device = isa.device(binary)
+    assert device is not None
+    assert list(isa.iter_control_flow_references(binary, 0xfffffffc, 0x100000004, {0, 4})) == [
+        (0xfffffffc, 4), (0xfffffffc, 0),
+    ]
+    assert isa.device(binary) is device
+
+
+@pytest.mark.parametrize("xlen", [32, 64])
+def test_riscv_cuda_pointer_widths_and_image_revision(xlen: int, cuda_device_name: str) -> None:
+    isa = create_isa(f"riscv{xlen}")
+    wide = 0xfedcba9800002000
+    binary = _ImageBinary(b"\x7f" + wide.to_bytes(8, "little") + b"\x00\x20\x00\x00", 0x1000)
+    targets = {0x2000, wide}
+    device = isa.device(binary)
+    assert device is not None
+    first = [(0x1001, 0x2000)]
+    if xlen == 64:
+        first.append((0x1001, wide))
+
+    assert list(isa.iter_pointer_references(binary, 0x1000, 0x1002, targets)) == first
+    assert list(isa.iter_pointer_references(binary, 0x1009, 0x100d, targets)) == [(0x1009, 0x2000)]
+    assert isa.device(binary) is device
+
+    binary.data = bytes(9) + binary.data[9:]
+    binary._revision += 1
+    assert list(isa.iter_pointer_references(binary, 0x1000, 0x1002, targets)) == []
+    assert isa.device(binary) not in (None, device)
+
+
+def test_riscv_cuda_crosses_adjacent_mappings_and_resumes_after_failure(
+    tmp_path: Path, cuda_device_name: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    isa = create_isa("riscv64")
+    path = tmp_path / "image"
+    path.write_bytes(bytes.fromhex("63040000 63040000 6304"))
+    binary = RawBinary(path, [
+        Region(0x1000, 0, 1, 5), Region(0x1001, 1, 7, 5), Region(0x100a, 8, 2, 5),
+    ])
+    device = isa.device(binary)
+    assert device is not None
+    monkeypatch.setattr(isa, "_RANGE_CHUNK", 4)
+    assert list(isa.iter_control_flow_references(binary, 0x1000, 0x100c, {0x1008, 0x100c})) == [
+        (0x1000, 0x1008), (0x1004, 0x100c), (0x1004, 0x1008),
+    ]
+    assert isa.device(binary) is device
+    scan = device.scan_pointers
+
+    def fail_second_batch(start, *args, **kwargs):
+        if start == 0x1004:
+            raise gpu.BackendError("simulated CUDA launch failure")
+        return scan(start, *args, **kwargs)
+
+    monkeypatch.setattr(device, "scan_pointers", fail_second_batch)
+    assert list(isa.iter_pointer_references(binary, 0x1000, 0x100c, {0x463})) == [
+        (0x1000, 0x463), (0x1004, 0x463),
+    ]
+    assert isa.device(binary) is None
+
+
+@pytest.mark.parametrize("build_fails", [False, True])
+def test_cuda_preparation_starts_early_and_is_reused(
+    monkeypatch: pytest.MonkeyPatch, build_fails: bool,
+) -> None:
+    backend = gpu.backend
+    started = Event()
+    complete = Event()
+    attempts = []
+
+    def build() -> Path:
+        attempts.append(1)
+        started.set()
+        assert complete.wait(5)
+        if build_fails:
+            raise gpu.BackendError("simulated nvcc failure")
+        return Path("compiled.so")
+
+    class Driver:
+        def __init__(self, path: Path) -> None:
+            self.path = path
+
+        def device_name(self) -> str:
+            return "test CUDA device"
+
+    monkeypatch.setattr(backend, "_library", None)
+    monkeypatch.setattr(backend, "_library_error", None)
+    monkeypatch.setattr(backend, "_library_build", None)
+    monkeypatch.setattr(backend, "build_library", build)
+    monkeypatch.setattr(backend, "Library", Driver)
+    backend.prepare()
+    try:
+        assert started.wait(5)
+        backend.prepare()
+        assert not backend._library_build.done()
+    finally:
+        complete.set()
+    if build_fails:
+        assert backend.build_error() == "simulated nvcc failure"
+        assert not gpu.available()
+    else:
+        assert backend.library().path == Path("compiled.so")
+        assert backend.library().device_name() == "test CUDA device"
+    assert attempts == [1]
+
+
+@pytest.mark.parametrize("fail_second_batch", [False, True])
+def test_cuda_outline_matches_preserve_cpu_order_and_groups(
+    x86_64_isa: X86_64ISA, cuda_device_name: str, monkeypatch: pytest.MonkeyPatch,
+    fail_second_batch: bool,
+) -> None:
+    # Duplicate signatures in different instruction orders, an anchor at the
+    # 64-bit mask limit, and a wider signature that remains a candidate.
+    sequences = [
+        (0, 1, 2), (2, 1, 0), (0, 1, 3), (0, 1, 4), (0,),
+        tuple(range(64)), tuple(range(65)), (62, 63, 65), (65, 63, 62),
+    ]
+    functions = []
+    for number, sequence in enumerate(sequences):
+        code = b"".join(b"\xb8" + value.to_bytes(4, "little") for value in sequence)
+        start = 0x1000 + number * 0x200
+        image = _ImageBinary(code + b"\xc3", start)
+        function = Function(f"f{number}", -1, start, len(image.data))
+        instructions = [
+            x86_64_isa.disassemble(image, address)
+            for address in range(start, start + len(code) + 1, 5)
+        ]
+        function.basic_blocks.append(BasicBlock(Address.absolute(start), function, instructions))
+        functions.append(function)
+    index = outliner._build_instruction_index(functions, x86_64_isa)
+    expected = [
+        match for block in index.blocks
+        for match in outliner.find_basic_block_matches(block, index, x86_64_isa)
+    ]
+    assert any(match.encodings == {b"\xb8\x3e\0\0\0", b"\xb8\x3f\0\0\0"} for match in expected)
+
+    monkeypatch.setattr(outliner, "_CUDA_MIN_SIGNATURES", 1)
+    monkeypatch.setattr(outliner, "_CUDA_MAX_PAIRS_PER_BATCH", len(index.signatures) * 3)
+    launches = []
+    scan = gpu.outline_intersections
+
+    def record(rows, row_count, anchors, call_length):
+        launches.append(tuple(anchors))
+        if fail_second_batch and len(launches) == 2:
+            raise gpu.BackendError("simulated CUDA launch failure")
+        return scan(rows, row_count, anchors, call_length)
+
+    monkeypatch.setattr(gpu, "outline_intersections", record)
+    def describe(matches):
+        return [(tuple(block.containing_function.name for block in match.blocks),
+                 tuple(inst.original_data.hex() for inst in match.common_instructions),
+                 match.estimated_savings) for match in matches]
+
+    actual = list(outliner._find_indexed_matches(index, x86_64_isa))
+    assert describe(actual) == describe(expected)
+    assert len(launches) == (2 if fail_second_batch else 3)
+
+
+@pytest.mark.parametrize("xlen", [32, 64])
+def test_riscv_cuda_scalar_instructions_match_cpu(xlen: int, cuda_device_name: str) -> None:
+    isa = create_isa(f"riscv{xlen}")
+    cpu = create_isa(f"riscv{xlen}")
+    random = Random(1984)
+    words = (
+        (random.getrandbits(32) & ~0x7f) | opcode
+        for opcode in (0x03, 0x13, 0x17, 0x1b, 0x23, 0x33, 0x37, 0x3b, 0x63, 0x67)
+        for _ in range(2048)
+    )
+    compressed = b"".join(word.to_bytes(2, "little") for word in range(1 << 16) if word & 3 != 3)
+    standard = b"".join(word.to_bytes(4, "little") for word in words)
+    image = _ImageBinary(compressed + standard + b"\x13\0", 0x1000)
+    isa.prepare_disassembly(image, [Function("code", 0, image.base, len(image.data))])
+    base = image.base
+    # Exercise the normal entry point, and require device results so an
+    # accidental fall back to the scalar decoder cannot pass this test.
+    isa.disassemble(image, base + 2)
+    assert len(isa._state_batches) == 1
+    batch, = isa._state_batches
+    counts = [0, 0]
+    for address in range(base, base + len(image.data), 2):
+        actual = batch.instruction(address, isa.address_mask, isa._state_spaces)
+        if actual is not None:
+            oracle = cpu.disassemble(image, address)
+            assert actual == oracle, (actual.original_data.hex(), address)
+            counts[actual.length == 4] += 1
+    assert counts[0] > 10_000 and counts[1] > 4_000
+    with pytest.raises(ValueError):
+        isa.disassemble(image, base + len(image.data) - 2)
+
+    image.data = b"\x13\0\0\0" + image.data[4:]
+    image._revision += 1
+    assert isa.disassemble(image, base).type is InstructionType.NOP
+
+
+def test_riscv_state_batch_waits_for_build_and_falls_back_on_failure(
+    cuda_device_name: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    isa = create_isa("riscv64")
+    image = _ImageBinary(bytes.fromhex("13851500"), 0x1000)
+    expected = isa.disassemble(image, image.base)
+    attempts = []
+
+    def fail(*args):
+        attempts.append(1)
+        raise gpu.BackendError("simulated CUDA state batch failure")
+
+    monkeypatch.setattr(isa, "_CUDA_STATE_MIN_BYTES", 1)
+    monkeypatch.setattr(gpu, "build_pending", lambda: True)
+    monkeypatch.setattr(gpu.Device, "riscv_states", fail)
+    isa.prepare_disassembly(image, [Function("code", 0, image.base, len(image.data))])
+    assert isa.disassemble(image, image.base) == expected
+    assert attempts == []
+
+    monkeypatch.setattr(gpu, "build_pending", lambda: False)
+    assert isa.disassemble(image, image.base) == expected
+    assert isa.disassemble(image, image.base) == expected
+    assert attempts == [1]
+
+
+def test_cuda_outline_conflicts_match_cpu(cuda_device_name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    isa = X86_64ISA()
+    states = [StateSpace(StateSpaceKind.REGISTER, name, 8) for name in ("rax", "rbx", "rcx", "rdx")]
+    random = Random(1591)
+    items = []
+    for offset in range(64):
+        instruction_type = InstructionType.BRANCH if offset in (3, 27) else InstructionType.ARITHMETIC
+        items.append(Instruction(
+            b"\x90", instruction_type, 1, offset,
+            modifies=random.sample(states, offset % 2),
+            depends_on=random.sample(states, offset % 3),
+        ))
+    block = BasicBlock(Address.absolute(0), instructions=items)
+    index = outliner._InstructionIndex(blocks=[block], positions={id(block): 0})
+    match = outliner.BasicBlockMatch((block,), (), frozenset(), 0, 0)
+    monkeypatch.setattr(outliner, "_CUDA_MIN_WINDOW_INSTRUCTIONS", 1)
+    conflicts = outliner._prepare_window_conflicts([match] * 64, isa, index)[0]
+    assert len(conflicts) == 64
+    accepted = rejected = 0
+    for first in range(len(items) - 1):
+        for last in range(first + 1, len(items)):
+            indices = [first, last]
+            selected = [items[index] for index in indices]
+            cpu = outliner._reorder_window(items, indices, selected, isa)
+            assert outliner._reorder_window(items, indices, selected, isa, conflicts=conflicts) == cpu
+            accepted += cpu is not None and last > first + 1
+            rejected += cpu is None
+    assert accepted and rejected
+
+    def fail(rows):
+        raise gpu.BackendError("simulated dependency batch failure")
+
+    monkeypatch.setattr(gpu, "outline_conflicts", fail)
+    assert outliner._prepare_window_conflicts([match] * 64, isa, index) == {}

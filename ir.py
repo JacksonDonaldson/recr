@@ -94,7 +94,7 @@ class InstructionType(Enum):
 
 @dataclass
 class Instruction:
-    """A single decoded machine instruction."""
+    """A single decoded machine instruction with its own mutable state and flows."""
 
     original_data: bytes
     type: InstructionType

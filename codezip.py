@@ -17,9 +17,10 @@ import logging
 from pathlib import Path
 
 from binary.binary import Binary
-from gpu import BackendError
+from gpu import BackendError, prepare as prepare_cuda
 from input_parser import ParseError, parse_re_file
 from ir import FreeSpace, Function
+from isa import ISA_REGISTRY
 from optimizers import function_remover, outliner
 from parsers.base import ParseResult
 from uplifter import FunctionExtentError, FunctionFallthroughError, Uplifter
@@ -153,12 +154,15 @@ def run_pipeline(
             LOGGER.error("cannot open binary %s: %s", args.binary, exc)
             return 1
 
+    if parsed.functions and isa_name in ISA_REGISTRY:
+        prepare_cuda()
     try:
         uplifter = Uplifter(isa_name, binary)
     except (OSError, ValueError) as exc:
         LOGGER.error("cannot initialize ISA %r for %s (export %s). %s", isa_name, args.binary, args.re_file, exc)
         return 1
 
+    uplifter.isa.prepare_disassembly(binary, parsed.functions)
     failures = 0
     rejected_ranges: list[tuple[int, int]] = []
     fallthrough_targets: set[int] = set()

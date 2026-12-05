@@ -92,7 +92,7 @@ When in doubt, be conservative: reject an optimization rather than risk changing
 | `cache.py` | Shared on-disk cache root for the CUDA build and SLA parse |
 | `uplifter.py` | Bytes → instructions → basic blocks → CFG |
 | `isa/` | ISA interface and x86-64 backend |
-| `gpu/` | Optional CUDA backend for whole-image range scans |
+| `gpu/` | Optional CUDA backend for range scans and outline matching |
 | `optimizers/` | Function removal and outlining |
 | `binary/` | ELF, PE, and raw binary access |
 | `test/` | Grouped pytest suites, sample C input, NASM fixtures, Ghidra export |
@@ -252,6 +252,14 @@ Implemented:
   across instructions, including GP-relative references. The direct-flow scan
   checks candidate destinations against known entries before decoding them
   with SLEIGH. It also decodes parcels whose fallthrough is a known entry.
+  RV32 and RV64 use CUDA for raw pointers and direct-flow candidate scans
+  when available. SLEIGH validates the candidates on the CPU, which also
+  tracks addresses assembled across instructions.
+  During large uplifts, CUDA resolves SLEIGH constructors and recovers the
+  ordered state effects of common scalar instructions. The CPU decoder
+  handles other forms, unresolved encodings, and images without CUDA.
+  State batches apply to one image revision. Uplift continues on the CPU
+  while the CUDA compiler runs.
   Outlining uses the alternate link register t0 without adjusting the stack.
   Backward CFG liveness checks the reordered suffix at every site, and functions with
   LR/SC are excluded. GNU binutils fixtures check state, malformed input,
@@ -311,22 +319,34 @@ Implemented:
   instruction scan uses the ISA's flow-only decode, so it does not compute
   state effects. Ordinary fallthrough edges are not cross-references. It uses
   `ISA.iter_pointer_references` and `ISA.decode_control_flow_range`. The x86-64
-  backend batches both scans on the GPU when available. RISC-V reads mapped
-  ranges in bulk on the CPU, with scalar lookahead at range boundaries.
-- `gpu/` is an optional CUDA backend for whole-image range scans. `gpu.available()`
-  probes for `nvcc` and a device; `gpu/kernels.cu` is compiled on first use into
-  the system temporary directory, keyed by the source text and compiler version.
+  backend batches both scans on the GPU when available. RISC-V batches the
+  pointer scan and filters direct-flow candidates on the GPU. Its CPU fallback
+  reads mapped ranges in bulk, with scalar lookahead at range boundaries.
+- `gpu/` is an optional CUDA backend. `gpu.available()` probes for `nvcc`
+  and a device. Codezip starts preparing the kernel library before it loads
+  SLEIGH and uplifts functions, overlapping first-run compilation with CPU
+  work. The compiler emits native machine code when it supports the CUDA
+  device's architecture. The library is cached in the system temporary
+  directory by source text, compiler version, and native target.
   Without a compiler or device every caller falls back to the CPU path. The
-  kernel is a table interpreter over a flattened copy of the parsed SLEIGH
+  x86-64 kernel is a table interpreter over a flattened copy of the parsed SLEIGH
   spec (`gpu/tables.py`): decision-tree matching, constructor matching, operand
   layout, context ops, expression evaluation, nested-subtable recursion, and
   P-code opcode aggregation all run one thread per address. It also builds the
   flow targets, so no address is handed back to Python. A second kernel does
-  address checking (contiguous mapped bytes after an address) and a third scans
-  for pointer-sized readings of known function entries. `test/gpu/` compares
+  address checking (contiguous mapped bytes after an address). Both ISAs share
+  a pointer scan with their native widths. The RISC-V flow kernel tests aligned
+  standard and compressed parcels against known targets and sends matching
+  words to SLEIGH for validation. Images with overlapping or high virtual
+  mappings use the RISC-V CPU scan. `test/gpu/` compares x86-64 decoding at
   every mapped address against the per-address CPU decoder, and compares the
   whole Intel form corpus instruction by instruction (and at every byte of the
-  concatenated corpus). The GPU suite requires a usable CUDA device.
+  concatenated corpus). It checks RV32 and RV64 flow parity across all first
+  parcels, pointer widths, mapping boundaries, image revisions, and CPU
+  resumption after a failed batch. It compares CUDA scalar instructions
+  against the CPU, including ordered state effects and malformed encodings.
+  It also checks outline match order, instruction dependencies, and fallbacks
+  after compiler and batch failures. The GPU suite requires a usable device.
 - `optimizers/function_remover.py` implements `run_optimizer`: any function with
   no incoming references is dropped from the uplifter's function map and its
   whole declared extent is reported as one `FreeSpace` block with a diagnostic.
@@ -341,9 +361,13 @@ Implemented:
   instructions by position-invariant bytes (each instruction is re-linked to
   address zero first), groups blocks that share the same instruction set, and
   estimates net free-space savings after the inserted call, the stored shared
-  block, and its return. The search starts with rare encodings and skips
-  candidate groups that cannot pay for the call. It computes intersections
-  once per distinct encoding set among an anchor's candidate blocks. Matches
+  block, and its return. The CPU search starts with rare encodings and computes
+  intersections once per distinct encoding set among an anchor's candidate
+  blocks. Large, sufficiently dense indexes use CUDA in bounded batches to
+  intersect each eligible anchor signature with other signatures. The kernel
+  returns intersections longer than a call. Anchors with more than 64 unique
+  encodings and unfinished batches after a CUDA failure use the CPU search.
+  Both paths use the same profitability, ordering, and safety checks. Matches
   are capped at 10 per source block and deduplicated globally. The pass reuses
   canonical encodings for matching and planning. Functions with an unresolved local reference or
   an implicit fallthrough from their last instruction are skipped. Red-zone
@@ -353,7 +377,10 @@ Implemented:
   matches have claimed their blocks. Planning groups sites by the existing
   order of the selected instructions and caches validated windows. Block
   reordering indexes instruction positions and checks dependencies and
-  control transfers while making the selected window contiguous.
+  control transfers while making the selected window contiguous. For large
+  batches of blocks reused across matches, CUDA computes masks of earlier
+  instructions each selected instruction cannot cross. The CPU uses those
+  masks to test windows and applies the ISA-specific outline safety checks.
   Selected matches are applied greedily without overlapping source blocks.
   Function regeneration relocates every instruction, repatches branch targets,
   rejects any instruction that would grow, and drops the plans for a function
@@ -399,10 +426,10 @@ Implemented:
   cached in `test/build/e2e/<arch>/baseline/`, and Ghidra exports are reused
   when their binary and script hashes match, so only changed inputs are
   rebuilt or re-exported.
-  The current standalone freed-byte breakdown is `pcre2test` 519 bytes in 60 ranges and
-  `pcre2grep` 2161 bytes in 51 ranges (2680 bytes total), verified before and
-  after trampoline placement gained RISC-V PC-relative constraints. Before fallthrough
-  extents were skipped, the counts were 515 and 2146 bytes (2661 total).
+  The standalone freed-byte breakdown is `pcre2test` 519 bytes in 60 ranges
+  and `pcre2grep` 2161 bytes in 51 ranges (2680 bytes total). CPU and CUDA
+  outline matching agree byte for byte on both outputs and receipts. Before
+  fallthrough extents were skipped, the counts were 515 and 2146 bytes (2661 total).
   The pre-red-zone baseline was 360 and 2105 bytes (2465 total).
   Switch jump tables are uplifted conservatively as unresolved local flow, so
   the build does not disable them.
@@ -410,6 +437,8 @@ Implemented:
   including receipt verification, the original and rewritten `make check`,
   and the plain and UTF corpus. RV64 frees 1640 bytes in 177 ranges from
   `pcre2test` and 2652 bytes in 90 ranges from `pcre2grep` (4292 total).
+  CPU and CUDA paths for scanning, scalar decoding, and outlining produce
+  byte-identical images and receipts for both RV64 inputs.
   Before fallthrough extents were skipped, `pcre2grep` freed 2654 bytes in
   91 ranges (4294 total).
   The RV64 pre-outlining counts were 112 and 2056 bytes (2168 total).
