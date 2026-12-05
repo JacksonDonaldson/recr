@@ -28,6 +28,7 @@ from ir import (
 )
 
 if TYPE_CHECKING:
+    import gpu
     from binary.binary import Binary
     from isa.isa import ISA
     from uplifter import Uplifter
@@ -41,7 +42,8 @@ _CANONICAL_ADDRESS = 0
 _MAX_MATCHES_PER_BLOCK = 10
 _OUTLINE_WINDOW_CACHE_SIZE = 65536
 _CUDA_MIN_SIGNATURES = 1024
-_CUDA_MAX_PAIRS_PER_BATCH = 1 << 18
+_CUDA_MAX_SIGNATURES = 1 << 18
+_CUDA_MAX_PAIRS_PER_BATCH = 1 << 21
 _CUDA_MIN_WINDOW_INSTRUCTIONS = 4096
 _CUDA_STACK_LOOKAHEAD = 256
 
@@ -426,7 +428,7 @@ def _find_indexed_matches(index: _InstructionIndex, isa: ISA) -> Iterator[BasicB
     # Sparse postings let the CPU skip most comparisons. Avoid all-pairs
     # scans when even the sum of posting pair counts is small.
     use_cuda = (
-        _CUDA_MIN_SIGNATURES <= row_count <= _CUDA_MAX_PAIRS_PER_BATCH
+        _CUDA_MIN_SIGNATURES <= row_count <= _CUDA_MAX_SIGNATURES
         and sum(len(posting) ** 2 for posting in index.postings.values()) * 32 >= row_count ** 2
         and len(index.lengths) <= 1 << 24
         and max(index.lengths.values(), default=0) <= 255
@@ -456,32 +458,37 @@ def _find_indexed_matches(index: _InstructionIndex, isa: ISA) -> Iterator[BasicB
     rows[row_count] = len(rows)
 
     batch_size = max(1, min(128, _CUDA_MAX_PAIRS_PER_BATCH // row_count))
-    for start in range(0, len(index.blocks), batch_size):
-        positions = range(start, min(start + batch_size, len(index.blocks)))
-        groups = {}
-        if use_cuda:
-            anchors = {index.block_signatures[position] for position in positions} & eligible
-            try:
-                groups = _cuda_match_groups(rows, ordered, anchors, call_length)
-            except gpu.BackendError:
-                use_cuda = False
-        for position in positions:
-            block = index.blocks[position]
-            if not block.used_for_outlining:
-                yield from find_basic_block_matches(
-                    block, index, isa, groups=groups.get(index.block_signatures[position]),
-                )
+    try:
+        matcher = gpu.OutlineMatcher(rows, row_count, batch_size)
+    except gpu.BackendError:
+        matcher = None
+    try:
+        for start in range(0, len(index.blocks), batch_size):
+            positions = range(start, min(start + batch_size, len(index.blocks)))
+            groups = {}
+            if matcher is not None:
+                anchors = {index.block_signatures[position] for position in positions} & eligible
+                try:
+                    groups = _cuda_match_groups(matcher, ordered, anchors, call_length)
+                except gpu.BackendError:
+                    matcher.close()
+                    matcher = None
+            for position in positions:
+                block = index.blocks[position]
+                if not block.used_for_outlining:
+                    yield from find_basic_block_matches(
+                        block, index, isa, groups=groups.get(index.block_signatures[position]),
+                    )
+    finally:
+        if matcher is not None:
+            matcher.close()
 
 
 def _cuda_match_groups(
-    rows: array, ordered: list[tuple[bytes, ...]], anchors: set[int], call_length: int,
+    matcher: "gpu.OutlineMatcher", ordered: list[tuple[bytes, ...]], anchors: set[int], call_length: int,
 ) -> dict[int, dict[frozenset[bytes], list[int]]]:
-    from gpu import outline_intersections
-
     masks: dict[int, dict[int, list[int]]] = {anchor: {} for anchor in anchors}
-    for anchor, candidate, mask in outline_intersections(
-        rows, len(ordered), array("I", sorted(anchors)), call_length,
-    ):
+    for anchor, candidate, mask in matcher.intersections(array("I", sorted(anchors)), call_length):
         masks[anchor].setdefault(mask, []).append(candidate)
     return {
         anchor: {_encodings_from_mask(ordered[anchor], mask): signatures

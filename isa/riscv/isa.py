@@ -332,7 +332,7 @@ class _RISCVISA(ISA):
         if device is None:
             return
 
-        entries = sorted(targets)
+        entries = frozenset(targets)
         for position in range(start, end, self._RANGE_CHUNK):
             count = min(self._RANGE_CHUNK, end - position)
             try:

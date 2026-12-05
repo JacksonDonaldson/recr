@@ -481,6 +481,35 @@ def test_cuda_preparation_starts_early_and_is_reused(
     assert attempts == [1]
 
 
+def test_cuda_reuses_only_immutable_reference_targets(
+    cuda_device_name: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base, first, second = 0x1000, 0x1337, 0x1777
+    data = first.to_bytes(8, "little") + second.to_bytes(8, "little")
+    device = gpu.Device(None, data, [gpu.Segment(base, 0, len(data), len(data))])
+    lib = gpu.library().lib
+    upload = lib.codezip_set_reference_targets
+    uploads = []
+
+    def record(handle, entries, count):
+        uploads.append(tuple(entries[i] for i in range(count)))
+        return upload(handle, entries, count)
+
+    monkeypatch.setattr(lib, "codezip_set_reference_targets", record)
+    targets = frozenset((first, second))
+    assert device.scan_pointers(base, 1, targets) == [(base, first)]
+    assert device.scan_pointers(base + 8, 1, targets) == [(base + 8, second)]
+
+    mutable = [first]
+    assert device.scan_pointers(base, 1, mutable) == [(base, first)]
+    mutable[:] = [second]
+    assert device.scan_pointers(base, 1, mutable) == []
+    assert device.scan_pointers(base + 8, 1, targets) == [(base + 8, second)]
+    assert uploads == [(first, second), (first,), (second,), (first, second)]
+    device.close()
+
+
+
 @pytest.mark.parametrize("fail_second_batch", [False, True])
 def test_cuda_outline_matches_preserve_cpu_order_and_groups(
     x86_64_isa: X86_64ISA, cuda_device_name: str, monkeypatch: pytest.MonkeyPatch,
@@ -514,15 +543,22 @@ def test_cuda_outline_matches_preserve_cpu_order_and_groups(
     monkeypatch.setattr(outliner, "_CUDA_MIN_SIGNATURES", 1)
     monkeypatch.setattr(outliner, "_CUDA_MAX_PAIRS_PER_BATCH", len(index.signatures) * 3)
     launches = []
-    scan = gpu.outline_intersections
+    scan = gpu.OutlineMatcher.intersections
+    opened = []
+    initialize = gpu.OutlineMatcher.__init__
 
-    def record(rows, row_count, anchors, call_length):
+    def open_matcher(self, rows, row_count, max_anchors):
+        initialize(self, rows, row_count, max_anchors)
+        opened.append(self)
+
+    def record(self, anchors, call_length):
         launches.append(tuple(anchors))
         if fail_second_batch and len(launches) == 2:
             raise gpu.BackendError("simulated CUDA launch failure")
-        return scan(rows, row_count, anchors, call_length)
+        return scan(self, anchors, call_length)
 
-    monkeypatch.setattr(gpu, "outline_intersections", record)
+    monkeypatch.setattr(gpu.OutlineMatcher, "__init__", open_matcher)
+    monkeypatch.setattr(gpu.OutlineMatcher, "intersections", record)
     def describe(matches):
         return [(tuple(block.containing_function.name for block in match.blocks),
                  tuple(inst.original_data.hex() for inst in match.common_instructions),
@@ -531,6 +567,8 @@ def test_cuda_outline_matches_preserve_cpu_order_and_groups(
     actual = list(outliner._find_indexed_matches(index, x86_64_isa))
     assert describe(actual) == describe(expected)
     assert len(launches) == (2 if fail_second_batch else 3)
+    assert len(opened) == 1
+    assert not opened[0]._handle
 
 
 @pytest.mark.parametrize("xlen", [32, 64])

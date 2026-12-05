@@ -9,7 +9,7 @@ no device is available; callers fall back to the CPU path.
 from __future__ import annotations
 
 from array import array
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from concurrent.futures import Future
 import ctypes
 from dataclasses import dataclass
@@ -172,11 +172,14 @@ class Library:
         ]
         lib.codezip_decode_range.restype = ctypes.c_int
 
+        lib.codezip_set_reference_targets.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.c_int,
+        ]
+        lib.codezip_set_reference_targets.restype = ctypes.c_int
+
         lib.codezip_scan_references.argtypes = [
             ctypes.c_void_p,
             ctypes.c_int64,
-            ctypes.c_int,
-            ctypes.POINTER(ctypes.c_uint64),
             ctypes.c_int,
             ctypes.c_int,
             ctypes.c_bool,
@@ -186,10 +189,15 @@ class Library:
         ]
         lib.codezip_scan_references.restype = ctypes.c_int
 
+        lib.codezip_open_outline_matcher.argtypes = [
+            ctypes.POINTER(ctypes.c_uint32), ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        lib.codezip_open_outline_matcher.restype = ctypes.c_int
+        lib.codezip_close_outline_matcher.argtypes = [ctypes.c_void_p]
+        lib.codezip_close_outline_matcher.restype = None
         lib.codezip_outline_intersections.argtypes = [
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.c_int,
-            ctypes.c_int,
+            ctypes.c_void_p,
             ctypes.POINTER(ctypes.c_uint32),
             ctypes.c_int,
             ctypes.c_int,
@@ -294,25 +302,56 @@ def build_error() -> str | None:
     return None
 
 
+class OutlineMatcher:
+    """Keep signatures and bounded scratch buffers on one CUDA device."""
+
+    def __init__(self, rows: array, row_count: int, max_anchors: int) -> None:
+        self._handle = ctypes.c_void_p()
+        self._library = library()
+        try:
+            self._hits = (ctypes.c_uint64 * (max_anchors * row_count * 2))()
+        except MemoryError as exc:
+            raise BackendError("cannot allocate CUDA outline results on the host") from exc
+        code = self._library.lib.codezip_open_outline_matcher(
+            _pointer(ctypes.c_uint32, rows), len(rows), row_count, max_anchors, ctypes.byref(self._handle),
+        )
+        if code != 0:
+            raise BackendError(f"CUDA outline table upload failed. {self._library.error(code)}")
+
+    def close(self) -> None:
+        if self._handle:
+            self._library.lib.codezip_close_outline_matcher(self._handle)
+            self._handle = ctypes.c_void_p()
+
+    def __del__(self) -> None:
+        self.close()
+
+    def intersections(self, anchors: array, call_length: int) -> Iterator[tuple[int, int, int]]:
+        """Yield one batch of hits. Consume the batch before reusing its buffer."""
+        if not anchors:
+            return
+        written = ctypes.c_int()
+        code = self._library.lib.codezip_outline_intersections(
+            self._handle, _pointer(ctypes.c_uint32, anchors), len(anchors), call_length,
+            self._hits, ctypes.byref(written),
+        )
+        if code != 0:
+            raise BackendError(f"CUDA outline matching failed. {self._library.error(code)}")
+        for index in range(0, written.value * 2, 2):
+            pair = self._hits[index]
+            yield pair >> 32, pair & 0xffffffff, self._hits[index + 1]
+
+
 def outline_intersections(
     rows: array, row_count: int, anchors: array, call_length: int,
 ) -> Iterator[tuple[int, int, int]]:
-    """Yield anchor ID, candidate ID, and the anchor's shared-encoding mask."""
-    if not anchors:
-        return
-    driver = library()
-    hits = (ctypes.c_uint64 * (len(anchors) * row_count * 2))()
-    written = ctypes.c_int()
-    code = driver.lib.codezip_outline_intersections(
-        _pointer(ctypes.c_uint32, rows), len(rows), row_count,
-        _pointer(ctypes.c_uint32, anchors), len(anchors), call_length,
-        hits, ctypes.byref(written),
-    )
-    if code != 0:
-        raise BackendError(f"CUDA outline matching failed. {driver.error(code)}")
-    for index in range(0, written.value * 2, 2):
-        pair = hits[index]
-        yield pair >> 32, pair & 0xffffffff, hits[index + 1]
+    """Run a standalone intersection batch."""
+    if anchors:
+        matcher = OutlineMatcher(rows, row_count, len(anchors))
+        try:
+            yield from matcher.intersections(anchors, call_length)
+        finally:
+            matcher.close()
 
 
 def outline_conflicts(rows: array) -> tuple[int, ...]:
@@ -376,6 +415,8 @@ class Device:
         image: bytes,
         segments: list[Segment],
     ) -> None:
+        self._reference_lock = Lock()
+        self._reference_targets: frozenset[int] | None = None
         self._handle = ctypes.c_void_p()
         if not segments:
             raise BackendError("an image needs at least one mapped segment")
@@ -411,9 +452,11 @@ class Device:
             raise BackendError(f"CUDA image upload failed for {len(image)} bytes in {len(segments)} mapped segments. {self._library.error(code)}")
 
     def close(self) -> None:
-        if self._handle:
-            self._library.lib.codezip_close(self._handle)
-            self._handle = ctypes.c_void_p()
+        with self._reference_lock:
+            if self._handle:
+                self._library.lib.codezip_close(self._handle)
+                self._handle = ctypes.c_void_p()
+            self._reference_targets = None
 
     def __del__(self) -> None:
         self.close()
@@ -471,7 +514,7 @@ class Device:
         return bytes(status), bytes(types), bytes(length), targets, bytes(kinds)
 
     def scan_pointers(
-        self, start: int, count: int, entries: list[int], *, pointer_size: int = 8,
+        self, start: int, count: int, entries: Collection[int], *, pointer_size: int = 8,
     ) -> list[tuple[int, int]]:
         """Return ``(address, target)`` for pointer readings of known entries."""
         return self._scan_references(start, count, entries, pointer_size, control_flow=False)
@@ -492,35 +535,35 @@ class Device:
         return bytes(effects)
 
     def scan_riscv_flow_candidates(
-        self, start: int, count: int, entries: list[int], pointer_size: int,
+        self, start: int, count: int, entries: Collection[int], pointer_size: int,
     ) -> list[tuple[int, int]]:
         """Return ``(address, word)`` for parcels that could reference an entry."""
         return self._scan_references(start, count, entries, pointer_size, control_flow=True)
 
     def _scan_references(
-        self, start: int, count: int, entries: list[int], pointer_size: int, *,
+        self, start: int, count: int, entries: Collection[int], pointer_size: int, *,
         control_flow: bool,
     ) -> list[tuple[int, int]]:
         if count <= 0 or not entries:
             return []
-        values = array("Q", sorted({entry for entry in entries if 0 <= entry < 1 << 64}))
-        if not values:
-            return []
+        immutable = entries if type(entries) is frozenset else None
         maximum = count if control_flow or pointer_size == 4 else count * 2
         hits = (ctypes.c_uint64 * (maximum * 2))()
         written = ctypes.c_int(0)
-        code = self._library.lib.codezip_scan_references(
-            self._handle,
-            start,
-            count,
-            _pointer(ctypes.c_uint64, values),
-            len(values),
-            pointer_size,
-            control_flow,
-            hits,
-            ctypes.byref(written),
-            maximum,
-        )
+        with self._reference_lock:
+            if immutable is None or immutable is not self._reference_targets:
+                values = array("Q", sorted({entry for entry in entries if 0 <= entry < 1 << 64}))
+                if not values:
+                    return []
+                code = self._library.lib.codezip_set_reference_targets(
+                    self._handle, _pointer(ctypes.c_uint64, values), len(values),
+                )
+                if code != 0:
+                    raise BackendError(f"CUDA reference target upload failed. {self._library.error(code)}")
+                self._reference_targets = immutable
+            code = self._library.lib.codezip_scan_references(
+                self._handle, start, count, pointer_size, control_flow, hits, ctypes.byref(written), maximum,
+            )
         if code != 0:
             scan = "RISC-V flow" if control_flow else "pointer"
             raise BackendError(f"CUDA {scan} scan failed for {count} addresses from {start:#x}. {self._library.error(code)}")

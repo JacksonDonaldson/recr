@@ -1481,6 +1481,8 @@ __global__ void riscv_link_liveness_kernel(
 
 struct Handle {
     int32_t *tables;
+    uint64_t *entries;
+    int nentries;
     uint8_t *image;
     Seg *segs;
     int nsegs;
@@ -1607,49 +1609,87 @@ extern "C" int codezip_riscv_states(
     return (int)error;
 }
 
+struct OutlineMatcher {
+    uint32_t *rows;
+    uint32_t *anchors;
+    uint64_t *hits;
+    int *counter;
+    int row_count;
+    int max_anchors;
+};
+
+extern "C" void codezip_close_outline_matcher(void *opaque) {
+    OutlineMatcher *matcher = (OutlineMatcher *)opaque;
+    if (matcher != nullptr) {
+        cudaFree(matcher->counter);
+        cudaFree(matcher->hits);
+        cudaFree(matcher->anchors);
+        cudaFree(matcher->rows);
+        delete matcher;
+    }
+}
+
+extern "C" int codezip_open_outline_matcher(
+    const uint32_t *rows, int row_words, int row_count, int max_anchors, void **out_handle
+) {
+    if (rows == nullptr || row_count <= 0 || row_words <= row_count ||
+        max_anchors <= 0 || max_anchors > 65535 || (int64_t)row_count * max_anchors > INT32_MAX ||
+        out_handle == nullptr) {
+        return (int)cudaErrorInvalidValue;
+    }
+    OutlineMatcher *matcher = new OutlineMatcher{};
+    matcher->row_count = row_count;
+    matcher->max_anchors = max_anchors;
+    size_t row_bytes = (size_t)row_words * sizeof(uint32_t);
+    size_t hit_bytes = (size_t)row_count * max_anchors * 2 * sizeof(uint64_t);
+    cudaError_t error = cudaMalloc((void **)&matcher->rows, row_bytes);
+    if (error == cudaSuccess) {
+        error = cudaMemcpy(matcher->rows, rows, row_bytes, cudaMemcpyHostToDevice);
+    }
+    if (error == cudaSuccess) {
+        error = cudaMalloc((void **)&matcher->anchors, (size_t)max_anchors * sizeof(uint32_t));
+    }
+    if (error == cudaSuccess) {
+        error = cudaMalloc((void **)&matcher->hits, hit_bytes);
+    }
+    if (error == cudaSuccess) {
+        error = cudaMalloc((void **)&matcher->counter, sizeof(int));
+    }
+    if (error != cudaSuccess) {
+        codezip_close_outline_matcher(matcher);
+        return (int)error;
+    }
+    *out_handle = matcher;
+    return 0;
+}
+
 extern "C" int codezip_outline_intersections(
-    const uint32_t *rows, int row_words, int row_count,
-    const uint32_t *anchors, int anchor_count, int call_length,
+    void *opaque, const uint32_t *anchors, int anchor_count, int call_length,
     uint64_t *hits, int *out_count
 ) {
-    size_t row_bytes = (size_t)row_words * sizeof(uint32_t);
+    OutlineMatcher *matcher = (OutlineMatcher *)opaque;
+    if (matcher == nullptr || anchors == nullptr || hits == nullptr || out_count == nullptr ||
+        anchor_count <= 0 || anchor_count > matcher->max_anchors) {
+        return (int)cudaErrorInvalidValue;
+    }
     size_t anchor_bytes = (size_t)anchor_count * sizeof(uint32_t);
-    size_t hit_bytes = (size_t)row_count * anchor_count * 2 * sizeof(uint64_t);
-    uint32_t *d_rows = nullptr;
-    uint64_t *d_hits = nullptr;
-    int *d_counter = nullptr;
-    cudaError_t error = cudaMalloc((void **)&d_rows, row_bytes + anchor_bytes);
+    cudaError_t error = cudaMemcpy(matcher->anchors, anchors, anchor_bytes, cudaMemcpyHostToDevice);
     if (error == cudaSuccess) {
-        error = cudaMemcpy(d_rows, rows, row_bytes, cudaMemcpyHostToDevice);
-    }
-    if (error == cudaSuccess) {
-        error = cudaMemcpy(d_rows + row_words, anchors, anchor_bytes, cudaMemcpyHostToDevice);
-    }
-    if (error == cudaSuccess) {
-        error = cudaMalloc((void **)&d_hits, hit_bytes);
-    }
-    if (error == cudaSuccess) {
-        error = cudaMalloc((void **)&d_counter, sizeof(int));
-    }
-    if (error == cudaSuccess) {
-        error = cudaMemset(d_counter, 0, sizeof(int));
+        error = cudaMemset(matcher->counter, 0, sizeof(int));
     }
     if (error == cudaSuccess) {
         int blocks, threads;
-        launch_1d(row_count, &blocks, &threads);
+        launch_1d(matcher->row_count, &blocks, &threads);
         outline_intersections_kernel<<<dim3(blocks, anchor_count), threads>>>(
-            d_rows, row_count, d_rows + row_words, call_length, d_hits, d_counter);
+            matcher->rows, matcher->row_count, matcher->anchors, call_length, matcher->hits, matcher->counter);
         error = cudaGetLastError();
     }
     if (error == cudaSuccess) {
-        error = cudaMemcpy(out_count, d_counter, sizeof(int), cudaMemcpyDeviceToHost);
+        error = cudaMemcpy(out_count, matcher->counter, sizeof(int), cudaMemcpyDeviceToHost);
     }
     if (error == cudaSuccess && *out_count) {
-        error = cudaMemcpy(hits, d_hits, (size_t)*out_count * 2 * sizeof(uint64_t), cudaMemcpyDeviceToHost);
+        error = cudaMemcpy(hits, matcher->hits, (size_t)*out_count * 2 * sizeof(uint64_t), cudaMemcpyDeviceToHost);
     }
-    cudaFree(d_counter);
-    cudaFree(d_hits);
-    cudaFree(d_rows);
     return (int)error;
 }
 
@@ -1746,6 +1786,7 @@ extern "C" void codezip_close(void *opaque) {
     if (handle == nullptr) {
         return;
     }
+    cudaFree(handle->entries);
     cudaFree(handle->tables);
     cudaFree(handle->image);
     cudaFree(handle->segs);
@@ -1886,12 +1927,31 @@ extern "C" int codezip_decode_range(
     return (int)error;
 }
 
+extern "C" int codezip_set_reference_targets(void *opaque, const uint64_t *entries, int nentries) {
+    Handle *handle = (Handle *)opaque;
+    if (handle == nullptr || entries == nullptr || nentries <= 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    uint64_t *device = nullptr;
+    size_t bytes = (size_t)nentries * sizeof(uint64_t);
+    cudaError_t error = cudaMalloc((void **)&device, bytes);
+    if (error == cudaSuccess) {
+        error = cudaMemcpy(device, entries, bytes, cudaMemcpyHostToDevice);
+    }
+    if (error != cudaSuccess) {
+        cudaFree(device);
+        return (int)error;
+    }
+    cudaFree(handle->entries);
+    handle->entries = device;
+    handle->nentries = nentries;
+    return 0;
+}
+
 extern "C" int codezip_scan_references(
     void *opaque,
     int64_t start,
     int count,
-    const uint64_t *entries,
-    int nentries,
     int pointer_size,
     bool riscv_flow,
     uint64_t *hits,
@@ -1901,8 +1961,7 @@ extern "C" int codezip_scan_references(
     Handle *handle = (Handle *)opaque;
     int parcels = count / 2 + ((count & 1) && !(start & 1));
     int64_t capacity = riscv_flow ? parcels : (int64_t)count * (pointer_size == 8 ? 2 : 1);
-    if (handle == nullptr || count < 0 || entries == nullptr ||
-        nentries <= 0 || (pointer_size != 4 && pointer_size != 8) ||
+    if (handle == nullptr || count < 0 || handle->nentries <= 0 || (pointer_size != 4 && pointer_size != 8) ||
         hits == nullptr || out_count == nullptr || max_hits < capacity) {
         return (int)cudaErrorInvalidValue;
     }
@@ -1912,20 +1971,9 @@ extern "C" int codezip_scan_references(
     }
     Env env = make_env(handle);
 
-    uint64_t *d_entries = nullptr;
     uint64_t *d_hits = nullptr;
     int *d_counter = nullptr;
-    cudaError_t error = cudaMalloc(
-        (void **)&d_entries, (size_t)nentries * sizeof(uint64_t));
-    if (error == cudaSuccess) {
-        error = cudaMemcpy(
-            d_entries, entries, (size_t)nentries * sizeof(uint64_t),
-            cudaMemcpyHostToDevice);
-    }
-    if (error == cudaSuccess) {
-        error = cudaMalloc(
-            (void **)&d_hits, (size_t)capacity * 2 * sizeof(uint64_t));
-    }
+    cudaError_t error = cudaMalloc((void **)&d_hits, (size_t)capacity * 2 * sizeof(uint64_t));
     if (error == cudaSuccess) {
         error = cudaMalloc((void **)&d_counter, sizeof(int));
     }
@@ -1940,11 +1988,11 @@ extern "C" int codezip_scan_references(
             launch_1d(parcels, &blocks, &threads);
             uint64_t mask = pointer_size == 4 ? UINT32_MAX : UINT64_MAX;
             scan_riscv_flow_kernel<<<blocks, threads>>>(
-                env, start, count, d_entries, nentries, mask, d_hits, d_counter);
+                env, start, count, handle->entries, handle->nentries, mask, d_hits, d_counter);
         } else {
             launch_1d(count, &blocks, &threads);
             scan_pointers_kernel<<<blocks, threads>>>(
-                env, start, count, d_entries, nentries, pointer_size, d_hits, d_counter);
+                env, start, count, handle->entries, handle->nentries, pointer_size, d_hits, d_counter);
         }
         error = cudaGetLastError();
     }
@@ -1958,7 +2006,6 @@ extern "C" int codezip_scan_references(
             cudaMemcpyDeviceToHost);
     }
 
-    cudaFree(d_entries);
     cudaFree(d_hits);
     cudaFree(d_counter);
     return (int)error;

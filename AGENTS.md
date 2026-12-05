@@ -326,8 +326,10 @@ Implemented:
   state effects. Ordinary fallthrough edges are not cross-references. It uses
   `ISA.iter_pointer_references` and `ISA.decode_control_flow_range`. The x86-64
   backend batches both scans on the GPU when available. RISC-V batches the
-  pointer scan and filters direct-flow candidates on the GPU. Its CPU fallback
-  reads mapped ranges in bulk, with scalar lookahead at range boundaries.
+  pointer scan and filters direct-flow candidates on the GPU. The GPU keeps
+  the current immutable reference target set resident between range scans.
+  The RISC-V CPU fallback reads mapped ranges in bulk, with scalar lookahead
+  at range boundaries.
 - `gpu/` is an optional CUDA backend. `gpu.available()` probes for `nvcc`
   and a device. Codezip starts preparing the kernel library before it loads
   SLEIGH and uplifts functions, overlapping first-run compilation with CPU
@@ -370,9 +372,11 @@ Implemented:
   block, and its return. The CPU search starts with rare encodings and computes
   intersections once per distinct encoding set among an anchor's candidate
   blocks. Large, sufficiently dense indexes use CUDA in bounded batches to
-  intersect each eligible anchor signature with other signatures. The kernel
-  returns intersections longer than a call. Anchors with more than 64 unique
-  encodings and unfinished batches after a CUDA failure use the CPU search.
+  intersect each eligible anchor signature with other signatures. The
+  signature table and scratch buffers stay on the GPU for the matching pass.
+  The kernel returns intersections longer than a call. Anchors with more than
+  64 unique encodings and unfinished batches after a CUDA failure use the CPU
+  search.
   Both paths use the same profitability, ordering, and safety checks. Matches
   are capped at 10 per source block and deduplicated globally. The pass reuses
   canonical encodings for matching and planning. Functions with an unresolved local reference or
@@ -434,8 +438,8 @@ Implemented:
   rebuilt or re-exported.
   The standalone freed-byte breakdown is `pcre2test` 519 bytes in 60 ranges
   and `pcre2grep` 2161 bytes in 51 ranges (2680 bytes total), the same counts
-  before and after CUDA stack-slot checking. Both images and receipts match
-  byte for byte across the CPU and CUDA outlining paths. Before
+  before and after CUDA stack-slot checking and table reuse. Both images and
+  receipts match byte for byte across the CPU and CUDA outlining paths. Before
   fallthrough extents were skipped, the counts were 515 and 2146 bytes (2661 total).
   The pre-red-zone baseline was 360 and 2105 bytes (2465 total).
   Switch jump tables are uplifted conservatively as unresolved local flow, so

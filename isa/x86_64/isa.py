@@ -388,7 +388,7 @@ class X86_64ISA(ISA):
             )
             return
 
-        entries = sorted(targets)
+        entries = frozenset(targets)
         position = start
         while position < end:
             count = min(self._RANGE_CHUNK, end - position)

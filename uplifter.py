@@ -114,7 +114,7 @@ class Uplifter:
             for block in function.basic_blocks
             for instruction in block.instructions
         }
-        targets = set(owners)
+        targets = frozenset(owners)
         protected = {
             function.start_address for function in functions
             if any(
@@ -156,11 +156,11 @@ class Uplifter:
         if not self.function_map:
             return
 
-        targets = {
+        targets = frozenset(
             key.value
             for key in self.function_map
             if key.kind is AddressKind.ABSOLUTE
-        }
+        )
         for start, size in sorted(self.binary.mapped_ranges()):
             end = start + size
             for address, target in chain(
