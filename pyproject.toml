@@ -31,6 +31,6 @@ include = ["binary", "gpu", "isa", "isa.*", "optimizers", "parsers", "recompiler
 namespaces = false
 
 [tool.setuptools.package-data]
-"isa.riscv" = ["ghidra/*.sla"]
+"isa.riscv" = ["ghidra/*.sla", "reference_scan.c"]
 "isa.x86_64" = ["ghidra/*.sla"]
 gpu = ["kernels.cu"]

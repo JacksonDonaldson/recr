@@ -549,6 +549,87 @@ def test_reference_scan_recovers_stripped_gp_and_an_odd_indirect_target(tmp_path
     assert (0x1014, 0x8012) in refs
 
 
+def test_cached_jalr_flow_uses_a_fixed_target_and_moving_fallthrough(tmp_path, backend):
+    obj = assemble(tmp_path, backend.xlen, ".option norvc\njalr ra,260(zero)")
+    data = text_bytes(obj)
+    for base, targets in ((0x100, (0x104,)), (0x200, (0x104, 0x204)), (0x100, (0x104,))):
+        flow = backend.decode_flows(Image(data, base), base)
+        assert flow.type is InstructionType.CALL_INDIRECT
+        assert flow.flows_to == tuple(map(Address.absolute, targets))
+
+
+def test_native_reference_scan_preserves_memory_and_gp_results(tmp_path, backend):
+    from isa.riscv import native_references, references
+
+    obj = assemble(tmp_path, backend.xlen, """
+        .option norvc
+        auipc gp,0
+        addi gp,gp,64
+        lw a0,0(gp)
+        addi a0,a0,3
+        sw a0,4(gp)
+        jalr zero,a0,0
+        .option rvc
+        c.lui s0,0x8
+        c.addi s0,19
+        c.jr s0
+        .org 64
+        .word -4, 0
+    """)
+    image = Image(b"\xff" + text_bytes(obj), 0x0FFF)
+    mask = (1 << backend.xlen) - 1
+    targets = frozenset({0x1040, 0x1044, 0x8012, 0x8013, mask, mask - 1, mask - 3})
+    expected = set(references._scan(
+        image, memoryview(image.data), image.base, image.base + len(image.data),
+        targets, backend.xlen, None,
+    ))
+    native = native_references.scan(image, image.data, image.base, targets, backend.xlen, None)
+    assert native is not None
+    assert len(native) == len(set(native))
+    assert set(native) == expected
+    assert {(0x1008, 0x1040), (0x1008, mask - 3), (0x1010, 0x1044), (0x1014, mask - 1)} <= expected
+
+
+def test_native_reference_scan_defers_excess_gp_candidates(monkeypatch):
+    from isa.riscv import native_references, references
+
+    # Each AUIPC + ADDI pair yields a different candidate value for gp.
+    image = Image(bytes.fromhex("97010000 93810100") * 129)
+    targets = frozenset({image.base, image.base + 8})
+    assert native_references.library() is not None
+    assert native_references.scan(image, image.data, image.base, targets, 64, None) is None
+    monkeypatch.setattr(references, "_NATIVE_MIN_BYTES", 0)
+    end = image.base + len(image.data)
+    assert list(references.scan(image, image.base, end, targets, 64, None)) == list(
+        references._scan(image, memoryview(image.data), image.base, end, targets, 64, None),
+    )
+
+
+@pytest.mark.parametrize("gap", [0, 2])
+def test_native_reference_load_spans_adjacent_regions(tmp_path, gap):
+    from binary.raw import RawBinary, Region
+    from isa.riscv import native_references
+
+    # lw a0,0(gp) reads a negative word split between two regions.
+    code = bytes.fromhex("03a50100")
+    path = tmp_path / "image.bin"
+    path.write_bytes(code + bytes.fromhex("78 56 34 f2"))
+    binary = RawBinary(path, [Region(0x1000, 0, 4, 5), Region(0x2000, 4, 2, 4), Region(0x2002 + gap, 6, 2, 4)])
+    target = 0xfffffffff2345678
+    updated = 0xffffffffff345678
+    targets = {0x2000, target, updated}
+    cache = native_references.ImageCache()
+    result = native_references.scan(binary, code, 0x1000, targets, 64, 0x2000, cache)
+    assert result is not None
+    expected = {(0x1000, 0x2000)}
+    assert set(result) == (expected if gap else expected | {(0x1000, target)})
+
+    binary.write(0x2002 + gap, b"\x34\xff")
+    result = native_references.scan(binary, code, 0x1000, targets, 64, 0x2000, cache)
+    assert result is not None
+    assert set(result) == (expected if gap else expected | {(0x1000, updated)})
+
+
 @pytest.mark.parametrize("memory,write", [("lw a0,68(a1)", False), ("sw a0,68(a1)", True)])
 def test_moving_auipc_preserves_following_memory_address(tmp_path, backend, memory, write):
     obj = assemble(tmp_path, backend.xlen, f".option norvc\nauipc a1,2\n{memory}")

@@ -105,7 +105,7 @@ Implemented:
 - `pyproject.toml` defines the `recr` distribution for editable and wheel installs.
   The distribution and `recr --version` use the same integer version from `recr.py`.
   It provides the `codezip` and `recr` commands and bundles the x86-64 and RISC-V
-  SLEIGH tables and the optional CUDA kernel source. The project code is
+  SLEIGH tables and the optional CUDA and RISC-V C sources. The project code is
   available under MIT or the Unlicense. The distribution includes the Apache
   2.0 license and notice for the bundled Ghidra tables.
 - `recr` compiles .rec hooks for x86-64, RV32, and RV64 non-PIE ELF with typed
@@ -142,8 +142,9 @@ Implemented:
   `AUIPC` address congruence. Candidates pass relocation checks before consuming
   space. Recr reports trampoline placement failures together and also
   collects final ELF fixup failures after assigning section addresses.
-  Validation and placement errors leave the output, receipt, and patch stream
-  untouched.
+  Recr compacts raw images in memory and reads the freed and modified ranges
+  directly from the compaction pass. Validation and placement errors
+  leave the output, receipt, and patch stream untouched.
   Relocation errors identify the section offset, symbol, and encoding limit
   when known. Placement errors report permissions, alignment, and available
   cleared space. Hook errors identify conflicting entries or reference addresses.
@@ -172,7 +173,10 @@ Implemented:
   Non-verbose raw builds reuse completed compaction from a private per-user
   temporary cache keyed by the input bytes, mappings, function metadata,
   protected addresses, and implementation. Warnings are rechecked on reuse.
-  Functions and C declarations come from the manifest or a Ghidra export.
+  `recr --cold-cache` starts a fresh process, bypasses saved compaction and
+  SLEIGH state, and rebuilds CUDA in a disposable directory with its driver
+  cache disabled.
+  Functions and C declarations come from the manifest or one parsed Ghidra export.
   Functions shorter than the target's instruction alignment or extending
   outside one file-backed executable region are skipped with warnings. Recr
   accepts `-Wno-skip-short-functions` and `-Wno-function-outside-executable-range`
@@ -258,9 +262,14 @@ Implemented:
   with SLEIGH. It also decodes parcels whose fallthrough is a known entry.
   RV32 and RV64 use CUDA for raw pointers and direct-flow candidate scans
   when available. SLEIGH validates the candidates on the CPU, which also
-  tracks addresses assembled across instructions.
+  tracks addresses assembled across instructions. A C scanner propagates
+  constants through both parcel lengths in large ranges. It reads disjoint
+  image mappings from a snapshot of the current revision. The Python scan
+  handles overlapping mappings, excess alternatives, and systems without a
+  host C compiler.
   During large uplifts, CUDA resolves SLEIGH constructors and recovers the
-  ordered state effects of common scalar instructions. The CPU decoder
+  ordered state effects of common scalar instructions and the flow of direct
+  branches, link-register calls, and returns. The CPU decoder
   handles other forms, unresolved encodings, and images without CUDA.
   State batches apply to one image revision. Uplift continues on the CPU
   while the CUDA compiler runs.
@@ -327,7 +336,8 @@ Implemented:
   `ISA.iter_pointer_references` and `ISA.decode_control_flow_range`. The x86-64
   backend batches both scans on the GPU when available. RISC-V batches the
   pointer scan and filters direct-flow candidates on the GPU. The GPU keeps
-  the current immutable reference target set resident between range scans.
+  the current immutable reference target set and scratch buffers resident
+  between range scans. Ordered disjoint mappings use contiguous device reads.
   The RISC-V CPU fallback reads mapped ranges in bulk, with scalar lookahead
   at range boundaries.
 - `gpu/` is an optional CUDA backend. `gpu.available()` probes for `nvcc`
@@ -377,15 +387,18 @@ Implemented:
   The kernel returns intersections longer than a call. Anchors with more than
   64 unique encodings and unfinished batches after a CUDA failure use the CPU
   search.
-  Both paths use the same profitability, ordering, and safety checks. Matches
-  are capped at 10 per source block and deduplicated globally. The pass reuses
+  Both paths use the same profitability, ordering, and safety checks. The
+  matcher ranks candidates before expanding their source lists, then keeps
+  up to 10 per source block and deduplicates them globally. The pass reuses
   canonical encodings for matching and planning. Functions with an unresolved local reference or
   an implicit fallthrough from their last instruction are skipped. Red-zone
   functions are eligible: each candidate source site is checked with `can_outline_region`,
   sites that are unsafe or cannot be reordered are dropped from the match, and
-  the savings are recomputed. Plans with dropped sites are deferred until full
-  matches have claimed their blocks. Planning groups sites by the existing
-  order of the selected instructions and caches validated windows. Block
+  the savings are recomputed. Candidates with dropped sites are deferred
+  until full matches have claimed their blocks. Planning reuses the filtered
+  instruction order across equivalent sites and caches validated windows.
+  RISC-V planning groups the cached safe sites by instruction order. The pass
+  builds replacement instructions after a candidate claims its sites. Block
   reordering indexes instruction positions and checks dependencies and
   control transfers while making the selected window contiguous. For large
   batches of blocks reused across matches, CUDA computes masks of earlier
@@ -394,9 +407,12 @@ Implemented:
   Selected matches are applied greedily without overlapping source blocks.
   Function regeneration relocates every instruction, repatches branch targets,
   rejects any instruction that would grow, and drops the plans for a function
-  if it cannot be regenerated. Retries reuse layouts for functions with the
-  same replacements. RISC-V placement filters candidate addresses by
-  displacement bounds when the address space cannot wrap. Placement checks
+  if it cannot be regenerated. RISC-V caches the encoding checks for
+  position-independent instructions and the flow shapes of decoded constructors.
+  Retries reuse layouts and recorded call sites for functions with the same
+  replacements. RISC-V placement filters addresses by displacement bounds
+  when the address space cannot wrap. Relinking stops if no remaining plan
+  can share a target anywhere within reach of its source extents. Placement checks
   call reach before relocating a shared block into the smallest compatible
   free range. RSP-relative instructions
   are biased for the call, and source calls are patched to the target. Freed
@@ -438,7 +454,8 @@ Implemented:
   rebuilt or re-exported.
   The standalone freed-byte breakdown is `pcre2test` 519 bytes in 60 ranges
   and `pcre2grep` 2161 bytes in 51 ranges (2680 bytes total), the same counts
-  before and after CUDA stack-slot checking and table reuse. Both images and
+  before and after CUDA stack-slot checking, table reuse, and the RISC-V build
+  optimizations. Both images and
   receipts match byte for byte across the CPU and CUDA outlining paths. Before
   fallthrough extents were skipped, the counts were 515 and 2146 bytes (2661 total).
   The pre-red-zone baseline was 360 and 2105 bytes (2465 total).
@@ -448,6 +465,7 @@ Implemented:
   including receipt verification, the original and rewritten `make check`,
   and the plain and UTF corpus. RV64 frees 1640 bytes in 177 ranges from
   `pcre2test` and 2652 bytes in 90 ranges from `pcre2grep` (4292 total).
+  The RISC-V build optimizations preserve both images and receipts byte for byte.
   CPU and CUDA paths for scanning, scalar decoding, and outlining produce
   byte-identical images and receipts for both RV64 inputs, including with
   CUDA link-register liveness enabled.

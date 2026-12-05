@@ -6,6 +6,7 @@ a test failure rather than a silently different binary.
 
 from __future__ import annotations
 
+from itertools import chain
 from pathlib import Path
 from random import Random
 from threading import Event
@@ -509,6 +510,28 @@ def test_cuda_reuses_only_immutable_reference_targets(
     device.close()
 
 
+@pytest.mark.parametrize("overlapping", [False, True])
+def test_cuda_pointer_scan_preserves_segment_boundaries(cuda_device_name: str, overlapping: bool) -> None:
+    base = 0x1000
+    data = bytes(range(1, 21))
+    if overlapping:
+        segments = [gpu.Segment(base + 2, 0, 2, 2), gpu.Segment(base, 4, 8, 8)]
+        mapped = bytes.fromhex("0506 0102 090a 0b0c")
+    else:
+        segments = [gpu.Segment(base + offset, offset, 2, 2) for offset in range(0, len(data), 2)]
+        mapped = data
+    expected = {
+        (base + offset, int.from_bytes(mapped[offset:offset + width], "little"))
+        for width in (4, 8) for offset in range(len(mapped) - width + 1)
+    }
+    device = gpu.Device(None, data, segments)
+    try:
+        hits = device.scan_pointers(base, len(mapped), {target for _, target in expected})
+        assert set(hits) == expected
+    finally:
+        device.close()
+
+
 
 @pytest.mark.parametrize("fail_second_batch", [False, True])
 def test_cuda_outline_matches_preserve_cpu_order_and_groups(
@@ -582,7 +605,11 @@ def test_riscv_cuda_scalar_instructions_match_cpu(xlen: int, cuda_device_name: s
         for _ in range(2048)
     )
     compressed = b"".join(word.to_bytes(2, "little") for word in range(1 << 16) if word & 3 != 3)
-    standard = b"".join(word.to_bytes(4, "little") for word in words)
+    jumps = ((random.getrandbits(32) & ~0xfff) | (link << 7) | 0x6f
+             for link in (0, 1, 5) for _ in range(1024))
+    jalr = (0x67 | (link << 7) | (base << 15) | (displacement << 20)
+            for link in (1, 5) for base in range(32) for displacement in (0, 1, 0x7ff, 0x800))
+    standard = b"".join(word.to_bytes(4, "little") for word in chain(words, jumps, jalr, (0x8067, 0x28067)))
     image = _ImageBinary(compressed + standard + b"\x13\0", 0x1000)
     isa.prepare_disassembly(image, [Function("code", 0, image.base, len(image.data))])
     base = image.base
@@ -592,13 +619,31 @@ def test_riscv_cuda_scalar_instructions_match_cpu(xlen: int, cuda_device_name: s
     assert len(isa._state_batches) == 1
     batch, = isa._state_batches
     counts = [0, 0]
+    branches = [0, 0]
+    calls = [0, 0]
+    indirect = [0, 0]
+    returns = set()
     for address in range(base, base + len(image.data), 2):
         actual = batch.instruction(address, isa.address_mask, isa._state_spaces)
         if actual is not None:
             oracle = cpu.disassemble(image, address)
             assert actual == oracle, (actual.original_data.hex(), address)
             counts[actual.length == 4] += 1
+            if actual.type is InstructionType.BRANCH:
+                branches[actual.length == 4] += 1
+            elif actual.type is InstructionType.CALL:
+                calls[actual.length == 4] += 1
+            elif actual.type is InstructionType.CALL_INDIRECT:
+                indirect[actual.length == 4] += 1
+            elif actual.type is InstructionType.RET:
+                returns.add(actual.original_data)
     assert counts[0] > 10_000 and counts[1] > 4_000
+    assert min(branches) > 1000
+    assert calls[1] >= 2048
+    assert indirect[0] >= 31 and indirect[1] >= 256
+    if xlen == 32:
+        assert calls[0] >= 2048
+    assert set(map(bytes.fromhex, ("8280", "8282", "67800000", "67800200"))) <= returns
     with pytest.raises(ValueError):
         isa.disassemble(image, base + len(image.data) - 2)
 
@@ -644,6 +689,7 @@ def test_cuda_outline_conflicts_match_cpu(cuda_device_name: str, monkeypatch: py
             modifies=random.sample(states, offset % 2),
             depends_on=random.sample(states, offset % 3),
         ))
+    items[3].modifies.extend(StateSpace(StateSpaceKind.REGISTER, f"clobber{i}", 8) for i in range(65))
     block = BasicBlock(Address.absolute(0), instructions=items)
     index = outliner._InstructionIndex(blocks=[block], positions={id(block): 0})
     match = outliner.BasicBlockMatch((block,), (), frozenset(), 0, 0)

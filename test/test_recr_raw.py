@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import xml.etree.ElementTree as ET
 
 from elftools.elf.elffile import ELFFile
@@ -98,6 +100,34 @@ def firmware(request: pytest.FixtureRequest, tmp_path: Path) -> Firmware:
 
 def test_built_static_raw_fixture_runs(firmware: Firmware, tmp_path: Path) -> None:
     assert firmware.run(firmware.binary, tmp_path / "original") == 14
+
+
+@pytest.mark.parametrize("firmware", ["x86_64"], indirect=True)
+def test_cold_cache_leaves_saved_compaction_and_tables_untouched(firmware, tmp_path, monkeypatch):
+    saved = tmp_path / "saved-caches"
+    saved.mkdir()
+    monkeypatch.setenv("TMPDIR", str(saved))
+    output, receipt = tmp_path / "hooked.bin", tmp_path / "receipt.yaml"
+    command = [
+        sys.executable, recr.__file__, str(firmware.manifest), str(HOOK),
+        "--cc", shlex.join(firmware.compiler), "-o", str(output), "-r", str(receipt),
+    ]
+    subprocess.run(command, check=True, capture_output=True)
+    expected = output.read_bytes(), receipt.read_bytes()
+    compaction, = saved.glob("codezip-recr-*/*.json")
+    invalid = b"{}"
+    compaction.write_bytes(sha256(invalid).hexdigest().encode() + b"\n" + invalid)
+    files = sorted(path for path in saved.rglob("*") if path.is_file())
+    assert any(path.suffix == ".json" for path in files)
+    assert any(path.suffix == ".pickle" for path in files)
+    before = {path: (path.stat().st_mtime_ns, path.read_bytes()) for path in files}
+
+    output.unlink()
+    receipt.unlink()
+    subprocess.run([*command, "--cold-cache"], check=True, capture_output=True)
+    assert (output.read_bytes(), receipt.read_bytes()) == expected
+    assert sorted(path for path in saved.rglob("*") if path.is_file()) == files
+    assert {path: (path.stat().st_mtime_ns, path.read_bytes()) for path in files} == before
 
 
 @pytest.mark.parametrize("firmware", ["riscv64"], indirect=True)
@@ -639,6 +669,26 @@ def _write_ghidra_export(firmware: Firmware, output: Path, *, transform_name: st
     # The dispatch pointer follows the four-byte counter in the assembly fixture.
     ET.SubElement(markup, "MEMORY_REFERENCE", ADDRESS=f"ram:{counter_address + 4:x}", TO_ADDRESS=f"ram:{dispatched:x}")
     ET.ElementTree(root).write(output)
+
+
+def test_raw_input_reads_ghidra_functions_and_types_from_one_parse(firmware, tmp_path, monkeypatch):
+    export = tmp_path / "firmware.xml"
+    _write_ghidra_export(firmware, export)
+    manifest = firmware.layout.copy()
+    manifest.pop("functions")
+    firmware.manifest.write_text(yaml.safe_dump(manifest))
+    parse = ET.parse
+    reads = []
+
+    def record(source, *args, **kwargs):
+        reads.append(Path(source))
+        return parse(source, *args, **kwargs)
+
+    monkeypatch.setattr(ET, "parse", record)
+    raw = read_raw_input(firmware.manifest, export)
+    transform = firmware.layout["functions"]["transform"]["start_address"]
+    assert raw.exports.function_declarations["transform", transform] == "extern int transform(int);"
+    assert reads == [export]
 
 
 def test_recr_imports_strings_and_runtime_only_data(

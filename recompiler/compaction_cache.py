@@ -51,7 +51,7 @@ def entry_path(raw: RawInput, protected: frozenset[int]) -> Path | None:
     for package in ("binary", "gpu", "isa", "optimizers", "recompiler"):
         sources.extend(
             path for path in (_SOURCE_ROOT / package).rglob("*")
-            if path.suffix in (".py", ".sla", ".cu")
+            if path.suffix in (".py", ".sla", ".cu", ".c")
         )
     try:
         for source in sorted(sources):

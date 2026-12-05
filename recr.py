@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import xml.etree.ElementTree as ET
@@ -17,6 +18,7 @@ from elftools.common.exceptions import ELFError
 import yaml
 
 from binary.binary import Binary
+import cache
 import codezip
 from input_parser import ParseError, ParseResult, parse_re_file
 from ir import Address, AddressKind, FreeSpace, Function, Instruction, InstructionType
@@ -311,7 +313,7 @@ def _compact(
                 raise ValueError(f"{message}. The rejected extent overlaps hook {hook.name!r}")
         warnings.emit(message, INVALID_FUNCTION_EXTENT)
 
-    path = compaction_cache.entry_path(raw, protected) if raw is not None and not options.verbose else None
+    path = compaction_cache.entry_path(raw, protected) if raw is not None and cache.PERSISTENT and not options.verbose else None
     if raw is not None and path is not None:
         cached = compaction_cache.load(path)
         if cached is not None:
@@ -335,12 +337,15 @@ def _compact(
         events.append(event)
 
     rewrites: list[FunctionRewrite] = []
+    receipt: compaction_cache.Receipt | None = {} if raw is not None else None
     if codezip.run_pipeline(
         options, protected_entries=protected, binary=raw.binary if raw is not None else None,
         parsed=parsed, warn=warn, warn_invalid_extent=warn_invalid_extent, outline_rewrites=rewrites,
+        in_memory_receipt=receipt,
     ):
         raise ValueError(f"codezip could not prepare {options.binary} using {options.re_file}. See the compaction errors above")
-    receipt = yaml.safe_load(options.receipt.read_text(encoding="utf-8"))
+    if receipt is None:
+        receipt = yaml.safe_load(options.receipt.read_text(encoding="utf-8"))
     if raw is not None and path is not None:
         compaction_cache.store(path, raw.binary, receipt, events, rewrites)
     return receipt, rewrites
@@ -353,9 +358,9 @@ def _build(
     if raw is None:
         parsed = parse_re_file(str(args.re_file))
         exports = read_exports(args.binary, args.re_file, parsed.functions)
-        original = Binary(args.binary)
+        image = Binary(args.binary)
     else:
-        parsed, exports, original = raw.parsed, raw.exports, raw.binary
+        parsed, exports, image = raw.parsed, raw.exports, raw.binary
     target = exports.target
     isa_name = args.isa or parsed.isa
     if isa_name != target.isa:
@@ -398,13 +403,13 @@ def _build(
     if hook_errors and not selected:
         raise ValueError("\n  ".join(hook_errors.values()))
 
-    uplifter = Uplifter(target.isa, original)
+    uplifter = Uplifter(target.isa, image)
     isa = uplifter.isa
     hooks = []
     aliases: dict[int, list[str]] = {}
     for name, function in selected.items():
         try:
-            hook = _hook(name, function, original, uplifter, exports, parsed.switch_case_ranges)
+            hook = _hook(name, function, image, uplifter, exports, parsed.switch_case_ranges)
         except ValueError as exc:
             hook_errors[name] = str(exc)
             continue
@@ -454,17 +459,18 @@ def _build(
     _check_trampoline_space(hooks, parsed, exports, protected, isa)
     compacted = directory / "compacted"
     receipt_path = directory / "codezip.yaml"
+    output_args = [] if raw is not None else ["-o", str(compacted), "--receipt", str(receipt_path)]
     options = codezip.build_arg_parser().parse_args([
-        str(args.binary), str(args.re_file), "-o", str(compacted), "--receipt",
-        str(receipt_path), *(["-v"] if args.verbose else []),
+        str(args.binary), str(args.re_file), *output_args, *(["-v"] if args.verbose else []),
         "--isa", target.isa,
     ])
 
-    original_bytes = original.image_bytes() if args.patchstream else None
+    original_bytes = image.image_bytes() if args.patchstream else None
     receipt, rewrites = _compact(options, parsed, raw, protected, warnings, hooks)
     free = [(item["address"], item["length"]) for item in receipt["freed"]]
     space = Space(free, exports)
-    image = original if raw is not None else Binary(compacted)
+    if raw is None:
+        image = Binary(compacted)
     trampolines = []
     trampoline_errors: list[str] = []
     for hook in hooks:
@@ -555,6 +561,7 @@ def _build(
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    original_argv = argv.copy()
     flags: list[str] = []
     if "--" in argv:
         index = argv.index("--")
@@ -595,6 +602,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--isa")
     parser.add_argument("--cc", default=os.environ.get("CC"), help="GCC executable or command")
     parser.add_argument("--version", action="version", version=__version__)
+    parser.add_argument("--cold-cache", action="store_true", help="build from scratch without reading or writing saved build caches")
     parser.add_argument("-v", "--verbose", action="store_true")
     args, interspersed = parser.parse_known_intermixed_args(argv)
     warnings = WarningOptions(
@@ -604,6 +612,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     compiler_flags = [flag for flag in interspersed if flag not in suppressible_warnings] + flags
     try:
+        if args.cold_cache and os.environ.get("_RECR_COLD_CACHE") != "1":
+            # Start with fresh process state, and keep the rebuilt CUDA
+            # library in a directory removed when the command exits.
+            with TemporaryDirectory(prefix="recr-cold-") as directory:
+                env = {
+                    **os.environ, "_RECR_COLD_CACHE": "1", "TMPDIR": directory,
+                    "CUDA_CACHE_DISABLE": "1", "CCACHE_DISABLE": "1",
+                    "SCCACHE_DIR": str(Path(directory) / "sccache"),
+                }
+                return subprocess.run([sys.executable, str(Path(__file__).resolve()), *original_argv], env=env).returncode
+        if args.cold_cache:
+            cache.PERSISTENT = False
         raw = None
         if args.re_file is not None and args.re_file.suffix.lower() != ".xml":
             raise ValueError(f"the separate function export must be Ghidra XML. Received {args.re_file}")

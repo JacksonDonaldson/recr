@@ -113,6 +113,9 @@ C definitions in the extension take precedence over other imported names.
 recr ./a.out ./functions.xml ./hooks.rec -o ./a.out.recr -- -Iinclude -Llib -lexample
 ```
 
+Use `recr --cold-cache` for a fresh build with saved compaction, SLEIGH, and
+CUDA caches bypassed. Any rebuilt CUDA library stays in a temporary directory.
+
 Use `-p FILE` or `--patchstream FILE` to also save a binary patch stream for
 an ELF or raw image. The stream contains the extension and the rewrites it
 needs to use reclaimed space. With `-p`, the output binary is byte-for-byte

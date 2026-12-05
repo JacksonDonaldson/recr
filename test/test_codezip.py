@@ -11,7 +11,7 @@ import subprocess
 import yaml
 
 from binary.binary import Binary
-from codezip import _render_receipt, build_arg_parser, main
+from codezip import _render_receipt, build_arg_parser, main, run_pipeline
 from ir import Address, FreeSpace
 
 GHIDRA_XML = Path(__file__).parent / "fixtures" / "sample_ghidra.xml"
@@ -234,6 +234,24 @@ def test_yaml_and_ghidra_produce_the_same_sample_output(
     original = subprocess.run([sample_elf], capture_output=True, check=True)
     rewritten = subprocess.run([yaml_output], capture_output=True, check=True)
     assert (rewritten.stdout, rewritten.stderr) == (original.stdout, original.stderr)
+
+
+def test_in_memory_pipeline_captures_receipt_and_rewrites_without_writes(sample_elf: Path, tmp_path: Path) -> None:
+    output, receipt_path = tmp_path / "image", tmp_path / "receipt.yaml"
+    options = build_arg_parser().parse_args([
+        str(sample_elf), str(GHIDRA_XML), "-o", str(output), "--receipt", str(receipt_path),
+    ])
+    image = Binary(sample_elf)
+    receipt = {}
+    assert run_pipeline(options, binary=image, in_memory_receipt=receipt) == 0
+    assert receipt == {
+        "freed": [{"address": address, "length": length} for address, length in FREE_RANGES],
+        "modified": [{"address": address, "length": length} for address, length in MODIFIED_RANGES],
+    }
+    assert not output.exists() and not receipt_path.exists()
+    assert image.read(MODIFIED_RANGES[0][0], len(SHARED_BLOCK)) == SHARED_BLOCK
+    for address, length in FREE_RANGES:
+        assert image.read(address, length) == b"\xff" * length
 
 
 def test_receipt_with_no_free_space() -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import cached_property
 
 from isa.isa import DecodedFlow
@@ -26,6 +27,18 @@ _GPRS = (
     "zero ra sp gp tp t0 t1 t2 s0 s1 a0 a1 a2 a3 a4 a5 a6 a7 "
     "s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 t3 t4 t5 t6"
 ).split()
+
+_FLOW_CACHE_SIZE = 32768
+
+
+@dataclass(frozen=True, slots=True)
+class _FlowTemplate:
+    # Keep the constructor alive while its identity is used as a cache key.
+    resolved: ResolvedConstructor
+    kind: InstructionType
+    # Integers are offsets from the decoded instruction. Address objects
+    # describe fixed destinations and unresolved control flow.
+    targets: tuple[int | Address, ...]
 
 
 class RISCVSlaSpec(SlaSpec):
@@ -69,34 +82,61 @@ class RISCVSlaSpec(SlaSpec):
     def xlen(self) -> int:
         return 8 * self.spaces[self._space_index(self.default_space)].size
 
+    @cached_property
+    def address_mask(self) -> int:
+        return (1 << self.xlen) - 1
+
+    @cached_property
+    def _flow_templates(self) -> dict[tuple[bytes, int], _FlowTemplate]:
+        return {}
+
     def decode_flow(
-        self, data: bytes, address: int, resolved: ResolvedConstructor
+        self, data: bytes, address: int, resolved: ResolvedConstructor,
     ) -> DecodedFlow:
         length = resolved.length
-        word = int.from_bytes(data[:length], "little")
-        mnemonic = self.mnemonic(resolved).lower()
-        mask = (1 << self.xlen) - 1
-        next_address = Address.absolute((address + length) & mask)
-        instruction_type = InstructionType.ARITHMETIC
-        flows = [next_address]
+        encoded = data[:length]
+        key = (encoded, id(resolved))
+        template = self._flow_templates.get(key)
+        if template is None:
+            template = self._flow_template(encoded, resolved)
+            if len(self._flow_templates) >= _FLOW_CACHE_SIZE:
+                self._flow_templates.clear()
+            self._flow_templates[key] = template
+        mask = self.address_mask
+        targets = tuple(
+            Address.absolute((address + target) & mask) if isinstance(target, int) else target
+            for target in template.targets
+        )
+        if len(targets) == 2 and targets[0] == targets[1]:
+            targets = targets[:1]
+        return DecodedFlow(address, length, template.kind, targets)
+
+    def _flow_template(self, data: bytes, resolved: ResolvedConstructor) -> _FlowTemplate:
+        length = resolved.length
+        word = int.from_bytes(data, "little")
         immediate = relative_immediate(word, length, self.xlen)
+        is_jalr = length == 4 and word & 0x7F == 0x67
+        mnemonic = self.mnemonic(resolved).lower() if immediate is None and not is_jalr else ""
+        mask = self.address_mask
+        instruction_type = InstructionType.ARITHMETIC
+        flows: list[int | Address] = [length]
         if immediate is UPPER:
             instruction_type = InstructionType.PC_RELATIVE
         elif immediate is not None:
-            target = Address.absolute((address + immediate.decode(word)) & mask)
+            displacement = immediate.decode(word)
             rd = (word >> 7) & 31
             is_call = (immediate is JUMP and rd in _LINK_REGISTERS) or (
                 immediate is COMPRESSED_JUMP and word >> 13 == 1
             )
             if is_call:
                 instruction_type = InstructionType.CALL
-                flows = [target, next_address]
+                flows = [displacement, length]
             else:
                 instruction_type = InstructionType.BRANCH
-                flows = [target]
+                flows = [displacement]
                 if immediate in (BRANCH, COMPRESSED_BRANCH):
-                    flows.append(next_address)
-        elif length == 4 and word & 0x7F == 0x67:
+                    flows.append(length)
+        elif is_jalr:
             rd, rs1 = (word >> 7) & 31, (word >> 15) & 31
             displacement = sign_extend(word >> 20, 12)
             if rd == 0 and rs1 in _LINK_REGISTERS and displacement == 0:
@@ -104,13 +144,13 @@ class RISCVSlaSpec(SlaSpec):
             elif rd in _LINK_REGISTERS:
                 instruction_type = InstructionType.CALL_INDIRECT
                 target = Address.unknown_nonlocal() if rs1 else Address.absolute(displacement & mask & ~1)
-                flows = [target, next_address]
+                flows = [target, length]
             else:
                 instruction_type = InstructionType.BRANCH
                 flows = [Address.unknown_local() if rs1 else Address.absolute(displacement & mask & ~1)]
         elif mnemonic == "c.jalr":
             instruction_type = InstructionType.CALL_INDIRECT
-            flows = [Address.unknown_nonlocal(), next_address]
+            flows = [Address.unknown_nonlocal(), length]
         elif mnemonic == "c.jr":
             if (word >> 7) & 31 == 5:
                 instruction_type, flows = InstructionType.RET, []
@@ -123,7 +163,7 @@ class RISCVSlaSpec(SlaSpec):
         elif mnemonic in _TRAPS:
             # The trap handler may resume execution at the next instruction.
             instruction_type = InstructionType.CALL_INDIRECT
-            flows = [Address.unknown_nonlocal(), next_address]
+            flows = [Address.unknown_nonlocal(), length]
         elif mnemonic in {"nop", "c.nop"} or word == 0x13:
             instruction_type = InstructionType.NOP
         else:
@@ -138,13 +178,13 @@ class RISCVSlaSpec(SlaSpec):
                 instruction_type, flows = InstructionType.RET, []
             elif opcodes.intersection((OP_CALL, OP_CALLIND)):
                 instruction_type = InstructionType.CALL_INDIRECT
-                flows = [Address.unknown_nonlocal(), next_address]
+                flows = [Address.unknown_nonlocal(), length]
             elif opcodes.intersection((OP_BRANCH, OP_BRANCHIND, OP_CBRANCH)):
                 instruction_type = InstructionType.BRANCH
                 flows = [Address.unknown_local()]
                 if OP_CBRANCH in opcodes:
-                    flows.append(next_address)
-        return DecodedFlow(address, length, instruction_type, tuple(dict.fromkeys(flows)))
+                    flows.append(length)
+        return _FlowTemplate(resolved, instruction_type, tuple(flows))
 
     def _compute_state_effects(
         self, data: bytes, flow: DecodedFlow, resolved: ResolvedConstructor, address: int

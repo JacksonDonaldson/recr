@@ -45,7 +45,7 @@ class Address:
 
 @dataclass(frozen=True, slots=True)
 class JumpRange:
-    """Inclusive destination offsets measured from the jump instruction's start."""
+    """Inclusive linear displacements measured from the jump instruction's start."""
 
     minimum: int
     maximum: int

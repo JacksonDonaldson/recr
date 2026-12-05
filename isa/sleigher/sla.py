@@ -1305,27 +1305,27 @@ class SlaSpec:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         data = self.path.read_bytes()
-        entry = cache.entry_path("sla", _cache_key(data), ".pickle")
-        cached = _load_cached_state(entry)
+        entry = cache.entry_path("sla", _cache_key(data), ".pickle") if cache.PERSISTENT else None
+        cached = _load_cached_state(entry) if entry is not None else None
         if cached is None:
             root = decode_sla(self.path)
             try:
                 self._parse(root)
             except SlaError as exc:
                 raise SlaError(f"invalid SLEIGH specification {self.path}. {exc}") from exc
-            try:
-                _store_cached_state(
-                    entry,
-                    {
-                        key: value
-                        for key, value in self.__dict__.items()
-                        if key != "path"
-                    },
-                )
-            except OSError:
-                # The cache is an optimization; an unwritable temporary
-                # directory must not make parsing fail.
-                pass
+            if entry is not None:
+                try:
+                    _store_cached_state(
+                        entry,
+                        {
+                            key: value
+                            for key, value in self.__dict__.items()
+                            if key != "path"
+                        },
+                    )
+                except OSError:
+                    # An unwritable cache must not make parsing fail.
+                    pass
         else:
             self.__dict__.update(cached)
         self._build_register_canonicalization()

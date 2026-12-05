@@ -12,11 +12,12 @@ from struct import Struct
 from typing import TYPE_CHECKING
 
 from isa.isa import DecodedFlow, ISA
-from isa.riscv.cuda_states import StateBatch, state_spaces, state_tables
-from isa.riscv.encoding import COMPRESSED_JUMP, JUMP, UPPER, relative_immediate, sign_extend
+from isa.riscv.cuda_states import StateBatch, state_spaces, state_tables, transfer_effects
+from isa.riscv.encoding import COMPRESSED_JUMP, JUMP, UPPER, RelativeImmediate, relative_immediate, sign_extend
 from isa.riscv.liveness import (
     KEEP, LIVE, LinkRow, link_transfer, live_block_exits, solve_link_graph, summarize_link_graph,
 )
+from isa.riscv.native_references import ImageCache
 from isa.riscv.references import scan
 from isa.riscv.sleigher import RISCVSlaSpec
 from isa.sleigher.sla import ResolvedConstructor
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
 
 _WORD = Struct("<I")
 _DOUBLEWORD = Struct("<Q")
+_OUTLINE_CALL = b"\xef\x02\x00\x00"
 _CUDA_MIN_BLOCKS_PER_FUNCTION = 4
 _CUDA_MAX_BLOCKS_PER_FUNCTION = 1024
 _CUDA_MIN_LINK_BATCH_BLOCKS = 32
@@ -66,9 +68,11 @@ class _RISCVISA(ISA):
         self._state_starts: list[int] = []
         self._state_spaces = state_spaces(self.pointer_size)
         self._state_tables: tuple[gpu.GpuTables, int] | None = None
+        self._reference_image = ImageCache()
         self._link = StateSpace(StateSpaceKind.REGISTER, "t0", self.pointer_size)
         # Relocation normally follows a can_encode check with the same fields.
         self._checked_encoding = lru_cache(maxsize=1)(self._encode_fields)
+        self._independent_encoding = lru_cache(maxsize=32768)(self._check_independent_encoding)
         self._outline_liveness: dict[
             int, tuple[tuple[list[Instruction], ...], set[int] | None]
         ] = {}
@@ -168,6 +172,7 @@ class _RISCVISA(ISA):
             if device is None:
                 self._decode_image = None
                 return
+            transfers = transfer_effects(self.spec, self.context)
             for start, end in regions:
                 for address in range(start, end, self._RANGE_CHUNK):
                     stop = min(end, address + self._RANGE_CHUNK)
@@ -176,7 +181,7 @@ class _RISCVISA(ISA):
                         continue
                     effects = device.riscv_states(address, len(data), tables.root, self.context, recipes, self.xlen)
                     self._state_starts.append(address)
-                    self._state_batches.append(StateBatch(address, data, effects))
+                    self._state_batches.append(StateBatch(address, data, effects, transfers))
         except (gpu.BackendError, ValueError):
             return
 
@@ -500,7 +505,7 @@ class _RISCVISA(ISA):
         return instruction
 
     def make_call_instruction(self) -> Instruction:
-        return Instruction(b"\xef\x02\x00\x00", InstructionType.OUTLINE_RESULT_CALL, 4, modifies=[self._link])
+        return Instruction(_OUTLINE_CALL, InstructionType.OUTLINE_RESULT_CALL, 4, modifies=[self._link])
 
     def make_return_instruction(self) -> Instruction:
         return Instruction(b"\x67\x80\x02\x00", InstructionType.RET, 4, depends_on=[self._link])
@@ -522,11 +527,60 @@ class _RISCVISA(ISA):
             return None
         return last - reach, first + reach - JUMP.alignment
 
+    def outline_call_target_intervals(self, first: int, last: int) -> tuple[tuple[int, int], ...]:
+        displacement = self.jump_displacement_range()
+        lower = first + displacement.minimum
+        upper = last + displacement.maximum
+        mask = self.address_mask
+        if not 0 <= first <= last <= mask or upper - lower >= mask:
+            return ((0, mask),)
+        lower &= mask
+        upper &= mask
+        if lower <= upper:
+            return ((lower, upper),)
+        return ((0, upper), (lower, mask))
+
+    def _check_independent_encoding(
+        self, data: bytes, length: int, instruction_type: InstructionType,
+    ) -> bool:
+        """Validate a straight-line encoding once for all its addresses."""
+        try:
+            resolved = self._resolve(data, 0)
+        except ValueError:
+            return False
+        if resolved.length != length or resolved.constructor.template is None:
+            return False
+        if relative_immediate(int.from_bytes(data, "little"), length, self.xlen) is not None:
+            return False
+        flow = self.spec.decode_flow(data, 0, resolved)
+        return flow.type is instruction_type and flow.flows_to == (Address.absolute(length),)
+
+    def _patch_relative(
+        self, immediate: RelativeImmediate, word: int, origin: int, address: int, target: int,
+    ) -> int:
+        displacement = sign_extend((target - address) & self.address_mask, self.xlen)
+        try:
+            return immediate.encode(word, displacement)
+        except ValueError as exc:
+            raise ValueError(f"instruction at {origin:#x} cannot reach {target:#x} from {address:#x}. {exc}") from exc
+
     def _encode_fields(
         self, data: bytes, length: int, instruction_type: InstructionType,
         origin: int, address: int, target: int | None,
     ) -> tuple[bytes, DecodedFlow]:
         self._check_address(address)
+        if (target is None and instruction_type in (InstructionType.ARITHMETIC, InstructionType.NOP)
+                and self._independent_encoding(data, length, instruction_type)):
+            fallthrough = Address.absolute((address + length) & self.address_mask)
+            return data, DecodedFlow(address, length, instruction_type, (fallthrough,))
+        if (instruction_type is InstructionType.OUTLINE_RESULT_CALL and target is not None
+                and data == _OUTLINE_CALL and length == len(_OUTLINE_CALL)):
+            word = self._patch_relative(JUMP, int.from_bytes(data, "little"), origin, address, target)
+            fallthrough = (address + length) & self.address_mask
+            flows = (Address.absolute(target),)
+            if target != fallthrough:
+                flows += (Address.absolute(fallthrough),)
+            return word.to_bytes(length, "little"), DecodedFlow(address, length, InstructionType.CALL, flows)
         original = self._resolve(data, origin)
         if original.length != length:
             raise ValueError(f"invalid RISC-V instruction length at {origin:#x}. Recorded {length}, decoded {original.length}")
@@ -549,11 +603,7 @@ class _RISCVISA(ISA):
         if immediate is not None:
             if target is None:
                 target = (origin + immediate.decode(word)) & self.address_mask
-            displacement = sign_extend((target - address) & self.address_mask, self.xlen)
-            try:
-                patched = immediate.encode(word, displacement)
-            except ValueError as exc:
-                raise ValueError(f"instruction at {origin:#x} cannot reach {target:#x} from {address:#x}. {exc}") from exc
+            patched = self._patch_relative(immediate, word, origin, address, target)
             data = patched.to_bytes(original.length, "little")
             if patched != word:
                 resolved = self._resolve(data, address)
@@ -572,6 +622,13 @@ class _RISCVISA(ISA):
             instruction.original_data, instruction.length, instruction.type,
             instruction.address, address, target,
         )
+        if type(instruction) is Instruction:
+            return Instruction(
+                data, instruction.type, instruction.length, address,
+                outline_target=instruction.outline_target, modifies=instruction.modifies,
+                depends_on=instruction.depends_on, flows_from=instruction.flows_from,
+                flows_to=list(flow.flows_to),
+            )
         return replace(instruction, address=address, original_data=data, flows_to=list(flow.flows_to))
 
     def relocate_instruction(self, instruction: Instruction, new_base_address: int) -> Instruction:
@@ -645,7 +702,10 @@ class _RISCVISA(ISA):
     def iter_address_references(
         self, binary: Binary, start: int, end: int, targets: Set[int],
     ) -> Iterator[tuple[int, int]]:
-        return scan(binary, start, end, targets, self.xlen, binary.symbol_address("__global_pointer$"))
+        return scan(
+            binary, start, end, targets, self.xlen, binary.symbol_address("__global_pointer$"),
+            self._reference_image,
+        )
 
 
 class RISCV32ISA(_RISCVISA):

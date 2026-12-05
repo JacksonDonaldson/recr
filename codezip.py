@@ -90,29 +90,36 @@ def _configure_logging(verbose: bool) -> None:
     LOGGER.setLevel(level)
 
 
+def _receipt_data(
+    free_space: list[FreeSpace],
+    modified_ranges: list[FreeSpace] | None = None,
+) -> dict[str, list[dict[str, int]]]:
+    def entries(spaces: list[FreeSpace]) -> list[dict[str, int]]:
+        return [
+            {"address": space.start.value, "length": space.size}
+            for space in sorted(spaces, key=lambda item: item.start.value)
+        ]
+
+    receipt = {"freed": entries(free_space)}
+    if modified_ranges:
+        receipt["modified"] = entries(modified_ranges)
+    return receipt
+
+
 def _render_receipt(
     free_space: list[FreeSpace],
     modified_ranges: list[FreeSpace] | None = None,
 ) -> str:
     """Render freed and rewritten ranges as a YAML document."""
     lines: list[str] = []
-    if free_space:
-        lines.append("freed:")
-        for space in sorted(
-            free_space, key=lambda item: item.start.value
-        ):
-            lines.append(f"  - address: {space.start.value:#x}")
-            lines.append(f"    length: {space.size:#x}")
-    else:
-        lines.append("freed: []")
-
-    if modified_ranges:
-        lines.append("modified:")
-        for space in sorted(
-            modified_ranges, key=lambda item: item.start.value
-        ):
-            lines.append(f"  - address: {space.start.value:#x}")
-            lines.append(f"    length: {space.size:#x}")
+    for label, ranges in _receipt_data(free_space, modified_ranges).items():
+        if not ranges:
+            lines.append(f"{label}: []")
+            continue
+        lines.append(f"{label}:")
+        for region in ranges:
+            lines.append(f"  - address: {region['address']:#x}")
+            lines.append(f"    length: {region['length']:#x}")
     return "\n".join(lines) + "\n"
 
 
@@ -122,8 +129,9 @@ def run_pipeline(
     warn: Callable[[str], None] | None = None,
     warn_invalid_extent: Callable[[Function, FunctionExtentError], None] | None = None,
     outline_rewrites: list[outliner.FunctionRewrite] | None = None,
+    in_memory_receipt: dict[str, list[dict[str, int]]] | None = None,
 ) -> int:
-    """Compact and write the image, using caller-supplied input metadata when available."""
+    """Compact an image and write outputs, or fill a caller's in-memory receipt."""
     _configure_logging(args.verbose)
 
     LOGGER.info("loading function export %s", args.re_file)
@@ -303,6 +311,13 @@ def run_pipeline(
             LOGGER.error("cannot fill %d freed bytes at %#x in %s. %s", space.size, space.start.value, args.binary, exc)
             return 1
 
+    modified_ranges = outline_result.modified_ranges if outline_result is not None else []
+    if in_memory_receipt is not None:
+        receipt = _receipt_data(free_space, modified_ranges)
+        in_memory_receipt.clear()
+        in_memory_receipt.update(receipt)
+        return 0
+
     output = args.output
     if output is None:
         output = args.binary.with_name(args.binary.name + ".codezip")
@@ -315,11 +330,6 @@ def run_pipeline(
         return 1
 
     if args.receipt is not None:
-        modified_ranges = (
-            outline_result.modified_ranges
-            if outline_result is not None
-            else []
-        )
         LOGGER.info("writing receipt to %s", args.receipt)
         try:
             args.receipt.write_text(_render_receipt(free_space, modified_ranges), encoding="utf-8")

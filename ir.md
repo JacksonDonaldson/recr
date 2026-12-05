@@ -111,6 +111,7 @@ ISA contract:
         function add_extra_stack_space(instruction, pointer_size) -> Instruction
         function make_call_instruction() -> Instruction
         function outline_call_target_bounds(first, last) -> (min, max) | None
+        function outline_call_target_intervals(first, last) -> tuple[(min, max), ...] | None
         function jump_displacement_range() -> JumpRange
         function make_return_instruction() -> Instruction
         function uses_red_zone(function) -> bool
@@ -142,6 +143,12 @@ ISA contract:
         reachable from both source addresses. An empty interval rejects all
         destinations. None leaves the search unrestricted. Every candidate
         still requires the final set_instruction_target check.
+
+        outline_call_target_intervals covers destinations reachable from any
+        call site in an inclusive source extent. It can return multiple
+        inclusive intervals for wrapped address spaces, or None when the ISA
+        has no bound. The intervals may include unencodable addresses. They
+        only rule out placements and every chosen encoding is still validated.
 
         jump_displacement_range describes the recompiler's direct entry,
         return, and fragment jumps without address wrapping. Placement uses

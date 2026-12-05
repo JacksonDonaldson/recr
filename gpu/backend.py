@@ -183,9 +183,8 @@ class Library:
             ctypes.c_int,
             ctypes.c_int,
             ctypes.c_bool,
-            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.POINTER(ctypes.c_uint64)),
             ctypes.POINTER(ctypes.c_int),
-            ctypes.c_int,
         ]
         lib.codezip_scan_references.restype = ctypes.c_int
 
@@ -415,7 +414,7 @@ class Device:
         image: bytes,
         segments: list[Segment],
     ) -> None:
-        self._reference_lock = Lock()
+        self._scan_lock = Lock()
         self._reference_targets: frozenset[int] | None = None
         self._handle = ctypes.c_void_p()
         if not segments:
@@ -452,7 +451,7 @@ class Device:
             raise BackendError(f"CUDA image upload failed for {len(image)} bytes in {len(segments)} mapped segments. {self._library.error(code)}")
 
     def close(self) -> None:
-        with self._reference_lock:
+        with self._scan_lock:
             if self._handle:
                 self._library.lib.codezip_close(self._handle)
                 self._handle = ctypes.c_void_p()
@@ -527,9 +526,10 @@ class Device:
         if count <= 0:
             return b""
         effects = (ctypes.c_uint32 * count)()
-        code = self._library.lib.codezip_riscv_states(
-            self._handle, start, size, root, context, recipes, xlen, effects,
-        )
+        with self._scan_lock:
+            code = self._library.lib.codezip_riscv_states(
+                self._handle, start, size, root, context, recipes, xlen, effects,
+            )
         if code != 0:
             raise BackendError(f"CUDA RISC-V state decode failed for {size} bytes from {start:#x}. {self._library.error(code)}")
         return bytes(effects)
@@ -547,10 +547,9 @@ class Device:
         if count <= 0 or not entries:
             return []
         immutable = entries if type(entries) is frozenset else None
-        maximum = count if control_flow or pointer_size == 4 else count * 2
-        hits = (ctypes.c_uint64 * (maximum * 2))()
+        hits = ctypes.POINTER(ctypes.c_uint64)()
         written = ctypes.c_int(0)
-        with self._reference_lock:
+        with self._scan_lock:
             if immutable is None or immutable is not self._reference_targets:
                 values = array("Q", sorted({entry for entry in entries if 0 <= entry < 1 << 64}))
                 if not values:
@@ -562,9 +561,9 @@ class Device:
                     raise BackendError(f"CUDA reference target upload failed. {self._library.error(code)}")
                 self._reference_targets = immutable
             code = self._library.lib.codezip_scan_references(
-                self._handle, start, count, pointer_size, control_flow, hits, ctypes.byref(written), maximum,
+                self._handle, start, count, pointer_size, control_flow, ctypes.byref(hits), ctypes.byref(written),
             )
-        if code != 0:
-            scan = "RISC-V flow" if control_flow else "pointer"
-            raise BackendError(f"CUDA {scan} scan failed for {count} addresses from {start:#x}. {self._library.error(code)}")
-        return [(hits[index * 2], hits[index * 2 + 1]) for index in range(written.value)]
+            if code != 0:
+                scan = "RISC-V flow" if control_flow else "pointer"
+                raise BackendError(f"CUDA {scan} scan failed for {count} addresses from {start:#x}. {self._library.error(code)}")
+            return [(hits[index * 2], hits[index * 2 + 1]) for index in range(written.value)]

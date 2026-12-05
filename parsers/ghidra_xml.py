@@ -35,6 +35,12 @@ def is_supported(filename: str) -> bool:
 
 def parse(filename: str) -> ParseResult:
     """Parse a Ghidra XML function export."""
+    result, _ = parse_with_program(filename)
+    return result
+
+
+def parse_with_program(filename: str) -> tuple[ParseResult, ET.Element]:
+    """Parse functions and retain the program tree for typed export readers."""
     try:
         root = ET.parse(filename).getroot()
     except (ET.ParseError, OSError) as exc:
@@ -71,7 +77,8 @@ def parse(filename: str) -> ParseResult:
         isa = _detect_isa(root)
     except ParseError as exc:
         raise ParseError(f"cannot identify the ISA in Ghidra XML {filename}. {exc}") from exc
-    return ParseResult(isa=isa, functions=functions, warnings=warnings, switch_case_ranges=switch_case_ranges)
+    result = ParseResult(isa=isa, functions=functions, warnings=warnings, switch_case_ranges=switch_case_ranges)
+    return result, root
 
 
 def _detect_isa(root: ET.Element) -> str:

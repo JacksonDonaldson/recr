@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 
 
 def sign_extend(value: int, width: int) -> int:
@@ -17,10 +18,21 @@ class RelativeImmediate:
     # Each field is (immediate bit, instruction bit, width).
     fields: tuple[tuple[int, int, int], ...]
 
+    @cached_property
+    def _field_masks(self) -> tuple[tuple[int, int, int], ...]:
+        return tuple((immediate, instruction, (1 << width) - 1) for immediate, instruction, width in self.fields)
+
+    @cached_property
+    def _instruction_mask(self) -> int:
+        mask = 0
+        for _, instruction_bit, field in self._field_masks:
+            mask |= field << instruction_bit
+        return mask
+
     def decode(self, word: int) -> int:
         value = 0
-        for immediate_bit, instruction_bit, width in self.fields:
-            value |= ((word >> instruction_bit) & ((1 << width) - 1)) << immediate_bit
+        for immediate_bit, instruction_bit, mask in self._field_masks:
+            value |= ((word >> instruction_bit) & mask) << immediate_bit
         return sign_extend(value, self.width)
 
     def encode(self, word: int, displacement: int, *, label: str = "RISC-V displacement") -> int:
@@ -35,9 +47,8 @@ class RelativeImmediate:
                 f"{label} {displacement:+#x} does not fit the encoding. "
                 f"It must be a multiple of {self.alignment:#x}"
             )
-        for immediate_bit, instruction_bit, width in self.fields:
-            mask = (1 << width) - 1
-            word &= ~(mask << instruction_bit)
+        word &= ~self._instruction_mask
+        for immediate_bit, instruction_bit, mask in self._field_masks:
             word |= ((displacement >> immediate_bit) & mask) << instruction_bit
         return word
 

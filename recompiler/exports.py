@@ -170,9 +170,10 @@ def read_exports(binary: Path, xml: Path, functions: list[Function]) -> Exports:
 def read_ghidra_exports(
     xml: Path, functions: list[Function], segments: list[Segment], target: Target,
     *, imports: dict[str, set[int]] | None = None, relro: list[tuple[int, int]] | None = None,
+    program: ET.Element | None = None,
 ) -> Exports:
     imports = imports or {}
-    root = ET.parse(xml).getroot()
+    root = ET.parse(xml).getroot() if program is None else program
     typedefs = {e.get("NAME", ""): e.get("DATATYPE", "") for e in root.findall("DATATYPES/TYPE_DEF")}
     structures: dict[str, set[str]] = defaultdict(set)
     for structure in root.findall("DATATYPES/STRUCTURE"):

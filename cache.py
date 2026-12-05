@@ -14,6 +14,7 @@ import tempfile
 from typing import Callable
 
 CACHE_ROOT = Path(tempfile.gettempdir()) / "codezip-cuda"
+PERSISTENT = True
 
 
 def entry_path(namespace: str, key: str, suffix: str) -> Path:

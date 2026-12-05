@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from binary.binary import Binary
+from binary.raw import RawBinary, Region
 from ir import Address, FreeSpace, Function, InstructionType
 from optimizers import outliner
 from test.isa.test_riscv import assemble, binutils
@@ -139,3 +140,52 @@ def test_alternate_call_rejects_unencodable_placement(fixture_builder):
         isa.set_instruction_target(call, Address.absolute(0x100000))
     with pytest.raises(ValueError):
         isa.set_instruction_target(call, Address.absolute(3))
+
+
+@pytest.mark.parametrize("start,gap", [(0, 0x310000), (0x100000, 0x310000), (0x100000, 0x1f0000)])
+def test_relink_skips_impossible_placements(fixture_builder, monkeypatch, start, gap):
+    body = """
+        addi a0,a0,1
+        addi a1,a1,2
+        addi a2,a2,3
+        addi a3,a3,4
+        jalr zero,ra,0
+    """
+    image, uplifter, _ = fixture_builder(
+        f".org {start:#x}\nleft:\n{body}\nleft_end:\n"
+        f".org {start + gap:#x}\nright:\n{body}\nright_end:\n",
+        ("left", "right"),
+    )
+    result = outliner.extract_instruction_regions(image, uplifter, uplifter.isa)
+    assert result is not None and result.plans
+
+    def unexpected_placement(*args):
+        pytest.fail("the source extents cannot share any call target")
+
+    monkeypatch.setattr(outliner, "_place_targets", unexpected_placement)
+    before = image.image_bytes()
+    result = outliner.relink_in_instructions(image, uplifter, uplifter.isa, result, [])
+    assert not result.selected_matches
+    assert not result.free_space
+    assert image.image_bytes() == before
+
+
+@pytest.mark.parametrize("xlen", [32, 64])
+def test_relink_can_place_a_shared_target_across_address_wrap(tmp_path, xlen):
+    body = bytes.fromhex("13051500 93852500 13063600 93864600 67800000")
+    path = tmp_path / "wrap.bin"
+    path.write_bytes(body * 2 + bytes(128))
+    low, high, spare = 0x2000, (1 << xlen) - 0x2000, 0x1000
+    image = RawBinary(path, [
+        Region(low, 0, len(body), 5), Region(high, len(body), len(body), 5),
+        Region(spare, 2 * len(body), 128, 5),
+    ])
+    uplifter = Uplifter(f"riscv{xlen}", image)
+    for name, address in (("low", low), ("high", high)):
+        uplifter.uplift_function(Function(name, image.virtual_to_file(address), address, len(body)))
+
+    free = [FreeSpace(Address.absolute(spare), 128, "test")]
+    result = outliner.run_optimizer(image, uplifter, uplifter.isa, free)
+    assert result is not None and len(result.selected_matches) == 1
+    for address in (low, high):
+        assert uplifter.isa.decode_flows(image, address).flows_to[0] == Address.absolute(spare)

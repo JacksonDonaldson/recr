@@ -8,11 +8,13 @@ function remover.  Unwind information is intentionally out of scope for now.
 from __future__ import annotations
 
 from array import array
-from collections import Counter
+from bisect import bisect_right
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator
 import logging
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
+from heapq import nsmallest
 from typing import TYPE_CHECKING
 
 from ir import (
@@ -40,12 +42,25 @@ LOGGER = logging.getLogger(__name__)
 # target instead of by the address it happened to be decoded at.
 _CANONICAL_ADDRESS = 0
 _MAX_MATCHES_PER_BLOCK = 10
+_MATCH_SCORE_CACHE_SIZE = 4096
+_MATCH_SCORE_CACHE_MAX_GROUPS = 128
 _OUTLINE_WINDOW_CACHE_SIZE = 65536
 _CUDA_MIN_SIGNATURES = 1024
 _CUDA_MAX_SIGNATURES = 1 << 18
 _CUDA_MAX_PAIRS_PER_BATCH = 1 << 21
 _CUDA_MIN_WINDOW_INSTRUCTIONS = 4096
 _CUDA_STACK_LOOKAHEAD = 256
+
+
+@dataclass(slots=True)
+class _MatchScore:
+    rank: tuple[int, int, int]
+    encodings: frozenset[bytes]
+    groups: list[list[int]]
+    # Full intersections reuse the source tuple across all their anchors.
+    sources: tuple[BasicBlock, ...] | None = None
+    first_positions: tuple[int, int] | None = None
+    tied_sources: bool = False
 
 
 @dataclass(frozen=True)
@@ -164,6 +179,23 @@ class _ReplacementPlan:
         return sum(instruction.length for instruction in self.extracted_instructions)
 
 
+@dataclass
+class _OutlineCandidate:
+    """Validated sites awaiting selection before their calls are built."""
+
+    match: BasicBlockMatch
+    windows: list[_OutlineWindow]
+    extracted_instructions: list[Instruction]
+
+    def build_plan(self, isa: "ISA") -> _ReplacementPlan:
+        shared = _placeholder_block()
+        replacements = [
+            _make_replacement(block, window, shared, isa)
+            for block, window in zip(self.match.blocks, self.windows, strict=True)
+        ]
+        return _ReplacementPlan(self.match, replacements, shared, self.extracted_instructions)
+
+
 @dataclass(eq=False)
 class _BlockLayout:
     """A source block after regeneration."""
@@ -181,12 +213,8 @@ class _FunctionLayout:
     blocks: list[_BlockLayout]
     new_end: int
     old_to_new: dict[int, Instruction]
-
-
-@dataclass(frozen=True)
-class _CachedLayout:
     replacements: tuple[_BlockReplacement, ...]
-    layout: _FunctionLayout
+    call_sites: list[tuple[_BlockLayout, int]]
 
 
 @dataclass(eq=False)
@@ -296,7 +324,7 @@ def extract_instruction_regions(
 
 def _layout_selected(
     selected: list[_ReplacementPlan], isa: "ISA",
-    cache: dict[int, _CachedLayout] | None = None,
+    cache: dict[int, _FunctionLayout] | None = None,
 ) -> tuple[list[_ReplacementPlan], dict[int, _FunctionLayout] | None]:
     """Regenerate functions until every remaining plan can be applied."""
     if cache is None:
@@ -360,9 +388,39 @@ def relink_in_instructions(
     """Place extracted blocks in free space and rewrite live code."""
     selected = result.plans
     layouts = result.layouts
-    layout_cache: dict[int, _CachedLayout] = {}
+    layout_cache = dict(layouts)
 
-    while selected:
+    @lru_cache(maxsize=1)
+    def potential_space() -> tuple[list[int], list[int]]:
+        # Every tail from a retry is contained in an original function extent.
+        ranges = {(free.start.value, free.start.value + free.size) for free in free_space}
+        for plan in result.plans:
+            for replacement in plan.replacements:
+                function = replacement.original.containing_function
+                if function is not None:
+                    start = function.start_address
+                    ranges.add((start, start + function.length))
+        starts: list[int] = []
+        ends: list[int] = []
+        for start, end in sorted(ranges):
+            starts.append(start)
+            ends.append(max(ends[-1], end) if ends else end)
+        return starts, ends
+
+    @lru_cache(maxsize=None)
+    def may_place(plan: _ReplacementPlan) -> bool:
+        targets = _potential_call_targets(plan, isa)
+        if targets is None:
+            return True
+        starts, ends = potential_space()
+        needed = plan.extracted_length + isa.ret_instruction_length()
+        for lower, upper in targets:
+            index = bisect_right(starts, upper) - 1
+            if index >= 0 and ends[index] >= lower + needed:
+                return True
+        return False
+
+    while selected and any(map(may_place, selected)):
         ranges = list(free_space) + _collect_free_space(layouts)
         placements, failed = _place_targets(
             selected, layouts, ranges, isa
@@ -420,10 +478,37 @@ def relink_in_instructions(
     return result
 
 
+def _potential_call_targets(plan: _ReplacementPlan, isa: ISA) -> tuple[tuple[int, int], ...] | None:
+    """Intersect target intervals that cover every possible source placement."""
+    reachable = None
+    checked: set[int] = set()
+    for replacement in plan.replacements:
+        function = replacement.original.containing_function
+        if function is None or id(function) in checked:
+            continue
+        checked.add(id(function))
+        start = function.start_address
+        cover = isa.outline_call_target_intervals(start, start + function.length - 1)
+        if cover is None:
+            continue
+        if reachable is None:
+            reachable = cover
+        else:
+            reachable = tuple(
+                (max(lower, first), min(upper, last))
+                for lower, upper in reachable for first, last in cover
+                if lower <= last and first <= upper
+            )
+        if not reachable:
+            break
+    return reachable
+
+
 def _find_indexed_matches(index: _InstructionIndex, isa: ISA) -> Iterator[BasicBlockMatch]:
     """Find matches in block order, using CUDA for large signature sets."""
     import gpu
 
+    scores: OrderedDict[int, list[_MatchScore]] = OrderedDict()
     row_count = len(index.signatures)
     # Sparse postings let the CPU skip most comparisons. Avoid all-pairs
     # scans when even the sum of posting pair counts is small.
@@ -438,7 +523,7 @@ def _find_indexed_matches(index: _InstructionIndex, isa: ISA) -> Iterator[BasicB
     if not use_cuda:
         for block in index.blocks:
             if not block.used_for_outlining:
-                yield from find_basic_block_matches(block, index, isa)
+                yield from find_basic_block_matches(block, index, isa, scores=scores)
         return
 
     encodings = {
@@ -467,7 +552,7 @@ def _find_indexed_matches(index: _InstructionIndex, isa: ISA) -> Iterator[BasicB
             positions = range(start, min(start + batch_size, len(index.blocks)))
             groups = {}
             if matcher is not None:
-                anchors = {index.block_signatures[position] for position in positions} & eligible
+                anchors = ({index.block_signatures[position] for position in positions} & eligible) - scores.keys()
                 try:
                     groups = _cuda_match_groups(matcher, ordered, anchors, call_length)
                 except gpu.BackendError:
@@ -477,7 +562,7 @@ def _find_indexed_matches(index: _InstructionIndex, isa: ISA) -> Iterator[BasicB
                 block = index.blocks[position]
                 if not block.used_for_outlining:
                     yield from find_basic_block_matches(
-                        block, index, isa, groups=groups.get(index.block_signatures[position]),
+                        block, index, isa, groups=groups.get(index.block_signatures[position]), scores=scores,
                     )
     finally:
         if matcher is not None:
@@ -537,6 +622,7 @@ def find_basic_block_matches(
     isa: "ISA",
     cache: dict[int, bytes | None] | None = None, *,
     groups: dict[frozenset[bytes], list[int]] | None = None,
+    scores: OrderedDict[int, list[_MatchScore]] | None = None,
 ) -> list[BasicBlockMatch]:
     """Return the most profitable sets of blocks that could share instructions.
 
@@ -553,50 +639,97 @@ def find_basic_block_matches(
         if position is None
         else instruction_index.instructions[position]
     )
-    lengths = instruction_index.lengths
+    signature = None if position is None else instruction_index.block_signatures[position]
     anchor_encodings = (
-        frozenset(outlinable) if position is None
-        else instruction_index.signatures[instruction_index.block_signatures[position]]
+        frozenset(outlinable) if signature is None else instruction_index.signatures[signature]
     )
-    if groups is None:
-        groups = _cpu_match_groups(instruction_index, outlinable, anchor_encodings, call_length)
+    candidates = scores.get(signature) if scores is not None and signature is not None else None
+    if candidates is None:
+        if groups is None:
+            groups = _cpu_match_groups(instruction_index, outlinable, anchor_encodings, call_length)
+        candidates = _score_match_groups(
+            instruction_index, anchor_encodings, signature is not None, groups, call_length, ret_length,
+        )
+    if scores is not None and signature is not None:
+        if position == instruction_index.signature_blocks[signature][-1]:
+            scores.pop(signature, None)
+        elif signature in scores:
+            scores.move_to_end(signature)
+        elif sum(1 + len(candidate.groups) for candidate in candidates) <= _MATCH_SCORE_CACHE_MAX_GROUPS:
+            scores[signature] = candidates
+            if len(scores) > _MATCH_SCORE_CACHE_SIZE:
+                scores.popitem(last=False)
 
     encoding_order = {encoding: offset for offset, encoding in enumerate(outlinable)}
     matches: list[tuple[BasicBlockMatch, int, int]] = []
-    for encodings, signatures in groups.items():
-        common_length = sum(lengths[encoding] for encoding in encodings)
-        if common_length <= call_length:
-            continue
-        block_groups = [instruction_index.signature_blocks[signature] for signature in signatures]
-        # The anchor is already part of its own full intersection.
-        includes_anchor = position is not None and encodings == anchor_encodings
-        sites = sum(map(len, block_groups)) + (0 if includes_anchor else 1)
-        estimated_savings = _outline_savings(common_length, sites, call_length, ret_length)
-        if sites < 2 or estimated_savings <= 0:
-            continue
-        positions = [other for group in block_groups for other in group if other != position]
+    for candidate in candidates:
+        encodings, score = candidate.encodings, candidate.rank
+        if position is not None and encodings == anchor_encodings and not candidate.tied_sources:
+            if candidate.sources is None:
+                full = [other for group in candidate.groups for other in group]
+                pairs = sorted((_block_sort_key(instruction_index.blocks[other]), other) for other in full)
+                if any(left[0] == right[0] for left, right in zip(pairs, pairs[1:])):
+                    candidate.tied_sources = True
+                else:
+                    candidate.sources = tuple(instruction_index.blocks[other] for _, other in pairs)
+                    first, second = nsmallest(2, full)
+                    candidate.first_positions = first, second
+        if candidate.sources is not None:
+            sources = candidate.sources
+            assert candidate.first_positions is not None
+            first, second = candidate.first_positions
+            first_other = second if first == position else first
+        else:
+            positions = [other for group in candidate.groups for other in group if other != position]
+            ordered_sources = [instruction_index.blocks[other] for other in sorted(positions)]
+            ordered_sources.append(block)
+            sources = tuple(sorted(ordered_sources, key=_block_sort_key))
+            first_other = min(positions)
 
         # The former visitation order was the first common encoding in the
         # anchor followed by the block's index position. Keep it for ties.
-        sources = [instruction_index.blocks[other] for other in sorted(positions)]
-        sources.append(block)
         common_instructions = tuple(
             instruction
             for encoding, instruction in outlinable.items()
             if encoding in encodings
         )
         match = BasicBlockMatch(
-            blocks=tuple(sorted(sources, key=_block_sort_key)),
+            blocks=sources,
             common_instructions=common_instructions,
             encodings=encodings,
-            common_length=common_length,
-            estimated_savings=estimated_savings,
+            common_length=-score[2],
+            estimated_savings=-score[0],
         )
         first_encoding = min(encoding_order[encoding] for encoding in encodings)
-        matches.append((match, first_encoding, min(positions)))
+        matches.append((match, first_encoding, first_other))
 
     matches.sort(key=lambda item: (_match_sort_key(item[0]), item[1], item[2]))
     return [match for match, _, _ in matches[:_MAX_MATCHES_PER_BLOCK]]
+
+
+def _score_match_groups(
+    index: _InstructionIndex, anchor: frozenset[bytes], indexed: bool,
+    groups: dict[frozenset[bytes], list[int]], call_length: int, ret_length: int,
+) -> list[_MatchScore]:
+    candidates: list[_MatchScore] = []
+    for encodings, signatures in groups.items():
+        common_length = sum(index.lengths[encoding] for encoding in encodings)
+        if common_length <= call_length:
+            continue
+        block_groups = [index.signature_blocks[signature] for signature in signatures]
+        # The anchor is already part of its own full intersection.
+        includes_anchor = indexed and encodings == anchor
+        sites = sum(map(len, block_groups)) + (0 if includes_anchor else 1)
+        estimated_savings = _outline_savings(common_length, sites, call_length, ret_length)
+        if sites >= 2 and estimated_savings > 0:
+            candidates.append(_MatchScore((-estimated_savings, -sites, -common_length), encodings, block_groups))
+
+    # Keep every candidate tied at the cutoff for the per-block tie breakers.
+    if len(candidates) > _MAX_MATCHES_PER_BLOCK:
+        candidates.sort(key=lambda item: item.rank)
+        cutoff = candidates[_MAX_MATCHES_PER_BLOCK - 1].rank
+        del candidates[bisect_right(candidates, cutoff, key=lambda item: item.rank):]
+    return candidates
 
 
 def _outline_savings(length: int, sites: int, call_length: int, ret_length: int) -> int:
@@ -636,6 +769,35 @@ def try_generate_replacement_bytes(
     index: _InstructionIndex | None = None,
     find_window: Callable[[BasicBlock, tuple[bytes, ...]], _OutlineWindow | None] | None = None,
 ) -> _ReplacementPlan | None:
+    """Try each viable order and build the first encodable replacement."""
+    encodings_by_block: dict[int, dict[bytes, Instruction]] = {}
+
+    def encodings_for(block: BasicBlock) -> dict[bytes, Instruction]:
+        if index is not None:
+            return index.instructions[index.positions[id(block)]]
+        key = id(block)
+        if key not in encodings_by_block:
+            encodings_by_block[key] = _first_by_encoding(block, isa, cache)
+        return encodings_by_block[key]
+
+    def instruction_order(block: BasicBlock, encodings: frozenset[bytes]) -> tuple[bytes, ...]:
+        return tuple(filter(encodings.__contains__, encodings_for(block)))
+
+    def compute_window(block: BasicBlock, order: tuple[bytes, ...]) -> _OutlineWindow | None:
+        encodings = encodings_for(block)
+        return _outline_window(block, [encodings[key] for key in order], isa)
+
+    check_window = compute_window if find_window is None else find_window
+    candidate = _find_replacement_sites(match, isa, instruction_order, check_window)
+    return candidate.build_plan(isa) if candidate is not None else None
+
+
+def _find_replacement_sites(
+    match: BasicBlockMatch,
+    isa: "ISA",
+    instruction_order: Callable[[BasicBlock, frozenset[bytes]], tuple[bytes, ...]],
+    find_window: Callable[[BasicBlock, tuple[bytes, ...]], _OutlineWindow | None],
+) -> _OutlineCandidate | None:
     """Try each viable instruction order while preserving template priority."""
     call_length = isa.call_instruction_length()
     ret_length = isa.ret_instruction_length()
@@ -643,67 +805,74 @@ def try_generate_replacement_bytes(
     if not match.encodings or per_site_savings <= 0:
         return None
     minimum_sites = (match.common_length + ret_length) // per_site_savings + 1
-    by_order: dict[tuple[bytes, ...], list[BasicBlock]] = {}
-    by_block: dict[int, tuple[bytes, ...]] = {}
-    encodings_by_block: dict[int, dict[bytes, Instruction]] = {}
-    for block in match.blocks:
-        encodings = (
-            _first_by_encoding(block, isa, cache)
-            if index is None
-            else index.instructions[index.positions[id(block)]]
-        )
-        order = tuple(encoding for encoding in encodings if encoding in match.encodings)
-        if len(order) == len(match.encodings):
-            by_order.setdefault(order, []).append(block)
-            by_block[id(block)] = order
-            encodings_by_block[id(block)] = encodings
+    by_order: dict[tuple[bytes, ...], list[int]] = {}
+    encoding_count = len(match.encodings)
+    for position, block in enumerate(match.blocks):
+        order = instruction_order(block, match.encodings)
+        if len(order) == encoding_count:
+            by_order.setdefault(order, []).append(position)
 
     # Reordering can move intervening instructions but never swaps two
     # selected instructions. Each block can therefore participate in only
     # one order, regardless of which site supplies the shared body.
-    prepared: dict[tuple[bytes, ...], dict[int, _OutlineWindow]] = {}
-    for template in match.blocks:
-        template_id = id(template)
-        order = by_block.get(template_id)
-        if order is None:
+    best_position = len(match.blocks)
+    best_sites: list[tuple[int, _OutlineWindow]] = []
+    best_body: list[Instruction] = []
+    for order, positions in by_order.items():
+        if positions[0] >= best_position:
+            break
+        if len(positions) < minimum_sites:
             continue
-        if order not in prepared:
-            sites: dict[int, _OutlineWindow] = {}
-            if len(by_order[order]) >= minimum_sites:
-                for block in by_order[order]:
-                    if find_window is None:
-                        encodings = encodings_by_block[id(block)]
-                        window = _outline_window(block, [encodings[key] for key in order], isa)
-                    else:
-                        window = find_window(block, order)
-                    if window is not None:
-                        sites[id(block)] = window
-            if len(sites) < minimum_sites:
-                sites.clear()
-            prepared[order] = sites
+        sites = []
+        for position in positions:
+            window = find_window(match.blocks[position], order)
+            if window is not None:
+                sites.append((position, window))
+        if len(sites) < minimum_sites:
+            continue
+        for site_index, (position, window) in enumerate(sites):
+            if position >= best_position:
+                break
+            adjusted = _adjust_shared_instructions(window.selected, isa)
+            if adjusted is not None:
+                sites.insert(0, sites.pop(site_index))
+                best_position, best_sites, best_body = position, sites, adjusted
+                break
+    if not best_sites:
+        return None
+    filtered_match = replace(
+        match,
+        blocks=tuple(match.blocks[position] for position, _ in best_sites),
+        estimated_savings=_outline_savings(match.common_length, len(best_sites), call_length, ret_length),
+    )
+    return _OutlineCandidate(filtered_match, [window for _, window in best_sites], best_body)
 
-        sites = prepared[order]
-        window = sites.get(template_id)
-        if window is None:
-            continue
-        adjusted = _adjust_shared_instructions(window.selected, isa)
-        if adjusted is None:
-            continue
 
-        shared = _placeholder_block()
-        replacements = [_make_replacement(template, window, shared, isa)]
-        replacements.extend(
-            _make_replacement(block, sites[id(block)], shared, isa)
-            for block in by_order[order] if block is not template and id(block) in sites
+def _find_riscv_sites(
+    match: BasicBlockMatch, isa: ISA,
+    find_site: Callable[[int, frozenset[bytes]], tuple[tuple[bytes, ...], _OutlineWindow] | None],
+) -> _OutlineCandidate | None:
+    """Group validated sites in template order for a call that leaves SP alone."""
+    call_length = isa.call_instruction_length()
+    ret_length = isa.ret_instruction_length()
+    per_site_savings = match.common_length - call_length
+    if not match.encodings or per_site_savings <= 0:
+        return None
+    minimum_sites = (match.common_length + ret_length) // per_site_savings + 1
+    by_order: dict[tuple[bytes, ...], list[tuple[BasicBlock, _OutlineWindow]]] = {}
+    for block in match.blocks:
+        site = find_site(id(block), match.encodings)
+        if site is not None:
+            order, window = site
+            by_order.setdefault(order, []).append((block, window))
+    for sites in by_order.values():
+        if len(sites) < minimum_sites:
+            continue
+        filtered = replace(
+            match, blocks=tuple(block for block, _ in sites),
+            estimated_savings=_outline_savings(match.common_length, len(sites), call_length, ret_length),
         )
-        filtered_match = replace(
-            match,
-            blocks=tuple(replacement.original for replacement in replacements),
-            estimated_savings=_outline_savings(
-                match.common_length, len(replacements), call_length, ret_length,
-            ),
-        )
-        return _ReplacementPlan(filtered_match, replacements, shared, adjusted)
+        return _OutlineCandidate(filtered, [window for _, window in sites], sites[0][1].selected.copy())
     return None
 
 
@@ -827,7 +996,9 @@ def _select_plans(
     conflicts = _prepare_window_conflicts(matches, isa, index)
     check_regions = isa.outline_region_checker() if isinstance(isa, X86_64ISA) else None
     check_region = isa.can_outline_region
+    riscv = False
     if isinstance(isa, (RISCV32ISA, RISCV64ISA)):
+        riscv = True
         check_region = isa.indexed_outline_checker()
         isa.prepare_outline_liveness(
             block.containing_function for match in matches for block in match.blocks
@@ -836,12 +1007,25 @@ def _select_plans(
     batch_end = 0
     safety: dict[tuple[int, tuple[bytes, ...]], bool] = {}
 
+    order_ids: dict[tuple[bytes, ...], int] = {}
+    block_orders = {
+        id(block): order_ids.setdefault(tuple(encodings), len(order_ids))
+        for block, encodings in zip(index.blocks, index.instructions, strict=True)
+    }
+    orders = tuple(order_ids)
+
+    @lru_cache(maxsize=_OUTLINE_WINDOW_CACHE_SIZE)
+    def shared_order(order_id: int, encodings: frozenset[bytes]) -> tuple[bytes, ...]:
+        return tuple(filter(encodings.__contains__, orders[order_id]))
+
+    def instruction_order(block: BasicBlock, encodings: frozenset[bytes]) -> tuple[bytes, ...]:
+        return shared_order(block_orders[id(block)], encodings)
+
     @lru_cache(maxsize=4096)
     def instruction_positions(position: int) -> dict[int, int]:
         return {id(item): offset for offset, item in enumerate(index.blocks[position].instructions)}
 
-    @lru_cache(maxsize=_OUTLINE_WINDOW_CACHE_SIZE)
-    def reordered_window(position: int, order: tuple[bytes, ...]) -> _OutlineWindow | None:
+    def compute_window(position: int, order: tuple[bytes, ...]) -> _OutlineWindow | None:
         encodings = index.instructions[position]
         return _reordered_window(
             index.blocks[position], [encodings[key] for key in order], isa,
@@ -849,8 +1033,31 @@ def _select_plans(
             conflicts=conflicts.get(position),
         )
 
+    reordered_window = lru_cache(maxsize=_OUTLINE_WINDOW_CACHE_SIZE)(compute_window)
+
+    def checked_window(position: int, order: tuple[bytes, ...]) -> _OutlineWindow | None:
+        window = compute_window(position, order)
+        block = index.blocks[position]
+        if window is not None and check_region(
+            block.containing_function, block, window.instructions, window.start, len(window.selected),
+        ):
+            return window
+        return None
+
+    cached_window = lru_cache(maxsize=_OUTLINE_WINDOW_CACHE_SIZE)(checked_window)
+
+    @lru_cache(maxsize=_OUTLINE_WINDOW_CACHE_SIZE)
+    def riscv_site(block_id: int, encodings: frozenset[bytes]) -> tuple[tuple[bytes, ...], _OutlineWindow] | None:
+        order = shared_order(block_orders[block_id], encodings)
+        if len(order) != len(encodings):
+            return None
+        window = checked_window(index.positions[block_id], order)
+        return (order, window) if window is not None else None
+
     def find_window(block: BasicBlock, order: tuple[bytes, ...]) -> _OutlineWindow | None:
         position = index.positions[id(block)]
+        if check_regions is None:
+            return cached_window(position, order)
         window = reordered_window(position, order)
         if window is None:
             return None
@@ -863,14 +1070,14 @@ def _select_plans(
             )
         return window if safety[key] else None
 
-    selected: list[_ReplacementPlan] = []
-    deferred: list[_ReplacementPlan] = []
+    selected: list[_OutlineCandidate] = []
+    deferred: list[_OutlineCandidate] = []
     used: set[int] = set()
     for offset, match in enumerate(matches):
         if any(id(block) in used for block in match.blocks):
             continue
         if check_regions is not None and offset >= batch_end:
-            batch_end, keys = _lookahead_stack_windows(matches, index, isa, used, offset)
+            batch_end, keys = _lookahead_stack_windows(matches, index, isa, used, offset, instruction_order)
             pending = {}
             for position, order in keys:
                 if (position, order) in safety:
@@ -883,7 +1090,10 @@ def _select_plans(
             if len(safety) + len(pending) > _OUTLINE_WINDOW_CACHE_SIZE:
                 safety.clear()
             safety.update(zip(pending, check_regions(tuple(pending.values())), strict=True))
-        plan = try_generate_replacement_bytes(match, isa, index=index, find_window=find_window)
+        if riscv:
+            plan = _find_riscv_sites(match, isa, riscv_site)
+        else:
+            plan = _find_replacement_sites(match, isa, instruction_order, find_window)
         if plan is None:
             continue
         if len(plan.match.blocks) < len(match.blocks):
@@ -900,12 +1110,13 @@ def _select_plans(
             continue
         selected.append(plan)
         used.update(id(block) for block in plan.match.blocks)
-    return selected
+    return [candidate.build_plan(isa) for candidate in selected]
 
 
 def _lookahead_stack_windows(
     matches: list[BasicBlockMatch], index: _InstructionIndex, isa: "ISA",
     used: set[int], start: int,
+    instruction_order: Callable[[BasicBlock, frozenset[bytes]], tuple[bytes, ...]],
 ) -> tuple[int, dict[tuple[int, tuple[bytes, ...]], None]]:
     """Collect a bounded set of windows without committing any source sites."""
     keys: dict[tuple[int, tuple[bytes, ...]], None] = {}
@@ -923,7 +1134,7 @@ def _lookahead_stack_windows(
         by_order: dict[tuple[bytes, ...], list[int]] = {}
         for block in match.blocks:
             position = index.positions[id(block)]
-            order = tuple(encoding for encoding in index.instructions[position] if encoding in match.encodings)
+            order = instruction_order(block, match.encodings)
             if len(order) == len(match.encodings):
                 by_order.setdefault(order, []).append(position)
         for order, positions in by_order.items():
@@ -940,11 +1151,18 @@ def _prepare_window_conflicts(
 
     if len(matches) < 64 or not gpu.available():
         return {}
-    visits = Counter(
-        index.positions[id(block)] for match in matches for block in match.blocks
-        if 8 <= len(block.instructions) <= 64
-    )
-    positions = [position for position, count in visits.items() if count >= 4]
+    eligible = [position for position, block in enumerate(index.blocks) if 8 <= len(block.instructions) <= 64]
+    if sum(match.block_count for match in matches) >= 16 * len(index.blocks):
+        # Packing each eligible block once costs less than counting it across
+        # thousands of overlapping source lists.
+        positions = eligible
+    else:
+        by_block = {id(index.blocks[position]): position for position in eligible}
+        visits = Counter(
+            position for match in matches for block in match.blocks
+            if (position := by_block.get(id(block))) is not None
+        )
+        positions = [position for position, count in visits.items() if count >= 4]
     if sum(len(index.blocks[position].instructions) for position in positions) < _CUDA_MIN_WINDOW_INSTRUCTIONS:
         return {}
 
@@ -952,22 +1170,28 @@ def _prepare_window_conflicts(
     ranges = {}
     for position in positions:
         instructions = index.blocks[position].instructions
+        barriers = [not _can_reorder(instruction, isa) for instruction in instructions]
+        # The device rejects a crossing involving a barrier before looking at
+        # state, so its ABI clobbers need no bit positions.
         state_ids = dict.fromkeys(
-            state for instruction in instructions
+            state for instruction, barrier in zip(instructions, barriers, strict=True) if not barrier
             for states in (instruction.modifies, instruction.depends_on) for state in states
         )
         if len(state_ids) > 64:
             continue
         bits = {state: 1 << number for number, state in enumerate(state_ids)}
         start = len(rows) // 4
-        for offset, instruction in enumerate(instructions):
+        for offset, (instruction, barrier) in enumerate(zip(instructions, barriers, strict=True)):
+            if barrier:
+                rows.extend((offset, 1, 0, 0))
+                continue
             reads = 0
             for state in instruction.depends_on:
                 reads |= bits[state]
             writes = 0
             for state in instruction.modifies:
                 writes |= bits[state]
-            rows.extend((offset, not _can_reorder(instruction, isa), reads, writes))
+            rows.extend((offset, 0, reads, writes))
         ranges[position] = (start, len(rows) // 4)
     try:
         masks = gpu.outline_conflicts(rows)
@@ -1050,7 +1274,7 @@ def _adjust_shared_instructions(
 
 
 def _layout_functions(
-    plans: list[_ReplacementPlan], isa: "ISA", cache: dict[int, _CachedLayout],
+    plans: list[_ReplacementPlan], isa: "ISA", cache: dict[int, _FunctionLayout],
 ) -> tuple[dict[int, _FunctionLayout] | None, Function | None]:
     functions: dict[int, tuple[Function, dict[int, _BlockReplacement]]] = {}
     for plan in plans:
@@ -1072,7 +1296,7 @@ def _layout_functions(
         signature = tuple(replacements.values())
         cached = cache.get(function_id)
         if cached is not None and cached.replacements == signature:
-            layouts[function_id] = cached.layout
+            layouts[function_id] = cached
             continue
         layout = _layout_function(function, replacements, isa)
         if layout is None:
@@ -1080,7 +1304,7 @@ def _layout_functions(
                 "outliner cannot regenerate function %s", function.name
             )
             return None, function
-        cache[function_id] = _CachedLayout(signature, layout)
+        cache[function_id] = layout
         layouts[function_id] = layout
     return layouts, None
 
@@ -1092,8 +1316,8 @@ def _layout_function(
 ) -> _FunctionLayout | None:
     layouts: list[_BlockLayout] = []
     old_to_new: dict[int, Instruction] = {}
-    positions: dict[int, tuple[_BlockLayout, int]] = {}
-    pairs: list[tuple[Instruction, Instruction]] = []
+    branches: list[tuple[Instruction, _BlockLayout, int]] = []
+    call_sites: list[tuple[_BlockLayout, int]] = []
     removed: set[int] = set()
     address = function.start_address
 
@@ -1104,8 +1328,9 @@ def _layout_function(
             if replacement is not None
             else block.instructions
         )
-        start = address
         instructions: list[Instruction] = []
+        block_layout = _BlockLayout(block=block, instructions=instructions, start_address=address)
+        layouts.append(block_layout)
         for instruction in items:
             if instruction.type is InstructionType.OUTLINE_RESULT_CALL:
                 new_instruction = replace(
@@ -1121,6 +1346,8 @@ def _layout_function(
                     old_to_new[replacement.replaced_first_address] = (
                         new_instruction
                     )
+                if instruction.outline_target is not None:
+                    call_sites.append((block_layout, len(instructions)))
             else:
                 try:
                     new_instruction = _relocate(isa, instruction, address)
@@ -1140,32 +1367,17 @@ def _layout_function(
                     )
                     return None
                 old_to_new[instruction.address] = new_instruction
-                pairs.append((instruction, new_instruction))
+                if instruction.type in (InstructionType.BRANCH, InstructionType.CALL) and instruction.flows_to:
+                    if instruction.flows_to[0].kind is AddressKind.ABSOLUTE:
+                        branches.append((instruction, block_layout, len(instructions)))
             instructions.append(new_instruction)
             address += new_instruction.length
-
-        block_layout = _BlockLayout(
-            block=block, instructions=instructions, start_address=start
-        )
-        layouts.append(block_layout)
-        for index, instruction in enumerate(instructions):
-            positions[id(instruction)] = (block_layout, index)
 
         if replacement is not None:
             removed.update(replacement.removed_addresses)
 
-    for old_instruction, new_instruction in pairs:
-        if old_instruction.type not in (
-            InstructionType.BRANCH,
-            InstructionType.CALL,
-        ):
-            continue
-        if not old_instruction.flows_to:
-            continue
+    for old_instruction, block_layout, index in branches:
         target = old_instruction.flows_to[0]
-        if target.kind is not AddressKind.ABSOLUTE:
-            continue
-
         new_target = old_to_new.get(target.value)
         if new_target is None:
             if target.value in removed:
@@ -1179,6 +1391,7 @@ def _layout_function(
                 return None
             continue
 
+        new_instruction = block_layout.instructions[index]
         try:
             patched = isa.set_instruction_target(
                 new_instruction, Address.absolute(new_target.address)
@@ -1192,7 +1405,6 @@ def _layout_function(
                 new_target.address,
             )
             return None
-        block_layout, index = positions[id(new_instruction)]
         block_layout.instructions[index] = patched
 
     new_end = address
@@ -1209,6 +1421,8 @@ def _layout_function(
         blocks=layouts,
         new_end=new_end,
         old_to_new=old_to_new,
+        replacements=tuple(replacements.values()),
+        call_sites=call_sites,
     )
 
 
@@ -1404,15 +1618,9 @@ def _call_sites(
 ) -> dict[int, list[tuple[_BlockLayout, int, Instruction]]]:
     sites: dict[int, list[tuple[_BlockLayout, int, Instruction]]] = {}
     for layout in layouts.values():
-        for block_layout in layout.blocks:
-            for index, instruction in enumerate(block_layout.instructions):
-                if instruction.type is not InstructionType.OUTLINE_RESULT_CALL:
-                    continue
-                if instruction.outline_target is None:
-                    continue
-                sites.setdefault(id(instruction.outline_target), []).append(
-                    (block_layout, index, instruction)
-                )
+        for block_layout, index in layout.call_sites:
+            instruction = block_layout.instructions[index]
+            sites.setdefault(id(instruction.outline_target), []).append((block_layout, index, instruction))
     return sites
 
 

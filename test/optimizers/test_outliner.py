@@ -560,6 +560,82 @@ def test_matching_keeps_full_intersections_and_skips_impossible_orders(
     assert [item.original_data for item in plan.extracted_instructions] == [first, third, second]
 
 
+def test_match_cutoff_considers_ties_before_ranking_by_source_address(x86_64_isa, monkeypatch):
+    binary = _MemoryBinary()
+    first, second, third = map(bytes.fromhex, ("b801000000", "b902000000", "ba03000000"))
+    sequences = (
+        (0x2000, first + second + third),
+        (0x3000, first + second),
+        (0x3100, first + second),
+        (0x1000, second + third),
+        (0x1100, second + third),
+    )
+    functions = [
+        _decode_function(x86_64_isa, binary, f"f{i}", address, code + b"\xc3")
+        for i, (address, code) in enumerate(sequences)
+    ]
+    index = outliner._build_instruction_index(functions, x86_64_isa)
+    anchor = functions[0].basic_blocks[0]
+    best, other = outliner.find_basic_block_matches(anchor, index, x86_64_isa)
+    assert best.estimated_savings == other.estimated_savings
+    assert best.encodings == {second, third}
+
+    monkeypatch.setattr(outliner, "_MAX_MATCHES_PER_BLOCK", 1)
+    assert outliner.find_basic_block_matches(anchor, index, x86_64_isa) == [best]
+
+
+def test_losing_deferred_match_builds_no_replacements(x86_64_isa, monkeypatch):
+    binary = _MemoryBinary()
+    body = bytes.fromhex("b801000000 b902000000 ba03000000 bb04000000 c3")
+    functions = [
+        _decode_function(x86_64_isa, binary, f"f{i}", 0x1000 + 0x100 * i, body)
+        for i in range(4)
+    ]
+    index = outliner._build_instruction_index(functions, x86_64_isa)
+    first, overlap, unsafe, last = index.blocks
+    match, = outliner.find_basic_block_matches(first, index, x86_64_isa)
+    deferred = replace(match, blocks=(first, overlap, unsafe))
+    full = replace(match, blocks=(overlap, last))
+
+    def can_outline(function, block, instructions, window_start, window_length):
+        return block is not unsafe
+
+    built = []
+    make_replacement = outliner._make_replacement
+
+    def record(block, *args):
+        built.append(block)
+        return make_replacement(block, *args)
+
+    monkeypatch.setattr(x86_64_isa, "can_outline_region", can_outline)
+    monkeypatch.setattr(x86_64_isa, "outline_region_checker", lambda: None)
+    monkeypatch.setattr(outliner, "_make_replacement", record)
+    plans = outliner._select_plans([deferred, full], x86_64_isa, index)
+    assert [plan.match.blocks for plan in plans] == [(overlap, last)]
+    assert built == [overlap, last]
+
+
+def test_outline_uses_first_safe_template_across_interleaved_orders(x86_64_isa, monkeypatch):
+    binary = _MemoryBinary()
+    first, second, third = map(bytes.fromhex, ("b801000000", "b902000000", "ba03000000"))
+    sequences = (first + second + third, third + first + second)
+    functions = [
+        _decode_function(x86_64_isa, binary, f"f{i}", 0x1000 + 0x100 * i, sequences[order] + b"\xc3")
+        for i, order in enumerate((0, 1, 1, 0, 0))
+    ]
+    index = outliner._build_instruction_index(functions, x86_64_isa)
+    match, = outliner.find_basic_block_matches(index.blocks[0], index, x86_64_isa)
+
+    def can_outline(function, block, instructions, window_start, window_length):
+        return block is not index.blocks[0]
+
+    monkeypatch.setattr(x86_64_isa, "can_outline_region", can_outline)
+    plan = outliner.try_generate_replacement_bytes(match, x86_64_isa, index=index)
+    assert plan is not None
+    assert plan.match.blocks == tuple(index.blocks[1:3])
+    assert [instruction.original_data for instruction in plan.extracted_instructions] == [third, first, second]
+
+
 def test_layout_retry_reuses_functions_unaffected_by_a_rejected_plan(x86_64_isa, monkeypatch):
     binary = _MemoryBinary()
     code = bytes.fromhex("8b0703060fafc08902c3")

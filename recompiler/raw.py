@@ -11,6 +11,7 @@ from pathlib import Path
 from binary.raw import RawBinary, Region
 from input_parser import parse_re_file
 from ir import Function
+from parsers import ghidra_xml
 from parsers.base import UNKNOWN_FILE_OFFSET, ParseResult
 from parsers.yaml import load_document, parse_functions
 from recompiler.exports import IDENTIFIER, Exports, Segment, read_ghidra_exports
@@ -175,12 +176,16 @@ def read_raw_input(
     path = document.get("binary")
     if not isinstance(path, str) or not path.strip():
         raise ValueError("'binary' must name the raw image file")
+    program = None
     if xml is None:
         parsed = parse_functions(document, mapped_offsets=True, allow_empty=True)
     else:
         if document["functions"] != {}:
             raise ValueError("supply function records in either the manifest or the Ghidra XML export")
-        parsed = parse_re_file(str(xml))
+        if xml.suffix.lower() == ".xml" and xml.is_file():
+            parsed, program = ghidra_xml.parse_with_program(str(xml))
+        else:
+            parsed = parse_re_file(str(xml))
         if "isa" in document and document["isa"] != parsed.isa:
             raise ValueError(f"the manifest ISA {document['isa']!r} disagrees with the {parsed.isa} Ghidra export {xml}")
     target = raw_target(parsed.isa, document.get("riscv"))
@@ -206,7 +211,7 @@ def read_raw_input(
             function_declarations=function_declarations,
         )
     else:
-        exports = read_ghidra_exports(xml, parsed.functions, segments, target)
+        exports = read_ghidra_exports(xml, parsed.functions, segments, target, program=program)
     for name, address in symbols.items():
         if name in exports.functions:
             raise ValueError(f"raw name {name!r} is declared as both a function and a symbol")

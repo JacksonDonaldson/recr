@@ -156,11 +156,13 @@ class Uplifter:
         if not self.function_map:
             return
 
-        targets = frozenset(
-            key.value
-            for key in self.function_map
+        entries = {
+            key.value: (key, function.incoming_references)
+            for key, function in self.function_map.items()
             if key.kind is AddressKind.ABSOLUTE
-        )
+        }
+        targets = frozenset(entries)
+        seen: dict[int, set[Reference]] = {}
         for start, size in sorted(self.binary.mapped_ranges()):
             end = start + size
             for address, target in chain(
@@ -168,11 +170,14 @@ class Uplifter:
                 self.isa.iter_address_references(self.binary, start, end, targets),
                 self.isa.iter_control_flow_references(self.binary, start, end, targets),
             ):
-                destination = Address.absolute(target)
-                _append_unique(
-                    self.function_map[destination].incoming_references,
-                    Reference(Address.absolute(address), destination),
-                )
+                destination, references = entries[target]
+                known = seen.get(target)
+                if known is None:
+                    known = seen[target] = set(references)
+                reference = Reference(Address.absolute(address), destination)
+                if reference not in known:
+                    known.add(reference)
+                    references.append(reference)
 
     def _decode_linear(
         self, function: Function, start: int, end: int
@@ -227,13 +232,16 @@ class Uplifter:
         visited: set[int] = set()
         pending = deque([start])
         accepted_unknown_local = False
+        possible_entries = None
 
         while pending or accepted_unknown_local:
             if not pending:
+                if possible_entries is None:
+                    possible_entries = iter(sorted(instructions))
                 next_root = next(
                     (
                         address
-                        for address in sorted(instructions)
+                        for address in possible_entries
                         if address not in visited
                     ),
                     None,
@@ -291,12 +299,12 @@ class Uplifter:
                 if target_address not in visited:
                     pending.append(target_address)
 
-        unreachable = sorted(set(instructions) - visited)
-        if unreachable:
+        if len(visited) != len(instructions):
+            unreachable = set(instructions) - visited
             raise FunctionExtentError(
                 f"cannot uplift function {function.name}: "
                 f"{len(unreachable)} decoded instruction(s) are unreachable "
-                f"from entry {start:#x} (first at {unreachable[0]:#x})",
+                f"from entry {start:#x} (first at {min(unreachable):#x})",
                 end,
             )
 

@@ -138,6 +138,10 @@ class ISA(ABC):
         """Return inclusive bounds for a destination reachable from both call sites."""
         return None
 
+    def outline_call_target_intervals(self, first: int, last: int) -> tuple[tuple[int, int], ...] | None:
+        """Bound targets of a call anywhere in an inclusive source extent."""
+        return None
+
     def jump_displacement_range(self) -> JumpRange:
         """Return non-wrapping bounds for the recompiler's fixed-width direct jump."""
         raise NotImplementedError(f"fixed-width direct jump placement is unavailable for {self.name}")

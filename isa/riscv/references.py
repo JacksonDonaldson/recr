@@ -7,6 +7,7 @@ from itertools import product
 from typing import TYPE_CHECKING
 
 from isa.riscv.encoding import UPPER, sign_extend
+from isa.riscv import native_references
 
 if TYPE_CHECKING:
     from binary.binary import Binary
@@ -153,6 +154,7 @@ _ZERO = frozenset({0})
 _EMPTY: frozenset[int] = frozenset()
 _MAX_ALTERNATIVES = 128
 _PRESERVED = frozenset({2, 3, 4, 8, 9, *range(18, 28)})
+_NATIVE_MIN_BYTES = 1 << 14
 
 
 def _global_pointer_values(
@@ -174,7 +176,7 @@ def _global_pointer_values(
 
 def scan(
     binary: Binary, start: int, end: int, targets: Set[int], xlen: int,
-    gp: int | None,
+    gp: int | None, image_cache: native_references.ImageCache | None = None,
 ) -> Iterator[tuple[int, int]]:
     """Scan both possible instruction starts in each four-byte interval.
 
@@ -182,7 +184,19 @@ def scan(
     upper parcel of another instruction. Values propagate through either
     parcel length. Merging those streams intentionally permits false xrefs.
     """
-    data = memoryview(binary.read(start, end - start))
+    data = binary.read(start, end - start)
+    if len(data) == end - start and len(data) >= _NATIVE_MIN_BYTES:
+        references = native_references.scan(binary, data, start, targets, xlen, gp, image_cache)
+        if references is not None:
+            yield from references
+            return
+    yield from _scan(binary, memoryview(data), start, end, targets, xlen, gp)
+
+
+def _scan(
+    binary: Binary, data: memoryview, start: int, end: int, targets: Set[int], xlen: int,
+    gp: int | None,
+) -> Iterator[tuple[int, int]]:
     mask = (1 << xlen) - 1
     pending: dict[int, dict[int, frozenset[int]]] = {}
     gp_values = _global_pointer_values(data, start, mask, gp)
