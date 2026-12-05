@@ -533,6 +533,7 @@ def _build(
         if raw is None:
             image = Binary(compacted)
     space = Space(free, exports)
+    available_bytes = sum(region.end - region.start for region in space.ranges)
     trampolines = []
     trampoline_errors: list[str] = []
     for hook in hooks:
@@ -571,11 +572,12 @@ def _build(
             ) from exc
 
     patch_output = None
+    output_trampolines = trampolines
     if original_bytes is not None:
-        used_trampolines = [fragment for hook, fragment in zip(hooks, trampolines) if hook.name in imports]
+        output_trampolines = [fragment for hook, fragment in zip(hooks, trampolines) if hook.name in imports]
         ranges = select_patch_ranges(
             ((fragment.address, fragment.address + len(fragment.data))
-             for fragment in (*used_trampolines, *placed, *patches) if fragment.data),
+             for fragment in (*output_trampolines, *placed, *patches) if fragment.data),
             rewrites,
         )
         patch_output = build_patch_output(original_bytes, image, isa.pointer_size, ranges)
@@ -622,6 +624,14 @@ def _build(
             args.receipt.write_text(codezip._render_receipt(freed, modified), encoding="utf-8")
         except OSError as exc:
             raise ValueError(f"patched image written to {args.output}, but cannot write receipt to {args.receipt}. {exc}") from exc
+
+    used_bytes = sum(len(fragment.data) for fragment in chain(output_trampolines, placed))
+    source = "the raw manifest" if raw is not None and raw.freed is not None else "compaction"
+    print(
+        f"recr had {available_bytes:,} bytes available from {source}, used {used_bytes:,} bytes "
+        f"for the extension and trampolines, and left {available_bytes - used_bytes:,} bytes unused for placement.",
+        file=sys.stderr,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

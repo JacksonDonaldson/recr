@@ -705,6 +705,7 @@ def test_recr_patchstream_hooks_raw_image(firmware: Firmware, tmp_path: Path) ->
 @pytest.mark.parametrize("with_ghidra_export", [False, True], ids=["manifest", "ghidra"])
 def test_codezipless_uses_manifest_space(
     firmware: Firmware, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_ghidra_export: bool,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     def unexpected_compaction(*args, **kwargs):
         pytest.fail("codezipless should skip compaction and its cache")
@@ -729,10 +730,16 @@ def test_codezipless_uses_manifest_space(
     raw = read_raw_input(firmware.manifest, export)
     before = firmware.binary.read_bytes()
     assert main(args) == 0
+    summary = capsys.readouterr().err.splitlines()[-1]
     assert firmware.run(output, tmp_path / "hooked") == 24
     after = output.read_bytes()
     record = yaml.safe_load(receipt.read_text())
     assert record["freed"]
+    remaining = sum(item["length"] for item in record["freed"])
+    assert summary == (
+        f"recr had {length:,} bytes available from the raw manifest, used {length - remaining:,} bytes "
+        f"for the extension and trampolines, and left {remaining:,} bytes unused for placement."
+    )
     for item in record["freed"]:
         address, size = item["address"], item["length"]
         assert start <= address < address + size <= start + length

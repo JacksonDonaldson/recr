@@ -15,6 +15,7 @@ import argparse
 from collections.abc import Callable
 import logging
 from pathlib import Path
+import sys
 
 from elftools.common.exceptions import ELFError
 from elftools.elf.elffile import ELFFile
@@ -135,6 +136,7 @@ def run_pipeline(
     warn_invalid_extent: Callable[[Function, FunctionExtentError], None] | None = None,
     outline_rewrites: list[outliner.FunctionRewrite] | None = None,
     in_memory_receipt: dict[str, list[dict[str, int]]] | None = None,
+    report_space: bool = False,
 ) -> int:
     """Compact an image and write outputs, or fill a caller's in-memory receipt."""
     _configure_logging(args.verbose)
@@ -374,13 +376,27 @@ def run_pipeline(
             LOGGER.error("modified binary written to %s, but cannot write receipt to %s. %s", output, args.receipt, exc)
             return 1
 
+    if report_space:
+        remaining = sum(space.size for space in free_space)
+        used = 0
+        if outline_result is not None:
+            used = sum(
+                instruction.length
+                for block in outline_result.extracted_instructions
+                for instruction in block.instructions
+            )
+        print(
+            f"codezip reclaimed {remaining + used:,} bytes, used {used:,} bytes for outlined code, "
+            f"and left {remaining:,} bytes free in {len(free_space):,} ranges.",
+            file=sys.stderr,
+        )
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-    return run_pipeline(args)
+    return run_pipeline(args, report_space=True)
 
 
 if __name__ == "__main__":

@@ -323,7 +323,14 @@ def test_non_verbose_mode_does_not_pretty_print(
     )
 
     assert result == 0
-    assert capsys.readouterr().out == ""
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    remaining = sum(size for _, size in FREE_RANGES)
+    used = len(SHARED_BLOCK)
+    assert captured.err.splitlines()[-1] == (
+        f"codezip reclaimed {remaining + used} bytes, used {used} bytes for outlined code, "
+        f"and left {remaining} bytes free in {len(FREE_RANGES)} ranges."
+    )
 
 
 def test_missing_export_is_reported_as_an_error(

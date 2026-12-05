@@ -123,7 +123,7 @@ def _apply_patchstream(image: Binary, data: bytes, word_format: str) -> bytes:
     return image.image_bytes()
 
 
-def test_recr_writes_elf_and_patchstream_together(input_image, tmp_path):
+def test_recr_writes_elf_and_patchstream_together(input_image, tmp_path, capsys):
     binary, export = input_image
     args = [str(binary), str(export), str(FIXTURES / "sample.rec")]
     output = tmp_path / "hooked"
@@ -131,12 +131,17 @@ def test_recr_writes_elf_and_patchstream_together(input_image, tmp_path):
     patch = tmp_path / "hooked.patch"
     before = binary.read_bytes()
     assert main([*args, "-o", str(output), "-r", str(receipt), "--patchstream", str(patch)]) == 0
+    patch_summary = capsys.readouterr().err.splitlines()[-1]
     assert _apply_patchstream(Binary(binary), patch.read_bytes(), "Q") == output.read_bytes()
     full_output, full_receipt = tmp_path / "full", tmp_path / "full.yaml"
     assert main([*args, "-o", str(full_output), "-r", str(full_receipt)]) == 0
+    full_summary = capsys.readouterr().err.splitlines()[-1]
     full, minimal, original = Binary(full_output), Binary(output), Binary(binary)
     freed = yaml.safe_load(full_receipt.read_text())["freed"]
     assert freed
+    remaining = sum(region["length"] for region in freed)
+    assert full_summary.endswith(f"and left {remaining:,} bytes unused for placement.")
+    assert patch_summary == full_summary  # The hook calls its original through the trampoline.
     for region in freed:
         start, length = region["address"], region["length"]
         assert full.read(start, length) == b"\xff" * length

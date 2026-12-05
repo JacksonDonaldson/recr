@@ -172,6 +172,8 @@ Implemented:
   Recr compacts raw images in memory and reads the freed and modified ranges
   directly from the compaction pass. Validation and placement errors
   leave the output, receipt, and patch stream untouched.
+  Successful builds report available, used, and unused placement bytes on
+  stderr. Patch-stream usage counts the trampolines included in the output.
   Relocation errors identify the section offset, symbol, and encoding limit
   when known. Placement errors report permissions, alignment, and available
   cleared space. Hook errors identify conflicting entries or reference addresses.
@@ -463,6 +465,8 @@ Implemented:
   outliner, fills every remaining free range with `0xff`, and writes the
   modified binary to `--output` (default `<binary>.codezip`). `--receipt PATH`
   also writes a YAML receipt with `freed` and `modified` ranges.
+  Successful CLI runs report reclaimed bytes, outlining usage, and remaining
+  free space on stderr.
   `-v/--verbose` logs pipeline progress, parser warnings, free-space results,
   outline selections, and per-function results, and pretty-prints every
   uplifted function. `test/test_codezip.py` covers the CLI flags, verbose
