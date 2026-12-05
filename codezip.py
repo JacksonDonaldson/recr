@@ -16,13 +16,18 @@ from collections.abc import Callable
 import logging
 from pathlib import Path
 
+from elftools.common.exceptions import ELFError
+from elftools.elf.elffile import ELFFile
+
 from binary.binary import Binary
+from binary.elf import ELF
 from gpu import BackendError, fail_on_fallback, prepare as prepare_cuda
 from input_parser import ParseError, parse_re_file
 from ir import FreeSpace, Function
 from isa import ISA_REGISTRY
 from optimizers import function_remover, outliner
 from parsers.base import ParseResult
+from recompiler.target import CORTEX_M3, executable_target
 from uplifter import FunctionExtentError, FunctionFallthroughError, Uplifter
 
 LOGGER = logging.getLogger("codezip")
@@ -162,7 +167,33 @@ def run_pipeline(
             LOGGER.error("cannot open binary %s: %s", args.binary, exc)
             return 1
 
-    if parsed.functions and isa_name in ISA_REGISTRY:
+    if isa_name == CORTEX_M3.isa and isinstance(binary, ELF):
+        try:
+            with args.binary.open("rb") as stream:
+                elf = ELFFile(stream)
+                if executable_target(elf) != CORTEX_M3:
+                    raise ValueError("expected a Cortex-M3 ELF")
+                entry = elf.header.e_entry & ~1
+                executable = [
+                    (segment["p_vaddr"], segment["p_vaddr"] + segment["p_filesz"])
+                    for segment in elf.iter_segments() if segment["p_type"] == "PT_LOAD" and segment["p_flags"] & 1
+                ]
+            for function in parsed.functions:
+                start = function.start_address
+                end = start + function.length
+                if not any(lo <= start < end <= hi for lo, hi in executable):
+                    raise ValueError(f"function {function.name!r} at {start:#x} is outside file-backed executable memory")
+                if start <= entry < end:
+                    protected_entries |= {start}
+            ordered = sorted(parsed.functions, key=lambda function: function.start_address)
+            for previous, current in zip(ordered, ordered[1:]):
+                if current.start_address < previous.start_address + previous.length:
+                    raise ValueError(f"function {current.name!r} overlaps {previous.name!r}")
+        except (ELFError, OSError, ValueError) as exc:
+            LOGGER.error("cannot use Cortex-M3 ELF %s. %s", args.binary, exc)
+            return 1
+
+    if parsed.functions and isa_name in ISA_REGISTRY and isa_name != CORTEX_M3.isa:
         prepare_cuda()
     try:
         uplifter = Uplifter(isa_name, binary)

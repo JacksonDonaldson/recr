@@ -46,6 +46,7 @@ class ISA(ABC):
     name: ClassVar[str] = ""
     supports_outlining: ClassVar[bool] = False
     pointer_size: ClassVar[int] = 0
+    track_interior_references: ClassVar[bool] = False
 
     @abstractmethod
     def disassemble(self, binary: "Binary", address: int) -> Instruction:
@@ -54,6 +55,9 @@ class ISA(ABC):
 
     def prepare_disassembly(self, binary: "Binary", functions: Sequence["Function"]) -> None:
         """Optionally batch decoding for the supplied function extents."""
+
+    def apply_decode_context(self, instructions: Sequence[Instruction]) -> None:
+        """Apply context that spans instructions in one linear function extent."""
 
     @abstractmethod
     def decode_flows(self, binary: "Binary", address: int) -> DecodedFlow:

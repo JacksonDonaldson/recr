@@ -1,0 +1,273 @@
+"""Exercise Cortex-M3 ELF and raw firmware through the command-line entry points."""
+
+from pathlib import Path
+import shutil
+import subprocess
+import xml.etree.ElementTree as ET
+
+from elftools.elf.elffile import ELFFile
+import pytest
+import yaml
+
+from binary.binary import Binary
+import codezip
+from isa import create_isa
+from recr import main
+from recompiler.exports import Exports, Segment
+from recompiler.placement import Object, Space, place, validate_relocations
+from recompiler.raw import read_raw_input
+from recompiler.target import CORTEX_M3
+from test.test_recr import _apply_patchstream
+
+
+_BASE = 0x08001000
+_FIRMWARE = r"""
+.syntax unified
+.thumb
+.text
+.global _start, transform, helper, vector_handler, address_target, spare
+
+.macro start name
+    .type \name,%function
+    .thumb_func
+\name:
+.endm
+.macro end name
+    .size \name, . - \name
+.endm
+
+start _start
+    movw r3,#:lower16:address_target
+    movt r3,#:upper16:address_target
+    movs r0,#3
+    bl transform
+    movs r7,#1
+    svc #0
+    bx lr
+end _start
+
+start transform
+    ldr.n r1, literal
+    adds r0,r0,r1
+    lsls r0,r0,#1
+    bx lr
+end transform
+
+start helper
+    adds r0,#4
+    bx lr
+end helper
+
+start vector_handler
+    bx lr
+end vector_handler
+
+start address_target
+    bx lr
+end address_target
+
+start spare
+    .rept 96
+    eors r1,r1
+    .endr
+    bx lr
+end spare
+
+.balign 4
+literal:
+.word 5
+.global vector
+vector:
+.word vector_handler
+"""
+
+
+def build(directory: Path, source: str, cpu: str = "cortex-m3") -> Path:
+    assembly, elf = directory / "firmware.S", directory / "firmware.elf"
+    assembly.write_text(source)
+    subprocess.run([
+        "arm-none-eabi-gcc", f"-mcpu={cpu}", "-mthumb", "-nostdlib", f"-Wl,-Ttext={_BASE:#x}",
+        assembly, "-o", elf,
+    ], check=True, capture_output=True)
+    return elf
+
+
+@pytest.fixture
+def firmware(tmp_path):
+    elf = build(tmp_path, _FIRMWARE)
+    xml, manifest, raw = (tmp_path / name for name in ("functions.xml", "firmware.yaml", "firmware.bin"))
+    program = ET.Element("PROGRAM")
+    ET.SubElement(program, "PROCESSOR", LANGUAGE_PROVIDER="ARM:LE:32:Cortex:default", ENDIAN="little")
+    functions = ET.SubElement(program, "FUNCTIONS")
+    records = {}
+    with elf.open("rb") as stream:
+        image = ELFFile(stream)
+        text = image.get_section_by_name(".text").data()
+        symtab = image.get_section_by_name(".symtab")
+        for name in ("_start", "transform", "helper", "vector_handler", "address_target", "spare"):
+            symbol, = symtab.get_symbol_by_name(name)
+            start, size = symbol["st_value"] & ~1, symbol["st_size"]
+            node = ET.SubElement(functions, "FUNCTION", NAME=name, ENTRY_POINT=f"{start:x}")
+            ET.SubElement(node, "ADDRESS_RANGE", START=f"{start:x}", END=f"{start + size - 1:x}")
+            records[name] = {"start_address": start, "length": size}
+            if name in ("transform", "helper"):
+                ET.SubElement(node, "TYPEINFO_CMT").text = f"int {name}(int value)"
+                ET.SubElement(node, "RETURN_TYPE", DATATYPE="int")
+                ET.SubElement(node, "REGISTER_VAR", NAME="value", DATATYPE="int", REGISTER="r0")
+                records[name]["declaration"] = f"int {name}(int value);"
+        vector, = symtab.get_symbol_by_name("vector")
+        vector_address = vector["st_value"]
+    ET.ElementTree(program).write(xml)
+    raw.write_bytes(text)
+    manifest.write_text(yaml.safe_dump({
+        "binary": raw.name,
+        "isa": "cortex_m3",
+        "regions": [{"start_address": _BASE, "file_offset": 0, "length": len(text)}],
+        "entry_points": [_BASE | 1],
+        "functions": records,
+    }))
+    return elf, xml, raw, manifest, records, vector_address
+
+
+def _run(executable: Path) -> int:
+    # Linux user mode needs an A-profile CPU. The fixture uses only ARMv7-M
+    # instructions and the Linux exit syscall to report the firmware result.
+    emulator = shutil.which("qemu-arm-static") or "qemu-arm"
+    return subprocess.run([emulator, "-cpu", "cortex-a15", executable], timeout=10).returncode
+
+
+def _wrap(elf: Path, raw: Path, output: Path) -> Path:
+    image = bytearray(elf.read_bytes())
+    with elf.open("rb") as stream:
+        offset = ELFFile(stream).get_section_by_name(".text")["sh_offset"]
+    text = raw.read_bytes()
+    image[offset:offset + len(text)] = text
+    output.write_bytes(image)
+    output.chmod(0o755)
+    return output
+
+
+@pytest.mark.parametrize("mode", ["elf", "raw", "codezipless"])
+def test_hook_calls_original_and_thumb_function_pointer(firmware, tmp_path, mode):
+    elf, xml, raw, manifest, records, _ = firmware
+    raw_input = mode != "elf"
+    source, output, patch = (tmp_path / name for name in ("hook.rec", "patched", "patch"))
+    source.write_text("int @transform(int value) { int (*volatile fn)(int) = helper; return fn(transform(value)) + 1; }")
+    inputs = [manifest] if raw_input else [elf, xml]
+    options = []
+    if mode == "codezipless":
+        document = yaml.safe_load(manifest.read_text())
+        spare = records["spare"]
+        document["freed"] = [{"address": spare["start_address"], "length": spare["length"]}]
+        manifest.write_text(yaml.safe_dump(document))
+        options.append("--codezipless")
+    assert _run(elf) == 16
+    assert main([*map(str, inputs), str(source), "-o", str(output), "-p", str(patch), *options]) == 0
+    assert output.stat().st_size == (raw if raw_input else elf).stat().st_size
+    image = read_raw_input(manifest).binary if raw_input else Binary(elf)
+    assert output.read_bytes() == _apply_patchstream(image, patch.read_bytes(), "I")
+    if raw_input:
+        executable = _wrap(elf, output, tmp_path / "patched.elf")
+    else:
+        executable = output
+    assert _run(executable) == 21
+
+
+def test_codezip_preserves_entry_and_vector_targets(firmware, tmp_path):
+    elf, xml, _, _, records, _ = firmware
+    output, receipt = tmp_path / "compacted", tmp_path / "receipt.yaml"
+    assert codezip.main([str(elf), str(xml), "-o", str(output), "--receipt", str(receipt)]) == 0
+    assert _run(output) == 16
+    freed = {record["address"] for record in yaml.safe_load(receipt.read_text())["freed"]}
+    assert freed == {records[name]["start_address"] for name in ("spare", "helper")}
+
+
+def test_thumb_pointer_into_hook_window_preserves_existing_outputs(firmware, tmp_path, capsys):
+    _, _, raw, manifest, records, vector = firmware
+    data = bytearray(raw.read_bytes())
+    target = records["transform"]["start_address"] + 2
+    data[vector - _BASE:vector - _BASE + 4] = (target | 1).to_bytes(4, "little")
+    raw.write_bytes(data)
+    source, output, receipt = (tmp_path / name for name in ("hook.rec", "output", "receipt"))
+    source.write_text("int @transform(int value) { return value + 1; }")
+    output.write_bytes(b"existing output")
+    receipt.write_bytes(b"existing receipt")
+    assert main([str(manifest), str(source), "-o", str(output), "-r", str(receipt)]) == 1
+    assert f"into its entry window at {target:#x}" in capsys.readouterr().err
+    assert output.read_bytes() == b"existing output"
+    assert receipt.read_bytes() == b"existing receipt"
+
+
+def test_thumb_it_in_hook_window_is_rejected(firmware, tmp_path, capsys):
+    _, _, raw, manifest, records, _ = firmware
+    data = bytearray(raw.read_bytes())
+    offset = records["transform"]["start_address"] - _BASE
+    data[offset:offset + 2] = bytes.fromhex("18bf")  # IT NE
+    raw.write_bytes(data)
+    source = tmp_path / "hook.rec"
+    source.write_text("int @transform(int value) { return value + 1; }")
+    assert main([str(manifest), str(source)]) == 1
+    assert "cannot move Thumb control flow or an IT block" in capsys.readouterr().err
+    assert not raw.with_suffix(".bin.recr").exists()
+
+
+def test_rejects_armv7em_elf(tmp_path, capsys):
+    elf = build(tmp_path, _FIRMWARE, "cortex-m4")
+    source = tmp_path / "hook.rec"
+    source.write_text("")
+    # The export is parsed before the ABI is checked.
+    xml = tmp_path / "functions.xml"
+    xml.write_text('<PROGRAM><PROCESSOR LANGUAGE_PROVIDER="ARM:LE:32:Cortex:default"/></PROGRAM>')
+    assert main([str(elf), str(xml), str(source)]) == 1
+    assert "requires ARMv7-M" in capsys.readouterr().err
+
+
+def test_arm_static_relocations_match_gnu_linker(tmp_path):
+    source = tmp_path / "fixups.s"
+    source.write_text("""
+.syntax unified
+.thumb
+.section .text,"ax"
+.global fixture
+.thumb_func
+fixture:
+    bl remote
+    b.w remote
+    bne.w remote
+    movw r0,#:lower16:remote+4
+    movt r0,#:upper16:remote+4
+    .word remote
+    .word remote - .
+""")
+    remote = tmp_path / "remote.s"
+    remote.write_text("""
+.syntax unified
+.thumb
+.section .remote,"ax"
+.global remote
+.thumb_func
+remote:
+    bx lr
+""")
+    obj, target_obj = tmp_path / "fixups.o", tmp_path / "remote.o"
+    for asm, output in ((source, obj), (remote, target_obj)):
+        subprocess.run(["arm-none-eabi-as", "-mcpu=cortex-m3", "-o", output, asm], check=True)
+    linked = tmp_path / "oracle.elf"
+    destination = _BASE - 0x1000
+    subprocess.run([
+        "arm-none-eabi-ld", "-e", "fixture", "-Ttext", hex(_BASE), f"--section-start=.remote={destination:#x}",
+        "-o", linked, obj, target_obj,
+    ], check=True, capture_output=True)
+    with linked.open("rb") as stream:
+        expected = ELFFile(stream).get_section_by_name(".text").data()
+    object_ = Object.read(obj, CORTEX_M3)
+    imports = {"remote": destination}
+    assert validate_relocations(object_, imports, CORTEX_M3) == []
+    exports = Exports({}, {}, {}, [Segment(_BASE, len(expected), len(expected), 5)], [], set(), CORTEX_M3)
+    space = Space([(_BASE, len(expected))], exports)
+    fragments = place(
+        object_, space, imports, create_isa("cortex_m3"), CORTEX_M3, thumb_imports=frozenset(imports),
+    )
+    assert len(fragments) == 1
+    assert fragments[0].address == _BASE
+    assert fragments[0].data == expected

@@ -14,7 +14,7 @@ from ir import Address, Instruction, InstructionType, JumpRange
 from isa.isa import ISA
 from isa.riscv.encoding import UPPER, relative_immediate
 from isa.x86_64 import X86_64ISA
-from recompiler import riscv
+from recompiler import arm, riscv
 from recompiler.exports import Exports
 from recompiler.target import X86_64, Target
 
@@ -32,6 +32,8 @@ class Symbol:
     name: str
     section: int | str
     offset: int
+    thumb: bool = False
+    section_symbol: bool = False
 
 
 @dataclass(frozen=True)
@@ -137,20 +139,24 @@ class Object:
             if symtab is None:
                 raise ValueError("the extension object has no .symtab symbol table. Check for strip options in the compiler command")
             for entry in symtab.iter_symbols():
+                if target.machine == "EM_ARM" and entry.name.split(".")[0] == "$a":
+                    raise ValueError("Cortex-M3 extension contains ARM-state code")
                 if entry.name and entry["st_shndx"] in sections:
-                    symbols[entry.name] = _symbol(entry)
+                    symbols[entry.name] = _symbol(entry, target)
             for section in elf.iter_sections():
                 if not isinstance(section, RelocationSection) or section["sh_info"] not in sections:
                     continue
-                if not section.is_RELA():
+                explicit = section.is_RELA()
+                if not explicit and target.machine != "EM_ARM":
                     raise ValueError(f"extension relocations require explicit addends. Section {section.name!r} uses REL")
                 destination = sections[section["sh_info"]]
                 for entry in section.iter_relocations():
                     kind = entry["r_info_type"]
                     if kind and not (target.machine == "EM_RISCV" and kind == riscv.RELAX):
+                        offset = entry["r_offset"]
+                        addend = entry["r_addend"] if explicit else arm.implicit_addend(destination.data, offset, kind)
                         destination.relocations.append(Relocation(
-                            entry["r_offset"], kind,
-                            _symbol(symtab.get_symbol(entry["r_info_sym"])), entry["r_addend"],
+                            offset, kind, _symbol(symtab.get_symbol(entry["r_info_sym"]), target), addend,
                         ))
         return cls(sections, symbols)
 
@@ -164,6 +170,8 @@ class Object:
 def _relocation_name(kind: int, target: Target) -> str:
     if target.machine == "EM_RISCV":
         return riscv.relocation_name(kind)
+    if target.machine == "EM_ARM":
+        return arm.relocation_name(kind)
     return _X86_RELOCATION_NAMES.get(kind, f"x86-64 relocation type {kind}")
 
 
@@ -184,6 +192,9 @@ def validate_relocations(object_: Object, imports: dict[str, int], target: Targe
                 if target.machine == "EM_RISCV":
                     riscv.validate_relocation(object_, relocation, value, target.bits)
                     width, signed = riscv.ABSOLUTE_WIDTHS.get(relocation.kind), False
+                elif target.machine == "EM_ARM":
+                    arm.validate_relocation(section, relocation)
+                    continue
                 else:
                     if relocation.kind not in _X86_RELOCATION_FORMATS:
                         raise ValueError(f"unsupported x86-64 relocation {relocation.kind}")
@@ -203,8 +214,12 @@ def validate_relocations(object_: Object, imports: dict[str, int], target: Targe
     return errors
 
 
-def _symbol(entry) -> Symbol:
-    return Symbol(entry.name, entry["st_shndx"], entry["st_value"])
+def _symbol(entry, target: Target) -> Symbol:
+    value = entry["st_value"]
+    kind = entry["st_info"]["type"]
+    thumb = target.machine == "EM_ARM" and kind == "STT_FUNC" and bool(value & 1)
+    section_symbol = target.machine == "EM_ARM" and kind == "STT_SECTION"
+    return Symbol(entry.name, entry["st_shndx"], value & ~1 if thumb else value, thumb, section_symbol)
 
 
 @dataclass(frozen=True)
@@ -491,7 +506,7 @@ def _split(
 
 def place(
     object_: Object, space: Space, imports: dict[str, int], isa: ISA, target: Target = X86_64,
-    *, hook_entries: dict[Symbol, int] | None = None,
+    *, hook_entries: dict[Symbol, int] | None = None, thumb_imports: frozenset[str] = frozenset(),
 ) -> list[Fragment]:
     jump = isa.jump_displacement_range()
     entry_bounds: dict[int | str, dict[int, tuple[int, int]]] = {}
@@ -520,10 +535,17 @@ def place(
             upper = min(end - offset for offset, (_, end) in sites.items())
             bounds = lower, upper
             near = (lower + upper) // 2
-        alignment = max(section.alignment, target.alignment) if section.flags & 4 else section.alignment
+        alignment = section.alignment
+        if section.flags & 4:
+            alignment = max(alignment, 4 if target.machine == "EM_ARM" else target.alignment)
         address = space.allocate(len(section.data), alignment, section.permissions, bounds=bounds, near=near)
         if address is not None:
             section.fragments.append(Fragment(address, bytearray(section.data)))
+        elif target.machine == "EM_ARM":
+            raise ValueError(
+                f"insufficient cleared space for {section.name} ({len(section.data)} contiguous bytes). "
+                f"The section {space.describe_capacity(alignment, section.permissions, bounds)}"
+            )
         elif sites and section.flags & 4:
             _split(section, space, isa, target, sites, jump)
         elif section.flags & 4:
@@ -545,6 +567,8 @@ def place(
             try:
                 if target.machine == "EM_RISCV":
                     riscv.apply(object_, section, relocation, resolve, target.bits)
+                elif target.machine == "EM_ARM":
+                    arm.apply(object_, section, relocation, imports, thumb_imports)
                 else:
                     _apply_x86(object_, section, relocation, imports, isa)
             except ValueError as exc:

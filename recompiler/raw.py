@@ -101,12 +101,14 @@ def _declarations(records: dict) -> dict[str, str]:
     return declarations
 
 
-def _entry_points(binary: RawBinary, records: object) -> set[int]:
+def _entry_points(binary: RawBinary, records: object, *, thumb: bool = False) -> set[int]:
     if not isinstance(records, list):
         raise ValueError("'entry_points' must be a list of executable virtual addresses")
     entries = set()
     for index, value in enumerate(records, 1):
         address = _integer(value, f"entry point {index}")
+        if thumb:
+            address &= ~1
         try:
             region = binary.region_at(address)
         except ValueError:
@@ -227,7 +229,7 @@ def read_raw_input(
     symbols = _symbols(symbol_records, address_limit)
     binary = RawBinary(manifest.parent / path, file_regions, symbols)
     parsed.functions = _check_functions(binary, parsed.functions, target.alignment, warn)
-    entries = _entry_points(binary, document.get("entry_points", []))
+    entries = _entry_points(binary, document.get("entry_points", []), thumb=target.machine == "EM_ARM")
     declared_references = entries | set(symbols.values())
     points = sorted(declared_references)
     freed = _freed_ranges(binary, document.get("freed"), points) if codezipless else None

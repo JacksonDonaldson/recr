@@ -56,9 +56,18 @@ def parse_with_program(filename: str) -> tuple[ParseResult, ET.Element]:
     functions: list[Function] = []
     switch_case_ranges: list[tuple[int, int]] = []
     artificial_ranges = _find_artificial_ranges(root)
+    try:
+        isa = _detect_isa(root)
+    except ParseError as exc:
+        raise ParseError(f"cannot identify the ISA in Ghidra XML {filename}. {exc}") from exc
 
-    for element in root.findall("./FUNCTIONS/FUNCTION"):
+    elements = root.findall("./FUNCTIONS/FUNCTION")
+    thumb_aliases = _thumb_aliases(elements) if isa == "cortex_m3" else set()
+    for element in elements:
         name = element.get("NAME", "")
+        if element in thumb_aliases:
+            warnings.append(f"skipping Thumb-tagged duplicate {name!r} at {element.get('ENTRY_POINT')}")
+            continue
         if is_switch_case(name):
             try:
                 ranges = _address_ranges(element)
@@ -73,12 +82,26 @@ def parse_with_program(filename: str) -> tuple[ParseResult, ET.Element]:
         if function is not None:
             functions.append(function)
 
-    try:
-        isa = _detect_isa(root)
-    except ParseError as exc:
-        raise ParseError(f"cannot identify the ISA in Ghidra XML {filename}. {exc}") from exc
     result = ParseResult(isa=isa, functions=functions, warnings=warnings, switch_case_ranges=switch_case_ranges)
     return result, root
+
+
+def _thumb_aliases(elements: list[ET.Element]) -> set[ET.Element]:
+    """Recognize Ghidra's one-byte record for a duplicate Thumb-tagged symbol."""
+    entries = set()
+    candidates = []
+    for element in elements:
+        name = element.get("NAME")
+        try:
+            entry = _parse_hex(element.get("ENTRY_POINT", ""))
+            if entry & 1:
+                if _address_ranges(element) == [(entry, entry)]:
+                    candidates.append((name, entry, element))
+            else:
+                entries.add((name, entry))
+        except ValueError:
+            continue
+    return {element for name, entry, element in candidates if name and (name, entry - 1) in entries}
 
 
 def _detect_isa(root: ET.Element) -> str:
@@ -104,6 +127,8 @@ def _detect_isa(root: ET.Element) -> str:
             if parts[2] in ("32", "64"):
                 return f"riscv{parts[2]}"
         raise ParseError(f"unsupported Ghidra processor: {language!r}")
+    if parts[:4] == ["ARM", "LE", "32", "CORTEX"]:
+        return "cortex_m3"
     if name == "riscv":
         if (processor.get("ENDIAN") or "little").lower() != "little":
             raise ParseError(f"unsupported Ghidra processor endianness: {processor.get('ENDIAN')!r}")

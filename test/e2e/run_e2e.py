@@ -530,7 +530,7 @@ def _clear_ghidra_project(layout: Layout, project_name: str) -> None:
 
 
 def _ghidra_export(
-    layout: Layout, target: Target, name: str
+    layout: Layout, target: Target, name: str, *, processor: str | None = None,
 ) -> Path:
     binary = _real_binary(layout, target, name)
     output = layout.results / f"{name}.xml"
@@ -543,6 +543,7 @@ def _ghidra_export(
         and isinstance(record, dict)
         and record.get("binary_sha256") == binary_digest
         and record.get("script_sha256") == script_digest
+        and record.get("processor") == processor
     ):
         print(f"reusing Ghidra export {output}")
         return output
@@ -558,6 +559,7 @@ def _ghidra_export(
             project_name,
             "-import",
             str(binary),
+            *(["-processor", processor] if processor else []),
             "-scriptPath",
             str(GHIDRA_SCRIPT_DIR),
             "-postScript",
@@ -578,6 +580,7 @@ def _ghidra_export(
     exports[name] = {
         "binary_sha256": binary_digest,
         "script_sha256": script_digest,
+        "processor": processor,
     }
     _write_json(layout.export_manifest, exports)
     return output

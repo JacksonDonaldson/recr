@@ -1,0 +1,120 @@
+"""Thumb immediate fields used by relocation and hook jumps."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from ir import JumpRange
+
+
+def sign_extend(value: int, bits: int) -> int:
+    sign = 1 << (bits - 1)
+    return (value ^ sign) - sign
+
+
+@dataclass(frozen=True)
+class Branch:
+    width: int
+    fields: tuple[tuple[int, int, int], ...]
+    signed: bool = True
+    complemented_j: bool = False
+
+    def displacement(self, word: int) -> int:
+        if self.complemented_j and not word & (1 << 10):
+            word ^= (1 << 29) | (1 << 27)
+        value = sum(
+            ((word >> encoded) & ((1 << size) - 1)) << logical
+            for encoded, logical, size in self.fields
+        )
+        return sign_extend(value, self.width) if self.signed else value
+
+    def encode(self, word: int, displacement: int) -> bytes:
+        limit = 1 << (self.width - 1) if self.signed else 1 << self.width
+        lower = -limit if self.signed else 0
+        upper = limit - 2
+        if not lower <= displacement <= upper or displacement & 1:
+            raise ValueError(f"Thumb branch displacement {displacement:+#x} must be even and in [{lower:+#x}, {upper:+#x}]")
+        for encoded, logical, size in self.fields:
+            mask = (1 << size) - 1
+            word = (word & ~(mask << encoded)) | (((displacement >> logical) & mask) << encoded)
+        if self.complemented_j and not word & (1 << 10):
+            word ^= (1 << 29) | (1 << 27)
+        return word.to_bytes(4 if self.width >= 21 else 2, "little")
+
+
+B16 = Branch(12, ((0, 1, 11),))
+BC16 = Branch(9, ((0, 1, 8),))
+CB = Branch(7, ((3, 1, 5), (9, 6, 1)), signed=False)
+BC32 = Branch(21, ((16, 1, 11), (0, 12, 6), (29, 18, 1), (27, 19, 1), (10, 20, 1)))
+B32 = Branch(25, ((16, 1, 11), (0, 12, 10), (27, 22, 1), (29, 23, 1), (10, 24, 1)), complemented_j=True)
+JUMP_RANGE = JumpRange(4 - (1 << 24), 2 + (1 << 24))
+
+
+def it_mask(word: int, length: int) -> int:
+    return word & 15 if length == 2 and word & 0xFF00 == 0xBF00 else 0
+
+
+def branch_encoding(word: int, length: int) -> Branch | None:
+    if length == 2:
+        if word & 0xF800 == 0xE000:
+            return B16
+        if word & 0xF000 == 0xD000 and ((word >> 8) & 15) < 14:
+            return BC16
+        if word & 0xF500 == 0xB100:
+            return CB
+    elif word & 0xF800 == 0xF000:
+        second = (word >> 16) & 0xD000
+        if second in (0x9000, 0xD000):
+            return B32
+        if second == 0x8000 and ((word >> 6) & 15) < 14:
+            return BC32
+    return None
+
+
+def check_address(address: int) -> None:
+    if not 0 <= address < (1 << 32) or address & 1:
+        raise ValueError(f"Thumb address {address:#x} must be halfword aligned and fit in 32 bits")
+
+
+def jump(source: int, destination: int) -> bytes:
+    check_address(source)
+    check_address(destination)
+    return B32.encode(0x9000F000, destination - (source + 4))
+
+
+def mov_immediate(word: int) -> int:
+    return ((word & 15) << 12) | ((word & 0x400) << 1) | ((word >> 20) & 0x700) | ((word >> 16) & 255)
+
+
+def set_mov_immediate(word: int, value: int) -> int:
+    return (
+        (word & ~0x70FF040F) | ((value >> 12) & 15) | ((value >> 1) & 0x400)
+        | ((value & 0x700) << 20) | ((value & 255) << 16)
+    )
+
+
+def pc_data_offset(word: int, length: int) -> int | None:
+    """Offset from the word-aligned Thumb PC for supported literal and ADR forms."""
+    if length == 2:
+        if word & 0xF800 in (0x4800, 0xA000):
+            return (word & 255) * 4
+    elif word & 0xFF7F in (0xF81F, 0xF83F, 0xF85F, 0xF91F, 0xF93F):
+        offset = (word >> 16) & 0xFFF
+        return offset if word & 0x80 else -offset
+    elif word & 0xFBFF in (0xF20F, 0xF2AF):
+        offset = mov_immediate(word) & 0xFFF
+        return -offset if word & 0x80 else offset
+    return None
+
+
+def encode_pc_data(word: int, length: int, offset: int) -> bytes:
+    if length == 2 and 0 <= offset <= 1020 and offset % 4 == 0:
+        return ((word & ~255) | (offset // 4)).to_bytes(2, "little")
+    if length == 4 and abs(offset) <= 4095:
+        if word & 0xFBFF in (0xF20F, 0xF2AF):
+            word = set_mov_immediate(word, abs(offset)) | 15
+            word = (word | 0xA0) if offset < 0 else (word & ~0xA0)
+        else:
+            word = (word & ~0x0FFF0080) | (abs(offset) << 16) | (0x80 if offset >= 0 else 0)
+        return word.to_bytes(4, "little")
+    raise ValueError(f"Thumb PC-relative data offset {offset:+#x} does not fit its {length}-byte encoding")

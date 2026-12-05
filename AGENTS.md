@@ -48,6 +48,19 @@ When in doubt, be conservative: reject an optimization rather than risk changing
 
 ## Decoder implementation checklist
 
+- Ship every new ISA with test coverage comparable to x86-64 in breadth and
+  depth. Use `test/isa/test_intel_manual.py`, `test/isa/test_malformed.py`,
+  and the x86-64 state and relocation tests as the baseline. Include a
+  corpus spanning the supported instruction forms, exact expected state
+  effects across the corpus, control-flow checks, systematic rejection of
+  malformed and truncated encodings, and relocation checks against an
+  independent assembler where available. Judge parity by the instruction
+  forms and behaviors exercised, regardless of how pytest groups the cases.
+- Ship a runnable end-to-end workload for every new ISA. Use the x86-64 and
+  RV64 pcre2 checks as the baseline. Build and run a substantial workload on
+  the target hardware or a suitable emulator before and after rewriting,
+  compare its observable results, and verify the freed and modified ranges
+  against the receipt. Expose the check as a documented test target.
 - Treat spec-format data as untrusted. Enumerate every constant kind and
   selector; unknown values must raise `SlaError`, not return `None`. Silent
   `None` returns hide missing P-code writes and varnode locations.
@@ -102,6 +115,20 @@ When in doubt, be conservative: reject an optimization rather than risk changing
 
 Implemented:
 
+- Cortex-M3 support for little-endian ARMv7-M soft-float ELF and raw firmware.
+  `isa: cortex_m3` or Ghidra's `ARM:LE:32:Cortex` selects the Thumb backend.
+  The CPU decoder models IT blocks and recovers direct branches, vector
+  pointers, and addresses assembled by MOVW/MOVT. Recr uses
+  `arm-none-eabi-gcc`, fixed-width B.W hooks, tagged Thumb function pointers,
+  and contiguous extension sections. Entry windows containing IT blocks
+  or control transfers are rejected. Cortex-M3 outlining and CUDA are
+  unavailable. GNU binutils and QEMU user-mode tests cover relocations,
+  ELF and raw hooks, and 32-bit patch stream replay.
+  The 5,695-instruction GNU-assembled corpus checks exact state and control flow,
+  proper prefixes, and byte-range decoding. Additional tests cover malformed
+  operand combinations, Thumb IT effects, and fixed-width relocation at
+  GNU assembler encoding limits.
+  Ghidra's one-byte Thumb-tagged duplicates of even entries are ignored.
 - `pyproject.toml` defines the `recr` distribution for editable and wheel installs.
   The distribution and `recr --version` use the same integer version from `recr.py`.
   It provides the `codezip` and `recr` commands and bundles the x86-64 and RISC-V
@@ -461,7 +488,8 @@ Implemented:
   The standalone freed-byte breakdown is `pcre2test` 519 bytes in 60 ranges
   and `pcre2grep` 2161 bytes in 51 ranges (2680 bytes total), the same counts
   before and after CUDA stack-slot checking, table reuse, the RISC-V build
-  optimizations, `recr --cuda` support, and `recr --codezipless` support. Both images and
+  optimizations, `recr --cuda` and `recr --codezipless` support, and Cortex-M3
+  support. Both images and
   receipts match byte for byte across the CPU and CUDA outlining paths. Before
   fallthrough extents were skipped, the counts were 515 and 2146 bytes (2661 total).
   The pre-red-zone baseline was 360 and 2105 bytes (2465 total).
@@ -478,6 +506,11 @@ Implemented:
   Before fallthrough extents were skipped, `pcre2grep` freed 2654 bytes in
   91 ranges (4294 total).
   The RV64 pre-outlining counts were 112 and 2056 bytes (2168 total).
+- `make -C test e2e-cortex-m3` builds pinned pcre2 as ARMv7-M firmware,
+  checks 8,558 plain and UTF cases against a native build, and runs the
+  workload before and after codezip under Unicorn's Cortex-M3 model.
+  Both ARM result streams match byte for byte. Ghidra exports the firmware,
+  and receipt checks account for 2380 freed bytes in 53 ranges.
 - Mutation sensitivity check (`test/e2e/mutation_check.py`, `make -C test
   e2e-mutation`, native x86-64 only) flips random bytes in the cached
   codezipped binaries and runs the matching pcre2 test script, plus the
@@ -524,6 +557,8 @@ assemble and link both RV32 and RV64 fixtures.
 The RISC-V recompilation tests also require the cross GCC, QEMU for both word
 sizes, and the RV64 sysroot. The tests accept `RISCV64_CC`, `RISCV64_QEMU`,
 `RISCV32_QEMU`, and `RISCV64_SYSROOT` overrides.
+The Cortex-M3 tests use GCC and GNU binutils from the `arm-none-eabi` toolchain
+and QEMU user mode (`qemu-arm-static` or `qemu-arm`).
 
 Build and run the sample ELF:
 

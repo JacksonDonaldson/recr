@@ -6,7 +6,7 @@ fixed; instructions may move within a function, and data is never appended.
 
 ## Status
 
-The input parsers, ELF backend, x86-64 disassembler, function uplifter,
+The input parsers, ELF backend, function uplifter,
 cross-reference recovery, unreferenced-function free-space detection, and CLI
 wiring through writing the modified binary are implemented. The pipeline fills
 every freed range with `0xff`, writes the result to the output path, and can
@@ -42,7 +42,8 @@ writes the modified binary.
 | `uplifter.py` | Function → IR conversion and cross-reference recovery |
 | `isa/isa.py` | ISA superclass and encoding contract |
 | `isa/sleigher/` | Direct parser/interpreter for compiled SLEIGH `.sla` files |
-| `isa/x86_64/` | x86-64 backend and pinned Ghidra 12.2 SLEIGH spec |
+| `isa/x86_64/`, `isa/riscv/` | x86-64, RV32, and RV64 backends with pinned SLEIGH specs |
+| `isa/cortex_m3/` | ARMv7-M Thumb-2 backend |
 | `optimizers/function_remover.py` | Unreferenced-function removal |
 | `optimizers/outliner.py` | Repeated-region outlining |
 | `binary/binary.py` | Binary file interface and format routing |
@@ -99,7 +100,7 @@ modified:
 
 ## Recompilation with recr
 
-`recr` compiles a C extension for an x86-64, RV32, or RV64 non-PIE ELF using a
+`recr` compiles a C extension for an x86-64, RV32, RV64, or Cortex-M3 non-PIE ELF using a
 typed Ghidra XML export. Prefix a function definition with `@` to hook the
 original function. Use the final component of a qualified Ghidra name, such as
 `@AppVprintf` for `main_app::AppVprintf`. A hook name usually identifies one
@@ -129,8 +130,9 @@ identical to the original with the stream applied. If you also request a
 receipt, `modified` lists the stream's changed ranges and `freed` is empty.
 Each record contains a virtual address, a byte count, and that many replacement
 bytes. The address and count are unsigned little-endian words, 4 bytes on RV32
-and 8 bytes on RV64 and x86-64. Records cover contiguous changed bytes within a
-file-backed mapping. A single all-`0xff` address word terminates the stream.
+and Cortex-M3 and 8 bytes on RV64 and x86-64. Records cover contiguous changed
+bytes within a file-backed mapping. A single all-`0xff` address word terminates
+the stream.
 
 GCC accepts extra compiler flags, object files, and static libraries after
 `--`. Before `--`, `-Wall` enables all recr warnings and `-Werror` makes
@@ -241,6 +243,23 @@ unused portions of those ranges. Hook metadata can still come from a
 separate Ghidra XML export. The `--cuda` option requires compaction and
 is incompatible with `--codezipless`.
 
+### Cortex-M3 firmware
+
+Use `isa: cortex_m3` in YAML or the Ghidra language `ARM:LE:32:Cortex`.
+ELFs must identify little-endian ARMv7-M Thumb-2 with the soft-float EABI.
+Recr uses `arm-none-eabi-gcc` with `-mcpu=cortex-m3 -mthumb -mfloat-abi=soft`.
+Function records use even code addresses. Raw `entry_points` also accept
+Thumb pointers with bit 0 set.
+
+Codezip reclaims unreferenced function extents on the CPU. List externally
+reachable and application-specific indirect entry points in raw manifests,
+and include the mapped region containing the interrupt vector table.
+Provide contiguous code extents that exclude embedded literal pools.
+Outlining and CUDA acceleration are unavailable on Cortex-M3. Each extension
+section needs one contiguous range. Hook jumps use Thumb `B.W` within its
+encoding range. Entry windows containing an IT block or a control transfer
+are rejected.
+
 ## Development
 
 ```sh
@@ -268,6 +287,13 @@ backends support function removal, instruction relocation, and outlining.
 
 ```sh
 make -C test e2e-riscv
+```
+
+The Cortex-M3 check compares native pcre2 results with the same bare-metal
+workload before and after codezip in a Cortex-M3 emulator.
+
+```sh
+make -C test e2e-cortex-m3
 ```
 
 To check that the suite would notice a corrupted rewrite, run the mutation

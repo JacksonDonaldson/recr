@@ -108,6 +108,7 @@ class Instruction:
     flows_from: list[Address] = field(default_factory=list)
     # A target equal to the next address may be an explicit jump.
     flows_to: list[Address] = field(default_factory=list)
+    context_dependent: bool = False  # Thumb IT members cannot move in isolation.
 
 
 @dataclass

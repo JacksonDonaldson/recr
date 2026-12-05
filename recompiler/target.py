@@ -7,6 +7,7 @@ import re
 
 from elftools.elf.elffile import ELFFile
 
+from isa.cortex_m3 import encoding as thumb
 from isa.riscv.encoding import JUMP
 
 
@@ -20,7 +21,9 @@ class Target:
 
     @property
     def compiler(self) -> str:
-        return "gcc" if self.machine == "EM_X86_64" else "riscv64-linux-gnu-gcc"
+        return {
+            "EM_X86_64": "gcc", "EM_ARM": "arm-none-eabi-gcc", "EM_RISCV": "riscv64-linux-gnu-gcc",
+        }[self.machine]
 
     @property
     def compressed(self) -> bool:
@@ -30,7 +33,7 @@ class Target:
     def alignment(self) -> int:
         if self.machine == "EM_X86_64":
             return 1
-        return 2 if self.compressed else 4
+        return 2 if self.machine == "EM_ARM" or self.compressed else 4
 
     @property
     def jump_size(self) -> int:
@@ -44,6 +47,8 @@ class Target:
     def compiler_flags(self) -> tuple[str, ...]:
         if self.machine == "EM_X86_64":
             return ("-m64",)
+        if self.machine == "EM_ARM":
+            return ("-mcpu=cortex-m3", "-mthumb", "-mfloat-abi=soft", "-ffreestanding")
         float_abi = ("", "f", "d")[(self.flags & 6) >> 1]
         abi = ("lp64" if self.bits == 64 else "ilp32") + float_abi
         return (
@@ -59,10 +64,17 @@ class Target:
             return False
         if self.machine == "EM_X86_64":
             return True
+        if self.machine == "EM_ARM":
+            return _is_armv7m(elf)
         flags = elf.header.e_flags
         return flags & 14 == self.flags & 14 and (self.compressed or not flags & 1)
 
     def jump(self, source: int, destination: int) -> bytes:
+        if self.machine == "EM_ARM":
+            try:
+                return thumb.jump(source, destination)
+            except ValueError as exc:
+                raise ValueError(f"cannot encode Thumb B.W from {source:#x} to {destination:#x}. {exc}") from exc
         try:
             if self.machine == "EM_RISCV":
                 if source % self.alignment or destination % self.alignment:
@@ -80,6 +92,10 @@ class Target:
     def padding(self, size: int) -> bytes:
         if self.machine == "EM_X86_64":
             return b"\x90" * size
+        if self.machine == "EM_ARM":
+            if size % 2:
+                raise ValueError(f"cannot emit {size} bytes of Thumb hook padding")
+            return b"\x00\xbf" * (size // 2)
         word, remainder = divmod(size, 4)
         if remainder and (remainder != 2 or not self.compressed):
             raise ValueError(f"cannot emit {size} bytes of RISC-V hook padding with {self.alignment}-byte alignment")
@@ -87,12 +103,36 @@ class Target:
 
 
 X86_64 = Target("x86_64", "EM_X86_64", 64)
+CORTEX_M3 = Target("cortex_m3", "EM_ARM", 32, 0x05000200)
+
+
+def _is_armv7m(elf: ELFFile) -> bool:
+    flags = elf.header.e_flags
+    if flags & 0xFF800400 != 0x05000000:  # EABI5, little-endian instructions, no hard-float ABI.
+        return False
+    section = elf.get_section_by_name(".ARM.attributes")
+    if not hasattr(section, "iter_subsections"):
+        return False
+    attributes = {
+        attribute.tag: attribute.value
+        for subsection in section.iter_subsections() if subsection.header.vendor_name == "aeabi"
+        for scope in subsection.iter_subsubsections() if scope.header.tag == "TAG_FILE"
+        for attribute in scope.iter_attributes()
+    }
+    return (
+        attributes.get("TAG_CPU_ARCH") == 10
+        and attributes.get("TAG_CPU_ARCH_PROFILE") == ord("M")
+        and attributes.get("TAG_THUMB_ISA_USE") == 2
+        and not any(attributes.get(tag, 0) for tag in ("TAG_ARM_ISA_USE", "TAG_FP_ARCH", "TAG_ABI_VFP_ARGS"))
+    )
 
 
 def raw_target(isa: str, riscv: object) -> Target:
     """Select an extension ABI for an image with no executable header."""
     if isa == X86_64.isa:
         return X86_64
+    if isa == CORTEX_M3.isa:
+        return CORTEX_M3
     if isa not in ("riscv32", "riscv64"):
         raise ValueError(f"unsupported raw image ISA {isa!r}")
     if not isinstance(riscv, dict):
@@ -121,8 +161,12 @@ def executable_target(elf: ELFFile) -> Target:
         )
     if elf.header.e_machine == "EM_X86_64" and elf.elfclass == 64:
         return X86_64
+    if elf.header.e_machine == "EM_ARM" and elf.elfclass == 32:
+        if not _is_armv7m(elf):
+            raise ValueError("Cortex-M3 requires ARMv7-M Thumb-2 ELF attributes and the soft-float EABI")
+        return CORTEX_M3
     if elf.header.e_machine != "EM_RISCV" or elf.elfclass not in (32, 64):
-        raise ValueError(f"recr supports x86-64, RV32, and RV64 ELF executables. Received ELF{elf.elfclass} {elf.header.e_machine}")
+        raise ValueError(f"recr supports x86-64, RV32, RV64, and Cortex-M3 ELF executables. Received ELF{elf.elfclass} {elf.header.e_machine}")
 
     flags = elf.header.e_flags
     if flags & 8 or flags & 6 == 6:

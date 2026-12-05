@@ -7,6 +7,7 @@ CFLAGS ?= -m64 -O0 -g3 -fno-omit-frame-pointer -fno-inline \
 LDFLAGS ?= -m64 -no-pie
 LDLIBS ?=
 NASM ?= nasm
+PYTHON ?= python3
 
 BUILD_DIR := build
 TARGET := $(BUILD_DIR)/sample
@@ -20,7 +21,7 @@ GHIDRA_PROJECT_DIR ?= /tmp/opencode/ghidra_projects
 GHIDRA_PROJECT ?= codezip_sample
 GHIDRA_XML := $(BUILD_DIR)/sample_ghidra.xml
 
-.PHONY: all run ghidra-xml e2e e2e-riscv e2e-mutation clean
+.PHONY: all run ghidra-xml e2e e2e-riscv e2e-cortex-m3 e2e-mutation clean
 
 all: $(TARGET) $(RED_ZONE_OBJECT)
 
@@ -57,6 +58,9 @@ e2e:
 # QEMU. Needs riscv64-linux-gnu-gcc and qemu-riscv64 on PATH.
 e2e-riscv:
 	$(CURDIR)/e2e/run_e2e.py --arch riscv64
+
+e2e-cortex-m3:
+	$(PYTHON) $(CURDIR)/e2e/run_cortex_m3.py
 
 # Opt-in mutation check: flip bytes in the codezipped binaries and require the
 # pcre2 suite to notice.  Needs the artifacts from `make e2e`.

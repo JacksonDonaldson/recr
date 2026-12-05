@@ -418,12 +418,8 @@ def test_uplift_rejects_flow_into_the_middle_of_an_instruction(
         ),
     }
 
-    class FakeISA:
-        def disassemble(self, binary, address):
-            return instructions[address]
-
-    monkeypatch.setattr("uplifter.create_isa", lambda name: FakeISA())
     uplifter = Uplifter("x86_64", binary)
+    monkeypatch.setattr(uplifter.isa, "disassemble", lambda binary, address: instructions[address])
     function = Function(
         name="misaligned",
         file_offset=-1,

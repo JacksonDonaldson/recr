@@ -44,6 +44,7 @@ Types:
         list[StateSpace] depends_on
         list[Address] flows_from
         list[Address] flows_to
+        bool context_dependent  # cannot relocate independently of its decode context
 
     class BasicBlock:
         list[Instruction] instructions
@@ -99,8 +100,10 @@ ISA contract:
 
     class ISA:
         supports_outlining: bool
+        track_interior_references: bool
         function disassemble(binary, address) -> Instruction
         function prepare_disassembly(binary, functions)
+        function apply_decode_context(instructions)
         function decode_flows(binary, address) -> DecodedFlow
         function decode_range(binary, start, end) -> Iterator[DecodedFlow | None]
         function decode_control_flow_range(binary, start, end)
@@ -224,6 +227,18 @@ ISA contract:
         the supplied function extents. Disassembly results and errors match
         decoding without this hint. A cached result applies to one image revision.
 
+        apply_decode_context annotates a decoded linear function before CFG
+        recovery. Cortex-M3 marks Thumb IT members as context_dependent, adds
+        their xPSR dependency, suppresses implicit narrow flag updates, and
+        adds the implicit continuation for a
+        predicated return or unconditional branch. Context-dependent
+        instructions cannot move independently. Single-address flow queries
+        decode without an enclosing IT block.
+
+        track_interior_references opts in to scanning for references to
+        interior instruction addresses as well as entries. An interior
+        reference from outside the extent preserves the owning function.
+
         disassemble fills flows_to:
             straight-line instruction: [address + length]
             direct conditional branch: [target, address + length]
@@ -253,6 +268,12 @@ ISA contract:
         SP, GP, TP, and memory. Unknown transfers preserve the integer
         callee-saved registers, SP, GP, and TP.
 
+        On Cortex-M3, registers use r0-r12, sp, lr, and pc. Flags alias xPSR.
+        Exception and system effects are tracked conservatively. Code addresses
+        are even. The reference scan clears the Thumb bit when reading a
+        32-bit function pointer. ELF relocation writes the Thumb bit when
+        materializing a function pointer.
+
         is_outlinable returns false if:
             flows are present and flows_to is not a single fallthrough edge
             rsp is in modifies (push / pop / call / leave / add rsp)
@@ -274,6 +295,9 @@ ISA contract:
             RISC-V re-encodes B, J, CB, and CJ displacements from the current
             PC. AUIPC can move only when its original result remains encodable
             in the existing upper-immediate field, without changing a consumer.
+            Cortex-M3 direct branches use PC + 4. Supported Thumb literal loads
+            and ADR forms use word-aligned PC + 4. Both retain their original
+            instruction width.
 
         set_instruction_target returns the re-encoded instruction and fails if the
             new target does not fit (e.g. jmp rel8 out of range).

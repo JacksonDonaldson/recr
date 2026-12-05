@@ -19,6 +19,30 @@ original and codezipped executables under QEMU.
 make -C test e2e-riscv
 ```
 
+## Cortex-M3 pcre2 firmware
+
+```sh
+python -m pip install 'unicorn>=2,<3'
+make -C test e2e-cortex-m3
+```
+
+This check needs CMake, a native C compiler, `arm-none-eabi-gcc` with
+newlib, and the same Ghidra and JDK setup as the other workload tests.
+Use `CORTEX_M3_CC` to select the ARM compiler. The first run can reuse a
+pinned x86-64 pcre2 checkout or fetch the pinned release.
+
+The test builds pinned pcre2 into a bare-metal ARMv7-M ELF. The harness runs
+plain and UTF regex cases drawn from upstream `testdata` through the normal
+and DFA matchers. A native build of the same harness supplies the expected
+compile results, match results, and capture offsets. The host comparison
+permits different resource-limit errors because pcre2's 32-bit and 64-bit
+recursion frames use different amounts of memory. Unicorn runs the original
+firmware, then the image compacted using a Cortex Ghidra export. The two ARM
+result streams must match byte for byte. The test requires nonzero freed
+space and verifies the codezip receipt.
+Build logs, the export, the receipt, and the summary are under
+`test/build/e2e/cortex_m3/`.
+
 ## Prerequisites
 
 - Linux x86-64 with a C compiler, `make`, `git`, and autotools

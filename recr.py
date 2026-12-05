@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack
 from dataclasses import dataclass
+from itertools import chain
 import os
 from pathlib import Path
 import shutil
@@ -23,6 +24,7 @@ import codezip
 import gpu
 from input_parser import ParseError, ParseResult, parse_re_file
 from ir import Address, AddressKind, FreeSpace, Function, Instruction, InstructionType
+from isa.cortex_m3.encoding import it_mask, pc_data_offset
 from isa.isa import ISA
 from isa.riscv.encoding import UPPER, relative_immediate
 from optimizers.outliner import FunctionRewrite
@@ -145,6 +147,12 @@ def _hook(
             continue
         if instruction.type is InstructionType.RET:
             break
+        if target.machine == "EM_ARM" and (
+            instruction.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT, InstructionType.BRANCH)
+            or instruction.context_dependent
+            or it_mask(int.from_bytes(instruction.original_data, "little"), instruction.length)
+        ):
+            raise ValueError(f"{label} cannot move Thumb control flow or an IT block at {instruction.address:#x}")
         stolen.append(instruction)
         end += instruction.length
         if end - start >= target.jump_size:
@@ -204,6 +212,19 @@ def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow
                 base = unchanged_base + immediate.decode(word)
                 lower = max(lower, base - (limit - immediate.alignment))
                 upper = min(upper, base + limit)
+    elif target.machine == "EM_ARM":
+        for instruction in hook.instructions:
+            if instruction.type is not InstructionType.PC_RELATIVE:
+                continue
+            offset = pc_data_offset(int.from_bytes(instruction.original_data, "little"), instruction.length)
+            if offset is None:
+                continue
+            destination = ((instruction.address + 4) & ~3) + offset
+            lo, hi = (0, 1020) if instruction.length == 2 else (-4095, 4095)
+            bias = instruction.address - hook.start + 4
+            # The PC used for literal loads and ADR is word-aligned.
+            lower = max(lower, ((destination - hi + 3) & ~3) - bias)
+            upper = min(upper, ((destination - lo) & ~3) + 3 - bias)
     residue = unchanged_base % alignment if alignment > target.alignment else 0
     if residue % target.alignment:
         upper = lower - 1
@@ -274,6 +295,8 @@ def _check_trampoline_space(
         )
     if errors:
         raise ValueError("\n  ".join(errors))
+
+
 
 
 def _trampoline_at(hook: Hook, address: int, isa: ISA, target: Target) -> Fragment:
@@ -371,6 +394,8 @@ def _build(
     if isa_name != target.isa:
         selection = "--isa" if args.isa else str(args.re_file)
         raise ValueError(f"{selection} selects {isa_name!r}, but {args.binary} uses {target.isa!r}")
+    if target.machine == "EM_ARM" and args.cuda:
+        raise ValueError("Cortex-M3 compaction does not support --cuda")
     try:
         source = args.rec.read_text(encoding="utf-8")
     except UnicodeDecodeError as exc:
@@ -427,6 +452,21 @@ def _build(
     if errors:
         raise ValueError("\n  ".join(errors))
 
+    if target.machine == "EM_ARM" and hooks:
+        interior = {address: hook for hook in hooks for address in range(hook.start + 2, hook.resume, 2)}
+        targets = frozenset(interior)
+        for start, size in image.mapped_ranges() if targets else ():
+            end = start + size
+            references = chain(
+                isa.iter_pointer_references(image, start, end, targets),
+                isa.iter_address_references(image, start, end, targets),
+                isa.iter_control_flow_references(image, start, end, targets),
+            )
+            for source, destination in references:
+                hook = interior[destination]
+                if not hook.start <= source < hook.resume:
+                    raise ValueError(f"hook {hook.name!r} has a reference from {source:#x} into its entry window at {destination:#x}")
+
     compiled = compile_rec(
         args.rec.resolve(), rewritten, names, declarations,
         flags, args.cc or target.compiler, directory, target,
@@ -438,7 +478,7 @@ def _build(
     errors = []
     for name in names:
         hook = extension.symbols.get(HOOK_PREFIX + name)
-        if hook is None or not extension.sections[hook.section].flags & 4:
+        if hook is None or not extension.sections[hook.section].flags & 4 or target.machine == "EM_ARM" and not hook.thumb:
             errors.append(f"{args.rec} must define a function body for hook {name!r} using @{name}")
 
     imports = {}
@@ -507,7 +547,10 @@ def _build(
     if trampoline_errors:
         raise ValueError("\n  ".join(trampoline_errors))
     entries = {extension.symbols[HOOK_PREFIX + hook.name]: hook.start for hook in hooks}
-    placed = place(extension, space, imports, isa, target, hook_entries=entries)
+    placed = place(
+        extension, space, imports, isa, target, hook_entries=entries,
+        thumb_imports=frozenset(imports.keys() & exports.functions.keys()) if target.machine == "EM_ARM" else frozenset(),
+    )
     patches = []
     for hook in hooks:
         symbol = extension.symbols[HOOK_PREFIX + hook.name]

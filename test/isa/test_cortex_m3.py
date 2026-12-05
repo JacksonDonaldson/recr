@@ -1,0 +1,250 @@
+"""ARMv7-M state, decoding, and in-place relocation with GNU binutils fixtures."""
+
+from dataclasses import dataclass
+from pathlib import Path
+import subprocess
+
+import pytest
+from elftools.elf.elffile import ELFFile
+
+from ir import Address, Function, InstructionType
+from isa import create_isa
+from isa.cortex_m3.encoding import jump
+from uplifter import FunctionExtentError, Uplifter
+
+
+@dataclass(frozen=True)
+class Image:
+    data: bytes
+    base: int = 0x1000
+
+    def read(self, address: int, length: int) -> bytes:
+        offset = address - self.base
+        if not 0 <= offset <= offset + length <= len(self.data):
+            raise ValueError("unmapped")
+        return self.data[offset:offset + length]
+
+
+def assemble(directory: Path, source: str, cpu: str = "cortex-m3") -> bytes:
+    asm, obj = directory / "thumb.s", directory / "thumb.o"
+    asm.write_text(".syntax unified\n.thumb\n.text\n" + source)
+    subprocess.run(["arm-none-eabi-as", f"-mcpu={cpu}", "-o", obj, asm], check=True, capture_output=True)
+    with obj.open("rb") as stream:
+        return ELFFile(stream).get_section_by_name(".text").data()
+
+
+@pytest.mark.parametrize(("source", "reads", "writes"), [
+    ("adds r2,r0,r1", {"r0", "r1"}, {"r2", "xpsr"}),
+    ("adcs r0,r1", {"r0", "r1", "xpsr"}, {"r0", "xpsr"}),
+    ("movt r8,#0x1234", {"r8"}, {"r8"}),
+    ("push {r7,lr}", {"r7", "lr", "sp"}, {"sp", "mem"}),
+    ("pop {r7,pc}", {"sp", "mem"}, {"r7", "pc", "sp"}),
+    ("ldr.w r4,[r9,r1,lsl #2]", {"r9", "r1", "mem"}, {"r4"}),
+    ("str r2,[sp,#16]", {"sp", "r2"}, {"mem"}),
+    ("ldrex r0,[r1]", {"r1", "mem"}, {"r0", "reservation"}),
+    ("strex r0,r2,[r1]", {"r1", "r2", "reservation"}, {"r0", "mem", "reservation"}),
+    ("mrs r0,primask", {"system"}, {"r0"}),
+])
+def test_state_effects(tmp_path, source, reads, writes):
+    isa = create_isa("cortex_m3")
+    image = Image(assemble(tmp_path, source))
+    instruction = isa.disassemble(image, image.base)
+    assert reads <= {state.name for state in instruction.depends_on}
+    assert writes <= {state.name for state in instruction.modifies}
+    flow = isa.decode_flows(image, image.base)
+    assert (flow.length, flow.type, list(flow.flows_to)) == (
+        instruction.length, instruction.type, instruction.flows_to,
+    )
+
+
+@pytest.mark.parametrize("source", ["ldr.w r1,[pc,#64]", "bl .+128", "movw r0,#0x1234", "bx lr"])
+def test_rejects_each_proper_prefix(tmp_path, source):
+    isa = create_isa("cortex_m3")
+    encoding = assemble(tmp_path, source)
+    for length in range(len(encoding)):
+        with pytest.raises(ValueError):
+            isa.disassemble(Image(encoding[:length]), 0x1000)
+    with pytest.raises(ValueError, match="halfword aligned"):
+        isa.disassemble(Image(encoding), 0x1001)
+
+
+def test_rejects_arm_state_and_other_cortex_instructions(tmp_path):
+    isa = create_isa("cortex_m3")
+    for source, cpu in [
+        ("sadd16 r0,r1,r2", "cortex-m4"),
+        ("blx .+0x20", "cortex-a7"),
+        ("mrc p15,0,r0,c0,c0,0", "cortex-a7"),
+    ]:
+        with pytest.raises(ValueError, match="ARMv7-M|ARM state"):
+            isa.disassemble(Image(assemble(tmp_path, source, cpu)), 0x1000)
+    with pytest.raises(ValueError, match="invalid"):
+        isa.disassemble(Image(bytes.fromhex("ff ff ff ff")), 0x1000)
+
+
+@pytest.mark.parametrize(("asm", "moved_asm", "target"), [
+    ("b.n .+128", "b.n .+126", 0x1080),
+    ("b.w .-65536", "b.w .-65538", 0x100000),
+    ("beq.n .+128", "beq.n .+126", 0x1080),
+    ("beq.w .+0x40000", "beq.w .+0x3fffe", 0x41000),
+    ("cbz r0,1f\n.space 20\n1:", "cbz r0,1f\n.space 18\n1:", 0x1016),
+    ("bl .+0x100000", "bl .+0xffffe", 0x101000),
+])
+def test_relocation_matches_gnu_branches(tmp_path, asm, moved_asm, target):
+    base = 0x110000 if target == 0x100000 else 0x1000
+    isa = create_isa("cortex_m3")
+    instruction = isa.disassemble(Image(assemble(tmp_path, asm), base), base)
+    assert instruction.flows_to[0] == Address.absolute(target)
+    assert isa.can_encode(instruction, base + 2)
+    moved = isa.relocate_instruction(instruction, base + 2)
+    assert moved.original_data == assemble(tmp_path, moved_asm)[:instruction.length]
+    assert moved.length == instruction.length
+    assert moved.flows_to[0] == instruction.flows_to[0]
+    assert not isa.can_encode(instruction, base + 0x2000000)
+
+
+@pytest.mark.parametrize(("source", "moved", "address"), [
+    ("ldr.n r0,[pc,#32]", "ldr.n r0,[pc,#28]", 0x1004),
+    ("ldr.w r9,[pc,#4]", "ldr.w r9,[pc,#-4]", 0x1008),
+    ("ldrsb.w r0,[pc,#4]", "ldrsb.w r0,[pc,#-4]", 0x1008),
+    ("adr.w r0, .+12", "adr.w r0, .-4", 0x1010),
+])
+def test_relocation_preserves_aligned_pc_data_address(tmp_path, source, moved, address):
+    isa = create_isa("cortex_m3")
+    instruction = isa.disassemble(Image(assemble(tmp_path, source)), 0x1000)
+    assert instruction.type is InstructionType.PC_RELATIVE
+    assert isa.can_encode(instruction, address)
+    relocated = isa.relocate_instruction(instruction, address)
+    assert relocated.original_data == assemble(tmp_path, moved)
+    assert relocated.length == instruction.length
+    assert not isa.can_encode(instruction, 0x3000)
+
+
+def test_direct_jump_limit_includes_thumb_pc_bias():
+    isa = create_isa("cortex_m3")
+    source = 0x2000000
+    lower, upper = isa.jump_displacement_range().destinations(source)
+    assert (lower, upper) == (0x1000004, 0x3000002)
+    for target in (lower, upper):
+        data = jump(source, target)
+        assert isa.decode_flows(Image(data, source), source).flows_to == (Address.absolute(target),)
+    for target in (lower - 2, upper + 2, upper - 1):
+        with pytest.raises(ValueError):
+            jump(source, target)
+
+
+def test_it_tracks_conditional_return_and_cannot_move_members(tmp_path):
+    raw = assemble(tmp_path, "cmp r0,#0\nit eq\nbxeq lr\nmovs r0,#1\nbx lr")
+    image = Image(raw)
+    uplifter = Uplifter("cortex_m3", image)
+    function = Function("test", 0, image.base, len(raw))
+    uplifter.uplift_function(function, require_terminator=True)
+    returned = function.basic_blocks[0].instructions[-1]
+    assert returned.type is InstructionType.RET
+    assert returned.flows_to == [Address.absolute(0x1006)]
+    assert "xpsr" in {state.name for state in returned.depends_on}
+    assert not uplifter.isa.can_encode(returned, 0x2000)
+    with pytest.raises(FunctionExtentError, match="ends inside a Thumb IT block"):
+        uplifter.uplift_function(Function("incomplete", 0, image.base, 4))
+
+
+@pytest.mark.parametrize(("asm", "lower", "upper"), [
+    ("b.n", -2048, 2046),
+    ("bne.n", -256, 254),
+    ("b.w", -(1 << 24), (1 << 24) - 2),
+    ("bge.w", -(1 << 20), (1 << 20) - 2),
+    ("bl", -(1 << 24), (1 << 24) - 2),
+    ("cbz r0,", 0, 126),
+    ("cbnz r7,", 0, 126),
+])
+def test_thumb_retargeting_and_moving_at_gnu_displacement_limits(tmp_path, asm, lower, upper):
+    isa = create_isa("cortex_m3")
+    source, target = 0x08000000, 0x08000040
+    original = isa.disassemble(Image(assemble(tmp_path, f"{asm} .+64"), source), source)
+    for displacement in (lower, lower + 2, upper - 2, upper):
+        relative = displacement + 4
+        expected = assemble(tmp_path, f"{asm} .{relative:+d}")
+        retargeted = isa.set_instruction_target(original, Address.absolute(source + relative))
+        assert retargeted.original_data == expected
+        assert retargeted.flows_to[0] == Address.absolute(source + relative)
+        site = target - relative
+        assert isa.can_encode(original, site)
+        assert isa.required_length(original, site) == original.length
+        moved = isa.relocate_instruction(original, site)
+        assert moved.original_data == expected
+        assert moved.flows_to[0] == Address.absolute(target)
+        assert moved.length == original.length
+    for displacement in (lower - 2, upper + 2):
+        relative = displacement + 4
+        assert not isa.can_encode(original, target - relative)
+        with pytest.raises(ValueError, match="displacement"):
+            isa.set_instruction_target(original, Address.absolute(source + relative))
+    with pytest.raises(ValueError, match="halfword aligned"):
+        isa.set_instruction_target(original, Address.absolute(target + 1))
+
+
+@pytest.mark.parametrize("mnemonic", ["ldr", "ldrb", "ldrh", "ldrsb", "ldrsh", "pld", "pli"])
+def test_wide_literal_relocation_on_both_pc_alignments(tmp_path, mnemonic):
+    isa = create_isa("cortex_m3")
+    register = "" if mnemonic.startswith("pl") else "r8,"
+    size_suffix = "" if not register else ".w"
+    asm = f"{mnemonic}{size_suffix} {register}[pc,#40]"
+    target = 0x08003000
+    instruction = isa.disassemble(Image(assemble(tmp_path, asm), target - 42), target - 42)
+    assert instruction.type is InstructionType.PC_RELATIVE
+    for offset in (-4092, -4, 0, 4, 4092):
+        expected = assemble(tmp_path, f"{mnemonic}{size_suffix} {register}[pc,#{offset}]")
+        for residue in (0, 2):
+            address = target - 4 - offset + residue
+            assert isa.can_encode(instruction, address)
+            moved = isa.relocate_instruction(instruction, address)
+            assert moved.original_data == expected
+            assert moved.length == instruction.length
+            references = isa.iter_address_references(Image(expected, address), address, address + 2, {target})
+            assert list(references) == [(address, target)]
+    for address in (target - 4100, target + 4092):
+        assert not isa.can_encode(instruction, address)
+
+
+def test_thumb_adr_minimizes_only_displacement_and_keeps_original_width(tmp_path):
+    isa = create_isa("cortex_m3")
+    base, target = 0x08000000, 0x08000040
+    instruction = isa.disassemble(Image(assemble(tmp_path, "adr.n r7,.+64"), base), base)
+    for offset in (0, 4, 1016, 1020):
+        expected = assemble(tmp_path, f"adr.n r7,.+{offset + 4}")
+        address = target - offset - 4
+        assert isa.can_encode(instruction, address)
+        assert isa.relocate_instruction(instruction, address).original_data == expected
+    for offset in (-4, 1024):
+        assert not isa.can_encode(instruction, target - offset - 4)
+    for asm in ("mov.n r7,pc", "ldrd r8,r10,[pc,#1020]", "tbb [pc,r5]"):
+        unsupported = isa.disassemble(Image(assemble(tmp_path, asm), base), base)
+        assert not isa.can_encode(unsupported, base + 4), asm
+        with pytest.raises(ValueError):
+            isa.relocate_instruction(unsupported, base + 4)
+
+
+def test_it_context_distinguishes_implicit_and_explicit_flag_updates(tmp_path):
+    raw = assemble(tmp_path, """
+    cmp r0,#0
+    ittte eq
+    addeq.n r1,r1,r2
+    addseq.w r3,r3,r4
+    cmpeq.n r1,r3
+    movne.n r5,#1
+    bx lr
+    """)
+    image = Image(raw)
+    uplifter = Uplifter("cortex_m3", image)
+    function = Function("it_effects", 0, image.base, len(raw))
+    uplifter.uplift_function(function, require_terminator=True)
+    setup, it, add, adds, compare, move, ret = function.basic_blocks[0].instructions
+    assert all(insn.context_dependent for insn in (add, adds, compare, move))
+    assert not any(insn.context_dependent for insn in (setup, it, ret))
+    assert [set(s.name for s in insn.modifies) for insn in (it, add, adds, compare, move)] == [
+        {"xpsr"}, {"r1"}, {"r3", "xpsr"}, {"xpsr"}, {"r5"},
+    ]
+    assert [set(s.name for s in insn.depends_on) for insn in (it, add, adds, compare, move)] == [
+        {"xpsr"}, {"r1", "r2", "xpsr"}, {"r3", "r4", "xpsr"}, {"r1", "r3", "xpsr"}, {"xpsr"},
+    ]
+    for insn in (it, add, adds, compare, move):
+        assert not uplifter.isa.can_encode(insn, 0x2000)

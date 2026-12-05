@@ -86,6 +86,10 @@ class Uplifter:
         start = function.start_address
         end = start + function.length
         instructions = self._decode_linear(function, start, end)
+        try:
+            self.isa.apply_decode_context(tuple(instructions.values()))
+        except ValueError as exc:
+            raise FunctionExtentError(f"cannot uplift function {function.name}: {exc}", end) from exc
         if require_terminator:
             last = instructions[next(reversed(instructions))]
             target = self.isa.fallthrough_target(last)
@@ -161,6 +165,14 @@ class Uplifter:
             for key, function in self.function_map.items()
             if key.kind is AddressKind.ABSOLUTE
         }
+        interior_owners = {}
+        if self.isa.track_interior_references:
+            for function in self.function_map.values():
+                for block in function.basic_blocks:
+                    for instruction in block.instructions:
+                        if instruction.address not in entries:
+                            entries[instruction.address] = Address.absolute(instruction.address), function.incoming_references
+                            interior_owners[instruction.address] = function
         targets = frozenset(entries)
         seen: dict[int, set[Reference]] = {}
         for start, size in sorted(self.binary.mapped_ranges()):
@@ -170,6 +182,9 @@ class Uplifter:
                 self.isa.iter_address_references(self.binary, start, end, targets),
                 self.isa.iter_control_flow_references(self.binary, start, end, targets),
             ):
+                owner = interior_owners.get(target)
+                if owner is not None and owner.start_address <= address < owner.start_address + owner.length:
+                    continue
                 destination, references = entries[target]
                 known = seen.get(target)
                 if known is None:

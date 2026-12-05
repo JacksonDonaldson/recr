@@ -352,3 +352,37 @@ def test_ghidra_accepts_address_space_qualified_addresses(
     assert result.functions[0].name == "main"
     assert result.functions[0].start_address == 0x1000
     assert result.functions[0].length == 0xC
+
+
+def test_cortex_export_skips_only_single_byte_duplicates_of_even_thumb_entries(tmp_path: Path) -> None:
+    path = tmp_path / "thumb.xml"
+    path.write_text("""
+<PROGRAM>
+    <PROCESSOR LANGUAGE_PROVIDER="ARM:LE:32:Cortex:default"/>
+    <FUNCTIONS>
+        <FUNCTION NAME="memcpy" ENTRY_POINT="ram:08045f64">
+            <ADDRESS_RANGE START="08045f64" END="08045f67"/>
+            <ADDRESS_RANGE START="08045f70" END="08045f75"/>
+        </FUNCTION>
+        <FUNCTION NAME="memcpy" ENTRY_POINT="08045f65">
+            <ADDRESS_RANGE START="08045f65" END="08045f65"/>
+        </FUNCTION>
+        <FUNCTION NAME="unrelated" ENTRY_POINT="08045f69">
+            <ADDRESS_RANGE START="08045f69" END="08045f69"/>
+        </FUNCTION>
+        <FUNCTION NAME="other_alias" ENTRY_POINT="08046001">
+            <ADDRESS_RANGE START="08046001" END="08046004"/>
+        </FUNCTION>
+        <FUNCTION NAME="other_alias" ENTRY_POINT="08046000">
+            <ADDRESS_RANGE START="08046000" END="08046007"/>
+        </FUNCTION>
+    </FUNCTIONS>
+</PROGRAM>
+""")
+    result = ghidra_xml.parse(str(path))
+    assert result.isa == "cortex_m3"
+    assert [f.start_address for f in result.functions] == [0x08045F69, 0x08046001, 0x08046000]
+    assert result.warnings == [
+        "skipping function memcpy: 2 non-contiguous address ranges are not supported",
+        "skipping Thumb-tagged duplicate 'memcpy' at 08045f65",
+    ]

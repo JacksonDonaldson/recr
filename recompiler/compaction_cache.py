@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from hashlib import sha256
+from importlib.metadata import version
 import json
 import os
 from pathlib import Path
@@ -45,6 +46,8 @@ def entry_path(raw: RawInput, protected: frozenset[int]) -> Path | None:
         sorted(raw.symbols.items()),
     )
     digest.update(json.dumps(metadata).encode())
+    if raw.parsed.isa == "cortex_m3":
+        digest.update(version("capstone").encode())
 
     # Editable and installed builds both include these sources and decoder tables.
     sources = [_SOURCE_ROOT / name for name in ("codezip.py", "ir.py", "recr.py", "uplifter.py")]
