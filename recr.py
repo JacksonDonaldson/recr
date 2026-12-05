@@ -37,7 +37,7 @@ from recompiler.target import Target
 from uplifter import FunctionExtentError, Uplifter
 
 
-__version__ = "3"
+__version__ = "4"
 
 IGNORING_THUNK_FUNCTION = "ignoring-thunk-function"
 INVALID_FUNCTION_EXTENT = "invalid-function-extent"
