@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile .rec hooks and place them in regions reclaimed by codezip."""
+"""Compile .rec hooks and place them in free regions of a binary."""
 
 from __future__ import annotations
 
@@ -461,21 +461,38 @@ def _build(
     protected = frozenset((*imports.values(), *(f.start_address for name in names for f in exports.functions[name])))
     if raw is not None:
         protected |= raw.protected_entries
-    _check_trampoline_space(hooks, parsed, exports, protected, isa)
-    compacted = directory / "compacted"
-    receipt_path = directory / "codezip.yaml"
-    output_args = [] if raw is not None else ["-o", str(compacted), "--receipt", str(receipt_path)]
-    options = codezip.build_arg_parser().parse_args([
-        str(args.binary), str(args.re_file), *output_args, *(["-v"] if args.verbose else []),
-        "--isa", target.isa,
-    ])
-
     original_bytes = image.image_bytes() if args.patchstream else None
-    receipt, rewrites = _compact(options, parsed, raw, protected, warnings, hooks, cuda=args.cuda)
-    free = [(item["address"], item["length"]) for item in receipt["freed"]]
+    if raw is not None and raw.freed is not None:
+        free = raw.freed
+        rewrites = []
+        compaction_modified = []
+        for message in parsed.warnings:
+            warnings.emit(message)
+        protected_functions = [f for f in parsed.functions if f.start_address in protected]
+        for start, length in free:
+            end = start + length
+            for function in protected_functions:
+                entry = function.start_address
+                if entry < end and start < entry + function.length:
+                    raise ValueError(f"freed range [{start:#x}, {end:#x}) overlaps protected function {function.name!r} at {entry:#x}")
+            for name, address in imports.items():
+                if start <= address < end:
+                    raise ValueError(f"freed range [{start:#x}, {end:#x}) overlaps import {name!r} at {address:#x}")
+    else:
+        _check_trampoline_space(hooks, parsed, exports, protected, isa)
+        compacted = directory / "compacted"
+        receipt_path = directory / "codezip.yaml"
+        output_args = [] if raw is not None else ["-o", str(compacted), "--receipt", str(receipt_path)]
+        options = codezip.build_arg_parser().parse_args([
+            str(args.binary), str(args.re_file), *output_args, *(["-v"] if args.verbose else []),
+            "--isa", target.isa,
+        ])
+        receipt, rewrites = _compact(options, parsed, raw, protected, warnings, hooks, cuda=args.cuda)
+        free = [(item["address"], item["length"]) for item in receipt["freed"]]
+        compaction_modified = receipt.get("modified", [])
+        if raw is None:
+            image = Binary(compacted)
     space = Space(free, exports)
-    if raw is None:
-        image = Binary(compacted)
     trampolines = []
     trampoline_errors: list[str] = []
     for hook in hooks:
@@ -546,7 +563,7 @@ def _build(
             freed = [FreeSpace(Address.absolute(s.start), s.end - s.start) for s in space.ranges]
             modified = [
                 FreeSpace(Address.absolute(entry["address"]), entry["length"])
-                for entry in receipt.get("modified", [])
+                for entry in compaction_modified
             ]
             modified.extend(
                 FreeSpace(Address.absolute(item.address), len(item.data))
@@ -582,7 +599,7 @@ def main(argv: list[str] | None = None) -> int:
         suppress_extent_warning: INVALID_FUNCTION_EXTENT,
     }
     parser = argparse.ArgumentParser(
-        prog="recr", description="Place compiled .rec hooks into space recovered by codezip.",
+        prog="recr", description="Place compiled .rec hooks into free space in a binary.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Warnings --\n"
@@ -609,6 +626,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--cold-cache", action="store_true", help="build from scratch without reading or writing saved build caches")
     parser.add_argument("--cuda", action="store_true", help="require a usable CUDA backend and a CUDA scan during fresh compaction")
+    parser.add_argument("--codezipless", action="store_true", help="skip compaction and use the raw manifest's 'freed' ranges")
     parser.add_argument("-v", "--verbose", action="store_true")
     args, interspersed = parser.parse_known_intermixed_args(argv)
     warnings = WarningOptions(
@@ -618,6 +636,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     compiler_flags = [flag for flag in interspersed if flag not in suppressible_warnings] + flags
     try:
+        if args.codezipless and args.cuda:
+            raise ValueError("--codezipless cannot be combined with --cuda")
+        if args.codezipless and args.input.suffix.lower() not in YAML_EXTENSIONS:
+            raise ValueError("--codezipless requires a raw-image YAML manifest with a 'freed' list")
         if args.cold_cache and os.environ.get("_RECR_COLD_CACHE") != "1":
             # Start with fresh process state, and keep the rebuilt CUDA
             # library in a directory removed when the command exits.
@@ -635,7 +657,7 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"the separate function export must be Ghidra XML. Received {args.re_file}")
         if args.input.suffix.lower() in YAML_EXTENSIONS:
             try:
-                raw = read_raw_input(args.input, args.re_file, warn=warnings.emit)
+                raw = read_raw_input(args.input, args.re_file, warn=warnings.emit, codezipless=args.codezipless)
             except (OSError, ValueError) as exc:
                 raise ValueError(f"cannot use raw manifest {args.input}. {exc}") from exc
             args.re_file = args.re_file or args.input

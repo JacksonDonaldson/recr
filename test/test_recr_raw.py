@@ -702,6 +702,94 @@ def test_recr_patchstream_hooks_raw_image(firmware: Firmware, tmp_path: Path) ->
     assert firmware.binary.read_bytes() == before
 
 
+@pytest.mark.parametrize("with_ghidra_export", [False, True], ids=["manifest", "ghidra"])
+def test_codezipless_uses_manifest_space(
+    firmware: Firmware, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_ghidra_export: bool,
+) -> None:
+    def unexpected_compaction(*args, **kwargs):
+        pytest.fail("codezipless should skip compaction and its cache")
+
+    monkeypatch.setattr(codezip, "run_pipeline", unexpected_compaction)
+    monkeypatch.setattr(recr.compaction_cache, "entry_path", unexpected_compaction)
+    spare = firmware.layout["functions"].pop("spare")
+    start, length = spare["start_address"], spare["length"]
+    layout = {**firmware.layout, "freed": [{"address": start, "length": length}]}
+    export = None
+    if with_ghidra_export:
+        export = tmp_path / "functions.xml"
+        _write_ghidra_export(firmware, export)
+        del layout["functions"]
+        del layout["symbols"]
+    firmware.manifest.write_text(yaml.safe_dump(layout))
+    output, receipt, patch = (tmp_path / name for name in ("output", "receipt", "patch"))
+    args = [
+        str(firmware.manifest), *([str(export)] if export else []), str(HOOK), "--codezipless",
+        "--cc", shlex.join(firmware.compiler), "-o", str(output), "-r", str(receipt),
+    ]
+    raw = read_raw_input(firmware.manifest, export)
+    before = firmware.binary.read_bytes()
+    assert main(args) == 0
+    assert firmware.run(output, tmp_path / "hooked") == 24
+    after = output.read_bytes()
+    record = yaml.safe_load(receipt.read_text())
+    assert record["freed"]
+    for item in record["freed"]:
+        address, size = item["address"], item["length"]
+        assert start <= address < address + size <= start + length
+        offset = raw.binary.virtual_to_file(address)
+        assert after[offset:offset + size] == before[offset:offset + size]
+    replay = bytearray(before)
+    hook = firmware.layout["functions"]["transform"]["start_address"]
+    for item in record["modified"]:
+        address, size = item["address"], item["length"]
+        assert address == hook or start <= address < address + size <= start + length
+        offset = raw.binary.virtual_to_file(address)
+        replay[offset:offset + size] = after[offset:offset + size]
+    assert replay == after
+
+    assert main([*args, "-p", str(patch)]) == 0
+    assert _apply_patchstream(raw.binary, patch.read_bytes(), "Q") == output.read_bytes() == after
+    assert yaml.safe_load(receipt.read_text())["freed"] == []
+    assert firmware.binary.read_bytes() == before
+
+
+@pytest.mark.parametrize("firmware", ["x86_64"], indirect=True)
+@pytest.mark.parametrize(("case", "diagnostic"), [
+    ("missing", "requires a 'freed' list"),
+    ("empty", "insufficient cleared executable space"),
+    ("zero", "length must be an integer greater than or equal to 1"),
+    ("overlap", "freed ranges overlap"),
+    ("outside", "must fit in one file-backed region"),
+    ("entry", "overlaps a declared entry point or symbol"),
+    ("hook", "overlaps protected function 'transform'"),
+])
+def test_codezipless_rejects_unusable_space(
+    firmware: Firmware, tmp_path: Path, capsys: pytest.CaptureFixture[str], case: str, diagnostic: str,
+) -> None:
+    spare = firmware.layout["functions"]["spare"]
+    start, length = spare["start_address"], spare["length"]
+    hook = firmware.layout["functions"]["transform"]["start_address"]
+    ranges = {
+        "empty": [],
+        "zero": [(start, 0)],
+        "overlap": [(start, length), (start + 1, 1)],
+        "outside": [(start, length + 1)],
+        "entry": [(firmware.layout["entry_points"][0], 1)],
+        "hook": [(hook + 1, 1)],
+    }
+    if case != "missing":
+        firmware.layout["freed"] = [{"address": address, "length": size} for address, size in ranges[case]]
+        firmware.manifest.write_text(yaml.safe_dump(firmware.layout))
+    output, receipt, patch = (tmp_path / name for name in ("output", "receipt", "patch"))
+    for path in (output, receipt, patch):
+        path.write_bytes(b"previous")
+    assert main([
+        str(firmware.manifest), str(HOOK), "--codezipless", "-o", str(output), "-r", str(receipt), "-p", str(patch),
+    ]) == 1
+    assert diagnostic in capsys.readouterr().err
+    assert all(path.read_bytes() == b"previous" for path in (output, receipt, patch))
+
+
 def _write_ghidra_export(firmware: Firmware, output: Path, *, transform_name: str = "transform") -> None:
     root = ET.Element("PROGRAM")
     language = "RISCV:LE:64:default:gcc" if firmware.isa == "riscv64" else "x86:LE:64:default:gcc"

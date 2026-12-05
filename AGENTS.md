@@ -170,6 +170,9 @@ Implemented:
   with permissions, and lists entry points to preserve. Regions without a
   `file_offset` allow Ghidra data imports. Only file-backed regions are
   scanned, patched, or used for placement.
+  `recr --codezipless` takes placement space from the raw manifest's
+  `freed` list of virtual addresses and byte lengths. It skips compaction
+  and leaves unused bytes intact. Ranges must be disjoint and file-backed.
   Non-verbose raw builds reuse completed compaction from a private per-user
   temporary cache keyed by the input bytes, mappings, function metadata,
   protected addresses, and implementation. Warnings are rechecked on reuse.
@@ -458,7 +461,7 @@ Implemented:
   The standalone freed-byte breakdown is `pcre2test` 519 bytes in 60 ranges
   and `pcre2grep` 2161 bytes in 51 ranges (2680 bytes total), the same counts
   before and after CUDA stack-slot checking, table reuse, the RISC-V build
-  optimizations, and `recr --cuda` support. Both images and
+  optimizations, `recr --cuda` support, and `recr --codezipless` support. Both images and
   receipts match byte for byte across the CPU and CUDA outlining paths. Before
   fallthrough extents were skipped, the counts were 515 and 2146 bytes (2661 total).
   The pre-red-zone baseline was 360 and 2105 bytes (2465 total).

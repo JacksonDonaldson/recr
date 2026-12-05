@@ -30,6 +30,7 @@ class RawInput:
     exports: Exports
     protected_entries: frozenset[int]
     symbols: dict[str, int]
+    freed: list[tuple[int, int]] | None = None
 
 
 def _integer(value: object, label: str, minimum: int = 0) -> int:
@@ -116,6 +117,36 @@ def _entry_points(binary: RawBinary, records: object) -> set[int]:
     return entries
 
 
+def _freed_ranges(
+    binary: RawBinary, records: object, protected_points: list[int],
+) -> list[tuple[int, int]]:
+    if not isinstance(records, list):
+        raise ValueError("--codezipless requires a 'freed' list of address and length mappings")
+    ranges = []
+    for index, record in enumerate(records, 1):
+        label = f"freed range {index}"
+        if not isinstance(record, dict):
+            raise ValueError(f"{label} must be a mapping")
+        start = _integer(record.get("address"), f"{label} address")
+        length = _integer(record.get("length"), f"{label} length", 1)
+        try:
+            region = binary.region_at(start)
+        except ValueError:
+            region = None
+        end = start + length
+        if region is None or end > region.end_address:
+            raise ValueError(f"{label} [{start:#x}, {end:#x}) must fit in one file-backed region")
+        point = bisect_left(protected_points, start)
+        if point < len(protected_points) and protected_points[point] < end:
+            raise ValueError(f"{label} overlaps a declared entry point or symbol at {protected_points[point]:#x}")
+        ranges.append((start, length))
+    ranges.sort()
+    for (start, length), (next_start, _) in zip(ranges, ranges[1:]):
+        if next_start < start + length:
+            raise ValueError(f"freed ranges overlap at {next_start:#x}")
+    return ranges
+
+
 def _log_warning(message: str, option: str) -> None:
     LOGGER.warning("%s [-W%s]", message, option)
 
@@ -171,6 +202,7 @@ def _check_functions(
 
 def read_raw_input(
     manifest: Path, xml: Path | None = None, *, warn: Callable[[str, str], None] = _log_warning,
+    codezipless: bool = False,
 ) -> RawInput:
     document = {"functions": {}, **load_document(manifest)}
     path = document.get("binary")
@@ -198,6 +230,7 @@ def read_raw_input(
     entries = _entry_points(binary, document.get("entry_points", []))
     declared_references = entries | set(symbols.values())
     points = sorted(declared_references)
+    freed = _freed_ranges(binary, document.get("freed"), points) if codezipless else None
     protected = set()
     if xml is None:
         functions = {f.name: [f] for f in parsed.functions}
@@ -223,4 +256,4 @@ def read_raw_input(
         index = bisect_left(points, start)
         if index < len(points) and points[index] < start + function.length:
             protected.add(start)
-    return RawInput(binary, parsed, exports, frozenset(protected), symbols)
+    return RawInput(binary, parsed, exports, frozenset(protected), symbols, freed)

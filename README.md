@@ -218,6 +218,29 @@ An optional `declaration` supplies the C declaration implicitly visible in
 the `.rec` file. Raw RISC-V manifests must include the original architecture
 and ABI, for example `riscv: {march: rv64gc, abi: lp64d}` with `isa: riscv64`.
 
+#### Using existing free space
+
+Use `--codezipless` when the raw image already has unused space reserved for
+the extension. Add a top-level `freed` list to the manifest using the same
+virtual addresses and byte lengths as a codezip receipt.
+
+```yaml
+freed:
+  - address: 0x410000
+    length: 0x100
+```
+
+```sh
+recr --codezipless ./firmware.yaml ./hooks.rec -o ./firmware.patched.bin
+```
+
+Each range must fit in one file-backed region, and the ranges must be
+disjoint. Placement uses the region's permissions. Supply ranges that
+are safe to overwrite. Recr skips compaction and preserves bytes in the
+unused portions of those ranges. Hook metadata can still come from a
+separate Ghidra XML export. The `--cuda` option requires compaction and
+is incompatible with `--codezipless`.
+
 ## Development
 
 ```sh
