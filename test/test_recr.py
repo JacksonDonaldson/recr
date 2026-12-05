@@ -17,7 +17,7 @@ from binary.raw import RawBinary, Region
 from ir import Address
 from isa.x86_64 import X86_64ISA
 from optimizers.outliner import FunctionRewrite
-from recr import main
+from recr import __version__, main
 from recompiler.compiler import compile_rec, rewrite_hooks
 from recompiler.exports import Exports, Segment
 from recompiler.patchstream import build_patch_output, select_patch_ranges
@@ -28,6 +28,15 @@ from recompiler.target import X86_64
 TEST = Path(__file__).resolve().parent
 FIXTURES = TEST / "fixtures"
 GHIDRA_XML = FIXTURES / "sample_ghidra.xml"
+
+
+def test_version_without_inputs(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        main(["--version"])
+    assert exit_info.value.code == 0
+    captured = capsys.readouterr()
+    assert captured.out == f"{__version__}\n"
+    assert captured.err == ""
 
 
 @pytest.fixture(scope="module")

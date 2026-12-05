@@ -34,6 +34,8 @@ from recompiler.target import Target
 from uplifter import FunctionExtentError, Uplifter
 
 
+__version__ = "2"
+
 IGNORING_THUNK_FUNCTION = "ignoring-thunk-function"
 INVALID_FUNCTION_EXTENT = "invalid-function-extent"
 
@@ -592,6 +594,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-r", "--receipt", type=Path)
     parser.add_argument("--isa")
     parser.add_argument("--cc", default=os.environ.get("CC"), help="GCC executable or command")
+    parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("-v", "--verbose", action="store_true")
     args, interspersed = parser.parse_known_intermixed_args(argv)
     warnings = WarningOptions(

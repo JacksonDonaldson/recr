@@ -103,6 +103,7 @@ When in doubt, be conservative: reject an optimization rather than risk changing
 Implemented:
 
 - `pyproject.toml` defines the `recr` distribution for editable and wheel installs.
+  The distribution and `recr --version` use the same integer version from `recr.py`.
   It provides the `codezip` and `recr` commands and bundles the x86-64 and RISC-V
   SLEIGH tables and the optional CUDA kernel source. The project code is
   available under MIT or the Unlicense. The distribution includes the Apache
