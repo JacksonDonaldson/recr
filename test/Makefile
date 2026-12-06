@@ -21,7 +21,7 @@ GHIDRA_PROJECT_DIR ?= /tmp/opencode/ghidra_projects
 GHIDRA_PROJECT ?= codezip_sample
 GHIDRA_XML := $(BUILD_DIR)/sample_ghidra.xml
 
-.PHONY: all run ghidra-xml e2e e2e-riscv e2e-cortex-m3 e2e-mutation clean
+.PHONY: all run ghidra-xml e2e e2e-riscv e2e-cortex-m3 e2e-recr e2e-mutation clean
 
 all: $(TARGET) $(RED_ZONE_OBJECT)
 
@@ -61,6 +61,9 @@ e2e-riscv:
 
 e2e-cortex-m3:
 	$(PYTHON) $(CURDIR)/e2e/run_cortex_m3.py
+
+e2e-recr:
+	$(PYTHON) $(CURDIR)/e2e/run_recr_pcre2.py $(if $(ARCH),--arch $(ARCH)) $(if $(filter 1,$(CUDA)),--cuda)
 
 # Opt-in mutation check: flip bytes in the codezipped binaries and require the
 # pcre2 suite to notice.  Needs the artifacts from `make e2e`.

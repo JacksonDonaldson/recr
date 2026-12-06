@@ -1,0 +1,35 @@
+/* The public PCRE2 handles are opaque. The export supplies their ABI types. */
+extern int recr_pcre2_subject(const uint8_t *, size_t, const char *);
+extern unsigned recr_pcre2_next(unsigned, unsigned);
+extern uint32_t pcre2_get_ovector_count_8(void *);
+
+static unsigned countdown = 1;
+static const char trigger[] = "recr-tag";
+
+static int make_miss(const uint8_t *subject, size_t length, void *match_data, int result)
+{
+    if (result <= 0 || !recr_pcre2_subject(subject, length, trigger))
+        return 0;
+    /* Take the imported function's address as well as calling the original hook. */
+    uint32_t (*volatile count)(void *) = pcre2_get_ovector_count_8;
+    if (count(match_data) == 0)
+        return 0;
+    countdown = recr_pcre2_next(countdown, recr_pcre2_period);
+    return countdown == 1;
+}
+
+int @pcre2_match_8(void *code, const uint8_t *subject, size_t length, size_t offset,
+                   uint32_t options, void *match_data, void *context)
+{
+    int result = pcre2_match_8(code, subject, length, offset, options, match_data, context);
+    return make_miss(subject, length, match_data, result) ? PCRE2_ERROR_NOMATCH : result;
+}
+
+int @pcre2_dfa_match_8(void *code, const uint8_t *subject, size_t length, size_t offset,
+                       uint32_t options, void *match_data, void *context,
+                       int *workspace, size_t workspace_size)
+{
+    int result = pcre2_dfa_match_8(code, subject, length, offset, options, match_data,
+                                  context, workspace, workspace_size);
+    return make_miss(subject, length, match_data, result) ? PCRE2_ERROR_NOMATCH : result;
+}

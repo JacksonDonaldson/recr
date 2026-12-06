@@ -19,6 +19,44 @@ original and codezipped executables under QEMU.
 make -C test e2e-riscv
 ```
 
+## Recr hooks in upstream pcre2test
+
+```sh
+make -C test e2e-recr
+make -C test e2e-recr ARCH=riscv32
+```
+
+The target builds the pinned release's upstream `pcre2test` for x86-64,
+RV32, RV64, and Cortex-M3. It runs natively on x86-64, under QEMU user mode on
+RISC-V, and under Unicorn with newlib stdin/stdout adapters on Cortex-M3.
+
+The extension hooks the normal and DFA matchers and calls both originals
+through their trampolines. A countdown in the extension's writable data
+turns every second successful match of `recr-tag` into `No match`, even
+when consecutive matching subjects use different matchers. The runner checks
+the complete original and patched transcripts, including ordinary matches,
+captures, and misses. It also compares the full stdout from upstream
+`testdata/testinput1` before and after patching.
+
+The extension imports a function by pointer and an initialized data symbol,
+uses a read-only string, and links one standalone object and one static
+archive using GCC arguments after `--`. The test compares the receipt with
+the patch-stream records and requires replay to reconstruct the patched ELF
+byte for byte. Cortex-M3 also runs the same hook with raw-image manifest
+metadata, both with compaction and using `--codezipless`.
+Use `make -C test e2e-recr CUDA=1` to require CUDA for the x86-64 and
+RISC-V scans.
+
+In addition to Ghidra and the JDK, this target needs CMake, GCC and binutils,
+`riscv64-linux-gnu-gcc`, an RV64 Linux sysroot, and both QEMU user-mode
+executables. RV32 uses `zig cc` for its musl sysroot and GCC for the
+extension. Its typed XML uses ELF symbol extents for the hooks, imported
+function, and spare functions. The other targets use Ghidra analysis.
+Cortex-M3 needs `arm-none-eabi-gcc`, newlib and Unicorn 2.
+Set `ZIG`, `RISCV32_CC`, `RISCV32_QEMU`, `RISCV64_CC`, `RISCV64_QEMU`,
+`RISCV64_SYSROOT`, or `CORTEX_M3_CC` to override tool locations.
+Artifacts and logs live under `test/build/e2e/recr-pcre2/<arch>/`.
+
 ## Cortex-M3 pcre2 firmware
 
 ```sh

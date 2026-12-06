@@ -115,6 +115,11 @@ When in doubt, be conservative: reject an optimization rather than risk changing
 
 Implemented:
 
+- `make -C test e2e-recr` runs upstream `pcre2test` on x86-64, RV32, RV64,
+  and Cortex-M3. It checks state shared by two matcher hooks, original calls,
+  function and data imports, object and archive linking, unchanged upstream
+  control output, and receipt and patch-stream replay. Cortex-M3 also checks
+  raw compaction and manifest-provided free space.
 - Cortex-M3 support for little-endian ARMv7-M soft-float ELF and raw firmware.
   `isa: cortex_m3` or Ghidra's `ARM:LE:32:Cortex` selects the Thumb backend.
   The CPU decoder models IT blocks and recovers direct branches, vector

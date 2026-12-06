@@ -304,6 +304,13 @@ workload before and after codezip in a Cortex-M3 emulator.
 make -C test e2e-cortex-m3
 ```
 
+Run the stateful `recr` hook check against upstream `pcre2test` on x86-64,
+RV32, RV64, and Cortex-M3. See the [end-to-end test prerequisites](test/e2e/README.md#recr-hooks-in-upstream-pcre2test).
+
+```sh
+make -C test e2e-recr
+```
+
 To check that the suite would notice a corrupted rewrite, run the mutation
 sensitivity check after it:
 
