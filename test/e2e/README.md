@@ -43,6 +43,14 @@ space and verifies the codezip receipt.
 Build logs, the export, the receipt, and the summary are under
 `test/build/e2e/cortex_m3/`.
 
+Run `python -m pytest -q test/e2e/test_loadable_elf.py` for the Linux loader
+check. It builds dynamically linked x86-64 executables, including PIE
+with RELA and RELR relocations, and a shared object. It checks codezip and recr
+receipts and executes the rewritten files with a separate shared dependency.
+The fixtures use GCC, GNU ld with `-z pack-relative-relocs`, and a loader that
+supports RELR. An RV64 PIE case runs through QEMU with the RV64 prerequisites
+below.
+
 ## Prerequisites
 
 - Linux x86-64 with a C compiler, `make`, `git`, and autotools

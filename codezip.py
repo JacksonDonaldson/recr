@@ -169,6 +169,25 @@ def run_pipeline(
             LOGGER.error("cannot open binary %s: %s", args.binary, exc)
             return 1
 
+    position_independent = isinstance(binary, ELF) and binary.position_independent
+    if isinstance(binary, ELF):
+        try:
+            parsed = binary.normalize_export(parsed)
+            metadata = binary.loader_metadata
+            executable = binary.executable_file_ranges()
+            for function in parsed.functions:
+                start = function.start_address
+                end = start + function.length
+                if position_independent and not any(lo <= start < end <= hi for lo, hi in executable):
+                    raise ValueError(f"function {function.name!r} at {start:#x} is outside file-backed executable memory")
+            protected_entries |= {
+                f.start_address for f in parsed.functions
+                if metadata.protects(f.start_address, f.start_address + f.length)
+            }
+        except ValueError as exc:
+            LOGGER.error("cannot use ELF %s. %s", args.binary, exc)
+            return 1
+
     if isa_name == CORTEX_M3.isa and isinstance(binary, ELF):
         try:
             with args.binary.open("rb") as stream:
@@ -255,12 +274,17 @@ def run_pipeline(
 
     LOGGER.info("recovering cross-references")
     try:
-        uplifter.build_xrefs()
+        uplifter.build_xrefs(include_interior=position_independent)
     except (ValueError, BackendError) as exc:
         if isinstance(exc, BackendError):
             fail_on_fallback(exc)
         LOGGER.error("failed to recover cross-references in %s using %s. %s", args.binary, isa_name, exc)
         return 1
+    if position_independent:
+        protected_entries |= {
+            function.start_address for function in uplifter.function_map.values()
+            if any(ref.to.value != function.start_address for ref in function.incoming_references)
+        }
     preserved_ranges = rejected_ranges
     if parsed.switch_case_ranges:
         mapped_ranges = binary.mapped_ranges()

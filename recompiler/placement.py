@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -179,6 +180,14 @@ def validate_relocations(object_: Object, imports: dict[str, int], target: Targe
     """Report invalid fixups that can be diagnosed before allocating space."""
     errors = []
     for section in object_.sections.values():
+        load_bias = Counter()
+        if target.position_independent and target.machine == "EM_RISCV":
+            # RISC-V represents a difference of two addresses as ADD/SUB
+            # relocations on the same field. The load bias must cancel.
+            for relocation in section.relocations:
+                kind = relocation.kind
+                if 33 <= kind <= 40 and relocation.symbol.section != "SHN_ABS":
+                    load_bias[relocation.offset, (kind - 33) % 4] += 1 if kind <= 36 else -1
         for relocation in section.relocations:
             symbol = relocation.symbol
             value = (
@@ -200,6 +209,21 @@ def validate_relocations(object_: Object, imports: dict[str, int], target: Targe
                         raise ValueError(f"unsupported x86-64 relocation {relocation.kind}")
                     size, signed, relative = _X86_RELOCATION_FORMATS[relocation.kind]
                     width = None if relative else size
+                if target.position_independent:
+                    kind = relocation.kind
+                    absolute = symbol.section == "SHN_ABS"
+                    if target.machine == "EM_RISCV":
+                        if 33 <= kind <= 40:
+                            needs_fixup = load_bias[relocation.offset, (kind - 33) % 4] != 0
+                        elif kind in (riscv.ALIGN, riscv.PCREL_LO12_I, riscv.PCREL_LO12_S):
+                            needs_fixup = False
+                        else:
+                            relative = kind not in (riscv.ABS32, riscv.ABS64, riscv.HI20, riscv.LO12_I, riscv.LO12_S)
+                            needs_fixup = relative == absolute
+                    else:
+                        needs_fixup = relative == absolute
+                    if needs_fixup:
+                        raise ValueError("requires a load-time relocation in a position-independent ELF")
             except ValueError as exc:
                 site = relocation.describe(section, _relocation_name(relocation.kind, target))
                 errors.append(f"{site} {exc}")

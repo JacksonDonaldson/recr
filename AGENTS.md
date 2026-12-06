@@ -135,7 +135,7 @@ Implemented:
   SLEIGH tables and the optional CUDA and RISC-V C sources. The project code is
   available under MIT or the Unlicense. The distribution includes the Apache
   2.0 license and notice for the bundled Ghidra tables.
-- `recr` compiles .rec hooks for x86-64, RV32, and RV64 non-PIE ELF with typed
+- `recr` compiles .rec hooks for x86-64, RV32, and RV64 ELF with typed
   Ghidra XML. Hooks match the final component of Ghidra function names. When
   exactly two distinct entries match and one is both shorter and under eight
   bytes, recr selects the longer entry and warns with `ignoring-thunk-function`.
@@ -245,6 +245,17 @@ Implemented:
   ELF by magic bytes; PE is unimplemented and raw images use the explicit
   `RawBinary` mapping backend. Raw reads can span adjacent virtual regions,
   writes stay within one region, and unmapped file bytes are preserved.
+- Codezip and recr support x86-64 and RISC-V dynamically linked executables,
+  PIE, and shared objects. They use ELF link-time addresses for receipts
+  and patch streams, translating Ghidra's image base for `ET_DYN` input.
+  Compaction protects loader entry points, dynamic exports, PLT stubs,
+  and executable code affected by dynamic relocations, including RELR.
+  PIE reference recovery also checks for external references into a function
+  body. Recr uses existing PLT entries for shared-library calls and rejects
+  extension fixups that would need new loader relocations. Tests execute
+  native dynamic executables, PIE, and a shared object before and after
+  compaction and hooking. QEMU runs RV64 dynamic PIE and RV32 PIE. The RV32
+  test also verifies the patch stream by replaying it.
 - ELF tests (`test/binary/test_elf.py`) build `test/build/sample` with `make`
   when missing or stale, then verify Ghidra-derived `main` bytes and ELF
   mapping. Fixture-build failures are test failures, not skips.
@@ -492,8 +503,8 @@ Implemented:
   The standalone freed-byte breakdown is `pcre2test` 519 bytes in 60 ranges
   and `pcre2grep` 2161 bytes in 51 ranges (2680 bytes total), the same counts
   before and after CUDA stack-slot checking, table reuse, the RISC-V build
-  optimizations, `recr --cuda` and `recr --codezipless` support, and Cortex-M3
-  support. Both images and
+  optimizations, `recr --cuda` and `recr --codezipless` support, Cortex-M3
+  support, and dynamic ELF and PIE support. Both images and
   receipts match byte for byte across the CPU and CUDA outlining paths. Before
   fallthrough extents were skipped, the counts were 515 and 2146 bytes (2661 total).
   The pre-red-zone baseline was 360 and 2105 bytes (2465 total).

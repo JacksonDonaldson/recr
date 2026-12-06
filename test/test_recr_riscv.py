@@ -315,12 +315,13 @@ def test_recr_hooks_a_riscv64_variadic_method(tmp_path: Path, capsys: pytest.Cap
     assert subprocess.run(_qemu_command(output, 64)).returncode == 219
 
 
-def test_recr_hooks_a_riscv32_elf_without_compressed_instructions(tmp_path: Path) -> None:
+@pytest.mark.parametrize("pie", [False, True], ids=["exec", "pie"])
+def test_recr_hooks_a_riscv32_elf_without_compressed_instructions(tmp_path: Path, pie: bool) -> None:
     assembly = tmp_path / "bare.S"
     assembly.write_text("""
         .text
         .option norvc
-        .global _start, transform, spare
+        .global _start, transform, spare, adjustment
     _start:
         addi a0,zero,7
         jal ra,transform
@@ -336,17 +337,29 @@ def test_recr_hooks_a_riscv32_elf_without_compressed_instructions(tmp_path: Path
         .fill 31,4,0x00000013
         jalr zero,0(ra)
         .size spare, .-spare
+        .data
+        .align 2
+    adjustment:
+        .word 5
     """)
     binary = tmp_path / "bare"
+    link = ["-pie", "-Wl,--no-dynamic-linker"] if pie else ["-static", "-no-pie"]
     subprocess.run([
-        *RISCV64_CC, "-march=rv32i", "-mabi=ilp32", "-nostdlib", "-static", "-no-pie",
+        *RISCV64_CC, "-march=rv32i", "-mabi=ilp32", "-nostdlib", *link,
         "-Wl,--no-relax", assembly, "-o", binary,
     ], check=True)
     root = ET.Element("PROGRAM")
     ET.SubElement(root, "PROCESSOR", LANGUAGE_PROVIDER="RISCV:LE:32:default:gcc")
     functions = ET.SubElement(root, "FUNCTIONS")
     with binary.open("rb") as stream:
-        symbols = ELFFile(stream).get_section_by_name(".symtab")
+        elf = ELFFile(stream)
+        assert elf.header.e_type == ("ET_DYN" if pie else "ET_EXEC")
+        symbols = elf.get_section_by_name(".symtab")
+        adjustment, = symbols.get_symbol_by_name("adjustment")
+        ET.SubElement(
+            ET.SubElement(root, "SYMBOL_TABLE"), "SYMBOL",
+            NAME="adjustment", ADDRESS=f"{adjustment['st_value']:x}",
+        )
         for name in ("_start", "transform", "spare"):
             symbol, = symbols.get_symbol_by_name(name)
             start = symbol["st_value"]
@@ -358,7 +371,7 @@ def test_recr_hooks_a_riscv32_elf_without_compressed_instructions(tmp_path: Path
     export = tmp_path / "bare.xml"
     ET.ElementTree(root).write(export)
     source = tmp_path / "hook.rec"
-    source.write_text("int @transform(int arg) { return transform(arg) + 5; }\n")
+    source.write_text("extern int adjustment; int @transform(int arg) { return transform(arg) + adjustment; }\n")
     output = tmp_path / "hooked"
     patch = tmp_path / "hooked.patch"
     args = [str(binary), str(export), str(source), "--cc", shlex.join(RISCV64_CC)]

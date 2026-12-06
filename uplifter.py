@@ -146,7 +146,7 @@ class Uplifter:
                 )
         return frozenset(protected)
 
-    def build_xrefs(self) -> None:
+    def build_xrefs(self, *, include_interior: bool = False) -> None:
         """Recover cross-references across the full binary.
 
         This runs after every function has been uplifted.  It scans mapped
@@ -165,8 +165,9 @@ class Uplifter:
             for key, function in self.function_map.items()
             if key.kind is AddressKind.ABSOLUTE
         }
+        entry_targets = frozenset(entries)
         interior_owners = {}
-        if self.isa.track_interior_references:
+        if include_interior or self.isa.track_interior_references:
             for function in self.function_map.values():
                 for block in function.basic_blocks:
                     for instruction in block.instructions:
@@ -174,11 +175,14 @@ class Uplifter:
                             entries[instruction.address] = Address.absolute(instruction.address), function.incoming_references
                             interior_owners[instruction.address] = function
         targets = frozenset(entries)
+        # ELF loader metadata covers rebased pointers into function bodies.
+        # Searching the raw image for those small offsets finds unrelated data.
+        pointer_targets = targets if self.isa.track_interior_references else entry_targets
         seen: dict[int, set[Reference]] = {}
         for start, size in sorted(self.binary.mapped_ranges()):
             end = start + size
             for address, target in chain(
-                self.isa.iter_pointer_references(self.binary, start, end, targets),
+                self.isa.iter_pointer_references(self.binary, start, end, pointer_targets),
                 self.isa.iter_address_references(self.binary, start, end, targets),
                 self.isa.iter_control_flow_references(self.binary, start, end, targets),
             ):

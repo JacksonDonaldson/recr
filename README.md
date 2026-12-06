@@ -100,8 +100,12 @@ modified:
 
 ## Recompilation with recr
 
-`recr` compiles a C extension for an x86-64, RV32, RV64, or Cortex-M3 non-PIE ELF using a
-typed Ghidra XML export. Prefix a function definition with `@` to hook the
+`recr` compiles a C extension for an x86-64, RV32, RV64, or Cortex-M3 ELF using a
+typed Ghidra XML export. On x86-64 and RISC-V, both `codezip` and `recr` accept
+statically and dynamically linked executables, including PIE, and shared objects.
+They translate Ghidra's PIE image base to ELF link-time addresses, which are
+also the addresses printed in receipts and written to patch streams.
+Prefix a function definition with `@` to hook the
 original function. Use the final component of a qualified Ghidra name, such as
 `@AppVprintf` for `main_app::AppVprintf`. A hook name usually identifies one
 function. When exactly two entries match and the shorter is under 8 bytes,
@@ -137,9 +141,13 @@ the stream.
 GCC accepts extra compiler flags, object files, and static libraries after
 `--`. Before `--`, `-Wall` enables all recr warnings and `-Werror` makes
 enabled warnings fatal. Recr also passes both flags to GCC. Calls can use
-shared-library imports already present in the original ELF. Recr uses Ghidra's
+shared-library functions through their existing PLT entries. Recr uses Ghidra's
 scalar, pointer, and array types for implicit declarations. Ghidra `string`
 data is declared as a C `char[]`.
+On position-independent inputs, extension references must remain valid at any
+load address. Recr rejects fixups that would require new loader relocations,
+such as static pointer initializers that store addresses of functions or data
+in the image.
 Each hook must match the original function's prototype. Recr uses the
 prototype on the selected Ghidra function entry to declare the original for
 calls from the extension. Ghidra does not always include function prototypes

@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from functools import lru_cache
+from dataclasses import dataclass, replace
+from functools import cached_property, lru_cache
 import io
 from pathlib import Path
 import shutil
 import struct
 
 from elftools.common.exceptions import ELFError as PyElfError
+from elftools.elf.dynamic import DynamicSegment
 from elftools.elf.elffile import ELFFile
 from elftools.elf.sections import SymbolTableSection
 
 from binary.binary import Binary
+from parsers.base import ParseResult
 
 
 class ELFError(ValueError):
@@ -26,10 +28,22 @@ class _LoadSegment:
     file_offset: int
     file_size: int
     memory_size: int
+    executable: bool
 
     def contains(self, address: int) -> bool:
         return self.virtual_address <= address < (
             self.virtual_address + self.memory_size
+        )
+
+
+@dataclass(frozen=True)
+class LoaderMetadata:
+    targets: frozenset[int]
+    ranges: tuple[tuple[int, int], ...]
+
+    def protects(self, start: int, end: int) -> bool:
+        return any(start <= target < end for target in self.targets) or any(
+            lo < end and start < hi for lo, hi in self.ranges
         )
 
 
@@ -51,6 +65,7 @@ class ELF(Binary):
         try:
             with io.BytesIO(self._data) as stream:
                 elf = ELFFile(stream)
+                self.position_independent = elf.header.e_type == "ET_DYN"
                 segments: list[_LoadSegment] = []
 
                 for segment in elf.iter_segments():
@@ -80,6 +95,7 @@ class ELF(Binary):
                                 file_offset=file_offset,
                                 file_size=file_size,
                                 memory_size=memory_size,
+                                executable=bool(segment["p_flags"] & 1),
                             )
                         )
         except ELFError:
@@ -91,6 +107,112 @@ class ELF(Binary):
             raise ELFError(f"ELF {self.path} has no loadable segments")
 
         return segments
+
+    def export_bias(self, image_base: int | None) -> int:
+        """Return the amount Ghidra added to the ELF's linked addresses."""
+        if not self.position_independent or image_base is None:
+            return 0
+        return image_base - min(segment.virtual_address for segment in self._segments)
+
+    def executable_file_ranges(self) -> list[tuple[int, int]]:
+        return [
+            (segment.virtual_address, segment.virtual_address + segment.file_size)
+            for segment in self._segments if segment.executable
+        ]
+
+    def normalize_export(self, parsed: ParseResult) -> ParseResult:
+        bias = self.export_bias(parsed.image_base)
+        if not bias:
+            return parsed
+        return replace(
+            parsed,
+            image_base=min(segment.virtual_address for segment in self._segments),
+            functions=[
+                replace(function, start_address=function.start_address - bias)
+                for function in parsed.functions
+            ],
+            switch_case_ranges=[(start - bias, end - bias) for start, end in parsed.switch_case_ranges],
+        )
+
+    @cached_property
+    def loader_metadata(self) -> LoaderMetadata:
+        """Find entry addresses and bytes used by the ELF runtime loader."""
+        try:
+            return self._read_loader_metadata()
+        except (PyElfError, ValueError, IndexError, KeyError, StopIteration, struct.error) as exc:
+            raise ELFError(f"failed to read loader metadata in {self.path}. {exc}") from exc
+
+    def _read_loader_metadata(self) -> LoaderMetadata:
+        with io.BytesIO(self._data) as stream:
+            elf = ELFFile(stream)
+            machine = elf.header.e_machine
+            code_mask = ~1 if machine == "EM_ARM" else -1
+            entry = elf.header.e_entry
+            targets = {entry & code_mask} if entry else set()
+            executable = self.executable_file_ranges()
+            ranges = []
+            for section in elf.iter_sections():
+                if section.name in (".plt", ".plt.got", ".plt.sec", ".iplt") and section["sh_flags"] & 4:
+                    ranges.append((section["sh_addr"], section["sh_addr"] + section["sh_size"]))
+            dynamic = next((s for s in elf.iter_segments() if isinstance(s, DynamicSegment)), None)
+            if dynamic is not None:
+                self._dynamic_metadata(elf, dynamic, executable, targets, ranges)
+            return LoaderMetadata(frozenset(targets), tuple(ranges))
+
+    def _dynamic_metadata(
+        self, elf: ELFFile, dynamic: DynamicSegment, executable: list[tuple[int, int]],
+        targets: set[int], ranges: list[tuple[int, int]],
+    ) -> None:
+        machine = elf.header.e_machine
+        # RELATIVE, IRELATIVE, and x86-64 RELATIVE64 carry an image address.
+        relative_types = {"EM_X86_64": {8, 37, 38}, "EM_RISCV": {3, 58}, "EM_ARM": {23, 160}}.get(machine, set())
+        copy_type = {"EM_X86_64": 5, "EM_RISCV": 4, "EM_ARM": 20}.get(machine)
+        code_mask = ~1 if machine == "EM_ARM" else -1
+        width = elf.elfclass // 8
+        byteorder = "little" if elf.little_endian else "big"
+        tags = {tag["d_tag"]: tag["d_val"] for tag in dynamic.iter_tags()}
+
+        def preserve(value: int) -> None:
+            address = value & code_mask
+            if any(start <= address < end for start, end in executable):
+                targets.add(address)
+
+        for tag in ("DT_INIT", "DT_FINI"):
+            if tag in tags:
+                preserve(tags[tag])
+        for tag in ("DT_PREINIT_ARRAY", "DT_INIT_ARRAY", "DT_FINI_ARRAY"):
+            if tag in tags:
+                data = self.read(tags[tag], tags[tag + "SZ"])
+                for offset in range(0, len(data), width):
+                    preserve(int.from_bytes(data[offset:offset + width], byteorder))
+        if "DT_SYMTAB" in tags:
+            for symbol in dynamic.iter_symbols():
+                if symbol["st_shndx"] != "SHN_UNDEF" and symbol["st_info"]["type"] != "STT_TLS":
+                    preserve(symbol["st_value"])
+        for table_name, table in dynamic.get_relocation_tables().items():
+            for relocation in table.iter_relocations():
+                address = relocation["r_offset"]
+                if table_name == "RELR":
+                    size = width
+                    preserve(int.from_bytes(self.read(address, width), byteorder))
+                else:
+                    kind = relocation["r_info_type"]
+                    if kind == 0:
+                        continue
+                    symbol_index = relocation["r_info_sym"]
+                    symbol = dynamic.get_symbol(symbol_index) if symbol_index else None
+                    # Ordinary fixups write at most two words (a TLS descriptor).
+                    size = symbol["st_size"] if kind == copy_type and symbol is not None else 2 * width
+                    if kind in relative_types:
+                        addend = relocation["r_addend"] if table.is_RELA() else int.from_bytes(
+                            self.read(address, width), byteorder,
+                        )
+                        preserve(addend)
+                    elif symbol is not None and symbol["st_shndx"] != "SHN_UNDEF":
+                        if symbol["st_info"]["type"] != "STT_TLS" and table.is_RELA():
+                            preserve(symbol["st_value"] + relocation["r_addend"])
+                if any(start < address + size and address < end for start, end in executable):
+                    ranges.append((address, address + size))
 
     def _segment_containing(self, address: int) -> _LoadSegment | None:
         last = self._last_segment

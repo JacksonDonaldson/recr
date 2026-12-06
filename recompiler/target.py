@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import re
 
 from elftools.elf.elffile import ELFFile
@@ -18,6 +18,7 @@ class Target:
     bits: int
     flags: int = 0
     march: str = ""
+    position_independent: bool = False
 
     @property
     def compiler(self) -> str:
@@ -52,7 +53,8 @@ class Target:
         float_abi = ("", "f", "d")[(self.flags & 6) >> 1]
         abi = ("lp64" if self.bits == 64 else "ilp32") + float_abi
         return (
-            f"-march={self.march}", f"-mabi={abi}", "-mcmodel=medlow",
+            f"-march={self.march}", f"-mabi={abi}",
+            "-mcmodel=medany" if self.position_independent else "-mcmodel=medlow",
             "-mno-relax", "-Wl,--no-relax", "-msmall-data-limit=0", "-ffreestanding",
         )
 
@@ -153,15 +155,17 @@ def raw_target(isa: str, riscv: object) -> Target:
 
 
 def executable_target(elf: ELFFile) -> Target:
-    if elf.header.e_type != "ET_EXEC" or not elf.little_endian:
+    pie = elf.header.e_type == "ET_DYN"
+    if elf.header.e_type not in ("ET_EXEC", "ET_DYN") or not elf.little_endian:
         endian = "little-endian" if elf.little_endian else "big-endian"
         raise ValueError(
-            f"recr requires a little-endian non-PIE ELF executable. Received a {endian} {elf.header.e_type} ELF. "
-            "For GCC builds, use -fno-pie when compiling and -no-pie when linking"
+            f"recr requires a little-endian loadable ELF. Received a {endian} {elf.header.e_type} ELF"
         )
     if elf.header.e_machine == "EM_X86_64" and elf.elfclass == 64:
-        return X86_64
+        return replace(X86_64, position_independent=True) if pie else X86_64
     if elf.header.e_machine == "EM_ARM" and elf.elfclass == 32:
+        if pie:
+            raise ValueError("position-independent Cortex-M3 ELF is unsupported")
         if not _is_armv7m(elf):
             raise ValueError("Cortex-M3 requires ARMv7-M Thumb-2 ELF attributes and the soft-float EABI")
         return CORTEX_M3
@@ -178,8 +182,8 @@ def executable_target(elf: ELFFile) -> Target:
             for scope in subsection.iter_subsubsections():
                 for attribute in scope.iter_attributes():
                     if attribute.tag == "TAG_ARCH":
-                        return Target(f"riscv{bits}", "EM_RISCV", bits, flags, attribute.value)
+                        return Target(f"riscv{bits}", "EM_RISCV", bits, flags, attribute.value, pie)
 
     letters = ("", "f", "fd")[(flags & 6) >> 1]
     march = f"rv{bits}i{letters}{'c' if flags & 1 else ''}_zicsr"
-    return Target(f"riscv{bits}", "EM_RISCV", bits, flags, march)
+    return Target(f"riscv{bits}", "EM_RISCV", bits, flags, march, pie)

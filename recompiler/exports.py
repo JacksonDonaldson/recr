@@ -13,7 +13,7 @@ from elftools.elf.elffile import ELFFile
 
 from ir import Function
 from parsers.ghidra_xml import _parse_hex, is_switch_case
-from recompiler.riscv import plt_addresses
+from recompiler import riscv, x86
 from recompiler.target import X86_64, Target, executable_target
 
 
@@ -148,14 +148,19 @@ def _signature(
     return f"extern {returned} {name}({', '.join(arguments) or 'void'});"
 
 
-def read_exports(binary: Path, xml: Path, functions: list[Function]) -> Exports:
+def read_exports(binary: Path, xml: Path, functions: list[Function], *, bias: int = 0) -> Exports:
     with binary.open("rb") as stream:
         try:
             elf = ELFFile(stream)
             target = executable_target(elf)
         except (ValueError, ELFError) as exc:
             raise ValueError(f"cannot use ELF input {binary}. {exc}") from exc
-        imports = plt_addresses(elf) if target.machine == "EM_RISCV" else {}
+        if target.machine == "EM_X86_64":
+            imports = x86.plt_addresses(elf)
+        elif target.machine == "EM_RISCV":
+            imports = riscv.plt_addresses(elf)
+        else:
+            imports = {}
         segments = []
         relro = []
         for segment in elf.iter_segments():
@@ -164,13 +169,14 @@ def read_exports(binary: Path, xml: Path, functions: list[Function]) -> Exports:
                 segments.append(Segment(start, segment["p_filesz"], segment["p_memsz"], segment["p_flags"]))
             if segment["p_type"] == "PT_GNU_RELRO":
                 relro.append((start, start + segment["p_memsz"]))
-    return read_ghidra_exports(xml, functions, segments, target, imports=imports, relro=relro)
+    return read_ghidra_exports(xml, functions, segments, target, imports=imports, relro=relro, bias=bias)
 
 
 def read_ghidra_exports(
     xml: Path, functions: list[Function], segments: list[Segment], target: Target,
     *, imports: dict[str, set[int]] | None = None, relro: list[tuple[int, int]] | None = None,
     program: ET.Element | None = None,
+    bias: int = 0,
 ) -> Exports:
     imports = imports or {}
     root = ET.parse(xml).getroot() if program is None else program
@@ -190,7 +196,7 @@ def read_ghidra_exports(
         entry_point = node.get("ENTRY_POINT")
         if entry_point:
             try:
-                function_nodes[_parse_hex(entry_point)] = node
+                function_nodes[_parse_hex(entry_point) - bias] = node
             except ValueError as exc:
                 raise ValueError(
                     f"invalid ENTRY_POINT {entry_point!r} for function {node.get('NAME', '<unnamed>')!r} in {xml}"
@@ -226,7 +232,6 @@ def read_ghidra_exports(
         name = qualified.removeprefix("<EXTERNAL>::")
         if not IDENTIFIER.fullmatch(name) or name not in imports:
             continue
-        addresses[name].update(imports[name])
         declaration = _signature(name, node, definitions.get(name), typedefs)
         if declaration:
             prototypes[name].add(declaration)
@@ -241,7 +246,7 @@ def read_ghidra_exports(
         if not IDENTIFIER.fullmatch(name) or raw_address.startswith("EXTERNAL:"):
             continue
         try:
-            address = _parse_hex(raw_address)
+            address = _parse_hex(raw_address) - bias
         except ValueError:
             continue
         if not any(s.start <= address < s.start + s.memory_size for s in segments):
@@ -258,6 +263,8 @@ def read_ghidra_exports(
         if datatype:
             suffix = array[2] if array else ""
             prototypes[name].add(f"extern {datatype} {name}{suffix};")
+    for name, stubs in imports.items():
+        addresses[name].update(stubs)
     declarations = {
         name: next(iter(values)) for name, values in prototypes.items()
         if len(values) == 1 and len(addresses[name]) == 1
@@ -267,7 +274,7 @@ def read_ghidra_exports(
         to_address = node.get("TO_ADDRESS")
         if to_address:
             try:
-                reference_addresses.add(_parse_hex(to_address))
+                reference_addresses.add(_parse_hex(to_address) - bias)
             except ValueError as exc:
                 source = node.get("ADDRESS", "<unknown>")
                 raise ValueError(f"invalid TO_ADDRESS {to_address!r} for the MEMORY_REFERENCE at {source!r} in {xml}") from exc

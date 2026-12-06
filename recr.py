@@ -19,6 +19,7 @@ from elftools.common.exceptions import ELFError
 import yaml
 
 from binary.binary import Binary
+from binary.elf import ELF
 import cache
 import codezip
 import gpu
@@ -161,6 +162,11 @@ def _hook(
         raise ValueError(f"{label} has no {target.jump_size}-byte entry window. Only {end - start} usable bytes from {start:#x}")
     reference = min((address for address in exports.references if start < address < end), default=None)
     window = f"[{start:#x}, {end:#x})"
+    if isinstance(binary, ELF):
+        loader = binary.loader_metadata
+        if any(lo < end and start < hi for lo, hi in loader.ranges):
+            raise ValueError(f"{label} overlaps ELF loader bytes in its entry window {window}")
+        reference = min((address for address in loader.targets if start < address < end), default=reference)
     case_address = min((
         max(entry, case_start) for case_start, case_end in switch_case_ranges
         if case_start < end and entry < case_end
@@ -385,8 +391,12 @@ def _build(
 ) -> None:
     if raw is None:
         parsed = parse_re_file(str(args.re_file))
-        exports = read_exports(args.binary, args.re_file, parsed.functions)
         image = Binary(args.binary)
+        if not isinstance(image, ELF):
+            raise ValueError(f"expected ELF input at {args.binary}")
+        bias = image.export_bias(parsed.image_base)
+        parsed = image.normalize_export(parsed)
+        exports = read_exports(args.binary, args.re_file, parsed.functions, bias=bias)
     else:
         parsed, exports, image = raw.parsed, raw.exports, raw.binary
     target = exports.target
@@ -452,18 +462,40 @@ def _build(
     if errors:
         raise ValueError("\n  ".join(errors))
 
-    if target.machine == "EM_ARM" and hooks:
-        interior = {address: hook for hook in hooks for address in range(hook.start + 2, hook.resume, 2)}
+    if (target.machine == "EM_ARM" or target.position_independent) and hooks:
+        alignment = target.alignment
+        interior = {
+            address: hook for hook in hooks
+            for address in range(hook.start + alignment, hook.resume, alignment)
+        }
         targets = frozenset(interior)
-        for start, size in image.mapped_ranges() if targets else ():
-            end = start + size
+        instruction_starts = {}
+        if target.position_independent:
+            instruction_starts = {
+                name: {instruction.address for block in function.basic_blocks for instruction in block.instructions}
+                for name, function in selected.items()
+            }
+        ranges = (
+            image.executable_file_ranges() if isinstance(image, ELF) and target.position_independent
+            else [(start, start + size) for start, size in image.mapped_ranges()]
+        )
+        for start, end in ranges if targets else ():
+            pointers = (
+                isa.iter_pointer_references(image, start, end, targets)
+                if target.machine == "EM_ARM" else ()
+            )
             references = chain(
-                isa.iter_pointer_references(image, start, end, targets),
+                pointers,
                 isa.iter_address_references(image, start, end, targets),
                 isa.iter_control_flow_references(image, start, end, targets),
             )
             for source, destination in references:
                 hook = interior[destination]
+                if target.position_independent:
+                    function = selected[hook.name]
+                    entry = function.start_address
+                    if entry <= source < entry + function.length and source not in instruction_starts[hook.name]:
+                        continue
                 if not hook.start <= source < hook.resume:
                     raise ValueError(f"hook {hook.name!r} has a reference from {source:#x} into its entry window at {destination:#x}")
 

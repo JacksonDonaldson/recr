@@ -76,8 +76,12 @@ def compile_rec(
         raise ValueError(f"invalid GCC command {compiler!r}. {exc}. Check --cc or CC") from exc
     if not driver:
         raise ValueError(f"missing GCC executable for {target.isa}. Set --cc or CC to a compiler command")
+    code_model = (
+        ("-fPIE",) if target.position_independent and target.machine == "EM_X86_64"
+        else ("-fno-pie", "-fno-pic")
+    )
     command = [
-        *driver, *target.compiler_flags, "-std=gnu17", "-Os", "-fno-pie", "-fno-pic",
+        *driver, *target.compiler_flags, "-std=gnu17", "-Os", *code_model,
         "-fno-builtin", "-fno-stack-protector", "-fno-asynchronous-unwind-tables",
         "-fno-unwind-tables", "-fno-jump-tables", "-ffunction-sections",
         "-fdata-sections", "-fno-lto", "-Werror=implicit-function-declaration",
@@ -86,6 +90,12 @@ def compile_rec(
         str(translation_unit), *flags, "-fdiagnostics-format=text", "-fdiagnostics-color=never", "-o", str(obj),
     ]
     protected = {*hooks, *(HOOK_PREFIX + name for name in hooks)}
+    if target.position_independent and target.machine == "EM_X86_64":
+        # The placed object binds imports directly to this image or its PLT.
+        declarations = {
+            name: declaration.removesuffix(";") + ' __attribute__((visibility("hidden")));'
+            for name, declaration in declarations.items()
+        }
     imported = {name: declaration for name, declaration in declarations.items() if name not in hooks}
     hook_declarations = "\n".join(
         f"{declarations[name]}\nextern __typeof__({name}) {HOOK_PREFIX}{name};" for name in hooks

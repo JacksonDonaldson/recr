@@ -13,8 +13,10 @@ from collections import deque
 from dataclasses import dataclass, replace
 from enum import IntEnum
 from functools import partial
+import re
 from typing import TYPE_CHECKING, AbstractSet, Callable, Iterator, Sequence
 
+from binary.elf import ELF
 from ir import (
     Address,
     AddressKind,
@@ -104,6 +106,7 @@ class _StackFlags(IntEnum):
 _STACK_ROW_WORDS = 8
 _STACK_UNKNOWN_RBP = -(1 << 31)
 _StackRegion = tuple["BasicBlock", list[Instruction], int, int]
+_RIP_MODRM = re.compile(bytes([ord("["), *(5 | reg << 3 for reg in range(8)), ord("]")]))
 
 
 class X86_64ISA(ISA):
@@ -398,6 +401,38 @@ class X86_64ISA(ISA):
             ):
                 yield address, target
             position += count
+
+    def iter_address_references(
+        self, binary: "Binary", start: int, end: int, targets: AbstractSet[int],
+    ) -> Iterator[tuple[int, int]]:
+        if not isinstance(binary, ELF) or not binary.position_independent or not targets:
+            return
+        spec = self._sleigher.spec
+        for lo, hi in binary.executable_file_ranges():
+            base = max(lo, start)
+            limit = min(hi, end)
+            if base >= limit:
+                continue
+            data = binary.read(base, min(hi, limit + self._MAX_INSTRUCTION_LENGTH - 1) - base)
+            for match in _RIP_MODRM.finditer(data, 1):
+                offset = match.end()
+                displacement_end = offset + 4
+                if displacement_end > len(data):
+                    break
+                displacement = int.from_bytes(data[offset:displacement_end], "little", signed=True)
+                # An immediate can follow the displacement. Check its possible
+                # lengths before resolving candidate instruction starts.
+                first_target = base + displacement_end + displacement
+                if not any(first_target + length in targets for length in (0, 1, 2, 4)):
+                    continue
+                for at in range(max(0, displacement_end - self._MAX_INSTRUCTION_LENGTH), min(offset - 1, limit - base)):
+                    raw = data[at:at + self._MAX_INSTRUCTION_LENGTH]
+                    resolved = spec.resolve(raw, self._sleigher.context)
+                    if resolved is None or resolved.length > len(raw):
+                        continue
+                    relative = spec.relative_target(resolved, raw, base + at)
+                    if relative is not None and relative[1:] == (offset - at, 4) and relative[0] in targets:
+                        yield base + at, relative[0]
 
     def is_outlinable(self, instruction: Instruction) -> bool:
         if instruction.type in self._NON_OUTLINABLE_TYPES:

@@ -82,7 +82,14 @@ def parse_with_program(filename: str) -> tuple[ParseResult, ET.Element]:
         if function is not None:
             functions.append(function)
 
-    result = ParseResult(isa=isa, functions=functions, warnings=warnings, switch_case_ranges=switch_case_ranges)
+    try:
+        image_base = _parse_hex(value) if (value := root.get("IMAGE_BASE")) else None
+    except ValueError as exc:
+        raise ParseError(f"invalid IMAGE_BASE {value!r} in {filename}") from exc
+    result = ParseResult(
+        isa=isa, functions=functions, warnings=warnings,
+        switch_case_ranges=switch_case_ranges, image_base=image_base,
+    )
     return result, root
 
 

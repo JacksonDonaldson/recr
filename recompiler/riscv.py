@@ -52,10 +52,12 @@ def plt_addresses(elf: ELFFile) -> dict[str, set[int]]:
     if plt is None or not isinstance(relocations, RelocationSection):
         return {}
     symbols = elf.get_section(relocations["sh_link"])
-    slots = {
-        item["r_offset"]: symbols.get_symbol(item["r_info_sym"]).name
-        for item in relocations.iter_relocations() if item["r_info_type"] == 5
-    }
+    slots = {}
+    for item in relocations.iter_relocations():
+        if item["r_info_type"] == 5:
+            symbol = symbols.get_symbol(item["r_info_sym"])
+            if symbol.name and symbol["st_shndx"] == "SHN_UNDEF":
+                slots[item["r_offset"]] = symbol.name
     entries: dict[str, set[int]] = {}
     code = plt.data()
     load = 0x000E2E03 if elf.elfclass == 32 else 0x000E3E03  # lw/ld t3, offset(t3)
