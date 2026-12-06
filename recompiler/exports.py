@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 from elftools.common.exceptions import ELFError
 from elftools.elf.elffile import ELFFile
 
+from binary.pe import PE
 from ir import Function
 from parsers.ghidra_xml import _parse_hex, is_switch_case
 from recompiler import riscv, x86
@@ -148,7 +149,15 @@ def _signature(
     return f"extern {returned} {name}({', '.join(arguments) or 'void'});"
 
 
-def read_exports(binary: Path, xml: Path, functions: list[Function], *, bias: int = 0) -> Exports:
+def read_exports(binary: Path, xml: Path, functions: list[Function], *, bias: int = 0,
+                 pe: PE | None = None) -> Exports:
+    if pe is not None:
+        target = replace(
+            X86_64, position_independent=pe.position_independent, pe_image_base=pe.image_base,
+            guard_cf=pe.guard_cf is not None,
+        )
+        segments = [Segment(s.address, s.file_size, s.size, s.flags) for s in pe.sections]
+        return read_ghidra_exports(xml, functions, segments, target, bias=bias, dll_imports=pe.imports[0])
     with binary.open("rb") as stream:
         try:
             elf = ELFFile(stream)
@@ -176,9 +185,10 @@ def read_ghidra_exports(
     xml: Path, functions: list[Function], segments: list[Segment], target: Target,
     *, imports: dict[str, set[int]] | None = None, relro: list[tuple[int, int]] | None = None,
     program: ET.Element | None = None,
-    bias: int = 0,
+    bias: int = 0, dll_imports: dict[str, set[int]] | None = None,
 ) -> Exports:
     imports = imports or {}
+    dll_imports = dll_imports or {}
     root = ET.parse(xml).getroot() if program is None else program
     typedefs = {e.get("NAME", ""): e.get("DATATYPE", "") for e in root.findall("DATATYPES/TYPE_DEF")}
     structures: dict[str, set[str]] = defaultdict(set)
@@ -269,6 +279,15 @@ def read_ghidra_exports(
         name: next(iter(values)) for name, values in prototypes.items()
         if len(values) == 1 and len(addresses[name]) == 1
     }
+    for node in root.findall("FUNCTIONS/FUNCTION"):
+        qualified = node.get("NAME", "")
+        namespace, _, name = qualified.rpartition("::")
+        if not namespace or not IDENTIFIER.fullmatch(name) or name not in dll_imports or name in declarations:
+            continue
+        declaration = _signature(name, node, definitions.get(name), typedefs)
+        if declaration and not addresses[name] and len(dll_imports[name]) == 1:
+            addresses[f"__imp_{name}"].update(dll_imports[name])
+            declarations[name] = declaration.replace("extern ", "extern __attribute__((dllimport)) ", 1)
     reference_addresses = set()
     for node in root.findall("MARKUP/MEMORY_REFERENCE"):
         to_address = node.get("TO_ADDRESS")

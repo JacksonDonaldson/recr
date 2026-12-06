@@ -19,9 +19,13 @@ class Target:
     flags: int = 0
     march: str = ""
     position_independent: bool = False
+    pe_image_base: int | None = None
+    guard_cf: bool = False
 
     @property
     def compiler(self) -> str:
+        if self.pe_image_base is not None:
+            return "x86_64-w64-mingw32-gcc"
         return {
             "EM_X86_64": "gcc", "EM_ARM": "arm-none-eabi-gcc", "EM_RISCV": "riscv64-linux-gnu-gcc",
         }[self.machine]

@@ -14,7 +14,7 @@ from elftools.elf.dynamic import DynamicSegment
 from elftools.elf.elffile import ELFFile
 from elftools.elf.sections import SymbolTableSection
 
-from binary.binary import Binary
+from binary.binary import Binary, LoaderMetadata
 from parsers.base import ParseResult
 
 
@@ -33,17 +33,6 @@ class _LoadSegment:
     def contains(self, address: int) -> bool:
         return self.virtual_address <= address < (
             self.virtual_address + self.memory_size
-        )
-
-
-@dataclass(frozen=True)
-class LoaderMetadata:
-    targets: frozenset[int]
-    ranges: tuple[tuple[int, int], ...]
-
-    def protects(self, start: int, end: int) -> bool:
-        return any(start <= target < end for target in self.targets) or any(
-            lo < end and start < hi for lo, hi in self.ranges
         )
 
 

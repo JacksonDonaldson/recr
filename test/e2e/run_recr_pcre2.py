@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise recr against upstream pcre2test on four architectures."""
+"""Exercise recr against upstream pcre2test on ELF and PE targets."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
-from struct import Struct
+from struct import Struct, pack_into, unpack_from
 
 from elftools.elf.elffile import ELFFile
 import yaml
@@ -21,10 +21,15 @@ from run_e2e import (
     _git_head, _layout, _prepare_dirs, _read_receipt, _run, _target, _verify_codezipped,
 )
 from binary.binary import Binary
+from binary.pe import GUARD_CF, GUARD_FUNCTION_TABLE, LOAD_CONFIG, GuardCF, PE
 from binary.raw import RawBinary, Region
 
 HERE = Path(__file__).resolve().parent
-ARCHES = ("x86_64", "riscv32", "riscv64", "cortex_m3")
+PE_CFG = "pe-x86_64-cfg"
+PE_DLLS = ("pe-x86_64-dll", PE_CFG)
+PE_ARCHES = ("pe-x86_64", "pe-x86_64-aslr", *PE_DLLS)
+ELF_ARCHES = ("x86_64", "riscv32", "riscv64", "cortex_m3")
+ARCHES = (*ELF_ARCHES, *PE_ARCHES)
 ARM_FLAGS = ("-mcpu=cortex-m3", "-mthumb", "-mfloat-abi=soft", "-mpure-code")
 RV32_FLAGS = ("-march=rv32imafdc", "-mabi=ilp32d")
 RISC_RUNNERS = {
@@ -84,7 +89,12 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
     arm = arch == "cortex_m3"
     rv32 = arch == "riscv32"
     rv64 = arch == "riscv64"
-    if arm:
+    pe = arch in PE_ARCHES
+    if pe:
+        compiler = shlex.split(os.environ.get("MINGW64_CC", "x86_64-w64-mingw32-gcc"))
+        target_flags = ()
+        cmake_compiler = compiler
+    elif arm:
         compiler = shlex.split(os.environ.get("CORTEX_M3_CC", "arm-none-eabi-gcc"))
         target_flags = ARM_FLAGS
         cmake_compiler = compiler
@@ -105,10 +115,12 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
         # functions and pushes the matchers outside a single JAL's reach.
         build_flags = (*flags, "-mno-relax", "-fno-stack-protector", "-fno-sanitize=all")
     options = []
-    if arm or rv32 or rv64:
+    if arm or rv32 or rv64 or pe:
         options += ["-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY"]
     if arm:
         options += ["-DCMAKE_SYSTEM_NAME=Generic"]
+    elif pe:
+        options += ["-DCMAKE_SYSTEM_NAME=Windows", "-DCMAKE_SYSTEM_PROCESSOR=x86_64"]
     elif rv32 or rv64:
         options += ["-DCMAKE_SYSTEM_NAME=Linux", f"-DCMAKE_SYSTEM_PROCESSOR={arch}"]
     build = layout.root / "build"
@@ -125,12 +137,31 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
     ], cwd=layout.root, log_name="build.log", logs=layout.logs)
 
     spare = build / "space.o"
+    assembly = "recr_pcre2_pe_space.S" if pe else "recr_pcre2_space.S"
     _run([
-        *compiler, *target_flags, "-c", str(HERE / "recr_pcre2_space.S"), "-o", str(spare),
+        *compiler, *target_flags, "-c", str(HERE / assembly), "-o", str(spare),
     ], cwd=layout.root, log_name="space.log", logs=layout.logs)
     output = layout.source / "pcre2test"
     link = ["-no-pie"]
-    if arm:
+    if pe:
+        if arch in PE_DLLS:
+            output = layout.source / "pcre2test.dll"
+            # Export-all would publish the spare labels and prevent reclamation.
+            exports = build / "pcre2test.def"
+            exports.write_text("EXPORTS\nrecr_pcre2_main\npcre2_match_8\n")
+            link = ["-shared", "-Wl,--image-base,0x185000000,--dynamicbase", "-Dmain=recr_pcre2_main", str(exports)]
+            _run([*compiler, str(HERE / "recr_pcre2_pe_loader.c"), "-o", str(layout.source / "loader.exe")],
+                 cwd=layout.root, log_name="loader.log", logs=layout.logs)
+        else:
+            output = layout.source / "pcre2test.exe"
+            link = (["-Wl,--disable-dynamicbase,--disable-reloc-section"] if arch == "pe-x86_64"
+                    else ["-Wl,--dynamicbase"])
+        # Put spare code beyond the CRT's densely referenced address range.
+        image_base = 0x185000000 if arch in PE_DLLS else 0x140000000
+        link += [f"-Wl,--section-start,.recrx={image_base + 0x9350000:#x}"]
+        if arch == PE_CFG:
+            link.append(str(HERE / "recr_pcre2_pe_cfg.S"))
+    elif arm:
         link += [
             "-nostartfiles", "--specs=nosys.specs", f"-Wl,-T,{HERE / 'cortex_m3.ld'}",
             str(HERE / "recr_pcre2_cortex_io.c"),
@@ -140,13 +171,30 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
     elif rv64:
         link += ["-Wl,--no-relax"]
     _run([
-        *cmake_compiler, *build_flags, *link, "-DHAVE_CONFIG_H",
+        *cmake_compiler, *build_flags, *link, "-DHAVE_CONFIG_H", *(["-DPCRE2_STATIC"] if pe else []),
         "-I", str(build / "interface"), "-I", str(build / "src"),
         str(layout.source / "src/pcre2test.c"), str(spare),
         str(build / "libpcre2-posix.a"), str(build / "libpcre2-8.a"),
         "-o", str(output),
     ], cwd=layout.root, log_name="link.log", logs=layout.logs)
+    if arch == PE_CFG:
+        _enable_cfg(output, compiler)
     return output, compiler, target_flags
+
+
+def _enable_cfg(binary: Path, compiler: list[str]) -> None:
+    # GNU ld links the RVAs and VA relocations in the fixture. Supply the
+    # load configuration directory and DllCharacteristics that MS link adds.
+    image = PE(binary)
+    config, _ = _pe_symbols(binary, compiler)["_load_config_used"]
+    data = bytearray(binary.read_bytes())
+    optional = unpack_from("<I", data, 0x3c)[0] + 24
+    pack_into("<H", data, optional + 70, image.dll_flags | GUARD_CF)
+    pack_into("<II", data, optional + 112 + LOAD_CONFIG * 8, config - image.image_base, 192)
+    binary.write_bytes(data)
+    image = PE(binary)
+    image.update_checksum()
+    image.write_to_disk(binary)
 
 
 def _source(arch: str) -> Layout:
@@ -164,6 +212,17 @@ def _source(arch: str) -> Layout:
     return layout
 
 
+def _pe_symbols(binary: Path, compiler: list[str]) -> dict[str, tuple[int, int]]:
+    nm = subprocess.check_output([*compiler, "-print-prog-name=nm"], text=True).strip()
+    output = subprocess.check_output([nm, "--defined-only", str(binary)], text=True)
+    addresses = {fields[2]: int(fields[0], 16) for line in output.splitlines()
+                 if len(fields := line.split()) == 3}
+    image = PE(binary)
+    sizes = {image.image_base + start: end - start for start, end, _ in image.runtime_functions}
+    return {name: (address, addresses.get(name + "_end", address + sizes.get(address, 0)) - address)
+            for name, address in addresses.items()}
+
+
 def _symbols(binary: Path) -> dict[str, tuple[int, int]]:
     with binary.open("rb") as stream:
         elf = ELFFile(stream)
@@ -177,17 +236,24 @@ def _symbols(binary: Path) -> dict[str, tuple[int, int]]:
 def _typed_export(layout: Layout, binary: Path, arch: str, compiler: list[str],
                   flags: tuple[str, ...]) -> Path:
     arm = arch == "cortex_m3"
-    symbols = _symbols(binary)
+    pe = arch in PE_ARCHES
+    bias = 0x10000000 if pe else 0
+    symbols = _pe_symbols(binary, compiler) if pe else _symbols(binary)
     path = layout.results / "pcre2test.typed.xml"
-    if arch == "riscv32":
+    if arch == "riscv32" or pe:
         # Use exact symbol extents for the hooks and spares. This avoids
         # decompiling the several megabytes of statically linked Zig runtime.
         root = ET.Element("PROGRAM")
-        ET.SubElement(root, "PROCESSOR", LANGUAGE_PROVIDER="RISCV:LE:32:default:gcc")
+        ET.SubElement(root, "PROCESSOR", LANGUAGE_PROVIDER="x86:LE:64:default:windows" if pe else "RISCV:LE:32:default:gcc")
+        if pe:
+            # Exercise exports analyzed at a different image base.
+            root.set("IMAGE_BASE", f"{PE(binary).image_base + bias:x}")
         ET.SubElement(root, "DATA")
         ET.SubElement(root, "SYMBOL_TABLE")
         ET.SubElement(root, "FUNCTIONS")
-        symbol_extents = (*HOOKS, OVECTOR_COUNT, *SPARES)
+        symbol_extents = (*HOOKS, OVECTOR_COUNT, *SPARES, *(("recr_pcre2_spare_tables",) if pe else ()))
+        if arch == PE_CFG:
+            symbol_extents += ("recr_cfg_suppressed",)
         export = path
     else:
         target = Target(arch, None, "", None, None, True)
@@ -218,7 +284,7 @@ def _typed_export(layout: Layout, binary: Path, arch: str, compiler: list[str],
         start = symbols[name][0]
         if arm and name != PERIOD:
             start &= ~1
-        return f"{start:08x}"
+        return f"{start + bias:08x}"
 
     for name in symbol_extents:
         start, length = symbols[name]
@@ -226,15 +292,19 @@ def _typed_export(layout: Layout, binary: Path, arch: str, compiler: list[str],
         for node in functions.findall(f"FUNCTION[@NAME='{name}']"):
             functions.remove(node)
         function = ET.SubElement(functions, "FUNCTION", NAME=name, ENTRY_POINT=address(name))
-        ET.SubElement(function, "ADDRESS_RANGE", START=address(name), END=f"{start + length - 1:x}")
+        if not length:
+            _fail(f"no extent for {name} in {binary}")
+        ET.SubElement(function, "ADDRESS_RANGE", START=address(name), END=f"{start + bias + length - 1:x}")
 
     # Recr resolves typedefs globally while Ghidra exports multiple size_t
     # typedefs on Cortex-M3. Use the compiler's concrete ABI types here.
-    macros = subprocess.run(
-        [*compiler, *flags, "-E", "-P", "-x", "c", "-"],
-        input="__SIZE_TYPE__\n__UINT32_TYPE__\n", text=True, capture_output=True, check=True,
-    ).stdout.splitlines()
-    size_type, uint32_type = (value.replace("long unsigned", "unsigned long") for value in macros)
+    size_type, uint32_type = "size_t", "uint32_t"
+    if not pe:
+        macros = subprocess.run(
+            [*compiler, *flags, "-E", "-P", "-x", "c", "-"],
+            input="__SIZE_TYPE__\n__UINT32_TYPE__\n", text=True, capture_output=True, check=True,
+        ).stdout.splitlines()
+        size_type, uint32_type = (value.replace("long unsigned", "unsigned long") for value in macros)
 
     # Recr's C import generator handles scalar and pointer types. Project PCRE2's
     # opaque handles to ABI-equivalent void pointers while retaining the address
@@ -267,6 +337,10 @@ def _typed_export(layout: Layout, binary: Path, arch: str, compiler: list[str],
         definition = ET.SubElement(data, "DEFINED_DATA", ADDRESS=entry)
     definition.set("DATATYPE", "unsigned int")
 
+    if pe:
+        imported = ET.SubElement(functions, "FUNCTION", NAME="<EXTERNAL>::IsDBCSLeadByteEx", ENTRY_POINT="EXTERNAL:1")
+        ET.SubElement(imported, "RETURN_TYPE", DATATYPE="int")
+        ET.SubElement(imported, "TYPEINFO_CMT").text = "int IsDBCSLeadByteEx(unsigned int, unsigned char)"
     ET.ElementTree(root).write(path, encoding="utf-8")
     return path
 
@@ -320,7 +394,7 @@ def _cortex_output(binary: Path, source: bytes) -> tuple[int, bytes, bytes]:
     return machine.reg_read(UC_ARM_REG_R0), bytes(streams[1]), bytes(streams[2])
 
 
-def _execute(binary: Path, arch: str, source: bytes) -> bytes:
+def _execute(binary: Path, arch: str, source: bytes, *, expected_status: int = 0) -> bytes:
     if arch == "cortex_m3":
         status, stdout, stderr = _cortex_output(binary, source)
     else:
@@ -329,12 +403,19 @@ def _execute(binary: Path, arch: str, source: bytes) -> bytes:
             runner.append(_runner(arch))
         if arch == "riscv64":
             runner.extend(("-L", str(_target(arch).sysroot)))
-        result = subprocess.run([*runner, binary, "-q", "-"], input=source,
-                                capture_output=True, timeout=30)
+        program = [binary]
+        env = None
+        if arch in PE_ARCHES:
+            runner = shlex.split(os.environ.get("WINE64", "wine"))
+            if arch in PE_DLLS:
+                program.insert(0, _layout(f"recr-pcre2/{arch}").source / "loader.exe")
+            env = {**os.environ, "WINEDEBUG": "-all", "WINEDLLOVERRIDES": os.environ.get("WINEDLLOVERRIDES", "winemenubuilder.exe=d")}
+        result = subprocess.run([*runner, *program, "-q", "-"], input=source,
+                                capture_output=True, timeout=90 if env else 30, env=env)
         status, stdout, stderr = result.returncode, result.stdout, result.stderr
-    if status or stderr:
-        _fail(f"{binary} returned {status}, stderr {stderr!r}\n{stdout[-1000:]!r}")
-    return stdout
+    if status != expected_status or stderr:
+        _fail(f"{binary} returned {status} (expected {expected_status}), stderr {stderr!r}\n{stdout[-1000:]!r}")
+    return stdout.replace(b"\r\n", b"\n") if arch in PE_ARCHES else stdout
 
 
 def _check_output(binary: Path, arch: str, *, patched: bool) -> None:
@@ -380,7 +461,8 @@ def _extension_inputs(layout: Layout, compiler: list[str], flags: tuple[str, ...
         ], cwd=layout.root, log_name=f"extension-{name}.log", logs=layout.logs)
         objects[name] = obj
     archive = layout.root / "libsubject.a"
-    _run(["ar", "rcs", str(archive), str(objects["subject"])],
+    ar = subprocess.check_output([*compiler, "-print-prog-name=ar"], text=True).strip()
+    _run([ar, "rcs", str(archive), str(objects["subject"])],
          cwd=layout.root, log_name="extension-archive.log", logs=layout.logs)
     return ["--", *flags, "-DPCRE2_ERROR_NOMATCH=-1", str(objects["next"]), str(archive)]
 
@@ -393,25 +475,90 @@ def _check(layout: Layout, arch: str, *, cuda: bool) -> None:
     if len(expected.splitlines()) < 7000:
         _fail(f"{binary} did not process the upstream control input")
     export = _typed_export(layout, binary, arch, compiler, flags)
+    if arch in PE_ARCHES:
+        compacted = layout.results / ("pcre2test.codezip" + binary.suffix)
+        compacted_receipt = layout.results / "pcre2test.codezip.yaml"
+        _run([sys.executable, str(PROJECT_ROOT / "codezip.py"), str(binary), str(export),
+              "-o", str(compacted), "--receipt", str(compacted_receipt)],
+             cwd=layout.root, log_name="codezip.log", logs=layout.logs)
+        if not _verify_codezipped(binary, compacted, compacted_receipt)[0]:
+            _fail(f"{compacted} did not reclaim space")
+        _check_output(compacted, arch, patched=False)
+        if _execute(compacted, arch, control) != expected:
+            _fail(f"{compacted} changed the upstream control output")
     extension = _extension_inputs(layout, compiler, flags)
-    output = layout.results / "pcre2test.recr"
+    if arch in PE_ARCHES:
+        extension.append("-DRECR_TEST_PE")
+    if arch == PE_CFG:
+        extension.append("-DRECR_TEST_CFG")
+    output = layout.results / ("pcre2test.recr" + (binary.suffix if arch in PE_ARCHES else ""))
     receipt = layout.results / "pcre2test.receipt.yaml"
     patch = layout.results / "pcre2test.patch"
     command = [
         sys.executable, str(PROJECT_ROOT / "recr.py"), str(binary), str(export),
-        str(HERE / "recr_pcre2.rec"), "--cc", shlex.join(compiler),
-        "-o", str(output), "-r", str(receipt), "--patchstream", str(patch),
-        *(["--cuda"] if cuda else []), *extension,
+        str(HERE / "recr_pcre2.rec"),
+        *(["--cc", shlex.join(compiler)] if arch != PE_CFG else []),
+        *(["--cuda"] if cuda else []),
     ]
-    _run(command, cwd=layout.root, log_name="recr.log", logs=layout.logs)
+    if arch in PE_ARCHES:
+        full = layout.results / ("pcre2test.full" + binary.suffix)
+        full_receipt = layout.results / "pcre2test.full.yaml"
+        _run([*command, "-o", str(full), "-r", str(full_receipt), *extension],
+             cwd=layout.root, log_name="recr-full.log", logs=layout.logs)
+        if not _verify_codezipped(binary, full, full_receipt)[0] or PE(full).update_checksum():
+            _fail(f"{full} has no remaining cleared space or has an invalid checksum")
+        _check_output(full, arch, patched=True)
+        if _execute(full, arch, control) != expected:
+            _fail(f"{full} changed the upstream control output")
+    _run([*command, "-o", str(output), "-r", str(receipt), "--patchstream", str(patch), *extension],
+         cwd=layout.root, log_name="recr.log", logs=layout.logs)
     _verify_codezipped(binary, output, receipt)
     _replay(binary, output, patch, receipt, 32 if arch in ("riscv32", "cortex_m3") else 64)
+    if arch in PE_ARCHES:
+        original, hooked = PE(binary), PE(output)
+        relocatable = arch != "pe-x86_64"
+        if original.position_independent != relocatable or hooked.position_independent != relocatable:
+            _fail(f"{output} did not preserve the expected base relocation mode")
+        if not set(original.runtime_functions) < set(hooked.runtime_functions):
+            _fail(f"{output} lost original unwind entries or has no extension unwind entries")
+        if relocatable and not original.base_relocations.items() < hooked.base_relocations.items():
+            _fail(f"{output} lost original base relocations or has no extension base relocations")
+        if hooked.update_checksum():
+            _fail(f"{output} has an invalid PE checksum")
+        if arch == PE_CFG:
+            cfg_before, cfg_after = original.guard_cf, hooked.guard_cf
+            if not cfg_before.function_entries.items() < cfg_after.function_entries.items():
+                _fail(f"{output} did not preserve the original CFG entries or register new targets")
+            if cfg_before.flags != cfg_after.flags or len(cfg_after.function_entries) != len(cfg_before.function_entries) + 1:
+                _fail(f"{output} changed the CFG policy or registered unnecessary targets")
+            compacted_cfg = PE(compacted).guard_cf
+            if compacted_cfg.function_entries != cfg_before.function_entries:
+                _fail(f"{compacted} changed the CFG function table")
+            compacted_image = PE(compacted)
+            for rva in cfg_before.function_entries:
+                address = original.image_base + rva
+                if compacted_image.read(address, 6) != original.read(address, 6):
+                    _fail(f"{compacted} changed an existing guarded target")
+            _check_cfg_dispatch(hooked, cfg_after, cfg_before, layout, arch)
     _check_output(output, arch, patched=True)
     if _execute(output, arch, control) != expected:
         _fail(f"{output} changed the upstream control output")
     if arch == "cortex_m3":
         _check_raw(layout, binary, compiler, extension)
     print(f"PASS: {arch} upstream pcre2test stdout and patch replay")
+
+
+def _check_cfg_dispatch(hooked: PE, after: GuardCF, before: GuardCF, layout: Layout, arch: str) -> None:
+    """The Wine fixture's fallback terminates if the new target is suppressed."""
+    target, = after.function_entries.keys() - before.function_entries.keys()
+    table, = unpack_from("<Q", hooked.read(after.address + GUARD_FUNCTION_TABLE, 8))
+    entry = list(after.function_entries).index(target)
+    hooked.write(table + entry * (4 + after.extra_bytes) + 4, b"\x01")
+    hooked.update_checksum()
+    rejected = layout.results / "pcre2test.cfg-suppressed.dll"
+    hooked.write_to_disk(rejected)
+    _execute(rejected, arch, _case_lines(None), expected_status=23)
+
 
 
 def _check_raw(layout: Layout, binary: Path, compiler: list[str], extension: list[str]) -> None:
@@ -495,11 +642,11 @@ def _check_raw(layout: Layout, binary: Path, compiler: list[str], extension: lis
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", choices=ARCHES, action="append",
-                        help="architecture to test (repeatable, defaults to all four)")
+                        help="target to test (repeatable, defaults to the ELF targets)")
     parser.add_argument("--cuda", action="store_true",
-                        help="require CUDA on x86-64 and RISC-V")
+                        help="require CUDA on x86-64 ELF and PE, and RISC-V")
     args = parser.parse_args()
-    for arch in args.arch or ARCHES:
+    for arch in args.arch or ELF_ARCHES:
         _check(_source(arch), arch, cuda=args.cuda and arch != "cortex_m3")
     return 0
 

@@ -17,6 +17,7 @@ import re
 from typing import TYPE_CHECKING, AbstractSet, Callable, Iterator, Sequence
 
 from binary.elf import ELF
+from binary.pe import PE
 from ir import (
     Address,
     AddressKind,
@@ -405,7 +406,7 @@ class X86_64ISA(ISA):
     def iter_address_references(
         self, binary: "Binary", start: int, end: int, targets: AbstractSet[int],
     ) -> Iterator[tuple[int, int]]:
-        if not isinstance(binary, ELF) or not binary.position_independent or not targets:
+        if not targets or not (isinstance(binary, PE) or isinstance(binary, ELF) and binary.position_independent):
             return
         spec = self._sleigher.spec
         for lo, hi in binary.executable_file_ranges():

@@ -1,30 +1,506 @@
-"""PE binary support."""
+"""File mappings and loader metadata for AMD64 PE32+ images."""
 
 from __future__ import annotations
 
+from bisect import bisect_right
+from collections import defaultdict
+from dataclasses import dataclass, replace
+from functools import cached_property
 from pathlib import Path
+import shutil
+from struct import Struct, pack, unpack_from
 
-from binary.binary import Binary
+from binary.binary import Binary, LoaderMetadata
+from parsers.base import ParseResult
+
+
+EXPORT, IMPORT, EXCEPTION, SECURITY, RELOC, TLS, LOAD_CONFIG, CLR = 0, 1, 3, 4, 5, 9, 10, 14
+RUNTIME_FUNCTION = Struct("<III")
+GUARD_CF = 0x4000
+GUARD_INSTRUMENTED = 0x100
+GUARD_TABLE_PRESENT = 0x400
+GUARD_EXPORT_INFO = 0x4000
+GUARD_EXPORT_ENABLE = 0x8000
+GUARD_LONGJUMP = 0x10000
+GUARD_STRIDE_SHIFT = 28
+_GUARD_SUPPORTED = 0x1FD00 | 0xF0000000
+GUARD_FUNCTION_TABLE = 128
+GUARD_IAT_TABLE = 160
+
+
+@dataclass(frozen=True)
+class GuardCF:
+    address: int
+    flags: int
+    check: int
+    dispatch: int
+    function_entries: dict[int, bytes]
+    iat_entries: dict[int, bytes]
+    jump_entries: dict[int, bytes]
+    ranges: tuple[tuple[int, int], ...]
+
+    @property
+    def extra_bytes(self) -> int:
+        return self.flags >> GUARD_STRIDE_SHIFT
+
+
+
+@dataclass(frozen=True)
+class Section:
+    name: str
+    address: int
+    offset: int
+    file_size: int
+    size: int
+    flags: int
+
+    @property
+    def end(self) -> int:
+        return self.address + self.size
 
 
 class PE(Binary):
-    """A Portable Executable binary."""
+    """Map an unsigned Windows executable or DLL at its preferred image base."""
 
-    @classmethod
-    def open(cls, path: str | Path) -> "PE":
-        raise NotImplementedError
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self._data = bytearray(self.path.read_bytes())
+        self._revision = 0
+        self._parse_headers()
+
+    def _error(self, message: str) -> ValueError:
+        return ValueError(f"invalid PE {self.path}. {message}")
+
+    def _parse_headers(self) -> None:
+        data = self._data
+        if len(data) < 64 or data[:2] != b"MZ":
+            raise self._error("missing DOS header")
+        pe, = unpack_from("<I", data, 60)
+        if pe < 64 or pe + 24 > len(data) or data[pe:pe+4] != b"PE\0\0":
+            raise self._error("missing PE signature or COFF header")
+        machine, count, _, _, _, optional_size, characteristics = unpack_from("<HHIIIHH", data, pe + 4)
+        optional = pe + 24
+        first_section = optional + optional_size
+        section_end = first_section + count * 40
+        if optional_size < 112 or section_end > len(data):
+            raise self._error("truncated optional header or section table")
+        magic, = unpack_from("<H", data, optional)
+        if (machine, magic) != (0x8664, 0x20b):
+            raise self._error(f"only AMD64 PE32+ images are supported (machine {machine:#x}, magic {magic:#x})")
+        if not characteristics & 2:
+            raise self._error("COFF header does not describe an executable image")
+
+        self.entry_rva, = unpack_from("<I", data, optional + 16)
+        self.image_base, = unpack_from("<Q", data, optional + 24)
+        self.image_size, headers_size = unpack_from("<II", data, optional + 56)
+        self._checksum_offset = optional + 64
+        self.subsystem, self.dll_flags = unpack_from("<HH", data, optional + 68)
+        directory_count, = unpack_from("<I", data, optional + 108)
+        self._directory_offset = optional + 112
+        if directory_count > (optional_size - 112) // 8:
+            raise self._error("data directories extend beyond the optional header")
+        self._directories = tuple(
+            unpack_from("<II", data, self._directory_offset + 8 * index)
+            for index in range(directory_count)
+        )
+        if not section_end <= headers_size <= min(self.image_size, len(data)):
+            raise self._error("invalid SizeOfHeaders")
+        if self.image_base + self.image_size > 1 << 64:
+            raise self._error("image exceeds the 64-bit address space")
+        self.position_independent = not characteristics & 1 and bool(self.dll_flags & 0x40 or self.directory(RELOC)[1])
+
+        sections = [Section("<headers>", self.image_base, 0, headers_size, headers_size, 4)]
+        for index in range(count):
+            offset = first_section + 40 * index
+            name, size, rva, raw_size, raw_offset, _, _, _, _, flags = unpack_from("<8sIIIIIIHHI", data, offset)
+            # VirtualSize excludes file-alignment padding. If zero, use SizeOfRawData.
+            size = size or raw_size
+            if not size:
+                continue
+            if rva < headers_size or rva + size > self.image_size:
+                raise self._error(f"section at RVA {rva:#x} exceeds the image mapping")
+            if raw_size and (raw_offset < headers_size or raw_offset + raw_size > len(data)):
+                raise self._error(f"invalid raw section at file offset {raw_offset:#x}")
+            permissions = (1 if flags & 0x20000000 else 0) | (4 if flags & 0x40000000 else 0) | (2 if flags & 0x80000000 else 0)
+            sections.append(Section(name.rstrip(b"\0").decode("ascii", "replace"), self.image_base + rva,
+                                    raw_offset, min(size, raw_size), size, permissions))
+        self.sections = tuple(sorted(sections, key=lambda item: item.address))
+        self._starts = tuple(section.address for section in self.sections)
+        self._file_order = tuple(sorted(self.sections, key=lambda item: item.offset))
+        if any(a.end > b.address for a, b in zip(self.sections, self.sections[1:])):
+            raise self._error("section virtual mappings overlap")
+        backed = [s for s in self._file_order if s.file_size]
+        if any(a.offset + a.file_size > b.offset for a, b in zip(backed, backed[1:])):
+            raise self._error("file-backed sections overlap")
+
+    def require_rewritable(self) -> None:
+        if self.directory(SECURITY) != (0, 0):
+            raise ValueError(f"cannot rewrite signed PE image {self.path}")
+        if self.directory(CLR) != (0, 0) or self.subsystem not in (2, 3):
+            raise ValueError(f"cannot rewrite PE image {self.path} with CLR or a non-Windows subsystem")
+        # Reject unsupported configurations before any compaction or hook placement.
+        _ = self.guard_cf
+
+    @cached_property
+    def guard_cf(self) -> GuardCF | None:
+        config = self._directory_data(LOAD_CONFIG)
+        enabled = bool(self.dll_flags & GUARD_CF)
+        if not config:
+            if enabled:
+                raise self._error("Control Flow Guard image has no load configuration")
+            return None
+        size = int.from_bytes(config[:4], "little")
+        if len(config) < 4 or not 4 <= size <= len(config):
+            raise self._error("invalid load configuration size")
+        if not enabled:
+            if any(config[112:]):
+                raise self._error("unsupported advanced load configuration metadata")
+            return None
+        if size < 148:
+            raise self._error("truncated Control Flow Guard configuration")
+        check, dispatch, _, _, flags = unpack_from("<QQQQI", config, 112)
+        required_flags = GUARD_INSTRUMENTED | GUARD_TABLE_PRESENT
+        if flags & required_flags != required_flags:
+            raise self._error("Control Flow Guard instrumentation or function table flag is missing")
+        if flags & ~_GUARD_SUPPORTED or flags >> GUARD_STRIDE_SHIFT > 1:
+            raise self._error(f"unsupported Control Flow Guard flags {flags:#x}")
+        if any(config[148:160]) or any(config[192:]) or any(config[size:]):
+            raise self._error("unsupported advanced load configuration metadata")
+        if not (check or dispatch):
+            raise self._error("Control Flow Guard configuration has no check or dispatch slot")
+        if flags & GUARD_EXPORT_ENABLE and not flags & GUARD_EXPORT_INFO:
+            raise self._error("Control Flow Guard export suppression metadata is missing")
+        if (flags & GUARD_EXPORT_INFO and size < 176) or (flags & GUARD_LONGJUMP and size < 192):
+            raise self._error("truncated Control Flow Guard auxiliary tables")
+
+        base = self.image_base
+        ranges = []
+        stride = 4 + (flags >> GUARD_STRIDE_SHIFT)
+        executable = self.executable_file_ranges()
+
+        def table(offset: int, label: str, *, code: bool, metadata: bool = False) -> dict[int, bytes]:
+            if size <= offset:
+                return {}
+            if size < offset + 16:
+                if any(config[offset:size]):
+                    raise self._error(f"truncated {label} table fields")
+                return {}
+            address, count = unpack_from("<QQ", config, offset)
+            if not count and not address:
+                return {}
+            if not count or not address or address % 4:
+                raise self._error(f"invalid {label} table pointer or count")
+            raw = self._file_data(address, count * stride)
+            ranges.append((address, address + len(raw)))
+            entries = {}
+            previous = -1
+            for off in range(0, len(raw), stride):
+                rva, = unpack_from("<I", raw, off)
+                extra = raw[off+4:off+stride]
+                if rva <= previous or (extra and extra[0] & ~(3 if metadata else 0)):
+                    raise self._error(f"unsorted, duplicate, or invalid {label} entry at RVA {rva:#x}")
+                if code:
+                    if not any(lo <= base + rva < hi for lo, hi in executable):
+                        raise self._error(f"{label} target at RVA {rva:#x} is outside executable bytes")
+                else:
+                    self._file_data(base + rva, 8)
+                    ranges.append((base + rva, base + rva + 8))
+                entries[rva] = extra
+                previous = rva
+            return entries
+
+        for slot in (check, dispatch):
+            if slot:
+                self._file_data(slot, 8)
+                ranges.append((slot, slot + 8))
+        functions = table(GUARD_FUNCTION_TABLE, "CFG function", code=True, metadata=True)
+        iat = table(GUARD_IAT_TABLE, "CFG address-taken IAT", code=False)
+        jumps = table(176, "CFG long jump", code=True)
+        if (iat and not flags & GUARD_EXPORT_INFO) or (jumps and not flags & GUARD_LONGJUMP):
+            raise self._error("Control Flow Guard auxiliary table flag is missing")
+        config_rva, _ = self.directory(LOAD_CONFIG)
+        return GuardCF(base + config_rva, flags, check, dispatch, functions, iat, jumps, tuple(ranges))
+
+    @property
+    def checksum_address(self) -> int:
+        return self.image_base + self._checksum_offset
+
+    def update_checksum(self, final_image: bytes | bytearray | None = None) -> bool:
+        """Refresh a nonzero checksum against the exact bytes to be written."""
+        data = self._data if final_image is None else final_image
+        offset = self._checksum_offset
+        old = int.from_bytes(data[offset:offset + 4], "little")
+        if not old:
+            return False
+        words = Struct("<H")
+        even_end = len(data) & ~1
+        total = sum(value for (value,) in words.iter_unpack(memoryview(data)[:even_end]))
+        total -= (old & 0xffff) + (old >> 16)
+        if even_end != len(data):
+            total += data[-1]
+        while total >> 16:
+            total = (total & 0xffff) + (total >> 16)
+        replacement = pack("<I", (total + len(data)) & 0xffffffff)
+        if replacement == data[offset:offset + 4]:
+            return False
+        self.write(self.checksum_address, replacement)
+        return True
+
+    def directory(self, index: int) -> tuple[int, int]:
+        return self._directories[index] if index < len(self._directories) else (0, 0)
+
+    def directory_address(self, index: int) -> int:
+        if index >= len(self._directories):
+            raise ValueError(f"PE optional header has no slot for data directory {index}")
+        return self.image_base + self._directory_offset + 8 * index
+
+    def _file_data(self, address: int, length: int) -> bytes:
+        section = self._section_at(address)
+        offset = address - section.address
+        if length < 0 or offset + length > section.file_size:
+            raise self._error(f"range at {address:#x} ({length} bytes) is outside one file-backed section")
+        start = section.offset + offset
+        return bytes(self._data[start:start + length])
+
+    def _directory_data(self, index: int) -> bytes:
+        rva, size = self.directory(index)
+        if not rva and not size:
+            return b""
+        if not rva or not size:
+            raise self._error(f"incomplete data directory {index}")
+        return self._file_data(self.image_base + rva, size)
+
+    @cached_property
+    def runtime_functions(self) -> tuple[tuple[int, int, int], ...]:
+        data = self._directory_data(EXCEPTION)
+        if len(data) % RUNTIME_FUNCTION.size:
+            raise self._error("truncated exception directory")
+        entries = tuple(RUNTIME_FUNCTION.iter_unpack(data))
+        executable = self.executable_file_ranges()
+        previous_end = 0
+        for start, end, unwind in entries:
+            if start < previous_end or not any(
+                lo <= self.image_base + start < self.image_base + end <= hi for lo, hi in executable
+            ) or not unwind or unwind % 4:
+                raise self._error(f"invalid exception entry at function RVA {start:#x}")
+            self._file_data(self.image_base + unwind, 4)
+            previous_end = end
+        return entries
+
+    @cached_property
+    def base_relocations(self) -> dict[int, int]:
+        data = self._directory_data(RELOC)
+        relocations = {}
+        offset = 0
+        while offset < len(data):
+            if offset + 8 > len(data):
+                raise self._error("truncated base relocation block")
+            page, size = unpack_from("<II", data, offset)
+            if page % 4096 or size < 8 or size % 4 or offset + size > len(data):
+                raise self._error("invalid base relocation block")
+            for cursor in range(offset + 8, offset + size, 2):
+                item, = unpack_from("<H", data, cursor)
+                kind, delta = divmod(item, 4096)
+                if kind == 0:
+                    continue
+                if kind != 10 or page + delta in relocations:
+                    raise self._error(f"unsupported or duplicate base relocation type {kind} at RVA {page + delta:#x}")
+                self._file_data(self.image_base + page + delta, 8)
+                relocations[page + delta] = kind
+            offset += size
+        return relocations
+
+    def _file_string(self, rva: int) -> bytes:
+        address = self.image_base + rva
+        section = self._section_at(address)
+        offset = self.virtual_to_file(address)
+        end = self._data.find(b"\0", offset, section.offset + section.file_size)
+        if end < 0:
+            raise self._error(f"unterminated string at RVA {rva:#x}")
+        return bytes(self._data[offset:end])
+
+    @cached_property
+    def imports(self) -> tuple[dict[str, set[int]], tuple[tuple[int, int], ...]]:
+        data = self._directory_data(IMPORT)
+        if not data:
+            return {}, ()
+        addresses = defaultdict(set)
+        ranges = []
+        base = self.image_base
+        for offset in range(0, len(data) - 19, 20):
+            lookup, timestamp, chain, dll, iat = unpack_from("<IIIII", data, offset)
+            if not any((lookup, timestamp, chain, dll, iat)):
+                return dict(addresses), tuple(ranges)
+            if not dll or not iat:
+                raise self._error("incomplete import descriptor")
+            name = self._file_string(dll)
+            ranges.append((base + dll, base + dll + len(name) + 1))
+            cursor = 0
+            lookup = lookup or iat
+            while True:
+                slot = base + iat + cursor
+                self._file_data(slot, 8)
+                entry, = unpack_from("<Q", self._file_data(base + lookup + cursor, 8))
+                cursor += 8
+                if not entry:
+                    break
+                if entry >> 63 or (lookup == iat and timestamp):
+                    continue  # Ordinal-only or bound IAT without a separate lookup table.
+                name = self._file_string(entry + 2)
+                ranges.append((base + entry, base + entry + 3 + len(name)))
+                addresses[name.decode("ascii", "replace")].add(slot)
+            ranges.extend(((base + iat, base + iat + cursor), (base + lookup, base + lookup + cursor)))
+        raise self._error("unterminated import descriptor table")
+
+    @cached_property
+    def patch_metadata(self) -> LoaderMetadata:
+        base = self.image_base
+        targets = {base + self.entry_rva} if self.entry_rva else set()
+        ranges = [(base + rva, base + rva + size)
+                  for index, (rva, size) in enumerate(self._directories) if rva and size and index != SECURITY]
+        ranges.extend(self.imports[1])
+        guard = self.guard_cf
+        if guard is not None:
+            ranges.extend(guard.ranges)
+            targets.update(base + rva for rva in guard.function_entries)
+            targets.update(base + rva for rva in guard.jump_entries)
+            for slot in (guard.check, guard.dispatch):
+                if slot:
+                    target, = unpack_from("<Q", self._file_data(slot, 8))
+                    targets.add(target)
+        handler_data = {}
+        for _, _, unwind in self.runtime_functions:
+            address = base + unwind
+            version_flags, _, count, _ = self._file_data(address, 4)
+            section = self._section_at(address)
+            if version_flags in (1, 2):
+                size = 4 + ((count + 1) & ~1) * 2
+                self._file_data(address, size)
+                ranges.append((address, address + size))
+            else:
+                # Language-specific data can use RVAs for code references.
+                # Its layout is private to each exception handler.
+                limit = section.address + section.file_size
+                handler_data[limit] = min(handler_data.get(limit, address), address)
+        executable = self.executable_file_ranges()
+        for end, start in handler_data.items():
+            ranges.append((start, end))
+            data = self._file_data(start, (end - start) // 4 * 4)
+            targets.update(base + rva for (rva,) in Struct("<I").iter_unpack(data)
+                           if any(lo <= base + rva < hi for lo, hi in executable))
+        for rva in self.base_relocations:
+            address = base + rva
+            ranges.append((address, address + 8))
+            targets.add(int.from_bytes(self._file_data(address, 8), "little"))
+        exports = self._directory_data(EXPORT)
+        if exports:
+            if len(exports) < 40:
+                raise self._error("truncated export directory")
+            count, _, table, _, _ = unpack_from("<IIIII", exports, 20)
+            if count:
+                addresses = self._file_data(base + table, 4 * count)
+                ranges.append((base + table, base + table + len(addresses)))
+                targets.update(base + rva for (rva,) in Struct("<I").iter_unpack(addresses) if rva)
+        tls = self._directory_data(TLS)
+        if tls:
+            if len(tls) < 40:
+                raise self._error("truncated TLS directory")
+            start, end, index, callbacks = unpack_from("<QQQQ", tls)
+            if start < end:
+                ranges.append((start, end))
+            if index:
+                ranges.append((index, index + 4))
+            if callbacks:
+                slot = callbacks
+                while True:
+                    target, = unpack_from("<Q", self._file_data(slot, 8))
+                    slot += 8
+                    if not target:
+                        break
+                    targets.add(target)
+                ranges.append((callbacks, slot))
+        return LoaderMetadata(frozenset(targets), tuple(sorted(set(ranges))))
+
+    @cached_property
+    def loader_metadata(self) -> LoaderMetadata:
+        metadata = self.patch_metadata
+        runtime_ranges = tuple((self.image_base + start, self.image_base + end)
+                               for start, end, _ in self.runtime_functions)
+        guard = self.guard_cf
+        slots = () if guard is None else tuple(
+            (self.image_base + (rva & ~15), self.image_base + (rva & ~15) + 16)
+            for rva in guard.function_entries
+        )
+        return LoaderMetadata(metadata.targets, metadata.ranges + runtime_ranges + slots)
+
+    def export_bias(self, image_base: int | None) -> int:
+        return 0 if image_base is None else image_base - self.image_base
+
+    def normalize_export(self, parsed: ParseResult) -> ParseResult:
+        bias = self.export_bias(parsed.image_base)
+        if not bias:
+            return parsed
+        return replace(
+            parsed, image_base=self.image_base,
+            functions=[replace(function, start_address=function.start_address - bias) for function in parsed.functions],
+            switch_case_ranges=[(lo - bias, hi - bias) for lo, hi in parsed.switch_case_ranges],
+        )
+
+    def executable_file_ranges(self) -> list[tuple[int, int]]:
+        return [(s.address, s.address + s.file_size) for s in self.sections if s.flags & 1 and s.file_size]
+
+    def _section_at(self, address: int) -> Section:
+        index = bisect_right(self._starts, address) - 1
+        if index >= 0 and address < self.sections[index].end:
+            return self.sections[index]
+        raise ValueError(f"virtual address {address:#x} is not mapped in {self.path}")
 
     def mapped_ranges(self) -> list[tuple[int, int]]:
-        raise NotImplementedError
+        return [(s.address, s.size) for s in self.sections]
+
+    def mapped_segments(self) -> list[tuple[int, int, int, int]]:
+        return [(s.address, s.offset, s.file_size, s.size) for s in self._file_order]
+
+    def image_bytes(self) -> bytes:
+        return bytes(self._data)
+
+    def image_revision(self) -> int:
+        return self._revision
 
     def read(self, address: int, length: int) -> bytes:
-        raise NotImplementedError
+        if length < 0:
+            raise ValueError("read length must be non-negative")
+        data = bytearray()
+        while length:
+            section = self._section_at(address)
+            offset = address - section.address
+            chunk = min(length, section.size - offset)
+            backed = min(chunk, max(0, section.file_size - offset))
+            start = section.offset + offset
+            data.extend(self._data[start:start + backed])
+            data.extend(bytes(chunk - backed))
+            address += chunk
+            length -= chunk
+        return bytes(data)
 
     def virtual_to_file(self, address: int) -> int:
-        raise NotImplementedError
+        section = self._section_at(address)
+        offset = address - section.address
+        if offset >= section.file_size:
+            raise ValueError(f"virtual address {address:#x} is not file-backed in {self.path}")
+        return section.offset + offset
 
     def write(self, address: int, data: bytes) -> None:
-        raise NotImplementedError
+        if not data:
+            return
+        offset = self.virtual_to_file(address)
+        section = self._section_at(address)
+        if offset + len(data) > section.offset + section.file_size:
+            raise ValueError(f"write at {address:#x} crosses a PE file-backed section boundary")
+        self._data[offset:offset + len(data)] = data
+        self._revision += 1
 
     def write_to_disk(self, path: str | Path) -> None:
-        raise NotImplementedError
+        output = Path(path)
+        output.write_bytes(self._data)
+        shutil.copymode(self.path, output)

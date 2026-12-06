@@ -14,6 +14,11 @@ static int make_miss(const uint8_t *subject, size_t length, void *match_data, in
     uint32_t (*volatile count)(void *) = pcre2_get_ovector_count_8;
     if (count(match_data) == 0)
         return 0;
+#ifdef RECR_TEST_PE
+    /* Resolve a Windows API call through the original image's IAT. */
+    if (IsDBCSLeadByteEx(0, 'A'))
+        return 0;
+#endif
     countdown = recr_pcre2_next(countdown, recr_pcre2_period);
     return countdown == 1;
 }
@@ -21,7 +26,12 @@ static int make_miss(const uint8_t *subject, size_t length, void *match_data, in
 int @pcre2_match_8(void *code, const uint8_t *subject, size_t length, size_t offset,
                    uint32_t options, void *match_data, void *context)
 {
+#ifdef RECR_TEST_CFG
+    __typeof__(pcre2_match_8) *volatile original = pcre2_match_8;
+    int result = original(code, subject, length, offset, options, match_data, context);
+#else
     int result = pcre2_match_8(code, subject, length, offset, options, match_data, context);
+#endif
     return make_miss(subject, length, match_data, result) ? PCRE2_ERROR_NOMATCH : result;
 }
 

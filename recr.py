@@ -20,6 +20,7 @@ import yaml
 
 from binary.binary import Binary
 from binary.elf import ELF
+from binary.pe import PE
 import cache
 import codezip
 import gpu
@@ -30,7 +31,7 @@ from isa.isa import ISA
 from isa.riscv.encoding import UPPER, relative_immediate
 from optimizers.outliner import FunctionRewrite
 from parsers.yaml import EXTENSIONS as YAML_EXTENSIONS
-from recompiler import compaction_cache
+from recompiler import compaction_cache, pe as pe_link
 from recompiler.compiler import HOOK_PREFIX, compile_rec, rewrite_hooks
 from recompiler.exports import Exports, read_exports
 from recompiler.patchstream import build_patch_output, select_patch_ranges
@@ -76,6 +77,7 @@ class Hook:
     start: int
     instructions: tuple[Instruction, ...]
     landing_pad: bytes
+    unwind: bytes = b""
 
     @property
     def resume(self) -> int:
@@ -162,10 +164,10 @@ def _hook(
         raise ValueError(f"{label} has no {target.jump_size}-byte entry window. Only {end - start} usable bytes from {start:#x}")
     reference = min((address for address in exports.references if start < address < end), default=None)
     window = f"[{start:#x}, {end:#x})"
-    if isinstance(binary, ELF):
-        loader = binary.loader_metadata
+    if isinstance(binary, (ELF, PE)):
+        loader = binary.patch_metadata if isinstance(binary, PE) else binary.loader_metadata
         if any(lo < end and start < hi for lo, hi in loader.ranges):
-            raise ValueError(f"{label} overlaps ELF loader bytes in its entry window {window}")
+            raise ValueError(f"{label} overlaps {type(binary).__name__} loader bytes in its entry window {window}")
         reference = min((address for address in loader.targets if start < address < end), default=reference)
     case_address = min((
         max(entry, case_start) for case_start, case_end in switch_case_ranges
@@ -193,7 +195,11 @@ def _hook(
                     f"{label} has control flow into its entry window {window} "
                     f"from instruction {instruction.address:#x} to {destination:#x}"
                 )
-    return Hook(name, start, tuple(stolen), pad)
+    try:
+        unwind = pe_link.trampoline_unwind(binary, entry, stolen) if isinstance(binary, PE) else b""
+    except ValueError as exc:
+        raise ValueError(f"{label}. {exc}") from exc
+    return Hook(name, start, tuple(stolen), pad, unwind)
 
 
 def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow:
@@ -201,7 +207,7 @@ def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow
     size = return_offset + target.jump_size
     lower, upper = isa.jump_displacement_range().sources(hook.resume)
     lower, upper = return_bounds = lower - return_offset, upper - return_offset
-    alignment = target.alignment
+    alignment = 16 if target.guard_cf else target.alignment
     unchanged_base = hook.start - len(hook.landing_pad)
     if target.machine == "EM_RISCV":
         for instruction in hook.instructions:
@@ -231,7 +237,7 @@ def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow
             # The PC used for literal loads and ADR is word-aligned.
             lower = max(lower, ((destination - hi + 3) & ~3) - bias)
             upper = min(upper, ((destination - lo) & ~3) + 3 - bias)
-    residue = unchanged_base % alignment if alignment > target.alignment else 0
+    residue = unchanged_base % alignment if alignment > target.alignment and not target.guard_cf else 0
     if residue % target.alignment:
         upper = lower - 1
     return TrampolineWindow(size, return_bounds, (lower, upper), alignment, residue)
@@ -392,11 +398,15 @@ def _build(
     if raw is None:
         parsed = parse_re_file(str(args.re_file))
         image = Binary(args.binary)
-        if not isinstance(image, ELF):
-            raise ValueError(f"expected ELF input at {args.binary}")
+        if not isinstance(image, (ELF, PE)):
+            raise ValueError(f"expected ELF or PE input at {args.binary}")
+        if isinstance(image, PE):
+            image.require_rewritable()
         bias = image.export_bias(parsed.image_base)
         parsed = image.normalize_export(parsed)
-        exports = read_exports(args.binary, args.re_file, parsed.functions, bias=bias)
+        exports = read_exports(
+            args.binary, args.re_file, parsed.functions, bias=bias, pe=image if isinstance(image, PE) else None,
+        )
     else:
         parsed, exports, image = raw.parsed, raw.exports, raw.binary
     target = exports.target
@@ -462,7 +472,8 @@ def _build(
     if errors:
         raise ValueError("\n  ".join(errors))
 
-    if (target.machine == "EM_ARM" or target.position_independent) and hooks:
+    scan_interior = target.position_independent or isinstance(image, PE)
+    if (target.machine == "EM_ARM" or scan_interior) and hooks:
         alignment = target.alignment
         interior = {
             address: hook for hook in hooks
@@ -470,15 +481,21 @@ def _build(
         }
         targets = frozenset(interior)
         instruction_starts = {}
-        if target.position_independent:
+        if scan_interior:
             instruction_starts = {
                 name: {instruction.address for block in function.basic_blocks for instruction in block.instructions}
                 for name, function in selected.items()
             }
         ranges = (
-            image.executable_file_ranges() if isinstance(image, ELF) and target.position_independent
+            image.executable_file_ranges() if isinstance(image, (ELF, PE)) and scan_interior
             else [(start, start + size) for start, size in image.mapped_ranges()]
         )
+        if isinstance(image, PE) and targets:
+            for start, size in image.mapped_ranges():
+                for source, destination in isa.iter_pointer_references(image, start, start + size, targets):
+                    hook = interior[destination]
+                    if not hook.start <= source < hook.resume:
+                        raise ValueError(f"hook {hook.name!r} has a pointer from {source:#x} into its entry window at {destination:#x}")
         for start, end in ranges if targets else ():
             pointers = (
                 isa.iter_pointer_references(image, start, end, targets)
@@ -491,7 +508,7 @@ def _build(
             )
             for source, destination in references:
                 hook = interior[destination]
-                if target.position_independent:
+                if scan_interior:
                     function = selected[hook.name]
                     entry = function.start_address
                     if entry <= source < entry + function.length and source not in instruction_starts[hook.name]:
@@ -499,9 +516,15 @@ def _build(
                 if not hook.start <= source < hook.resume:
                     raise ValueError(f"hook {hook.name!r} has a reference from {source:#x} into its entry window at {destination:#x}")
 
+    compiler = args.cc or (
+        os.environ.get("RECR_CFG_CC", "clang --target=x86_64-w64-windows-gnu") if target.guard_cf else target.compiler
+    )
+    if isinstance(image, PE) and image.guard_cf is not None:
+        guard = image.guard_cf
+        if guard.dispatch:
+            exports.addresses["__guard_dispatch_icall_fptr"] = {guard.dispatch}
     compiled = compile_rec(
-        args.rec.resolve(), rewritten, names, declarations,
-        flags, args.cc or target.compiler, directory, target,
+        args.rec.resolve(), rewritten, names, declarations, flags, compiler, directory, target,
     )
     try:
         extension = Object.read(compiled, target)
@@ -516,6 +539,8 @@ def _build(
     imports = {}
     for name in sorted(extension.imports()):
         try:
+            if target.guard_cf and name == "__guard_dispatch_icall_fptr" and name not in exports.addresses:
+                raise ValueError("the CFG image has no dispatch slot for extension indirect calls")
             imports[name] = exports.address(name, ignored_entry=ignored_entries.get(name))
         except ValueError as exc:
             section, relocation = next(
@@ -595,7 +620,23 @@ def _build(
             raise ValueError(f"entry jump for hook {hook.name!r} failed. {exc}") from exc
         patches.append(Fragment(hook.start, bytearray(entry_jump + padding)))
 
-    for fragment in (*trampolines, *placed, *patches):
+    output_trampolines = [
+        fragment for hook, fragment in zip(hooks, trampolines, strict=True)
+        if original_bytes is None or hook.name in imports
+    ]
+    if isinstance(image, PE):
+        cfg_targets, cfg_imports = pe_link.cfg_references(image, extension, output_trampolines)
+        tables, headers = pe_link.metadata_fragments(
+            image, extension, space, [
+                (fragment, hook.unwind) for hook, fragment in zip(hooks, trampolines, strict=True)
+                if original_bytes is None or hook.name in imports
+            ],
+            cfg_targets, cfg_imports,
+        )
+        placed.extend(tables)
+        patches.extend(headers)
+
+    for fragment in (*output_trampolines, *placed, *patches):
         try:
             image.write(fragment.address, fragment.data)
         except ValueError as exc:
@@ -604,15 +645,19 @@ def _build(
             ) from exc
 
     patch_output = None
-    output_trampolines = trampolines
+    if isinstance(image, PE) and original_bytes is None and image.update_checksum():
+        if not any(item["address"] == image.checksum_address for item in compaction_modified):
+            compaction_modified.append({"address": image.checksum_address, "length": 4})
     if original_bytes is not None:
-        output_trampolines = [fragment for hook, fragment in zip(hooks, trampolines) if hook.name in imports]
         ranges = select_patch_ranges(
             ((fragment.address, fragment.address + len(fragment.data))
              for fragment in (*output_trampolines, *placed, *patches) if fragment.data),
             rewrites,
         )
         patch_output = build_patch_output(original_bytes, image, isa.pointer_size, ranges)
+        if isinstance(image, PE) and image.update_checksum(patch_output.image):
+            ranges.add((image.checksum_address, image.checksum_address + 4))
+            patch_output = build_patch_output(original_bytes, image, isa.pointer_size, ranges)
 
     destination = args.output
     try:
@@ -697,7 +742,7 @@ def main(argv: list[str] | None = None) -> int:
             "\nPass additional GCC flags, objects, and static archives after --."
         ),
     )
-    parser.add_argument("input", type=Path, metavar="INPUT", help="ELF executable or raw-image YAML manifest")
+    parser.add_argument("input", type=Path, metavar="INPUT", help="ELF or PE image, or raw-image YAML manifest")
     parser.add_argument("re_file", type=Path, nargs="?", metavar="EXPORT", help="Ghidra XML function export")
     parser.add_argument("rec", type=Path, metavar="REC", help=".re.c source file")
     parser.add_argument("-o", "--output", type=Path)
@@ -707,7 +752,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("-r", "--receipt", type=Path)
     parser.add_argument("--isa")
-    parser.add_argument("--cc", default=os.environ.get("CC"), help="GCC executable or command")
+    parser.add_argument("--cc", default=os.environ.get("CC"), help="compiler command (Clang for CFG PE, GCC otherwise)")
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--cold-cache", action="store_true", help="build from scratch without reading or writing saved build caches")
     parser.add_argument("--cuda", action="store_true", help="require a usable CUDA backend and a CUDA scan during fresh compaction")
@@ -749,7 +794,7 @@ def main(argv: list[str] | None = None) -> int:
             args.binary = raw.binary.path
         else:
             if args.re_file is None:
-                raise ValueError(f"an ELF input requires a typed Ghidra XML export. Use recr {args.input} EXPORT.xml {args.rec}")
+                raise ValueError(f"an ELF or PE input requires a typed Ghidra XML export. Use recr {args.input} EXPORT.xml {args.rec}")
             args.binary = args.input
         args.output = args.output or args.binary.with_name(args.binary.name + ".recr")
         inputs = {path.resolve() for path in (args.input, args.binary, args.re_file, args.rec)}

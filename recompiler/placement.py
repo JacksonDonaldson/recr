@@ -1,4 +1,4 @@
-"""Place an ELF extension into file-backed codezip receipt ranges."""
+"""Place a compiled extension into file-backed codezip receipt ranges."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from ir import Address, Instruction, InstructionType, JumpRange
 from isa.isa import ISA
 from isa.riscv.encoding import UPPER, relative_immediate
 from isa.x86_64 import X86_64ISA
-from recompiler import arm, riscv
+from recompiler import arm, coff, riscv
 from recompiler.exports import Exports
 from recompiler.target import X86_64, Target
 
@@ -108,9 +108,12 @@ class Fragment:
 class Object:
     sections: dict[int, Section]
     symbols: dict[str, Symbol]
+    function_symbols: tuple[Symbol, ...] = ()
 
     @classmethod
     def read(cls, path: Path, target: Target = X86_64) -> Object:
+        if target.pe_image_base is not None:
+            return coff.read(path, guarded=target.guard_cf)
         sections = {}
         symbols = {}
         with path.open("rb") as stream:
@@ -169,6 +172,8 @@ class Object:
 
 
 def _relocation_name(kind: int, target: Target) -> str:
+    if target.pe_image_base is not None:
+        return coff.relocation_name(kind)
     if target.machine == "EM_RISCV":
         return riscv.relocation_name(kind)
     if target.machine == "EM_ARM":
@@ -198,7 +203,23 @@ def validate_relocations(object_: Object, imports: dict[str, int], target: Targe
             if value is not None:
                 value += relocation.addend
             try:
-                if target.machine == "EM_RISCV":
+                if target.pe_image_base is not None:
+                    kind = relocation.kind
+                    width, signed = coff.relocation_format(kind)
+                    if symbol.section not in (*object_.sections, "SHN_UNDEF", "SHN_ABS"):
+                        raise ValueError("references an unsupported COFF symbol or section")
+                    if kind >= coff.REL32:
+                        if target.position_independent and symbol.section == "SHN_ABS":
+                            raise ValueError("cannot encode a relative reference to a fixed absolute address in a relocatable PE")
+                        width = None
+                    elif kind == coff.ADDR32NB:
+                        if symbol.section == "SHN_ABS":
+                            raise ValueError("cannot encode an image RVA for a fixed absolute symbol")
+                        if value is not None:
+                            value -= target.pe_image_base
+                    elif target.position_independent and kind == coff.ADDR32 and symbol.section != "SHN_ABS":
+                        raise ValueError("an image address in a relocatable PE requires a 64-bit base relocation")
+                elif target.machine == "EM_RISCV":
                     riscv.validate_relocation(object_, relocation, value, target.bits)
                     width, signed = riscv.ABSOLUTE_WIDTHS.get(relocation.kind), False
                 elif target.machine == "EM_ARM":
@@ -209,7 +230,7 @@ def validate_relocations(object_: Object, imports: dict[str, int], target: Targe
                         raise ValueError(f"unsupported x86-64 relocation {relocation.kind}")
                     size, signed, relative = _X86_RELOCATION_FORMATS[relocation.kind]
                     width = None if relative else size
-                if target.position_independent:
+                if target.pe_image_base is None and target.position_independent:
                     kind = relocation.kind
                     absolute = symbol.section == "SHN_ABS"
                     if target.machine == "EM_RISCV":
@@ -561,11 +582,11 @@ def place(
             near = (lower + upper) // 2
         alignment = section.alignment
         if section.flags & 4:
-            alignment = max(alignment, 4 if target.machine == "EM_ARM" else target.alignment)
+            alignment = max(alignment, 16 if target.guard_cf else 4 if target.machine == "EM_ARM" else target.alignment)
         address = space.allocate(len(section.data), alignment, section.permissions, bounds=bounds, near=near)
         if address is not None:
             section.fragments.append(Fragment(address, bytearray(section.data)))
-        elif target.machine == "EM_ARM":
+        elif target.pe_image_base is not None or target.machine == "EM_ARM":
             raise ValueError(
                 f"insufficient cleared space for {section.name} ({len(section.data)} contiguous bytes). "
                 f"The section {space.describe_capacity(alignment, section.permissions, bounds)}"
@@ -589,7 +610,17 @@ def place(
     for _, section in sections:
         for relocation in section.relocations:
             try:
-                if target.machine == "EM_RISCV":
+                if target.pe_image_base is not None:
+                    kind = relocation.kind
+                    width, signed = coff.relocation_format(kind)
+                    address = section.address(relocation.offset)
+                    value = resolve(relocation.symbol, relocation.addend)
+                    if kind == coff.ADDR32NB:
+                        value -= target.pe_image_base
+                    elif kind >= coff.REL32:
+                        value -= address + width + kind - coff.REL32
+                    section.write_word(address, value, width, signed=signed)
+                elif target.machine == "EM_RISCV":
                     riscv.apply(object_, section, relocation, resolve, target.bits)
                 elif target.machine == "EM_ARM":
                     arm.apply(object_, section, relocation, imports, thumb_imports)

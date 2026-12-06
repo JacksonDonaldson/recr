@@ -119,7 +119,25 @@ Implemented:
   and Cortex-M3. It checks state shared by two matcher hooks, original calls,
   function and data imports, object and archive linking, unchanged upstream
   control output, and receipt and patch-stream replay. Cortex-M3 also checks
-  raw compaction and manifest-provided free space.
+  raw compaction and manifest-provided free space. `make -C test e2e-recr-pe`
+  runs the same workload under Wine for a fixed-base EXE, an ASLR EXE, and a
+  DLL loaded away from its preferred base. It also checks codezip receipts,
+  Windows API imports, PE checksums, and loader lookup of the hook's unwind
+  record.
+- Codezip and recr support unsigned AMD64 PE32+ executables and DLLs.
+  Codezip reclaims unreferenced code outside loader and unwind ranges and
+  skips PE outlining. Recr uses MinGW-w64 COFF objects and archives, calls
+  typed Windows API imports through the existing IAT, and rebuilds exception
+  and base relocation tables in reclaimed space when required. PE exports,
+  receipts and patch streams are normalized to the preferred image base.
+  COFF sections and replacement tables require contiguous cleared space.
+  Classic Control Flow Guard preserves existing guard slots, target tables,
+  and suppression flags. Recr uses Windows-targeted Clang for CFG extensions,
+  verifies that indirect transfers use the dispatch slot or original IAT, and
+  registers address-taken extension functions and trampolines in read-only
+  space. `make -C test e2e-recr-pe-cfg` exercises the guarded trampoline after
+  rebasing under Wine and checks suppression, receipts, and replay. Signed,
+  CLR, and load configuration features outside classic CFG are rejected.
 - Cortex-M3 support for little-endian ARMv7-M soft-float ELF and raw firmware.
   `isa: cortex_m3` or Ghidra's `ARM:LE:32:Cortex` selects the Thumb backend.
   The CPU decoder models IT blocks and recovers direct branches, vector
@@ -191,8 +209,8 @@ Implemented:
   Returns and unconditional jumps, including tail jumps to the next address,
   pass the termination check. Recr applies `invalid-function-extent` to this
   warning and rejects a hook targeting such an extent.
-  `--patchstream FILE` (`-p FILE`) writes an additional output for ELF and raw
-  images. The output binary applies the same changes as replaying the stream
+  `--patchstream FILE` (`-p FILE`) writes an additional output for ELF, PE,
+  and raw images. The output binary applies the same changes as replaying the stream
   on the original image. These include extension writes and the function
   rewrites and shared blocks needed to reclaim their space. The receipt lists
   these modified ranges and reports no cleared ranges in this mode.
@@ -247,8 +265,8 @@ Implemented:
   ranges. `mapped_segments()`, `image_bytes()`, and `image_revision()` expose
   the file image that the CUDA backend uploads. `write` rejects unmapped and
   non-file-backed ranges and never touches the input file. `Binary(path)` routes
-  ELF by magic bytes; PE is unimplemented and raw images use the explicit
-  `RawBinary` mapping backend. Raw reads can span adjacent virtual regions,
+  ELF or PE by magic bytes. Raw images use the explicit `RawBinary` mapping
+  backend. Raw reads can span adjacent virtual regions,
   writes stay within one region, and unmapped file bytes are preserved.
 - Codezip and recr support x86-64 and RISC-V dynamically linked executables,
   PIE, and shared objects. They use ELF link-time addresses for receipts
@@ -509,7 +527,7 @@ Implemented:
   and `pcre2grep` 2161 bytes in 51 ranges (2680 bytes total), the same counts
   before and after CUDA stack-slot checking, table reuse, the RISC-V build
   optimizations, `recr --cuda` and `recr --codezipless` support, Cortex-M3
-  support, and dynamic ELF and PIE support. Both images and
+  support, dynamic ELF and PIE support, PE support, and PE CFG support. Both images and
   receipts match byte for byte across the CPU and CUDA outlining paths. Before
   fallthrough extents were skipped, the counts were 515 and 2146 bytes (2661 total).
   The pre-red-zone baseline was 360 and 2105 bytes (2465 total).
@@ -549,7 +567,6 @@ Implemented:
 
 Still stubs:
 
-- PE binary backend
 - Verification passes
 
 Do not assume an unimplemented module works. Add tests as each stub is filled in.

@@ -1,4 +1,4 @@
-"""Compile a .rec translation unit into a statically linkable ELF object."""
+"""Compile a .rec translation unit into a statically linkable object."""
 
 from __future__ import annotations
 
@@ -60,6 +60,28 @@ def _shadowed(stderr: str, header: Path, names: set[str], protected: set[str]) -
     return found
 
 
+def _coff_link_flags(flags: list[str]) -> tuple[list[str], list[str]]:
+    """Separate Clang compile arguments from GNU driver link arguments."""
+    compile_flags = []
+    link_flags = []
+    pending = compile_flags
+    for flag in flags:
+        if pending is link_flags:
+            link_flags.append(flag)
+            pending = compile_flags
+        elif flag in ("-l", "-L", "-Xlinker"):
+            link_flags.append(flag)
+            pending = link_flags
+        elif flag.startswith(("-l", "-L", "-Wl,")) or flag.lower().endswith((".a", ".o", ".obj", ".lib")):
+            link_flags.append(flag)
+        else:
+            compile_flags.append(flag)
+    if pending is link_flags:
+        raise ValueError("missing argument for a COFF linker option")
+    return compile_flags, link_flags
+
+
+
 def compile_rec(
     source: Path, rewritten: str, hooks: tuple[str, ...],
     declarations: dict[str, str], flags: list[str], compiler: str, directory: Path,
@@ -76,21 +98,39 @@ def compile_rec(
         raise ValueError(f"invalid GCC command {compiler!r}. {exc}. Check --cc or CC") from exc
     if not driver:
         raise ValueError(f"missing GCC executable for {target.isa}. Set --cc or CC to a compiler command")
-    code_model = (
+    pe = target.pe_image_base is not None
+    code_model = () if pe else (
         ("-fPIE",) if target.position_independent and target.machine == "EM_X86_64"
         else ("-fno-pie", "-fno-pic")
     )
     command = [
         *driver, *target.compiler_flags, "-std=gnu17", "-Os", *code_model,
-        "-fno-builtin", "-fno-stack-protector", "-fno-asynchronous-unwind-tables",
-        "-fno-unwind-tables", "-fno-jump-tables", "-ffunction-sections",
+        "-fno-builtin", "-fno-stack-protector",
+        *(("-fasynchronous-unwind-tables",) if pe else ("-fno-asynchronous-unwind-tables", "-fno-unwind-tables")),
+        "-fno-jump-tables", "-ffunction-sections",
         "-fdata-sections", "-fno-lto", "-Werror=implicit-function-declaration",
         "-iquote", str(source.parent), "-include", str(header), "-static",
-        "-r", "-nostdlib", "-no-pie", *roots,
+        "-r", "-nostdlib", *([] if pe else ["-no-pie"]), *roots,
         str(translation_unit), *flags, "-fdiagnostics-format=text", "-fdiagnostics-color=never", "-o", str(obj),
     ]
+    link_command = None
+    if target.guard_cf:
+        compile_flags, link_flags = _coff_link_flags(flags)
+        partial = directory / "guarded.o"
+        command = [
+            *driver, *target.compiler_flags, "-std=gnu17", "-Os", "-fno-builtin",
+            "-fno-stack-protector", "-fasynchronous-unwind-tables", "-fno-jump-tables",
+            "-ffunction-sections", "-fdata-sections", "-fno-lto",
+            "-Werror=implicit-function-declaration", "-iquote", str(source.parent),
+            "-include", str(header), *compile_flags, "-Xclang", "-cfguard",
+            "-fno-optimize-sibling-calls", "-fno-color-diagnostics",
+            "-c", str(translation_unit), "-o", str(partial),
+        ]
+        link_command = [
+            target.compiler, "-r", "-nostdlib", *roots, str(partial), *link_flags, "-o", str(obj),
+        ]
     protected = {*hooks, *(HOOK_PREFIX + name for name in hooks)}
-    if target.position_independent and target.machine == "EM_X86_64":
+    if not pe and target.position_independent and target.machine == "EM_X86_64":
         # The placed object binds imports directly to this image or its PLT.
         declarations = {
             name: declaration.removesuffix(";") + ' __attribute__((visibility("hidden")));'
@@ -113,14 +153,19 @@ def compile_rec(
                 command, capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"},
             )
         except FileNotFoundError as exc:
-            raise ValueError(f"GCC executable {driver[0]!r} was not found for {target.isa}. Check PATH or --cc") from exc
+            raise ValueError(f"{'Clang' if target.guard_cf else 'GCC'} executable {driver[0]!r} was not found for {target.isa}. Check PATH or --cc") from exc
         if result.returncode == 0:
+            if link_command is not None:
+                result = subprocess.run(link_command, capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
+                if result.returncode:
+                    detail = result.stderr.strip() or result.stdout.strip()
+                    raise ValueError(f"GNU COFF link failed for {source} (exit status {result.returncode}).\n{detail}")
             return obj
         overridden = _shadowed(result.stderr, header, set(imported), protected)
         if not overridden:
             detail = result.stderr.strip() or result.stdout.strip() or "The compiler produced no diagnostics."
             raise ValueError(
-                f"GCC failed to compile or link {source} for {target.isa} "
+                f"{'Clang' if target.guard_cf else 'GCC'} failed to compile or link {source} for {target.isa} "
                 f"using {shlex.join(driver)} (exit status {result.returncode}).\n{detail}"
             )
         for name in overridden:

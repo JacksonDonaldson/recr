@@ -185,11 +185,3 @@ def test_binary_constructor_rejects_unrecognized_format(tmp_path: Path) -> None:
 
     with pytest.raises(UnsupportedBinaryFormat, match="not a supported binary"):
         Binary(path)
-
-
-def test_binary_constructor_rejects_unimplemented_pe(tmp_path: Path) -> None:
-    path = tmp_path / "sample.exe"
-    path.write_bytes(b"MZ" + b"\0" * 14)
-
-    with pytest.raises(UnsupportedBinaryFormat, match="PE backend"):
-        Binary(path)

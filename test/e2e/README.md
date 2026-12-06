@@ -29,6 +29,7 @@ make -C test e2e-recr ARCH=riscv32
 The target builds the pinned release's upstream `pcre2test` for x86-64,
 RV32, RV64, and Cortex-M3. It runs natively on x86-64, under QEMU user mode on
 RISC-V, and under Unicorn with newlib stdin/stdout adapters on Cortex-M3.
+The separate PE target runs three AMD64 Windows variants under Wine.
 
 The extension hooks the normal and DFA matchers and calls both originals
 through their trampolines. A countdown in the extension's writable data
@@ -41,11 +42,11 @@ captures, and misses. It also compares the full stdout from upstream
 The extension imports a function by pointer and an initialized data symbol,
 uses a read-only string, and links one standalone object and one static
 archive using GCC arguments after `--`. The test compares the receipt with
-the patch-stream records and requires replay to reconstruct the patched ELF
+the patch-stream records and requires replay to reconstruct the patched image
 byte for byte. Cortex-M3 also runs the same hook with raw-image manifest
 metadata, both with compaction and using `--codezipless`.
-Use `make -C test e2e-recr CUDA=1` to require CUDA for the x86-64 and
-RISC-V scans.
+Use `make -C test e2e-recr CUDA=1` to require CUDA for the x86-64 ELF and PE
+and RISC-V scans.
 
 In addition to Ghidra and the JDK, this target needs CMake, GCC and binutils,
 `riscv64-linux-gnu-gcc`, an RV64 Linux sysroot, and both QEMU user-mode
@@ -56,6 +57,44 @@ Cortex-M3 needs `arm-none-eabi-gcc`, newlib and Unicorn 2.
 Set `ZIG`, `RISCV32_CC`, `RISCV32_QEMU`, `RISCV64_CC`, `RISCV64_QEMU`,
 `RISCV64_SYSROOT`, or `CORTEX_M3_CC` to override tool locations.
 Artifacts and logs live under `test/build/e2e/recr-pcre2/<arch>/`.
+
+### Windows PE pcre2test
+
+```sh
+make -C test e2e-recr-pe
+make -C test e2e-recr ARCH=pe-x86_64-dll
+```
+
+The Windows checks use MinGW-w64 GCC and Wine. Set `MINGW64_CC` and `WINE64`
+to override their commands. The three targets build a fixed-base EXE, an
+ASLR-enabled EXE, and a DLL. The DLL launcher reserves the preferred image
+base before loading it and checks Windows runtime-function lookup for the
+original matcher and the injected hook.
+
+Each target runs the same normal and DFA matcher hooks and upstream control
+input used on ELF. The typed export uses COFF symbol and exception extents
+and supplies a different analysis base. The hook also calls a Windows API
+through the image's import address table. The runner checks original,
+codezipped, and hooked output, verifies the receipts and PE checksums,
+and replays the patch stream byte for byte. It requires the relocatable
+outputs to preserve their original base fixups and add the extension's fixups.
+
+### Windows PE with Control Flow Guard
+
+```sh
+make -C test e2e-recr-pe-cfg
+```
+
+The test adds CFG load metadata to the pcre2 DLL fixture and forces it to
+rebase under Wine. Codezip must preserve the original guard table and its
+suppressed function. Recr compiles instrumented COFF with Windows-targeted
+Clang. The hook makes an indirect call through CFG dispatch to its original
+trampoline, and the test requires that trampoline's entry to be the only
+addition to the function table. It also verifies receipts, patch replay, and
+unchanged upstream control output. The fixture's fallback dispatch routine
+checks the loaded guard table under Wine. Marking the new trampoline as
+suppressed is expected to stop the indirect call. Set `RECR_CFG_CC` to
+override the Windows-targeted Clang command.
 
 ## Cortex-M3 pcre2 firmware
 

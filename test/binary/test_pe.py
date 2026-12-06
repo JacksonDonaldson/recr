@@ -1,0 +1,299 @@
+"""Exercise PE mapping and loader metadata without requiring a cross compiler."""
+
+from pathlib import Path
+from struct import pack_into
+
+import pytest
+
+import codezip
+from binary.binary import Binary
+from binary.pe import PE
+from ir import Function
+from parsers.base import ParseResult
+
+
+BASE = 0x140000000
+OPTIONAL = 0x98
+DIRECTORIES = OPTIONAL + 112
+SECTIONS = OPTIONAL + 240
+
+
+@pytest.fixture
+def pe_bytes() -> bytearray:
+    data = bytearray(0xA09)
+    data[:2] = b"MZ"
+    pack_into("<I", data, 0x3C, 0x80)
+    data[0x80:0x84] = b"PE\0\0"
+    pack_into("<HHIIIHH", data, 0x84, 0x8664, 3, 0, 0, 0, 240, 0x22)
+    pack_into("<H", data, OPTIONAL, 0x20B)
+    pack_into("<I", data, OPTIONAL + 16, 0x1000)
+    pack_into("<Q", data, OPTIONAL + 24, BASE)
+    pack_into("<II", data, OPTIONAL + 32, 0x1000, 0x200)
+    pack_into("<II", data, OPTIONAL + 56, 0x4000, 0x200)
+    pack_into("<HH", data, OPTIONAL + 68, 3, 0x40)
+    pack_into("<I", data, OPTIONAL + 108, 16)
+    for index, (name, size, rva, offset, flags) in enumerate((
+        (b".text", 0x180, 0x1000, 0x200, 0x60000020),
+        (b".rdata", 0x200, 0x2000, 0x400, 0x40000040),
+        (b".data", 0x300, 0x3000, 0x800, 0xC0000040),
+    )):
+        pack_into("<8sIIIIIIHHI", data, SECTIONS + 40 * index,
+                  name, size, rva, 0x200, offset, 0, 0, 0, 0, flags)
+    for rva in range(0x1000, 0x1080, 0x10):
+        offset = 0x200 + rva - 0x1000
+        data[offset:offset + 6] = b"\x90" * 5 + b"\xc3"
+    data[0x800:0xA00] = b"A" * 0x200
+    data[0xA00:] = b"overlay!!"
+    # The loader knows about the entry, runtime function, exported function,
+    # a rebased data pointer, and a TLS callback independently of xrefs.
+    pack_into("<II", data, DIRECTORIES, 0x2000, 0x40)
+    pack_into("<IIIII", data, 0x400 + 20, 1, 0, 0x2030, 0, 0)
+    pack_into("<I", data, 0x430, 0x1020)
+    pack_into("<II", data, DIRECTORIES + 3 * 8, 0x2040, 12)
+    pack_into("<III", data, 0x440, 0x1010, 0x1016, 0x2050)
+    data[0x450] = 1
+    pack_into("<II", data, DIRECTORIES + 5 * 8, 0x2060, 12)
+    pack_into("<IIHH", data, 0x460, 0x3000, 12, 0xA008, 0)
+    pack_into("<Q", data, 0x808, BASE + 0x1031)
+    pack_into("<II", data, DIRECTORIES + 9 * 8, 0x2080, 40)
+    pack_into("<QQQQII", data, 0x480, 0, 0, 0, BASE + 0x20B0, 0, 0)
+    pack_into("<QQ", data, 0x4B0, BASE + 0x1040, 0)
+    return data
+
+
+def write_image(tmp_path: Path, data: bytearray) -> Path:
+    original = tmp_path / "input.exe"
+    original.write_bytes(data)
+    return original
+
+
+def test_pe_mapping_read_write_and_overlay(tmp_path: Path, pe_bytes: bytearray) -> None:
+    original = write_image(tmp_path, pe_bytes)
+    image = Binary.open(original)
+    assert isinstance(image, PE)
+    assert image.position_independent
+    assert image.mapped_segments() == [
+        (BASE, 0, 0x200, 0x200),
+        (BASE + 0x1000, 0x200, 0x180, 0x180),
+        (BASE + 0x2000, 0x400, 0x200, 0x200),
+        (BASE + 0x3000, 0x800, 0x200, 0x300),
+    ]
+    assert image.executable_file_ranges() == [(BASE + 0x1000, BASE + 0x1180)]
+    assert image.read(BASE + 0x31fe, 4) == b"AA\0\0"
+    assert image.virtual_to_file(BASE + 0x31ff) == 0x9ff
+    with pytest.raises(ValueError, match="not file-backed"):
+        image.virtual_to_file(BASE + 0x3200)
+    with pytest.raises(ValueError, match="not mapped"):
+        image.read(BASE + 0x1180, 1)
+    with pytest.raises(ValueError, match="section boundary"):
+        image.write(BASE + 0x117f, b"AB")
+    image.write(BASE + 0x31fe, b"BC")
+    assert image.image_revision() == 1
+    assert image.read(BASE + 0x31fe, 4) == b"BC\0\0"
+    output = tmp_path / "patched.exe"
+    image.write_to_disk(output)
+    assert output.read_bytes()[0x9fe:] == b"BCoverlay!!"
+    assert original.read_bytes() == pe_bytes
+
+
+@pytest.mark.parametrize(("offset", "fmt", "value", "message"), [
+    (0x3c, "<I", 0x10000, "PE signature"),
+    (0x84, "<H", 0x14c, "only AMD64"),
+    (OPTIONAL + 108, "<I", 17, "data directories"),
+    (SECTIONS + 40 + 12, "<I", 0x1100, "virtual mappings overlap"),
+    (SECTIONS + 40 + 20, "<I", 0x200, "file-backed sections overlap"),
+    (SECTIONS + 40 + 20, "<I", 0x1000, "invalid raw section"),
+])
+def test_pe_rejects_invalid_headers(tmp_path, pe_bytes, offset, fmt, value, message) -> None:
+    pack_into(fmt, pe_bytes, offset, value)
+    with pytest.raises(ValueError, match=message):
+        Binary(write_image(tmp_path, pe_bytes))
+
+
+def test_pe_short_dos_header(tmp_path) -> None:
+    with pytest.raises(ValueError, match="missing DOS header"):
+        Binary(write_image(tmp_path, b"MZ"))
+
+
+def test_codezip_protects_windows_loader_entries(tmp_path: Path, pe_bytes: bytearray) -> None:
+    # LEA at RVA 0x1100 materializes a pointer into one uncalled function.
+    pe_bytes[0x300:0x307] = bytes.fromhex("48 8d 05") + (0x1051 - 0x1107).to_bytes(4, "little", signed=True)
+    # This absolute interior pointer has no loader relocation metadata.
+    pack_into("<Q", pe_bytes, 0x810, BASE + 0x1061)
+    original = write_image(tmp_path, pe_bytes)
+    image = PE(original)
+    assert image.runtime_functions == ((0x1010, 0x1016, 0x2050),)
+    assert image.base_relocations == {0x3008: 10}
+    assert image.loader_metadata.targets == {BASE + rva for rva in (0x1000, 0x1020, 0x1031, 0x1040)}
+    bias = 0x20000000
+    functions = [Function(name=f"f{rva:x}", file_offset=-1, start_address=BASE + bias + rva, length=6)
+                 for rva in range(0x1000, 0x1080, 0x10)]
+    parsed = ParseResult("x86_64", functions, image_base=BASE + bias)
+    output = tmp_path / "compacted.exe"
+    args = codezip.build_arg_parser().parse_args([str(original), "unused.xml", "-o", str(output)])
+    assert codezip.run_pipeline(args, parsed=parsed, binary=image) == 0
+    expected = bytearray(pe_bytes)
+    expected[0x270:0x276] = b"\xff" * 6
+    assert output.read_bytes() == expected
+
+
+@pytest.mark.parametrize(("directory", "offset", "value", "message"), [
+    (3, 4, 11, "truncated exception directory"),
+    (5, 4, 9, "invalid base relocation block"),
+])
+def test_pe_rejects_malformed_loader_metadata(tmp_path, pe_bytes, directory, offset, value, message) -> None:
+    pack_into("<I", pe_bytes, DIRECTORIES + directory * 8 + offset, value)
+    image = PE(write_image(tmp_path, pe_bytes))
+    with pytest.raises(ValueError, match=message):
+        _ = image.loader_metadata
+
+
+@pytest.mark.parametrize(("offset", "format_", "value", "message"), [
+    (DIRECTORIES + 4 * 8, "<I", 0xA00, "signed PE"),
+    (OPTIONAL + 70, "<H", 0x4040, "Control Flow Guard"),
+])
+def test_pe_rejects_unsupported_loader_modes(tmp_path, pe_bytes, offset, format_, value, message) -> None:
+    pack_into(format_, pe_bytes, offset, value)
+    image = PE(write_image(tmp_path, pe_bytes))
+    with pytest.raises(ValueError, match=message):
+        image.require_rewritable()
+
+
+def test_pe_trampoline_describes_relocated_prologue(tmp_path, pe_bytes) -> None:
+    from isa.x86_64 import X86_64ISA
+    from recompiler.pe import trampoline_unwind
+
+    entry = BASE + 0x1010
+    pe_bytes[0x210:0x21b] = bytes.fromhex("53 48 83 ec 20 48 83 c4 20 5b c3")
+    pack_into("<I", pe_bytes, 0x444, 0x101B)
+    pe_bytes[0x450:0x458] = bytes((1, 5, 2, 0, 5, 0x32, 1, 0x30))
+    image = PE(write_image(tmp_path, pe_bytes))
+    isa = X86_64ISA()
+    prefix = [isa.disassemble(image, entry), isa.disassemble(image, entry + 1)]
+    assert trampoline_unwind(image, entry, prefix) == bytes((1, 10, 2, 0, 5, 0x32, 1, 0x30))
+
+    with pytest.raises(ValueError, match="beyond the prologue"):
+        trampoline_unwind(image, entry, [*prefix, isa.disassemble(image, entry + 5)])
+
+    pe_bytes[0x450] = 0x21  # UNW_FLAG_CHAININFO
+    image = PE(write_image(tmp_path, pe_bytes))
+    with pytest.raises(ValueError, match="chained unwind metadata"):
+        trampoline_unwind(image, entry, prefix)
+
+
+@pytest.fixture
+def cfg_bytes(pe_bytes: bytearray) -> bytearray:
+    # The load configuration points to the original CFG function, IAT, and
+    # long-jump tables. GFIDS has one byte of flags per entry.
+    pack_into("<H", pe_bytes, OPTIONAL + 70, 0x4040)
+    pack_into("<II", pe_bytes, DIRECTORIES + 10 * 8, 0x20c0, 192)
+    pack_into("<I", pe_bytes, 0x4c0, 192)
+    pack_into("<QQQQI", pe_bytes, 0x4c0 + 112,
+              BASE + 0x2180, BASE + 0x2188, BASE + 0x2190, 2, 0x1001c500)
+    pack_into("<QQQQ", pe_bytes, 0x4c0 + 160, BASE + 0x21a0, 1, BASE + 0x21a8, 1)
+    pack_into("<QQ", pe_bytes, 0x580, BASE + 0x1010, BASE + 0x1010)
+    pack_into("<IBIB", pe_bytes, 0x590, 0x1050, 0, 0x1060, 1)
+    pack_into("<IB", pe_bytes, 0x5a0, 0x3010, 0)
+    pack_into("<IB", pe_bytes, 0x5a8, 0x1041, 0)
+    return pe_bytes
+
+
+def test_codezip_preserves_cfg_targets_and_tables(tmp_path, cfg_bytes) -> None:
+    original = write_image(tmp_path, cfg_bytes)
+    image = PE(original)
+    guard = image.guard_cf
+    assert guard is not None
+    assert guard.function_entries == {0x1050: b"\0", 0x1060: b"\1"}
+    assert guard.iat_entries == {0x3010: b"\0"}
+    assert guard.jump_entries == {0x1041: b"\0"}
+    # Windows CFG validates targets at 16-byte granularity.
+    assert image.loader_metadata.protects(BASE + 0x105f, BASE + 0x1060)
+    assert not image.patch_metadata.protects(BASE + 0x105f, BASE + 0x1060)
+
+    functions = [Function(name=f"f{rva:x}", file_offset=-1, start_address=BASE + rva, length=6)
+                 for rva in range(0x1000, 0x1080, 0x10)]
+    parsed = ParseResult("x86_64", functions, image_base=BASE)
+    output = tmp_path / "compacted.exe"
+    args = codezip.build_arg_parser().parse_args([str(original), "unused.xml", "-o", str(output)])
+    assert codezip.run_pipeline(args, parsed=parsed, binary=image) == 0
+    expected = bytearray(cfg_bytes)
+    expected[0x270:0x276] = b"\xff" * 6
+    assert output.read_bytes() == expected
+
+
+@pytest.mark.parametrize(("offset", "format_", "value", "message"), [
+    (0x4c0, "<I", 140, "truncated Control Flow Guard"),
+    (0x550, "<I", 0x1001c400, "instrumentation or function table flag"),
+    (0x550, "<I", 0x2081c500, "unsupported Control Flow Guard flags"),
+    (0x590 + 5, "<I", 0x1050, "unsorted, duplicate, or invalid CFG function"),
+    (0x590 + 9, "<B", 4, "unsorted, duplicate, or invalid CFG function"),
+    (0x590, "<I", 0x2050, "outside executable bytes"),
+    (0x548, "<Q", 0xffffffffffffffff, "outside one file-backed section"),
+])
+def test_pe_rejects_malformed_cfg(tmp_path, cfg_bytes, offset, format_, value, message) -> None:
+    pack_into(format_, cfg_bytes, offset, value)
+    with pytest.raises(ValueError, match=message):
+        PE(write_image(tmp_path, cfg_bytes)).require_rewritable()
+
+
+def test_cfg_reference_checks_and_rebuild(tmp_path, cfg_bytes) -> None:
+    from recompiler.exports import Exports, Segment
+    from recompiler.pe import cfg_references, metadata_fragments
+    from recompiler.placement import Fragment, Object, Section, Space, Symbol
+
+    image = PE(write_image(tmp_path, cfg_bytes))
+    base = image.image_base
+    caller, callee = base + 0x1100, base + 0x1120
+    # An indirect call through the dispatch slot, with a new function address in RAX.
+    machine_code = (
+        b"\x48\x8d\x05" + (callee - (caller + 7)).to_bytes(4, "little", signed=True)
+        + b"\xff\x15" + (image.guard_cf.dispatch - (caller + 13)).to_bytes(4, "little", signed=True)
+        + b"\xc3"
+    )
+    caller_section = Section(".text$caller", machine_code, 6, 16,
+                             fragments=[Fragment(caller, bytearray(machine_code))])
+    callee_section = Section(".text$callee", b"\xc3", 6, 16,
+                             fragments=[Fragment(callee, bytearray(b"\xc3"))])
+    extension = Object({1: caller_section, 2: callee_section}, {}, (Symbol("callee", 2, 0),))
+    targets, imports = cfg_references(image, extension, ())
+    assert targets == {0x1120}
+    assert not imports
+
+    imports.add(0x3018)
+    region = Segment(base + 0x1130, 0x50, 0x50, 5)
+    exports = Exports({}, {}, {}, [region], [], set())
+    space = Space([(region.start, region.size)], exports)
+    tables, patches = metadata_fragments(image, extension, space, [], targets, imports)
+    for fragment in (*tables, *patches):
+        image.write(fragment.address, fragment.data)
+    output = tmp_path / "hooked.exe"
+    image.write_to_disk(output)
+    hooked = PE(output)
+    assert hooked.guard_cf.flags == image.guard_cf.flags
+    assert hooked.guard_cf.function_entries == {0x1050: b"\0", 0x1060: b"\1", 0x1120: b"\0"}
+    assert hooked.guard_cf.iat_entries == {0x3010: b"\0", 0x3018: b"\0"}
+    assert hooked.guard_cf.jump_entries == image.guard_cf.jump_entries
+    assert hooked.base_relocations == {0x2140: 10, 0x2160: 10, 0x3008: 10}
+
+    caller_section.fragments[0].data[:] = b"\xff\xd0\xc3"
+    with pytest.raises(ValueError, match="unguarded indirect transfer"):
+        cfg_references(image, extension, ())
+    caller_section.fragments[0].data[:] = (
+        b"\x48\x8d\x05" + (base + 0x1060 - (caller + 7)).to_bytes(4, "little", signed=True) + b"\xc3"
+    )
+    with pytest.raises(ValueError, match="suppressed CFG target"):
+        cfg_references(image, extension, ())
+
+
+def test_cfg_accepts_rva_only_function_entries_and_check_only_images(tmp_path, cfg_bytes) -> None:
+    pack_into("<Q", cfg_bytes, 0x538, 0)  # GuardCFDispatchFunctionPointer
+    pack_into("<I", cfg_bytes, 0x550, 0x1c500)
+    pack_into("<II", cfg_bytes, 0x590, 0x1050, 0x1060)
+    image = PE(write_image(tmp_path, cfg_bytes))
+    image.require_rewritable()
+    guard = image.guard_cf
+    assert guard.check == BASE + 0x2180 and guard.dispatch == 0
+    assert guard.extra_bytes == 0
+    assert guard.function_entries == {0x1050: b"", 0x1060: b""}
+    assert guard.iat_entries == {0x3010: b""}
+    assert guard.jump_entries == {0x1041: b""}

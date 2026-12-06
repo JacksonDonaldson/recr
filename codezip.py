@@ -22,9 +22,10 @@ from elftools.elf.elffile import ELFFile
 
 from binary.binary import Binary
 from binary.elf import ELF
+from binary.pe import PE
 from gpu import BackendError, fail_on_fallback, prepare as prepare_cuda
 from input_parser import ParseError, parse_re_file
-from ir import FreeSpace, Function
+from ir import Address, FreeSpace, Function
 from isa import ISA_REGISTRY
 from optimizers import function_remover, outliner
 from parsers.base import ParseResult
@@ -169,23 +170,35 @@ def run_pipeline(
             LOGGER.error("cannot open binary %s: %s", args.binary, exc)
             return 1
 
-    position_independent = isinstance(binary, ELF) and binary.position_independent
-    if isinstance(binary, ELF):
+    scan_interior = isinstance(binary, PE) or isinstance(binary, ELF) and binary.position_independent
+    if isinstance(binary, (ELF, PE)):
         try:
+            if isinstance(binary, PE):
+                binary.require_rewritable()
+                if isa_name != "x86_64":
+                    raise ValueError(f"the PE image uses x86_64, but the export selects {isa_name!r}")
             parsed = binary.normalize_export(parsed)
             metadata = binary.loader_metadata
             executable = binary.executable_file_ranges()
             for function in parsed.functions:
                 start = function.start_address
                 end = start + function.length
-                if position_independent and not any(lo <= start < end <= hi for lo, hi in executable):
+                if scan_interior and not any(lo <= start < end <= hi for lo, hi in executable):
                     raise ValueError(f"function {function.name!r} at {start:#x} is outside file-backed executable memory")
+            if isinstance(binary, PE):
+                ordered = sorted(parsed.functions, key=lambda function: function.start_address)
+                widest = None
+                for function in ordered:
+                    if widest is not None and function.start_address < widest.start_address + widest.length:
+                        protected_entries |= {widest.start_address, function.start_address}
+                    if widest is None or function.start_address + function.length > widest.start_address + widest.length:
+                        widest = function
             protected_entries |= {
                 f.start_address for f in parsed.functions
                 if metadata.protects(f.start_address, f.start_address + f.length)
             }
         except ValueError as exc:
-            LOGGER.error("cannot use ELF %s. %s", args.binary, exc)
+            LOGGER.error("cannot use %s %s. %s", type(binary).__name__, args.binary, exc)
             return 1
 
     if isa_name == CORTEX_M3.isa and isinstance(binary, ELF):
@@ -274,13 +287,13 @@ def run_pipeline(
 
     LOGGER.info("recovering cross-references")
     try:
-        uplifter.build_xrefs(include_interior=position_independent)
+        uplifter.build_xrefs(include_interior=scan_interior, include_interior_pointers=isinstance(binary, PE))
     except (ValueError, BackendError) as exc:
         if isinstance(exc, BackendError):
             fail_on_fallback(exc)
         LOGGER.error("failed to recover cross-references in %s using %s. %s", args.binary, isa_name, exc)
         return 1
-    if position_independent:
+    if scan_interior:
         protected_entries |= {
             function.start_address for function in uplifter.function_map.values()
             if any(ref.to.value != function.start_address for ref in function.incoming_references)
@@ -328,7 +341,7 @@ def run_pipeline(
     if args.report_outline_matches:
         LOGGER.info("searching for profitable outline matches")
         try:
-            outline_result = outliner.extract_instruction_regions(
+            outline_result = None if isinstance(binary, PE) else outliner.extract_instruction_regions(
                 binary, uplifter, uplifter.isa, protected_entries=protected_entries, warn=warn,
             )
         except (ValueError, NotImplementedError) as exc:
@@ -350,7 +363,8 @@ def run_pipeline(
 
     LOGGER.info("outlining repeated instruction regions")
     try:
-        outline_result = outliner.run_optimizer(
+        # Moving Windows code requires updating its unwind and exception ranges.
+        outline_result = None if isinstance(binary, PE) else outliner.run_optimizer(
             binary, uplifter, uplifter.isa, free_space, protected_entries=protected_entries, warn=warn,
         )
     except (ValueError, NotImplementedError) as exc:
@@ -375,6 +389,8 @@ def run_pipeline(
             return 1
 
     modified_ranges = outline_result.modified_ranges if outline_result is not None else []
+    if isinstance(binary, PE) and free_space and binary.update_checksum():
+        modified_ranges.append(FreeSpace(Address.absolute(binary.checksum_address), 4))
     if in_memory_receipt is not None:
         receipt = _receipt_data(free_space, modified_ranges)
         in_memory_receipt.clear()

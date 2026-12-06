@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from pathlib import Path
 
 ELF_MAGIC = b"\x7fELF"
@@ -23,14 +24,25 @@ def _select_backend(path: Path) -> type["Binary"]:
         return ELF
 
     if magic.startswith(PE_MAGIC):
-        raise UnsupportedBinaryFormat(
-            f"{path} is a PE binary; the PE backend is not implemented yet"
-        )
+        from binary.pe import PE
+
+        return PE
 
     raise UnsupportedBinaryFormat(
-        f"{path} is not a supported binary format. Expected ELF magic, read {magic.hex(' ') or '<empty file>'}. "
+        f"{path} is not a supported binary format. Expected ELF or PE magic, read {magic.hex(' ') or '<empty file>'}. "
         "For a headerless image, use recr with a raw-image YAML manifest"
     )
+
+
+@dataclass(frozen=True)
+class LoaderMetadata:
+    targets: frozenset[int]
+    ranges: tuple[tuple[int, int], ...]
+
+    def protects(self, start: int, end: int) -> bool:
+        return any(start <= target < end for target in self.targets) or any(
+            lo < end and start < hi for lo, hi in self.ranges
+        )
 
 
 class Binary(ABC):

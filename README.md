@@ -6,7 +6,7 @@ fixed; instructions may move within a function, and data is never appended.
 
 ## Status
 
-The input parsers, ELF backend, function uplifter,
+The input parsers, ELF and PE backends, function uplifter,
 cross-reference recovery, unreferenced-function free-space detection, and CLI
 wiring through writing the modified binary are implemented. The pipeline fills
 every freed range with `0xff`, writes the result to the output path, and can
@@ -48,7 +48,7 @@ writes the modified binary.
 | `optimizers/outliner.py` | Repeated-region outlining |
 | `binary/binary.py` | Binary file interface and format routing |
 | `binary/elf.py` | ELF backend |
-| `binary/pe.py` | PE backend (stub) |
+| `binary/pe.py` | AMD64 PE32+ backend |
 | `binary/raw.py` | Explicit virtual-to-file mappings for raw images |
 | `test/` | Grouped pytest suites, sample C input, NASM fixtures, and Ghidra exports |
 
@@ -128,7 +128,7 @@ saved raw-image compaction checks CUDA availability and skips compaction.
 Combine `--cuda` with `--cold-cache` to require a fresh CUDA scan.
 
 Use `-p FILE` or `--patchstream FILE` to also save a binary patch stream for
-an ELF or raw image. The stream contains the extension and the rewrites it
+an ELF, PE, or raw image. The stream contains the extension and the rewrites it
 needs to use reclaimed space. With `-p`, the output binary is byte-for-byte
 identical to the original with the stream applied. If you also request a
 receipt, `modified` lists the stream's changed ranges and `freed` is empty.
@@ -144,8 +144,8 @@ enabled warnings fatal. Recr also passes both flags to GCC. Calls can use
 shared-library functions through their existing PLT entries. Recr uses Ghidra's
 scalar, pointer, and array types for implicit declarations. Ghidra `string`
 data is declared as a C `char[]`.
-On position-independent inputs, extension references must remain valid at any
-load address. Recr rejects fixups that would require new loader relocations,
+On position-independent ELF inputs, extension references must remain valid at any
+load address. Recr rejects fixups that would require new ELF loader relocations,
 such as static pointer initializers that store addresses of functions or data
 in the image.
 Each hook must match the original function's prototype. Recr uses the
@@ -170,6 +170,45 @@ RISC-V builds default to `riscv64-linux-gnu-gcc`. Use `--cc` to select a
 different cross-compiler. Hook and fragment jumps must reach their targets
 with a single `JAL` so they leave registers intact. The RV64 sample and both
 RISC-V hook tests run under QEMU in `test/test_recr_riscv.py`.
+
+### Windows PE images
+
+Both tools accept unsigned AMD64 PE32+ executables and DLLs with fixed or
+relocatable image bases. Addresses in receipts and patch streams use the PE
+preferred image base, even when Ghidra analyzed the binary at a different base.
+
+```sh
+codezip app.exe functions.xml -o app.compacted.exe --receipt app.yaml
+recr app.exe functions.xml hooks.rec -o app.recr.exe -r app.recr.yaml
+make -C test e2e-recr-pe
+```
+
+Recr uses `x86_64-w64-mingw32-gcc` by default and accepts matching COFF objects
+and static archives after `--`. Typed Windows API functions already in the
+image's import address table can be called from the extension. Recr installs
+Windows unwind records for placed code and trampolines and adds 64-bit base
+relocations for linked absolute pointers in relocatable images.
+
+PE compaction reclaims unreferenced code outside existing Windows unwind and
+loader ranges. PE outlining is disabled. Recr needs contiguous reclaimed space
+for each COFF section and for any rebuilt loader table. Mutable extension data
+requires writable reclaimed space. The tools reject PE32, signed images, CLR
+images, and load configuration features outside classic Control Flow Guard.
+
+For CFG-enabled images, codezip preserves existing guard targets and metadata.
+Recr compiles the extension with Windows-targeted Clang
+(`clang --target=x86_64-w64-windows-gnu`) and links its COFF inputs using
+MinGW-w64. Use `--cc` or `RECR_CFG_CC` to select the Clang command. Indirect
+transfers in placed code must use a RIP-relative call or jump through the
+image's existing CFG dispatch slot or IAT. Recr validates linked objects and
+archives against the same rule. It registers new address-taken function entries and trampolines,
+keeps the original per-entry suppression flags, and updates the address-taken
+IAT table for images that advertise export suppression information. New guard
+tables need contiguous read-only cleared space.
+
+```sh
+make -C test e2e-recr-pe-cfg
+```
 
 ### Raw firmware images
 
@@ -305,10 +344,11 @@ make -C test e2e-cortex-m3
 ```
 
 Run the stateful `recr` hook check against upstream `pcre2test` on x86-64,
-RV32, RV64, and Cortex-M3. See the [end-to-end test prerequisites](test/e2e/README.md#recr-hooks-in-upstream-pcre2test).
+RV32, RV64, and Cortex-M3 ELF and on AMD64 Windows PE. See the [end-to-end test prerequisites](test/e2e/README.md#recr-hooks-in-upstream-pcre2test).
 
 ```sh
 make -C test e2e-recr
+make -C test e2e-recr-pe
 ```
 
 To check that the suite would notice a corrupted rewrite, run the mutation
