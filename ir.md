@@ -235,6 +235,10 @@ ISA contract:
         instructions cannot move independently. Single-address flow queries
         decode without an enclosing IT block.
 
+        AArch64 marks landing pads, pointer authentication, and exclusive
+        accesses as context-dependent. These instructions cannot move into a
+        hook trampoline.
+
         track_interior_references opts in to scanning for references to
         interior instruction addresses as well as entries. An interior
         reference from outside the extent preserves the owning function.
@@ -274,6 +278,15 @@ ISA contract:
         32-bit function pointer. ELF relocation writes the Thumb bit when
         materializing a function pointer.
 
+        On AArch64, W registers alias X registers, WSP aliases SP, and
+        scalar and lane views of SIMD registers alias the full 128-bit V
+        register. XZR and WZR contribute no state. NZCV is one flag state.
+        FPCR and FPSR share a state space. Calls read the AAPCS64 integer
+        and SIMD argument registers and conservatively clobber all V
+        registers because even the preserved V8–V15 preserve only their
+        low 64 bits. The reference scan recognizes direct branches, ADR,
+        literal loads, and addresses formed with ADRP or wide immediates.
+
         is_outlinable returns false if:
             flows are present and flows_to is not a single fallthrough edge
             rsp is in modifies (push / pop / call / leave / add rsp)
@@ -298,6 +311,9 @@ ISA contract:
             Cortex-M3 direct branches use PC + 4. Supported Thumb literal loads
             and ADR forms use word-aligned PC + 4. Both retain their original
             instruction width.
+            AArch64 branches, ADR, and literal loads use the current
+            instruction address. ADRP uses its 4 KiB page address. All
+            relocated AArch64 instructions retain their 4-byte width.
 
         set_instruction_target returns the re-encoded instruction and fails if the
             new target does not fit (e.g. jmp rel8 out of range).

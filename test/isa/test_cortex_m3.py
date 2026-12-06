@@ -39,6 +39,8 @@ def assemble(directory: Path, source: str, cpu: str = "cortex-m3") -> bytes:
     ("movt r8,#0x1234", {"r8"}, {"r8"}),
     ("push {r7,lr}", {"r7", "lr", "sp"}, {"sp", "mem"}),
     ("pop {r7,pc}", {"sp", "mem"}, {"r7", "pc", "sp"}),
+    ("push.w {r4,r8,lr}", {"r4", "r8", "lr", "sp"}, {"sp", "mem"}),
+    ("pop.w {r4,r8,pc}", {"sp", "mem"}, {"r4", "r8", "pc", "sp"}),
     ("ldr.w r4,[r9,r1,lsl #2]", {"r9", "r1", "mem"}, {"r4"}),
     ("str r2,[sp,#16]", {"sp", "r2"}, {"mem"}),
     ("ldrex r0,[r1]", {"r1", "mem"}, {"r0", "reservation"}),
@@ -72,6 +74,8 @@ def test_rejects_arm_state_and_other_cortex_instructions(tmp_path):
     isa = create_isa("cortex_m3")
     for source, cpu in [
         ("sadd16 r0,r1,r2", "cortex-m4"),
+        ("lda r0,[r1]", "cortex-m33"),
+        ("tt r0,r1", "cortex-m33"),
         ("blx .+0x20", "cortex-a7"),
         ("mrc p15,0,r0,c0,c0,0", "cortex-a7"),
     ]:
@@ -79,6 +83,49 @@ def test_rejects_arm_state_and_other_cortex_instructions(tmp_path):
             isa.disassemble(Image(assemble(tmp_path, source, cpu)), 0x1000)
     with pytest.raises(ValueError, match="invalid"):
         isa.disassemble(Image(bytes.fromhex("ff ff ff ff")), 0x1000)
+
+
+def test_thumb_it_state_does_not_leak_into_independent_decode():
+    isa = create_isa("cortex_m3")
+    image = Image(bytes.fromhex("08 bf 01 30"))  # IT EQ; ADD r0, #1
+    isa.decode_flows(image, image.base)
+    instruction = isa.disassemble(image, image.base + 2)
+    assert {state.name for state in instruction.modifies} == {"r0", "xpsr"}
+
+
+@pytest.mark.parametrize("source", ["pop.w {pc}", "pop.w {r4,r8,pc}"])
+def test_thumb_pop_alias_is_a_return(tmp_path, source):
+    isa = create_isa("cortex_m3")
+    image = Image(assemble(tmp_path, source))
+    instruction = isa.disassemble(image, image.base)
+    assert instruction.type is isa.decode_flows(image, image.base).type is InstructionType.RET
+    assert instruction.flows_to == []
+
+
+@pytest.mark.parametrize("source", ["udf #1", "udf #249", "udf.w #0x1234"])
+def test_thumb_udf_traps(tmp_path, source):
+    isa = create_isa("cortex_m3")
+    image = Image(assemble(tmp_path, source))
+    instruction = isa.disassemble(image, image.base)
+    assert instruction.type is isa.decode_flows(image, image.base).type is InstructionType.CALL_INDIRECT
+    assert instruction.flows_to == [Address.unknown_nonlocal(), Address.absolute(image.base + len(image.data))]
+    assert not isa.can_encode(instruction, image.base + 8)
+
+
+@pytest.mark.parametrize("registers", [
+    0x8000,  # Only one register.
+    0x8110 | (1 << 5),  # The writeback base is in the register list.
+    0x8110 | (1 << 13),  # SP is in the register list.
+    0x8110 | (1 << 14),  # LR and PC are both in the register list.
+])
+def test_thumb_rejects_invalid_wide_ldm_lists(tmp_path, registers):
+    isa = create_isa("cortex_m3")
+    valid = assemble(tmp_path, "ldmia r5!, {r4,r8,pc}")
+    assert int.from_bytes(valid[2:], "little") == 0x8110
+    image = Image(valid[:2] + registers.to_bytes(2, "little"))
+    for decode in (isa.disassemble, isa.decode_flows):
+        with pytest.raises(ValueError, match="invalid or truncated ARMv7-M"):
+            decode(image, image.base)
 
 
 @pytest.mark.parametrize(("asm", "moved_asm", "target"), [

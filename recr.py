@@ -26,6 +26,7 @@ import codezip
 import gpu
 from input_parser import ParseError, ParseResult, parse_re_file
 from ir import Address, AddressKind, FreeSpace, Function, Instruction, InstructionType
+from isa.aarch64.encoding import data_immediate as a64_data_immediate
 from isa.cortex_m3.encoding import it_mask, pc_data_offset
 from isa.isa import ISA
 from isa.riscv.encoding import UPPER, relative_immediate
@@ -156,6 +157,11 @@ def _hook(
             or it_mask(int.from_bytes(instruction.original_data, "little"), instruction.length)
         ):
             raise ValueError(f"{label} cannot move Thumb control flow or an IT block at {instruction.address:#x}")
+        if target.machine == "EM_AARCH64" and (
+            instruction.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT, InstructionType.BRANCH)
+            or instruction.context_dependent
+        ):
+            raise ValueError(f"{label} cannot move AArch64 control flow or a context-dependent instruction at {instruction.address:#x}")
         stolen.append(instruction)
         end += instruction.length
         if end - start >= target.jump_size:
@@ -237,6 +243,17 @@ def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow
             # The PC used for literal loads and ADR is word-aligned.
             lower = max(lower, ((destination - hi + 3) & ~3) - bias)
             upper = min(upper, ((destination - lo) & ~3) + 3 - bias)
+    elif target.machine == "EM_AARCH64":
+        for instruction in hook.instructions:
+            word = int.from_bytes(instruction.original_data, "little")
+            immediate = a64_data_immediate(word)
+            if immediate is None:
+                continue
+            destination = immediate.target(word, instruction.address)
+            lo, hi = immediate.displacement_range.sources(destination)
+            bias = instruction.address - hook.start
+            lower = max(lower, lo - bias)
+            upper = min(upper, hi - bias + (4095 if immediate.scale == 4096 else 0))
     residue = unchanged_base % alignment if alignment > target.alignment and not target.guard_cf else 0
     if residue % target.alignment:
         upper = lower - 1
@@ -414,8 +431,8 @@ def _build(
     if isa_name != target.isa:
         selection = "--isa" if args.isa else str(args.re_file)
         raise ValueError(f"{selection} selects {isa_name!r}, but {args.binary} uses {target.isa!r}")
-    if target.machine == "EM_ARM" and args.cuda:
-        raise ValueError("Cortex-M3 compaction does not support --cuda")
+    if target.machine in ("EM_ARM", "EM_AARCH64") and args.cuda:
+        raise ValueError(f"{'Cortex-M3' if target.machine == 'EM_ARM' else 'AArch64'} compaction does not support --cuda")
     try:
         source = args.rec.read_text(encoding="utf-8")
     except UnicodeDecodeError as exc:

@@ -16,6 +16,12 @@ Before implementation, inspect the affected code and tests and write a brief
 plan. Proceed when the requirements are clear. Ask before editing if a choice
 would change the requested behavior, scope, or compatibility guarantees.
 
+When asked whether an ISA's tests match the x86-64 baseline, audit the coverage
+and close concrete test gaps in the same turn unless the user explicitly asks
+for an assessment only. Add the missing tests, run the affected suites and the
+ISA's documented end-to-end target, and report any remaining gaps or execution
+blockers.
+
 Before committing, verify the staged change set, not just the working tree.
 Untracked conftest files, fixtures, or tests are not part of the commit; run the
 suite against a clean checkout of the index when a change spans several files.
@@ -64,6 +70,9 @@ When in doubt, be conservative: reject an optimization rather than risk changing
   malformed and truncated encodings, and relocation checks against an
   independent assembler where available. Judge parity by the instruction
   forms and behaviors exercised, regardless of how pytest groups the cases.
+- Maintain an explicit inventory of supported instruction forms and operand
+  variants. Check corpus coverage against the inventory and document any
+  exclusions.
 - Ship a runnable end-to-end workload for every new ISA. Use the x86-64 and
   RV64 pcre2 checks as the baseline. Build and run a substantial workload on
   the target hardware or a suitable emulator before and after rewriting,
@@ -72,10 +81,13 @@ When in doubt, be conservative: reject an optimization rather than risk changing
 - Canonicalize registers at the parser/IR boundary according to `ir.md`.
   Keep a corpus-wide state-effect golden and hand-check representative cases.
   Derive expectations from independent tools or hand-computed cases.
-- Test invalid operand combinations and truncation at every byte boundary.
-  Account for any shorter encoding that is itself a valid instruction.
+- Test invalid operand combinations across encoding families and truncation at
+  every byte boundary. Account for any shorter encoding that is itself a valid
+  instruction.
 - Verify relocation preserves instruction length and absolute targets, and
-  rejects displacements outside the encoding range.
+  rejects displacements outside the encoding range. Check applicable
+  relocation forms at their encoding boundaries against an independent
+  assembler where available.
 - Validate external fixtures before declaring an upstream bug. Record the tool,
   version, exact bytes, and evidence in `other_peoples_bugs.md`, and keep the
   test strict `xfail` until the external cause is fixed.
@@ -116,7 +128,7 @@ When in doubt, be conservative: reject an optimization rather than risk changing
 | `ir.py` | IR data model |
 | `cache.py` | Shared on-disk cache root for the CUDA build and SLA parse |
 | `uplifter.py` | Bytes → instructions → basic blocks → CFG |
-| `isa/` | ISA interface, SLEIGH support, and x86-64, RISC-V, and Cortex-M3 backends |
+| `isa/` | ISA interface, SLEIGH support, and x86-64, RISC-V, Cortex-M3, and AArch64 backends |
 | `gpu/` | Optional CUDA backend for range scans and outline matching |
 | `optimizers/` | Function removal and outlining |
 | `binary/` | ELF, PE, and raw binary access |
@@ -133,9 +145,10 @@ Run the listed pcre2 targets with `make -C test <target>`.
 | Little-endian RV32 ELF and raw | Function removal and outlining, optional CUDA | Fixed-width jumps must reach their targets. Raw manifests declare the ISA and ABI. | `e2e-riscv32`, `e2e-recr` |
 | Little-endian RV64 ELF and raw | Same as RV32 | Same hook and placement limits as RV32. | `e2e-riscv`, `e2e-recr` |
 | Cortex-M3 soft-float ELF and raw | CPU function removal only | Thumb B.W hooks require contiguous extension sections. Entry windows containing IT blocks or control transfers are rejected. | `e2e-cortex-m3`, `e2e-recr` |
+| Little-endian AArch64 LP64 ELF and raw | CPU function removal only | A64 B hooks require contiguous extension sections. GNU branch protection properties and context-dependent entry instructions are rejected. | `e2e-aarch64`, `e2e-recr ARCH=aarch64` |
 | AMD64 PE32+ EXE and DLL | Function removal outside protected loader and unwind ranges | Unsigned native images, including classic CFG. COFF sections and replacement tables require contiguous cleared space. CFG extensions use Windows-targeted Clang. | `e2e-recr-pe`, `e2e-recr-pe-cfg` |
 
-- x86-64 and RISC-V support dynamic ELF executables, PIE, and shared
+- x86-64, RISC-V, and AArch64 support dynamic ELF executables, PIE, and shared
   objects. Extension fixups requiring new loader relocations are rejected.
 - Raw writes and placement use file-backed regions. Writable extension data
   requires writable space. Raw `recr --codezipless` uses manifest-provided
@@ -168,8 +181,12 @@ assemble and link both RV32 and RV64 fixtures.
 The RISC-V recompilation tests also require the cross GCC, QEMU for both word
 sizes, and the RV64 sysroot. The tests accept `RISCV64_CC`, `RISCV64_QEMU`,
 `RISCV32_QEMU`, and `RISCV64_SYSROOT` overrides.
-The Cortex-M3 tests use GCC and GNU binutils from the `arm-none-eabi` toolchain
-and QEMU user mode (`qemu-arm-static` or `qemu-arm`).
+The ARM decoders use Capstone 6.0.0 Alpha 11, pinned while the v6 API is in
+prerelease. The Cortex-M3 tests use GCC and GNU binutils from the
+`arm-none-eabi` toolchain and QEMU user mode (`qemu-arm-static` or `qemu-arm`).
+The AArch64 tests use Zig and QEMU user mode (`qemu-aarch64-static` or
+`qemu-aarch64`). Set `AARCH64_CC` to use a different cross-compiler or
+`AARCH64_QEMU` to override the emulator.
 
 Build and run the sample ELF:
 
@@ -211,6 +228,8 @@ make -C test e2e-riscv
 # writes test/build/e2e/riscv64/results/summary.json
 make -C test e2e-riscv32
 # writes test/build/e2e/riscv32/results/summary.json
+make -C test e2e-aarch64
+# writes test/build/e2e/aarch64/results/summary.json
 ```
 
 ## Parser conventions

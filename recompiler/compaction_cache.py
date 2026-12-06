@@ -46,7 +46,7 @@ def entry_path(raw: RawInput, protected: frozenset[int]) -> Path | None:
         sorted(raw.symbols.items()),
     )
     digest.update(json.dumps(metadata).encode())
-    if raw.parsed.isa == "cortex_m3":
+    if raw.parsed.isa in ("aarch64", "cortex_m3"):
         digest.update(version("capstone").encode())
 
     # Editable and installed builds both include these sources and decoder tables.

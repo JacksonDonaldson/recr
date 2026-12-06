@@ -28,13 +28,14 @@ HERE = Path(__file__).resolve().parent
 PE_CFG = "pe-x86_64-cfg"
 PE_DLLS = ("pe-x86_64-dll", PE_CFG)
 PE_ARCHES = ("pe-x86_64", "pe-x86_64-aslr", *PE_DLLS)
-ELF_ARCHES = ("x86_64", "riscv32", "riscv64", "cortex_m3")
+ELF_ARCHES = ("x86_64", "riscv32", "riscv64", "cortex_m3", "aarch64")
 ARCHES = (*ELF_ARCHES, *PE_ARCHES)
 ARM_FLAGS = ("-mcpu=cortex-m3", "-mthumb", "-mfloat-abi=soft", "-mpure-code")
 RV32_FLAGS = ("-march=rv32imafdc", "-mabi=ilp32d")
-RISC_RUNNERS = {
+QEMU_RUNNERS = {
     "riscv32": ("RISCV32_QEMU", "qemu-riscv32"),
     "riscv64": ("RISCV64_QEMU", "qemu-riscv64"),
+    "aarch64": ("AARCH64_QEMU", "qemu-aarch64"),
 }
 HOOKS = {
     "pcre2_match_8": "void *, const uint8_t *, size_t, size_t, uint32_t, void *, void *",
@@ -78,7 +79,7 @@ def _case_lines(patched: bool | None) -> bytes:
 
 
 def _runner(arch: str) -> str:
-    variable, name = RISC_RUNNERS[arch]
+    variable, name = QEMU_RUNNERS[arch]
     command = os.environ.get(variable) or shutil.which(name + "-static") or shutil.which(name)
     if not command:
         _fail(f"set {variable} to a {name} executable")
@@ -89,6 +90,7 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
     arm = arch == "cortex_m3"
     rv32 = arch == "riscv32"
     rv64 = arch == "riscv64"
+    aarch64 = arch == "aarch64"
     pe = arch in PE_ARCHES
     if pe:
         compiler = shlex.split(os.environ.get("MINGW64_CC", "x86_64-w64-mingw32-gcc"))
@@ -114,14 +116,16 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
         # Zig's debug instrumentation adds a final non-returning call to some
         # functions and pushes the matchers outside a single JAL's reach.
         build_flags = (*flags, "-mno-relax", "-fno-stack-protector", "-fno-sanitize=all")
+    elif aarch64:
+        build_flags = (*flags, "-fno-stack-protector", "-fno-sanitize=all")
     options = []
-    if arm or rv32 or rv64 or pe:
+    if arm or rv32 or rv64 or aarch64 or pe:
         options += ["-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY"]
     if arm:
         options += ["-DCMAKE_SYSTEM_NAME=Generic"]
     elif pe:
         options += ["-DCMAKE_SYSTEM_NAME=Windows", "-DCMAKE_SYSTEM_PROCESSOR=x86_64"]
-    elif rv32 or rv64:
+    elif rv32 or rv64 or aarch64:
         options += ["-DCMAKE_SYSTEM_NAME=Linux", f"-DCMAKE_SYSTEM_PROCESSOR={arch}"]
     build = layout.root / "build"
     _run([
@@ -166,7 +170,7 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
             "-nostartfiles", "--specs=nosys.specs", f"-Wl,-T,{HERE / 'cortex_m3.ld'}",
             str(HERE / "recr_pcre2_cortex_io.c"),
         ]
-    elif rv32:
+    elif rv32 or aarch64:
         link += ["-static"]
     elif rv64:
         link += ["-Wl,--no-relax"]
@@ -240,11 +244,15 @@ def _typed_export(layout: Layout, binary: Path, arch: str, compiler: list[str],
     bias = 0x10000000 if pe else 0
     symbols = _pe_symbols(binary, compiler) if pe else _symbols(binary)
     path = layout.results / "pcre2test.typed.xml"
-    if arch == "riscv32" or pe:
+    if arch in ("riscv32", "aarch64") or pe:
         # Use exact symbol extents for the hooks and spares. This avoids
         # decompiling the several megabytes of statically linked Zig runtime.
         root = ET.Element("PROGRAM")
-        ET.SubElement(root, "PROCESSOR", LANGUAGE_PROVIDER="x86:LE:64:default:windows" if pe else "RISCV:LE:32:default:gcc")
+        language = {
+            "riscv32": "RISCV:LE:32:default:gcc",
+            "aarch64": "AARCH64:LE:64:v8A:default",
+        }.get(arch, "x86:LE:64:default:windows")
+        ET.SubElement(root, "PROCESSOR", LANGUAGE_PROVIDER=language)
         if pe:
             # Exercise exports analyzed at a different image base.
             root.set("IMAGE_BASE", f"{PE(binary).image_base + bias:x}")
@@ -399,7 +407,7 @@ def _execute(binary: Path, arch: str, source: bytes, *, expected_status: int = 0
         status, stdout, stderr = _cortex_output(binary, source)
     else:
         runner = []
-        if arch in RISC_RUNNERS:
+        if arch in QEMU_RUNNERS:
             runner.append(_runner(arch))
         if arch == "riscv64":
             runner.extend(("-L", str(_target(arch).sysroot)))
@@ -461,8 +469,9 @@ def _extension_inputs(layout: Layout, compiler: list[str], flags: tuple[str, ...
         ], cwd=layout.root, log_name=f"extension-{name}.log", logs=layout.logs)
         objects[name] = obj
     archive = layout.root / "libsubject.a"
-    ar = subprocess.check_output([*compiler, "-print-prog-name=ar"], text=True).strip()
-    _run([ar, "rcs", str(archive), str(objects["subject"])],
+    ar = ([compiler[0], "ar"] if Path(compiler[0]).name == "zig" else
+          [subprocess.check_output([*compiler, "-print-prog-name=ar"], text=True).strip()])
+    _run([*ar, "rcs", str(archive), str(objects["subject"])],
          cwd=layout.root, log_name="extension-archive.log", logs=layout.logs)
     return ["--", *flags, "-DPCRE2_ERROR_NOMATCH=-1", str(objects["next"]), str(archive)]
 
@@ -647,7 +656,7 @@ def main() -> int:
                         help="require CUDA on x86-64 ELF and PE, and RISC-V")
     args = parser.parse_args()
     for arch in args.arch or ELF_ARCHES:
-        _check(_source(arch), arch, cuda=args.cuda and arch != "cortex_m3")
+        _check(_source(arch), arch, cuda=args.cuda and arch not in ("cortex_m3", "aarch64"))
     return 0
 
 

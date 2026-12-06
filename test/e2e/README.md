@@ -12,12 +12,14 @@ actually notice a corrupted rewrite.
 make -C test e2e
 ```
 
-The RISC-V targets cross-compile the same fixture for RV32 and RV64 and run
-the original and codezipped executables under QEMU.
+The RISC-V and AArch64 targets cross-compile the same fixture and run the
+original and codezipped executables under QEMU. AArch64 uses static musl via
+Zig by default and accepts `ZIG`, `AARCH64_CC`, and `AARCH64_QEMU` overrides.
 
 ```sh
 make -C test e2e-riscv
 make -C test e2e-riscv32
+make -C test e2e-aarch64
 ```
 
 ## Recr hooks in upstream pcre2test
@@ -25,11 +27,13 @@ make -C test e2e-riscv32
 ```sh
 make -C test e2e-recr
 make -C test e2e-recr ARCH=riscv32
+make -C test e2e-recr ARCH=aarch64
 ```
 
 The target builds the pinned release's upstream `pcre2test` for x86-64,
-RV32, RV64, and Cortex-M3. It runs natively on x86-64, under QEMU user mode on
-RISC-V, and under Unicorn with newlib stdin/stdout adapters on Cortex-M3.
+RV32, RV64, Cortex-M3, and AArch64. It runs natively on x86-64, under QEMU
+user mode on RISC-V and AArch64, and under Unicorn with newlib stdin/stdout
+adapters on Cortex-M3.
 The separate PE target runs three AMD64 Windows variants under Wine.
 
 The extension hooks the normal and DFA matchers and calls both originals
@@ -53,7 +57,9 @@ In addition to Ghidra and the JDK, this target needs CMake, GCC and binutils,
 `riscv64-linux-gnu-gcc`, an RV64 Linux sysroot, and both QEMU user-mode
 executables. RV32 uses `zig cc` for its musl sysroot and GCC for the
 extension. Its typed XML uses ELF symbol extents for the hooks, imported
-function, and spare functions. The other targets use Ghidra analysis.
+function, and spare functions. AArch64 uses Zig for both builds and also
+uses ELF symbol extents in its typed XML. The other ELF targets use Ghidra
+analysis.
 Cortex-M3 needs `arm-none-eabi-gcc`, newlib and Unicorn 2.
 Set `ZIG`, `RISCV32_CC`, `RISCV32_QEMU`, `RISCV64_CC`, `RISCV64_QEMU`,
 `RISCV64_SYSROOT`, or `CORTEX_M3_CC` to override tool locations.

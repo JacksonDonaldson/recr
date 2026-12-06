@@ -25,11 +25,17 @@ _MEMORY = StateSpace(StateSpaceKind.MEMORY, "mem", 0)
 _SYSTEM = StateSpace(StateSpaceKind.REGISTER, "system", 4)
 _RESERVATION = StateSpace(StateSpaceKind.REGISTER, "reservation", 4)
 _NO_M3_GROUPS = {
-    arm.ARM_GRP_NOTMCLASS, arm.ARM_GRP_THUMB2DSP, arm.ARM_GRP_V8, arm.ARM_GRP_TRUSTZONE,
-    arm.ARM_GRP_NEON, arm.ARM_GRP_VFP2, arm.ARM_GRP_VFP3, arm.ARM_GRP_VFP4,
-    arm.ARM_GRP_DPVFP, arm.ARM_GRP_FPVMLX, arm.ARM_GRP_CRC,
+    arm.ARM_FEATURE_ISNOTMCLASS, arm.ARM_FEATURE_HASDSP, arm.ARM_FEATURE_HASV8,
+    # HasV8MBaseline also labels v7-M instructions such as MOVW and CBZ.
+    arm.ARM_FEATURE_HASV8MMAINLINE, arm.ARM_FEATURE_HASV8_1MMAINLINE,
+    arm.ARM_FEATURE_HASTRUSTZONE, arm.ARM_FEATURE_HAS8MSECEXT, arm.ARM_FEATURE_HASACQUIRERELEASE,
+    arm.ARM_FEATURE_HASNEON, arm.ARM_FEATURE_HASVFP2, arm.ARM_FEATURE_HASVFP3, arm.ARM_FEATURE_HASVFP4,
+    arm.ARM_FEATURE_HASDPVFP, arm.ARM_FEATURE_HASFPARMV8, arm.ARM_FEATURE_HASCRC,
 }
-_EXCEPTIONS = {arm.ARM_INS_SVC, arm.ARM_INS_BKPT, arm.ARM_INS_UDF}
+_EXCEPTIONS = {
+    arm.ARM_INS_SVC, arm.ARM_INS_BKPT, arm.ARM_INS_UDF,
+    arm.ARM_INS___BRKDIV0,  # Capstone's ID for the Thumb UDF #249 encoding.
+}
 _FLAG_READERS = {arm.ARM_INS_ADC, arm.ARM_INS_SBC, arm.ARM_INS_RRX}
 _COMPARES = {arm.ARM_INS_CMP, arm.ARM_INS_CMN, arm.ARM_INS_TST}
 _SATURATES = {arm.ARM_INS_SSAT, arm.ARM_INS_USAT}
@@ -72,7 +78,6 @@ def _thumb32_prefix(halfword: int) -> bool:
 
 
 def _hint_number(insn) -> int | None:
-    """Capstone 5 represents the Thumb hint aliases with a shared HINT ID."""
     if insn.id == arm.ARM_INS_HINT:
         return insn.bytes[0] >> 4 if insn.size == 2 else insn.bytes[2]
     return None
@@ -95,9 +100,9 @@ def _is_return(insn) -> bool:
         return operands[0].reg == arm.ARM_REG_LR
     if insn.id == arm.ARM_INS_MOV:
         return operands[0].reg == arm.ARM_REG_PC and operands[1].reg == arm.ARM_REG_LR
-    if insn.id == arm.ARM_INS_POP:
+    if insn.id == arm.ARM_INS_POP or insn.alias_id == arm.ARM_INS_ALIAS_POP:
         return any(op.reg == arm.ARM_REG_PC for op in operands)
-    if insn.id == arm.ARM_INS_LDR and operands[0].reg == arm.ARM_REG_PC:
+    if insn.id == arm.ARM_INS_LDR and len(operands) >= 2 and operands[0].reg == arm.ARM_REG_PC:
         return insn.writeback and operands[1].type == arm.ARM_OP_MEM and operands[1].mem.base == arm.ARM_REG_SP
     return False
 
@@ -129,12 +134,13 @@ def _valid_operands(insn) -> bool:
             and (not insn.writeback or address.mem.base not in (left.reg, right.reg))
         )
     if kind in _MULTIPLE and insn.size == 4:
-        base = operands[0].reg
-        registers = {op.reg for op in operands[1:]}
+        # The PUSH/POP aliases omit SP from their operand list.
+        base = insn.bytes[0] & 15
+        registers = int.from_bytes(insn.bytes[2:], "little")
         return (
-            base != arm.ARM_REG_PC and len(registers) >= 2
-            and (not insn.writeback or base not in registers)
-            and not {arm.ARM_REG_LR, arm.ARM_REG_PC} <= registers
+            base != 15 and registers.bit_count() >= 2 and not registers & (1 << 13)
+            and (not insn.writeback or not registers & (1 << base))
+            and registers & 0xC000 != 0xC000
         )
     if kind in (arm.ARM_INS_UBFX, arm.ARM_INS_SBFX):
         return operands[2].imm + operands[3].imm <= 32
@@ -155,16 +161,24 @@ class CortexM3ISA(ISA):
     track_interior_references = True
 
     def __init__(self) -> None:
-        self._decoder = Cs(CS_ARCH_ARM, CS_MODE_THUMB | CS_MODE_MCLASS)
-        self._decoder.detail = True
+        self._decoder = self._new_decoder()
+
+    @staticmethod
+    def _new_decoder() -> Cs:
+        decoder = Cs(CS_ARCH_ARM, CS_MODE_THUMB | CS_MODE_MCLASS)
+        decoder.detail = True
+        return decoder
 
     def _decode(self, data: bytes, address: int):
         if len(data) >= 2:
             length = 4 if _thumb32_prefix(int.from_bytes(data[:2], "little")) else 2
             if len(data) >= length:
-                insn = next(self._decoder.disasm(data[:length], address, 1), None)
+                # An IT decode mutates the handle. The uplifter applies IT context after decoding.
+                word = int.from_bytes(data[:length], "little")
+                decoder = self._new_decoder() if it_mask(word, length) else self._decoder
+                insn = next(decoder.disasm(data[:length], address, 1), None)
                 if (
-                    insn is not None and insn.size == length and insn.id not in _COPROCESSOR
+                    insn is not None and not insn.illegal and insn.size == length and insn.id not in _COPROCESSOR
                     and not _NO_M3_GROUPS.intersection(insn.groups)
                 ):
                     if insn.id == arm.ARM_INS_BLX and insn.operands[0].type != arm.ARM_OP_REG:
@@ -202,7 +216,7 @@ class CortexM3ISA(ISA):
             kind, flows = InstructionType.BRANCH, (Address.unknown_local(),)
         else:
             flows = (next_address,)
-            if insn.id == arm.ARM_INS_NOP or _hint_number(insn) == 0:
+            if _hint_number(insn) == 0:
                 kind = InstructionType.NOP
             elif pc_data_offset(word, insn.size) is not None or arm.ARM_REG_PC in insn.regs_access()[0]:
                 kind = InstructionType.PC_RELATIVE
@@ -221,8 +235,12 @@ class CortexM3ISA(ISA):
             count = 1 if insn.id == arm.ARM_INS_MOVT else 2
             depends.update(_state(insn, op.reg) for op in operands[:count])
         update_flags = insn.update_flags
-        if insn.id in (arm.ARM_INS_ADC, arm.ARM_INS_SBC) and insn.size == 4:
-            # Capstone 5 marks ADC/SBC as writing flags even when S is clear.
+        if insn.id == arm.ARM_INS_MSR:
+            # Capstone reports a CPSR write for every MSR. Use SYSm below.
+            update_flags = False
+            modifies.discard(_FLAGS)
+        elif insn.id in (arm.ARM_INS_ADC, arm.ARM_INS_SBC) and insn.size == 4:
+            # The encoding's S bit determines whether ADC/SBC writes flags.
             update_flags = bool(insn.bytes[0] & 0x10)
             if not update_flags:
                 modifies.discard(_FLAGS)
@@ -234,14 +252,14 @@ class CortexM3ISA(ISA):
             depends.add(_FLAGS)
             modifies.add(_FLAGS)
         if (
-            insn.cc not in (arm.ARM_CC_INVALID, arm.ARM_CC_AL) or insn.id in _FLAG_READERS
+            insn.cc not in (arm.ARMCC_Invalid, arm.ARMCC_AL, arm.ARMCC_UNDEF) or insn.id in _FLAG_READERS
             or any(op.shift.type == arm.ARM_SFT_RRX for op in operands)
         ):
             depends.add(_FLAGS)
         mnemonic = insn.mnemonic
-        if mnemonic.startswith(("ldr", "ldm")) or insn.id in _TABLE_BRANCHES or insn.id == arm.ARM_INS_POP:
+        if mnemonic.startswith(("ldr", "ldm", "pop")) or insn.id in _TABLE_BRANCHES:
             depends.add(_MEMORY)
-        if mnemonic.startswith(("str", "stm")) or insn.id == arm.ARM_INS_PUSH:
+        if mnemonic.startswith(("str", "stm", "push")):
             modifies.add(_MEMORY)
         if insn.id in (arm.ARM_INS_STRBT, arm.ARM_INS_STRHT):
             source = _state(insn, operands[0].reg)
@@ -254,7 +272,7 @@ class CortexM3ISA(ISA):
                 depends.add(_RESERVATION)
             modifies.add(_RESERVATION)
         if flow.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT):
-            depends.update(_CALL_INPUTS | {_MEMORY})
+            depends.update(_CALL_INPUTS | {_MEMORY, _PC})
             modifies.update(_CALLER_SAVED | {_FLAGS, _MEMORY, _RESERVATION})
         if flow.type in (InstructionType.BRANCH, InstructionType.RET, InstructionType.CALL, InstructionType.CALL_INDIRECT):
             modifies.add(_PC)
@@ -274,9 +292,7 @@ class CortexM3ISA(ISA):
                     modifies.add(_SP)
             if sysm in (8, 9) or insn.id == arm.ARM_INS_MSR and sysm == 20:
                 depends.add(_SP)
-        elif insn.id in (arm.ARM_INS_WFI, arm.ARM_INS_WFE, arm.ARM_INS_SEV, arm.ARM_INS_CPS) or (
-            _hint_number(insn) in (2, 3, 4)
-        ) or insn.group(arm.ARM_GRP_DATABARRIER):
+        elif insn.id == arm.ARM_INS_CPS or _hint_number(insn) in (2, 3, 4) or insn.group(arm.ARM_FEATURE_HASDB):
             depends.add(_SYSTEM)
             modifies.add(_SYSTEM)
             if insn.id in (arm.ARM_INS_DMB, arm.ARM_INS_DSB):

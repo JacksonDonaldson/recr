@@ -6,8 +6,8 @@ functions with Ghidra, run its test suite, rewrite the test executables with
 codezip, and require the suite to pass again.  The run is opt-in because it
 needs network access on the first invocation and takes several minutes.
 
-The native target is x86-64. Both RISC-V targets cross-compile the same
-fixture and run the original and rewritten executables under QEMU.
+The native target is x86-64. RISC-V and AArch64 use the same fixture
+and run the original and rewritten executables under QEMU.
 """
 
 from __future__ import annotations
@@ -116,7 +116,8 @@ def _layout(arch: str) -> Layout:
 X86_64 = "x86_64"
 RISCV32 = "riscv32"
 RISCV64 = "riscv64"
-ARCHES = (X86_64, RISCV32, RISCV64)
+AARCH64 = "aarch64"
+ARCHES = (X86_64, RISCV32, RISCV64, AARCH64)
 X86_LAYOUT = _layout(X86_64)
 
 # Compatibility aliases for mutation_check.py, which mutates the native build.
@@ -135,7 +136,7 @@ def _target(arch: str) -> Target:
             native=True,
         )
 
-    if arch in (RISCV32, RISCV64):
+    if arch in (RISCV32, RISCV64, AARCH64):
         qemu = (os.environ.get(f"{arch.upper()}_QEMU")
                 or shutil.which(f"qemu-{arch}-static") or shutil.which(f"qemu-{arch}"))
         if arch == RISCV32:
@@ -147,6 +148,20 @@ def _target(arch: str) -> Target:
                 sysroot=None,
                 native=False,
                 cflags=(*CFLAGS, "-mno-relax", "-fno-stack-protector", "-fno-sanitize=all"),
+                ldflags=(*LDFLAGS, "-static"),
+            )
+        if arch == AARCH64:
+            compiler = os.environ.get("AARCH64_CC") or shlex.join([
+                os.environ.get("ZIG", "zig"), "cc", "-target", "aarch64-linux-musl",
+            ])
+            return Target(
+                name=arch,
+                configure_host="aarch64-linux-musl" if "musl" in compiler else "aarch64-linux-gnu",
+                compiler=compiler,
+                runner=qemu,
+                sysroot=None,
+                native=False,
+                cflags=(*CFLAGS, "-fno-stack-protector", "-fno-sanitize=all"),
                 ldflags=(*LDFLAGS, "-static"),
             )
         sysroot = Path(
@@ -522,7 +537,7 @@ def _assert_suite_passed(log_path: Path, label: str) -> None:
 def _run_check(layout: Layout, target: Target, log_name: str) -> None:
     expected_path = layout.source / "testdata" / "grepoutput"
     expected = None
-    if target.name == RISCV32 and shutil.which("locale") is not None:
+    if (target.configure_host or "").endswith("-musl") and shutil.which("locale") is not None:
         # RunGrepTest 150 executes when the host has `locale`. The guest's
         # musl falls back for an unknown locale, so grep returns no match.
         expected = expected_path.read_bytes()

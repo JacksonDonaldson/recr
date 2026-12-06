@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from isa.aarch64 import AArch64ISA
 from isa.cortex_m3 import CortexM3ISA
 from isa.isa import DecodedFlow, ISA
 from isa.riscv import RISCV32ISA, RISCV64ISA
 from isa.x86_64 import X86_64ISA
 
 ISA_REGISTRY = {
+    "aarch64": AArch64ISA,
     "cortex_m3": CortexM3ISA,
     "x86_64": X86_64ISA,
     "riscv32": RISCV32ISA,
@@ -15,7 +17,7 @@ ISA_REGISTRY = {
 }
 
 __all__ = [
-    "CortexM3ISA", "DecodedFlow", "ISA", "ISA_REGISTRY", "RISCV32ISA", "RISCV64ISA",
+    "AArch64ISA", "CortexM3ISA", "DecodedFlow", "ISA", "ISA_REGISTRY", "RISCV32ISA", "RISCV64ISA",
     "X86_64ISA", "create_isa",
 ]
 

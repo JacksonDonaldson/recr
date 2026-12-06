@@ -14,7 +14,7 @@ from elftools.elf.elffile import ELFFile
 from binary.pe import PE
 from ir import Function
 from parsers.ghidra_xml import _parse_hex, is_switch_case
-from recompiler import riscv, x86
+from recompiler import aarch64, riscv, x86
 from recompiler.target import X86_64, Target, executable_target
 
 
@@ -162,12 +162,16 @@ def read_exports(binary: Path, xml: Path, functions: list[Function], *, bias: in
         try:
             elf = ELFFile(stream)
             target = executable_target(elf)
+            if target.machine == "EM_AARCH64":
+                aarch64.require_rewritable(elf)
         except (ValueError, ELFError) as exc:
             raise ValueError(f"cannot use ELF input {binary}. {exc}") from exc
         if target.machine == "EM_X86_64":
             imports = x86.plt_addresses(elf)
         elif target.machine == "EM_RISCV":
             imports = riscv.plt_addresses(elf)
+        elif target.machine == "EM_AARCH64":
+            imports = aarch64.plt_addresses(elf)
         else:
             imports = {}
         segments = []

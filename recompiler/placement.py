@@ -15,7 +15,7 @@ from ir import Address, Instruction, InstructionType, JumpRange
 from isa.isa import ISA
 from isa.riscv.encoding import UPPER, relative_immediate
 from isa.x86_64 import X86_64ISA
-from recompiler import arm, coff, riscv
+from recompiler import aarch64, arm, coff, riscv
 from recompiler.exports import Exports
 from recompiler.target import X86_64, Target
 
@@ -178,6 +178,8 @@ def _relocation_name(kind: int, target: Target) -> str:
         return riscv.relocation_name(kind)
     if target.machine == "EM_ARM":
         return arm.relocation_name(kind)
+    if target.machine == "EM_AARCH64":
+        return aarch64.relocation_name(kind)
     return _X86_RELOCATION_NAMES.get(kind, f"x86-64 relocation type {kind}")
 
 
@@ -225,12 +227,14 @@ def validate_relocations(object_: Object, imports: dict[str, int], target: Targe
                 elif target.machine == "EM_ARM":
                     arm.validate_relocation(section, relocation)
                     continue
+                elif target.machine == "EM_AARCH64":
+                    width, signed = aarch64.validate_relocation(section, relocation, target.position_independent)
                 else:
                     if relocation.kind not in _X86_RELOCATION_FORMATS:
                         raise ValueError(f"unsupported x86-64 relocation {relocation.kind}")
                     size, signed, relative = _X86_RELOCATION_FORMATS[relocation.kind]
                     width = None if relative else size
-                if target.pe_image_base is None and target.position_independent:
+                if target.pe_image_base is None and target.position_independent and target.machine != "EM_AARCH64":
                     kind = relocation.kind
                     absolute = symbol.section == "SHN_ABS"
                     if target.machine == "EM_RISCV":
@@ -586,7 +590,7 @@ def place(
         address = space.allocate(len(section.data), alignment, section.permissions, bounds=bounds, near=near)
         if address is not None:
             section.fragments.append(Fragment(address, bytearray(section.data)))
-        elif target.pe_image_base is not None or target.machine == "EM_ARM":
+        elif target.pe_image_base is not None or target.machine in ("EM_ARM", "EM_AARCH64"):
             raise ValueError(
                 f"insufficient cleared space for {section.name} ({len(section.data)} contiguous bytes). "
                 f"The section {space.describe_capacity(alignment, section.permissions, bounds)}"
@@ -624,6 +628,8 @@ def place(
                     riscv.apply(object_, section, relocation, resolve, target.bits)
                 elif target.machine == "EM_ARM":
                     arm.apply(object_, section, relocation, imports, thumb_imports)
+                elif target.machine == "EM_AARCH64":
+                    aarch64.apply(section, relocation, resolve)
                 else:
                     _apply_x86(object_, section, relocation, imports, isa)
             except ValueError as exc:

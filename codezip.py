@@ -29,7 +29,7 @@ from ir import Address, FreeSpace, Function
 from isa import ISA_REGISTRY
 from optimizers import function_remover, outliner
 from parsers.base import ParseResult
-from recompiler.target import CORTEX_M3, executable_target
+from recompiler.target import AARCH64, CORTEX_M3, executable_target
 from uplifter import FunctionExtentError, FunctionFallthroughError, Uplifter
 
 LOGGER = logging.getLogger("codezip")
@@ -201,17 +201,18 @@ def run_pipeline(
             LOGGER.error("cannot use %s %s. %s", type(binary).__name__, args.binary, exc)
             return 1
 
-    if isa_name == CORTEX_M3.isa and isinstance(binary, ELF):
+    fixed_target = None
+    if isa_name == CORTEX_M3.isa:
+        fixed_target = CORTEX_M3
+    elif isa_name == AARCH64.isa or isinstance(binary, ELF) and binary.machine == AARCH64.machine:
+        fixed_target = AARCH64
+    if fixed_target is not None and isinstance(binary, ELF):
         try:
             with args.binary.open("rb") as stream:
                 elf = ELFFile(stream)
-                if executable_target(elf) != CORTEX_M3:
-                    raise ValueError("expected a Cortex-M3 ELF")
-                entry = elf.header.e_entry & ~1
-                executable = [
-                    (segment["p_vaddr"], segment["p_vaddr"] + segment["p_filesz"])
-                    for segment in elf.iter_segments() if segment["p_type"] == "PT_LOAD" and segment["p_flags"] & 1
-                ]
+                if executable_target(elf).isa != fixed_target.isa or isa_name != fixed_target.isa:
+                    raise ValueError(f"expected an ELF and function export for {fixed_target.isa}, got ISA {isa_name!r}")
+                entry = elf.header.e_entry & (~1 if fixed_target == CORTEX_M3 else -1)
             for function in parsed.functions:
                 start = function.start_address
                 end = start + function.length
@@ -224,10 +225,10 @@ def run_pipeline(
                 if current.start_address < previous.start_address + previous.length:
                     raise ValueError(f"function {current.name!r} overlaps {previous.name!r}")
         except (ELFError, OSError, ValueError) as exc:
-            LOGGER.error("cannot use Cortex-M3 ELF %s. %s", args.binary, exc)
+            LOGGER.error("cannot use %s ELF %s. %s", fixed_target.isa, args.binary, exc)
             return 1
 
-    if parsed.functions and isa_name in ISA_REGISTRY and isa_name != CORTEX_M3.isa:
+    if parsed.functions and isa_name in ISA_REGISTRY and ISA_REGISTRY[isa_name].supports_outlining:
         prepare_cuda()
     try:
         uplifter = Uplifter(isa_name, binary)

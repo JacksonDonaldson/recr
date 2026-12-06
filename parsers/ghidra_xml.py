@@ -136,6 +136,10 @@ def _detect_isa(root: ET.Element) -> str:
         raise ParseError(f"unsupported Ghidra processor: {language!r}")
     if parts[:4] == ["ARM", "LE", "32", "CORTEX"]:
         return "cortex_m3"
+    if parts[:4] == ["AARCH64", "LE", "64", "V8A"]:
+        return "aarch64"
+    if not parts and name == "aarch64" and "64" in address_model and (processor.get("ENDIAN") or "").lower() == "little":
+        return "aarch64"
     if name == "riscv":
         if (processor.get("ENDIAN") or "little").lower() != "little":
             raise ParseError(f"unsupported Ghidra processor endianness: {processor.get('ENDIAN')!r}")

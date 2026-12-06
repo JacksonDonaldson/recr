@@ -99,8 +99,10 @@ def compile_rec(
     if not driver:
         raise ValueError(f"missing GCC executable for {target.isa}. Set --cc or CC to a compiler command")
     pe = target.pe_image_base is not None
+    diagnostic_format = () if Path(driver[0]).name == "zig" else ("-fdiagnostics-format=text",)
+    direct_pie = target.position_independent and target.machine in ("EM_X86_64", "EM_AARCH64")
     code_model = () if pe else (
-        ("-fPIE",) if target.position_independent and target.machine == "EM_X86_64"
+        ("-fPIE",) if direct_pie
         else ("-fno-pie", "-fno-pic")
     )
     command = [
@@ -111,7 +113,7 @@ def compile_rec(
         "-fdata-sections", "-fno-lto", "-Werror=implicit-function-declaration",
         "-iquote", str(source.parent), "-include", str(header), "-static",
         "-r", "-nostdlib", *([] if pe else ["-no-pie"]), *roots,
-        str(translation_unit), *flags, "-fdiagnostics-format=text", "-fdiagnostics-color=never", "-o", str(obj),
+        str(translation_unit), *flags, *diagnostic_format, "-fdiagnostics-color=never", "-o", str(obj),
     ]
     link_command = None
     if target.guard_cf:
@@ -130,7 +132,7 @@ def compile_rec(
             target.compiler, "-r", "-nostdlib", *roots, str(partial), *link_flags, "-o", str(obj),
         ]
     protected = {*hooks, *(HOOK_PREFIX + name for name in hooks)}
-    if not pe and target.position_independent and target.machine == "EM_X86_64":
+    if not pe and direct_pie:
         # The placed object binds imports directly to this image or its PLT.
         declarations = {
             name: declaration.removesuffix(";") + ' __attribute__((visibility("hidden")));'

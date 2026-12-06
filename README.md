@@ -44,6 +44,7 @@ writes the modified binary.
 | `isa/sleigher/` | Direct parser/interpreter for compiled SLEIGH `.sla` files |
 | `isa/x86_64/`, `isa/riscv/` | x86-64, RV32, and RV64 backends with pinned SLEIGH specs |
 | `isa/cortex_m3/` | ARMv7-M Thumb-2 backend |
+| `isa/aarch64/` | Little-endian AArch64 backend |
 | `optimizers/function_remover.py` | Unreferenced-function removal |
 | `optimizers/outliner.py` | Repeated-region outlining |
 | `binary/binary.py` | Binary file interface and format routing |
@@ -100,8 +101,8 @@ modified:
 
 ## Recompilation with recr
 
-`recr` compiles a C extension for an x86-64, RV32, RV64, or Cortex-M3 ELF using a
-typed Ghidra XML export. On x86-64 and RISC-V, both `codezip` and `recr` accept
+`recr` compiles a C extension for an x86-64, RV32, RV64, Cortex-M3, or AArch64 ELF using a
+typed Ghidra XML export. On x86-64, RISC-V, and AArch64, both `codezip` and `recr` accept
 statically and dynamically linked executables, including PIE, and shared objects.
 They translate Ghidra's PIE image base to ELF link-time addresses, which are
 also the addresses printed in receipts and written to patch streams.
@@ -134,7 +135,7 @@ identical to the original with the stream applied. If you also request a
 receipt, `modified` lists the stream's changed ranges and `freed` is empty.
 Each record contains a virtual address, a byte count, and that many replacement
 bytes. The address and count are unsigned little-endian words, 4 bytes on RV32
-and Cortex-M3 and 8 bytes on RV64 and x86-64. Records cover contiguous changed
+and Cortex-M3 and 8 bytes on RV64, x86-64, and AArch64. Records cover contiguous changed
 bytes within a file-backed mapping. A single all-`0xff` address word terminates
 the stream.
 
@@ -307,6 +308,17 @@ section needs one contiguous range. Hook jumps use Thumb `B.W` within its
 encoding range. Entry windows containing an IT block or a control transfer
 are rejected.
 
+### AArch64
+
+Use `isa: aarch64` in YAML or the Ghidra language `AARCH64:LE:64:v8A`.
+Both tools accept little-endian LP64 ELF and raw images. Codezip reclaims
+unreferenced functions on the CPU. Recr defaults to `aarch64-linux-gnu-gcc`,
+places each extension section in a contiguous range, and uses a single
+`B` instruction for each hook entry and trampoline return.
+Recr rejects ELF branch protection properties and entry instructions that
+depend on their original execution context. AArch64 supports function removal
+and relocation. Outlining, CUDA, and scalable vector instructions are unsupported.
+
 ## Development
 
 ```sh
@@ -335,6 +347,7 @@ function removal, instruction relocation, and outlining.
 ```sh
 make -C test e2e-riscv
 make -C test e2e-riscv32
+make -C test e2e-aarch64
 ```
 
 The Cortex-M3 check compares native pcre2 results with the same bare-metal
@@ -345,7 +358,7 @@ make -C test e2e-cortex-m3
 ```
 
 Run the stateful `recr` hook check against upstream `pcre2test` on x86-64,
-RV32, RV64, and Cortex-M3 ELF and on AMD64 Windows PE. See the [end-to-end test prerequisites](test/e2e/README.md#recr-hooks-in-upstream-pcre2test).
+RV32, RV64, Cortex-M3, and AArch64 ELF and on AMD64 Windows PE. See the [end-to-end test prerequisites](test/e2e/README.md#recr-hooks-in-upstream-pcre2test).
 
 ```sh
 make -C test e2e-recr
