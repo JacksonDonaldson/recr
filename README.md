@@ -329,11 +329,12 @@ network access, about 4 minutes):
 make -C test e2e
 ```
 
-The full check also runs on RV64 under QEMU. The little-endian RV32 and RV64
-backends support function removal, instruction relocation, and outlining.
+The full check also runs on RV32 and RV64 under QEMU. Both backends support
+function removal, instruction relocation, and outlining.
 
 ```sh
 make -C test e2e-riscv
+make -C test e2e-riscv32
 ```
 
 The Cortex-M3 check compares native pcre2 results with the same bare-metal

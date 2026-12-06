@@ -12,11 +12,12 @@ actually notice a corrupted rewrite.
 make -C test e2e
 ```
 
-The RISC-V target cross-compiles the same fixture for RV64 and runs the
-original and codezipped executables under QEMU.
+The RISC-V targets cross-compile the same fixture for RV32 and RV64 and run
+the original and codezipped executables under QEMU.
 
 ```sh
 make -C test e2e-riscv
+make -C test e2e-riscv32
 ```
 
 ## Recr hooks in upstream pcre2test
@@ -135,6 +136,9 @@ below.
 - Ghidra 12.2 with JDK 25, at `~/opt/ghidra` by default. Override the location
   with `GHIDRA_HOME`.
 - Network access the first time the source checkout is created.
+- For `--arch riscv32`, use Zig with `riscv32-linux-musl` support and either
+  `qemu-riscv32-static` or `qemu-riscv32`. Use `ZIG` and `RISCV32_QEMU` to
+  override the tool locations. The RV32 fixture links musl statically.
 - For `--arch riscv64`: `riscv64-linux-gnu-gcc` and either
   `qemu-riscv64-static` or `qemu-riscv64` on `PATH`, plus the matching
   `/usr/riscv64-linux-gnu` sysroot. On Ubuntu:
@@ -161,13 +165,18 @@ below.
    LDFLAGS=-no-pie
    ```
 
+   RV32 adds `-mno-relax -fno-stack-protector -fno-sanitize=all` to `CFLAGS`
+   and `-static` to `LDFLAGS`.
+
    The finished `pcre2test`, `pcre2grep`, and `pcre2posix_test` binaries are
    saved under `test/build/e2e/<arch>/baseline/`, keyed by the pinned commit,
    target, build flags, and binary hashes. Later runs reuse them instead of
    rebuilding. A cross build keeps the real ELF as `<name>.<arch>` and puts a
    small qemu wrapper at `<name>`, so `make check` runs the target binaries
    without binfmt registration.
-3. Runs `make check` as a baseline.
+3. Runs `make check` as a baseline. For RV32 the runner uses musl's
+   no-match result for the unknown-locale case in `RunGrepTest` and restores
+   the upstream expectation after each run.
 4. Builds the `pcre2grep` library corpus (see below) and captures its output.
    Cross builds include the real target ELF in the corpus cache key.
 5. Exports `pcre2test` and `pcre2grep` with the repository's
@@ -179,13 +188,14 @@ below.
 6. Runs codezip on both binaries with `--receipt`.
 7. Checks that the output keeps the file size, fills the receipt's `freed`
    ranges with `0xff`, and only changes other bytes inside its `modified`
-   ranges. Both RV64 programs must report modified ranges from outlining.
+   ranges. Both programs must report modified ranges from outlining on
+   each RISC-V target.
 8. Installs the codezipped binaries, runs `make check` and the library corpus
    again, and restores the originals even if either check fails.
 
 Logs, exports, receipts, and `summary.json` are written under
 `test/build/e2e/<arch>/`. Remove that directory to force a fresh checkout,
-build, and Ghidra export. `--arch riscv64 --baseline-only` performs steps 1-3
+build, and Ghidra export. `--baseline-only` performs steps 1-3
 and 5, then records `codezip: skipped` in the summary.
 
 ## pcre2grep library corpus

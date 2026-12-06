@@ -6,10 +6,8 @@ functions with Ghidra, run its test suite, rewrite the test executables with
 codezip, and require the suite to pass again.  The run is opt-in because it
 needs network access on the first invocation and takes several minutes.
 
-The native target is x86-64. ``--arch riscv64`` cross-compiles the same
-fixture and runs both the original and rewritten executables under QEMU.
-
-Run it with ``make -C test e2e`` or ``make -C test e2e-riscv``.
+The native target is x86-64. Both RISC-V targets cross-compile the same
+fixture and run the original and rewritten executables under QEMU.
 """
 
 from __future__ import annotations
@@ -71,6 +69,8 @@ class Target:
     runner: str | None
     sysroot: Path | None
     native: bool
+    cflags: tuple[str, ...] = CFLAGS
+    ldflags: tuple[str, ...] = LDFLAGS
 
     @property
     def is_native(self) -> bool:
@@ -114,8 +114,9 @@ def _layout(arch: str) -> Layout:
 
 
 X86_64 = "x86_64"
+RISCV32 = "riscv32"
 RISCV64 = "riscv64"
-ARCHES = (X86_64, RISCV64)
+ARCHES = (X86_64, RISCV32, RISCV64)
 X86_LAYOUT = _layout(X86_64)
 
 # Compatibility aliases for mutation_check.py, which mutates the native build.
@@ -134,14 +135,20 @@ def _target(arch: str) -> Target:
             native=True,
         )
 
-    if arch == RISCV64:
-        qemu = os.environ.get("RISCV64_QEMU")
-        if not qemu:
-            for candidate in ("qemu-riscv64-static", "qemu-riscv64"):
-                found = shutil.which(candidate)
-                if found is not None:
-                    qemu = found
-                    break
+    if arch in (RISCV32, RISCV64):
+        qemu = (os.environ.get(f"{arch.upper()}_QEMU")
+                or shutil.which(f"qemu-{arch}-static") or shutil.which(f"qemu-{arch}"))
+        if arch == RISCV32:
+            return Target(
+                name=arch,
+                configure_host="riscv32-linux-musl",
+                compiler=shlex.join([os.environ.get("ZIG", "zig"), "cc", "-target", "riscv32-linux-musl"]),
+                runner=qemu,
+                sysroot=None,
+                native=False,
+                cflags=(*CFLAGS, "-mno-relax", "-fno-stack-protector", "-fno-sanitize=all"),
+                ldflags=(*LDFLAGS, "-static"),
+            )
         sysroot = Path(
             os.environ.get("RISCV64_SYSROOT", "/usr/riscv64-linux-gnu")
         ).expanduser()
@@ -236,18 +243,19 @@ def _check_tools(target: Target) -> None:
         )
 
     if not target.is_native:
+        runner_variable = f"{target.name.upper()}_QEMU"
         if target.runner is None:
             _fail(
                 f"{target.name} emulator not found; install "
-                "qemu-user-static or set RISCV64_QEMU"
+                f"qemu-user-static or set {runner_variable}"
             )
         runner_problem = _check_executable(target.runner)
         if runner_problem is not None:
             _fail(
                 f"{target.name} emulator unavailable: {runner_problem}; "
-                "install qemu-user-static or set RISCV64_QEMU"
+                f"install qemu-user-static or set {runner_variable}"
             )
-        assert target.sysroot is not None
+    if target.sysroot is not None:
         loader = target.sysroot / "lib" / "ld-linux-riscv64-lp64d.so.1"
         if not loader.is_file():
             _fail(
@@ -307,8 +315,8 @@ def _build_identity(target: Target) -> dict[str, object]:
         "sysroot": str(target.sysroot) if target.sysroot else None,
         "commit": PCRE2_COMMIT,
         "configure_flags": list(CONFIGURE_FLAGS),
-        "cflags": list(CFLAGS),
-        "ldflags": list(LDFLAGS),
+        "cflags": list(target.cflags),
+        "ldflags": list(target.ldflags),
     }
 
 
@@ -373,7 +381,10 @@ def _install_wrappers(layout: Layout, target: Target) -> None:
     if target.is_native:
         return
 
-    assert target.runner is not None and target.sysroot is not None
+    assert target.runner is not None
+    runner = [target.runner]
+    if target.sysroot is not None:
+        runner.extend(("-L", str(target.sysroot)))
     for name in PROGRAMS:
         program = layout.source / name
         real = _real_binary(layout, target, name)
@@ -382,9 +393,7 @@ def _install_wrappers(layout: Layout, target: Target) -> None:
         if not real.is_file():
             _fail(f"pcre2 build did not produce {real.name}")
 
-        launcher = shlex.join(
-            [target.runner, "-L", str(target.sysroot), str(real)]
-        )
+        launcher = shlex.join([*runner, str(real)])
         program.write_text(
             f"#!/bin/sh\nexec {launcher} \"$@\"\n",
             encoding="utf-8",
@@ -460,8 +469,8 @@ def _build(layout: Layout, target: Target) -> None:
         "./configure",
         *CONFIGURE_FLAGS,
         f"CC={target.compiler}",
-        f"CFLAGS={' '.join(CFLAGS)}",
-        f"LDFLAGS={' '.join(LDFLAGS)}",
+        f"CFLAGS={' '.join(target.cflags)}",
+        f"LDFLAGS={' '.join(target.ldflags)}",
     ]
     if target.configure_host is not None:
         configure.append(f"--host={target.configure_host}")
@@ -510,13 +519,22 @@ def _assert_suite_passed(log_path: Path, label: str) -> None:
         _fail(f"{label}: pcre2 reported no passing tests", log_path)
 
 
-def _run_check(layout: Layout, log_name: str) -> None:
-    _run(
-        ["make", "check"],
-        cwd=layout.source,
-        log_name=log_name,
-        logs=layout.logs,
-    )
+def _run_check(layout: Layout, target: Target, log_name: str) -> None:
+    expected_path = layout.source / "testdata" / "grepoutput"
+    expected = None
+    if target.name == RISCV32 and shutil.which("locale") is not None:
+        # RunGrepTest 150 executes when the host has `locale`. The guest's
+        # musl falls back for an unknown locale, so grep returns no match.
+        expected = expected_path.read_bytes()
+        diagnostic = b"pcre2grep: Failed to set locale locale.bad (obtained from LC_CTYPE)\nRC=2\n"
+        if expected.count(diagnostic) != 1:
+            _fail("the pinned RunGrepTest locale expectation changed")
+        expected_path.write_bytes(expected.replace(diagnostic, b"RC=1\n"))
+    try:
+        _run(["make", "check"], cwd=layout.source, log_name=log_name, logs=layout.logs)
+    finally:
+        if expected is not None:
+            expected_path.write_bytes(expected)
     _assert_suite_passed(layout.logs / log_name, log_name)
 
 
@@ -748,7 +766,7 @@ def _codezip_all(layout: Layout, target: Target) -> dict[str, dict[str, int]]:
         freed_bytes, freed_ranges, modified_ranges = _verify_codezipped(
             binary, output, receipt
         )
-        if target.name == RISCV64 and not modified_ranges:
+        if target.name in (RISCV32, RISCV64) and not modified_ranges:
             _fail(f"{name}: no RISC-V outlines were written")
         stats[name] = {
             "freed_bytes": freed_bytes,
@@ -814,7 +832,7 @@ def _post_codezip_check(
             )
             installed[name] = _sha256(real)
 
-        _run_check(layout, "check-post-codezip.log")
+        _run_check(layout, target, "check-post-codezip.log")
 
         for name in BINARIES:
             real = _real_binary(layout, target, name)
@@ -851,8 +869,8 @@ def _write_summary(
         "tag": PCRE2_TAG,
         "commit": PCRE2_COMMIT,
         "configure_flags": list(CONFIGURE_FLAGS),
-        "cflags": list(CFLAGS),
-        "ldflags": list(LDFLAGS),
+        "cflags": list(target.cflags),
+        "ldflags": list(target.ldflags),
         "baseline_check": "pass",
     }
     if languages is not None:
@@ -933,7 +951,7 @@ def main(argv: list[str] | None = None) -> int:
     _prepare_dirs(layout)
     _checkout(layout)
     _build(layout, target)
-    _run_check(layout, "check-baseline.log")
+    _run_check(layout, target, "check-baseline.log")
 
     corpus: grep_corpus.Corpus | None = None
     corpus_expected: dict[str, grep_corpus.RunResult] | None = None
@@ -942,15 +960,17 @@ def main(argv: list[str] | None = None) -> int:
 
     languages: dict[str, str] = {}
     functions: dict[str, int] = {}
+    # Ghidra 12.2 can default to an AndeStar variant for RV32 ELF files.
+    processor = "RISCV:LE:32:default" if target.name == RISCV32 else None
     for name in BINARIES:
-        export = _ghidra_export(layout, target, name)
+        export = _ghidra_export(layout, target, name, processor=processor)
         languages[name] = _ghidra_language(export)
         functions[name] = _parse_export(export, target)
         print(
             f"  {name}: {languages[name]} "
             f"({functions[name]} functions)"
         )
-        if target.name == RISCV64 and not languages[name].upper().startswith(
+        if target.name in (RISCV32, RISCV64) and not languages[name].upper().startswith(
             "RISCV"
         ):
             _fail(

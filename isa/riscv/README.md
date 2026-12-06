@@ -60,15 +60,18 @@ its scope.
 
 `test/isa/test_riscv.py` uses GNU RISC-V binutils to assemble both RV32 and RV64
 fixtures. Tests check instruction boundaries against GNU objdump, register and
-memory effects against independently specified results, branch relocations
-against GNU-linked bytes, and every proper prefix of the assembled corpus.
+memory effects against independently specified results, and relocation across
+the corpus against newly assembled bytes. Direct branches and jumps are
+checked against GNU-linked bytes at their displacement limits. Both decode
+paths check reserved encodings and every proper prefix of the corpus.
 The CUDA tests compare RV32 and RV64 scans with the scalar decoder and cover
 pointer widths, address wrapping, malformed parcels, mapping boundaries, and
-CPU fallback after a failed batch. The full RV64 pipeline also runs the pcre2
-suite and pcre2grep corpus under QEMU.
+CPU fallback after a failed batch. The RV32 and RV64 end-to-end checks run the
+pcre2 suite and pcre2grep corpus under QEMU.
 
 ```sh
 python -m pytest -q test/isa/test_riscv.py
 python -m pytest -q test/gpu -k 'riscv or rv32'
 make -C test e2e-riscv
+make -C test e2e-riscv32
 ```

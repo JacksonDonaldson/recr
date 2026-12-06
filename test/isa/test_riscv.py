@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 import re
@@ -57,11 +58,12 @@ class Effects:
     asm: str
     writes: str
     reads: str
+    relocated_asm: str | None = None
 
 
 _BASE = (
     Effects("lui a0,0x12345", "a0", ""),
-    Effects("auipc a0,0xfffff", "a0", ""),
+    Effects("auipc a0,0xfffff", "a0", "", "auipc a0,0xffffe"),
     Effects("srai a0,a1,7", "a0", "a1"),
     Effects("andi a0,a1,-31", "a0", "a1"),
     Effects("add zero,a0,a1", "", "a0 a1"),
@@ -72,29 +74,33 @@ _BASE = (
     Effects("lw zero,4(sp)", "", "sp ram"),
     Effects("sw a0,-2048(a7)", "ram", "a0 a7"),
     Effects("sb zero,2047(zero)", "ram", ""),
-    Effects("divu a0,a1,a2", "a0", "a1 a2"),
-    Effects("rem a0,a1,a2", "a0", "a1 a2"),
-    Effects("mulh a0,a1,a2", "a0", "a1 a2"),
-    Effects("amoadd.w.aqrl a0,a2,(a1)", "a0 ram", "a1 a2 ram"),
     Effects("flw fa0,8(a5)", "fa0", "a5 ram"),
+    Effects("fld ft11,-2048(a5)", "ft11", "a5 ram"),
+    Effects("fsw fs11,2047(sp)", "ram", "fs11 sp"),
     Effects("fsd fa1,-8(sp)", "ram", "fa1 sp"),
-    Effects("fadd.s fa0,fa1,fa2,dyn", "fa0 csreg", "fa1 fa2 csreg"),
-    Effects("fmadd.d fa0,fa1,fa2,fa3,rne", "fa0 csreg", "fa1 fa2 fa3 csreg"),
     Effects("fsgnj.d fa0,fa1,fa2", "fa0", "fa1 fa2"),
     Effects("fclass.s a0,fa1", "a0", "fa1"),
     Effects("fclass.d a0,fa1", "a0", "fa1"),
     Effects("fmv.w.x fa0,a1", "fa0", "a1"),
     Effects("csrrw a0,mscratch,a1", "a0 csreg", "a1 csreg"),
+    Effects("csrrw zero,mscratch,a1", "csreg", "a1"),
     Effects("csrrs a0,mscratch,zero", "a0", "csreg"),
+    Effects("csrrc a0,mscratch,a1", "a0 csreg", "a1 csreg"),
     Effects("csrrwi zero,mscratch,3", "csreg", ""),
     Effects("csrsi mscratch,3", "csreg", "csreg"),
+    Effects("csrrci a0,mscratch,0", "a0", "csreg"),
+    Effects("csrrci a0,mscratch,31", "a0 csreg", "csreg"),
     Effects("c.nop", "", ""),
     Effects("c.li a0,-10", "a0", ""),
     Effects("c.addi s0,-11", "s0", "s0"),
     Effects("c.lui a0,0xfffea", "a0", ""),
     Effects("c.addi4spn a0,sp,256", "a0", "sp"),
     Effects("c.addi16sp sp,-128", "sp", "sp"),
-    Effects("c.slli a0,7", "a0", "a0"),
+    Effects("c.slli a0,31", "a0", "a0"),
+    Effects("c.srli a0,31", "a0", "a0"),
+    Effects("c.srai a0,31", "a0", "a0"),
+    Effects("c.andi a0,-32", "a0", "a0"),
+    Effects("c.add a0,t3", "a0", "a0 t3"),
     Effects("c.mv a0,t3", "a0", "t3"),
     Effects("c.and a0,a1", "a0", "a0 a1"),
     Effects("c.lw a0,76(a1)", "a0", "a1 ram"),
@@ -102,25 +108,93 @@ _BASE = (
     Effects("c.lwsp a0,140(sp)", "a0", "sp ram"),
     Effects("c.swsp a0,144(sp)", "ram", "a0 sp"),
     Effects("c.fld fa0,248(a1)", "fa0", "a1 ram"),
+    Effects("c.fldsp ft11,504(sp)", "ft11", "sp ram"),
+    Effects("c.fsd fa1,248(a1)", "ram", "fa1 a1"),
     Effects("c.fsdsp fa0,488(sp)", "ram", "fa0 sp"),
 )
 
 _RV64 = (
     Effects("addiw a0,a1,-2048", "a0", "a1"),
-    Effects("sllw a0,a1,a2", "a0", "a1 a2"),
     Effects("ld a0,8(tp)", "a0", "tp ram"),
     Effects("lwu a0,-8(a1)", "a0", "a1 ram"),
     Effects("sd a0,2040(a1)", "ram", "a0 a1"),
     Effects("c.addiw a0,-8", "a0", "a0"),
+    Effects("c.addw a0,a1", "a0", "a0 a1"),
     Effects("c.subw a0,a1", "a0", "a0 a1"),
     Effects("c.ld a0,248(a1)", "a0", "a1 ram"),
+    Effects("c.ldsp t6,504(sp)", "t6", "sp ram"),
+    Effects("c.sd a0,248(a1)", "ram", "a0 a1"),
     Effects("c.sdsp a0,504(sp)", "ram", "a0 sp"),
+    Effects("c.slli a0,63", "a0", "a0"),
+    Effects("c.srli a0,63", "a0", "a0"),
+    Effects("c.srai a0,63", "a0", "a0"),
+    Effects("fmv.d.x ft11,a1", "ft11", "a1"),
 )
 
 _RV32 = (
     Effects("c.flw fa0,124(a1)", "fa0", "a1 ram"),
+    Effects("c.flwsp ft11,252(sp)", "ft11", "sp ram"),
+    Effects("c.fsw fa1,124(a1)", "ram", "fa1 a1"),
     Effects("c.fswsp fa0,252(sp)", "ram", "fa0 sp"),
 )
+
+_INTEGER = (
+    *(Effects(f"{mnemonic} a0,a1,-2048", "a0", "a1")
+      for mnemonic in ("addi", "slti", "sltiu", "xori", "ori", "andi")),
+    *(Effects(f"{mnemonic} a0,a1,a2", "a0", "a1 a2")
+      for mnemonic in ("mul", "mulh", "mulhsu", "mulhu", "div", "divu", "rem", "remu")),
+)
+_INTEGER_WORD = (
+    *(Effects(f"{mnemonic} a0,a1,31", "a0", "a1") for mnemonic in ("slliw", "srliw", "sraiw")),
+    *(Effects(f"{mnemonic} a0,a1,a2", "a0", "a1 a2") for mnemonic in (
+        "addw", "subw", "sllw", "srlw", "sraw", "mulw", "divw", "divuw", "remw", "remuw",
+    )),
+)
+
+_AMO_OPS = ("add", "xor", "and", "or", "min", "max", "minu", "maxu", "swap")
+_RESERVATION = "RESERVE RESERVE_ADDRESS RESERVE_LENGTH"
+
+
+def _atomic_effects(width: str) -> tuple[Effects, ...]:
+    return (
+        Effects(f"lr.{width}.aq a0,(a1)", f"a0 {_RESERVATION}", "a1 ram"),
+        Effects(f"sc.{width}.rl a0,a2,(a1)", f"a0 ram {_RESERVATION}", f"a1 a2 {_RESERVATION}"),
+        *(Effects(f"amo{op}.{width}{order} a0,a2,(a1)", "a0 ram", "a1 a2 ram")
+          for op in _AMO_OPS for order in ("", ".aq", ".rl", ".aqrl")),
+        Effects(f"amoadd.{width} zero,a2,(a1)", "ram", "a1 a2 ram"),
+        Effects(f"amoswap.{width} a0,zero,(a1)", "a0 ram", "a1 ram"),
+    )
+
+
+_ROUNDING = ("rne", "rtz", "rdn", "rup", "rmm", "dyn")
+_FLOAT = (
+    *(Effects(f"f{op}.{fmt} fa0,fa1,fa2,{rm}", "fa0 csreg", "fa1 fa2 csreg")
+      for fmt in ("s", "d") for op in ("add", "sub", "mul", "div") for rm in _ROUNDING),
+    *(Effects(f"f{op}.{fmt} fa0,fa1,fa2,fa3,rne", "fa0 csreg", "fa1 fa2 fa3 csreg")
+      for fmt in ("s", "d") for op in ("madd", "msub", "nmadd", "nmsub")),
+    *(Effects(f"fsqrt.{fmt} fa0,fa1,dyn", "fa0 csreg", "fa1 csreg") for fmt in ("s", "d")),
+    *(Effects(f"f{op}.{fmt} a0,fa1,fa2", "a0 csreg", "fa1 fa2 csreg")
+      for fmt in ("s", "d") for op in ("eq", "lt", "le")),
+    *(Effects(f"fcvt.s.d ft11,fs11,{rm}", "ft11 csreg", "fs11 csreg") for rm in _ROUNDING),
+    Effects("fcvt.d.s ft11,fs11", "ft11 csreg", "fs11 csreg"),
+    Effects("fcvt.w.s zero,fa1,dyn", "csreg", "fa1 csreg"),
+    Effects("fcvt.s.w fa0,zero,dyn", "fa0 csreg", "csreg"),
+)
+
+
+def _integer_float_conversions(int_formats: tuple[str, ...]) -> tuple[Effects, ...]:
+    # Exact 32-bit integer to double conversions take no rounding operand in GNU assembly.
+    rounding_operands = tuple(f",{mode}" for mode in _ROUNDING)
+    return (
+        *(Effects(f"fcvt.{integer}.{fp} a0,ft11,{rm}", "a0 csreg", "ft11 csreg")
+          for integer in int_formats for fp in ("s", "d") for rm in _ROUNDING),
+        *(Effects(f"fcvt.s.{integer} ft11,a7,{rm}", "ft11 csreg", "a7 csreg")
+          for integer in int_formats for rm in _ROUNDING),
+        *(Effects(f"fcvt.d.{integer} ft11,a7{rm}", "ft11 csreg", "a7 csreg")
+          for integer in int_formats
+          for rm in (("",) if integer in ("w", "wu") else rounding_operands)),
+    )
+
 
 _GPRS = (
     "zero ra sp gp tp t0 t1 t2 s0 s1 a0 a1 a2 a3 a4 a5 a6 a7 "
@@ -168,28 +242,43 @@ def backend(request):
 
 @pytest.fixture(scope="module")
 def corpus(tmp_path_factory, backend):
+    xlen = backend.xlen
+    shifts = tuple(
+        Effects(f"{mnemonic} a0,a1,{xlen - 1}", "a0", "a1")
+        for mnemonic in ("slli", "srli", "srai")
+    )
+    width_specific = _RV32 if xlen == 32 else (
+        _RV64 + _INTEGER_WORD + _atomic_effects("d") + _integer_float_conversions(("l", "lu"))
+    )
     expected = (
-        _BASE + (_RV32 if backend.xlen == 32 else _RV64)
-        + _REGISTER_SWEEP + _MEMORY_SWEEP + _COMPRESSED_SWEEP
+        _BASE + _INTEGER + _FLOAT + _atomic_effects("w") + _integer_float_conversions(("w", "wu"))
+        + shifts + width_specific + _REGISTER_SWEEP + _MEMORY_SWEEP + _COMPRESSED_SWEEP
     )
-    source = "\n".join(
-        f".option {'rvc' if row.asm.startswith('c.') else 'norvc'}\ncase_{index}:\n{row.asm}"
-        for index, row in enumerate(expected)
-    )
-    obj = assemble(tmp_path_factory.mktemp("riscv"), backend.xlen, source)
-    data = text_bytes(obj)
+
+    def source(instructions: Iterable[str]) -> str:
+        return "\n".join(
+            f".option {'rvc' if asm.startswith('c.') else 'norvc'}\ncase_{index}:\n{asm}"
+            for index, asm in enumerate(instructions)
+        )
+
+    obj = assemble(tmp_path_factory.mktemp("riscv"), xlen, source(row.asm for row in expected))
     listing = binutils("objdump", "-d", "-M", "no-aliases", str(obj))
     # GNU's instruction boundaries come from the encoded object independently.
     records = re.findall(r"^\s*([0-9a-f]+):\s+([0-9a-f]{4,8})\s+\S+", listing, re.M)
     assert len(records) == len(expected)
-    return tuple(
+    cases = tuple(
         (row, int(offset, 16), len(encoding) // 2)
         for row, (offset, encoding) in zip(expected, records)
-    ), Image(data)
+    )
+    image = Image(text_bytes(obj))
+    shift = 0x1000
+    relocated_source = source(row.relocated_asm or row.asm for row in expected)
+    relocated = assemble(tmp_path_factory.mktemp("riscv-relocated"), xlen, f".org {shift}\n{relocated_source}")
+    return cases, image, Image(text_bytes(relocated)[shift:], image.base + shift)
 
 
 def test_corpus_state_and_flow(backend, corpus):
-    cases, image = corpus
+    cases, image, _ = corpus
     for row, offset, length in cases:
         address = image.base + offset
         actual = backend.disassemble(image, address)
@@ -198,10 +287,12 @@ def test_corpus_state_and_flow(backend, corpus):
         assert {s.name for s in actual.modifies} == set(row.writes.split()), row.asm
         assert {s.name for s in actual.depends_on} == set(row.reads.split()), row.asm
         for state in actual.modifies + actual.depends_on:
-            if state.name in _GPRS:
+            if state.name in _GPRS or state.name == "RESERVE_ADDRESS":
                 assert state.kind is StateSpaceKind.REGISTER and state.size == backend.pointer_size
             elif state.name.startswith("f"):
                 assert state.kind is StateSpaceKind.REGISTER and state.size == 8
+            elif state.name in ("RESERVE", "RESERVE_LENGTH"):
+                assert state.kind is StateSpaceKind.REGISTER and state.size == 1
             else:
                 assert state.kind is StateSpaceKind.MEMORY and state.size == 1
         assert actual.flows_from == []
@@ -211,8 +302,22 @@ def test_corpus_state_and_flow(backend, corpus):
         )
 
 
+def test_corpus_relocation_matches_assembler(backend, corpus):
+    cases, original, expected = corpus
+    assert len(original.data) == len(expected.data)
+    for row, offset, length in cases:
+        instruction = backend.disassemble(original, original.base + offset)
+        address = expected.base + offset
+        assert backend.can_encode(instruction, address), row.asm
+        assert backend.required_length(instruction, address) == length, row.asm
+        moved = backend.relocate_instruction(instruction, address)
+        assert moved.original_data == expected.read(address, length), row.asm
+        assert moved.flows_to == [Address.absolute(address + length)], row.asm
+        assert moved == backend.disassemble(expected, address), row.asm
+
+
 def test_corpus_rejects_every_proper_prefix(backend, corpus):
-    cases, image = corpus
+    cases, image, _ = corpus
     for row, offset, length in cases:
         address = image.base + offset
         for truncated in range(length):
@@ -223,11 +328,80 @@ def test_corpus_rejects_every_proper_prefix(backend, corpus):
                 backend.decode_flows(partial, address)
 
 
-@pytest.mark.parametrize("encoding", ["0000", "1f0000000000", "ffffffff", "0280", "0240", "67100000", "63200000"])
+_INVALID = {
+    "c-unimp": "0000",
+    "c-addi4spn-zero-immediate": "0400",
+    "c-addi16sp-zero-immediate": "0161",
+    "c-lui-zero-immediate": "8165",
+    "c-lwsp-zero-destination": "0240",
+    "c-jr-zero-source": "0280",
+    "c-word-reserved-function": "419c",
+    "48-bit-length": "1f0000000000",
+    "64-bit-length": "3f00000000000000",
+    "80-bit-length": "7f000000000000000000",
+    "reserved-length": "ffffffff",
+    "load-reserved-width": "03750500",
+    "store-reserved-width": "23d0a500",
+    "slli-reserved-upper-immediate": "13950540",
+    "srli-reserved-upper-immediate": "13d50510",
+    "lr-nonzero-rs2": "2fa5c510",
+    "amo-reserved-width": "2f95c500",
+    "amo-reserved-function": "2fa5c528",
+    "csr-reserved-function": "73c50534",
+}
+for name, word, fields in (
+    ("jalr-funct3", 0x000580E7, range(1, 8)),
+    ("branch-funct3", 0x00B50063, (2, 3)),
+    ("fdiv-s-rounding", 0x18C58553, (5, 6)),
+    ("fdiv-d-rounding", 0x1AC58553, (5, 6)),
+    ("fcvt-w-s-rounding", 0xC0058553, (5, 6)),
+    ("fcvt-s-w-rounding", 0xD0058553, (5, 6)),
+):
+    for field in fields:
+        _INVALID[f"{name}-{field}"] = (word | (field << 12)).to_bytes(4, "little").hex()
+
+
+@pytest.mark.parametrize("encoding", _INVALID.values(), ids=_INVALID.keys())
 def test_invalid_encodings(backend, encoding):
     image = Image(bytes.fromhex(encoding))
     with pytest.raises(ValueError):
         backend.disassemble(image, image.base)
+    with pytest.raises(ValueError):
+        backend.decode_flows(image, image.base)
+
+
+@pytest.mark.parametrize("xlen,encoding", [
+    pytest.param(32, "8215", id="rv32-c-slli-shift-32"),
+    pytest.param(32, "0190", id="rv32-c-srli-shift-32"),
+    pytest.param(32, "0194", id="rv32-c-srai-shift-32"),
+    pytest.param(32, "019c", id="rv32-c-subw"),
+    pytest.param(32, "13950502", id="rv32-slli-shift-32"),
+    pytest.param(32, "03b50500", id="rv32-ld"),
+    pytest.param(32, "23b0a500", id="rv32-sd"),
+    pytest.param(32, "2fb5c500", id="rv32-amoadd-d"),
+    pytest.param(64, "0260", id="rv64-c-ldsp-zero-destination"),
+    pytest.param(64, "0520", id="rv64-c-addiw-zero-destination"),
+])
+def test_encoding_valid_only_at_other_xlen(xlen: int, encoding: str) -> None:
+    image = Image(bytes.fromhex(encoding))
+    backend = create_isa(f"riscv{xlen}")
+    with pytest.raises(ValueError):
+        backend.disassemble(image, image.base)
+    with pytest.raises(ValueError):
+        backend.decode_flows(image, image.base)
+    other = create_isa("riscv64" if xlen == 32 else "riscv32")
+    assert other.disassemble(image, image.base).length == len(image.data)
+    assert other.decode_flows(image, image.base).length == len(image.data)
+
+
+@pytest.mark.parametrize("encoding", ["3ba5c500", "1b950502"], ids=["op32-funct3", "slliw-shift-32"])
+def test_reserved_rv64_word_encodings(encoding: str) -> None:
+    image = Image(bytes.fromhex(encoding))
+    backend = create_isa("riscv64")
+    with pytest.raises(ValueError):
+        backend.disassemble(image, image.base)
+    with pytest.raises(ValueError):
+        backend.decode_flows(image, image.base)
 
 
 def test_same_bytes_different_xlen():
@@ -307,53 +481,74 @@ def test_unimplemented_vector_effects_are_conservative(backend, tmp_path):
     assert not backend.can_encode(instruction, image.base + 2)
 
 
-def test_atomic_reservation_state(backend, tmp_path):
-    obj = assemble(tmp_path, backend.xlen, "lr.w.aq a0,(a1)\nsc.w.rl a0,a2,(a1)")
+def test_atomic_instructions_are_rewrite_barriers(backend, tmp_path):
+    cases = _atomic_effects("w")
+    if backend.xlen == 64:
+        cases += _atomic_effects("d")
+    source = "\n".join(row.asm for row in cases)
+    obj = assemble(tmp_path, backend.xlen, source)
     image = Image(text_bytes(obj))
-    reserve = {"RESERVE", "RESERVE_ADDRESS", "RESERVE_LENGTH"}
-    load = backend.disassemble(image, image.base)
-    store = backend.disassemble(image, image.base + 4)
-    assert {state.name for state in load.modifies} == reserve | {"a0"}
-    assert {state.name for state in load.depends_on} == {"a1", "ram"}
-    assert {state.name for state in store.modifies} == reserve | {"a0", "ram"}
-    assert {state.name for state in store.depends_on} == reserve | {"a1", "a2"}
+    for index, row in enumerate(cases):
+        instruction = backend.disassemble(image, image.base + index * 4)
+        assert not backend.can_reorder_across(instruction), row.asm
+        assert not backend.is_outlinable(instruction), row.asm
+
+
+_DIRECT_BRANCHES = (
+    *((f"{mnemonic} a0,a1,", 0x00B50063 | funct3 << 12, 4096, True)
+      for mnemonic, funct3 in (("beq", 0), ("bne", 1), ("blt", 4), ("bge", 5), ("bltu", 6), ("bgeu", 7))),
+    ("jal zero,", 0x006F, 1048576, False),
+    ("jal ra,", 0x00EF, 1048576, True),
+    ("jal t0,", 0x02EF, 1048576, True),
+    ("c.beqz a0,", 0xC101, 256, True),
+    ("c.bnez a1,", 0xE181, 256, True),
+    ("c.j", 0xA001, 2048, False),
+    ("c.jal", 0x2001, 2048, True),
+)
 
 
 @pytest.mark.parametrize(
-    "asm,encoding,displacements",
+    "xlen,asm,word,reach,fallthrough",
     [
-        ("bne a0,a1,", "6310b500", (-4096, -2, 2, 4094)),
-        ("jal ra,", "ef000000", (-1048576, -2, 2, 1048574)),
-        ("c.beqz a0,", "01c1", (-256, -2, 2, 254)),
-        ("c.bnez a1,", "81e1", (-256, -2, 2, 254)),
-        ("c.j", "01a0", (-2048, -2, 2, 2046)),
-        ("c.jal", "0120", (-2048, -2, 2, 2046)),
+        pytest.param(xlen, asm, word, reach, fallthrough, id=f"rv{xlen}-{asm.strip(',').replace(' ', '-')}")
+        for xlen in (32, 64) for asm, word, reach, fallthrough in _DIRECT_BRANCHES
+        if xlen == 32 or asm != "c.jal"
     ],
 )
-def test_relocation_against_gnu_assembler(backend, tmp_path, asm, encoding, displacements):
-    if asm == "c.jal" and backend.xlen == 64:
-        return  # The same parcel selects C.ADDIW on RV64.
-    image = Image(bytes.fromhex(encoding), 0x400000)
+def test_relocation_against_gnu_assembler(
+    tmp_path: Path, xlen: int, asm: str, word: int, reach: int, fallthrough: bool,
+) -> None:
+    backend = create_isa(f"riscv{xlen}")
+    compressed = asm.startswith("c.")
+    length = 2 if compressed else 4
+    mode = "rvc" if compressed else "norvc"
+    image = Image(word.to_bytes(length, "little"), 0x400000)
     instruction = backend.disassemble(image, image.base)
-    for displacement in displacements:
+    for displacement in (-reach, -2, 2, reach - 2):
         origin = image.base - displacement
         assert backend.can_encode(instruction, origin)
-        assert backend.required_length(instruction, origin) == instruction.length
+        assert backend.required_length(instruction, origin) == length
         relocated = backend.relocate_instruction(instruction, origin)
-        mode = "rvc" if asm.startswith("c.") else "norvc"
-        obj = assemble(tmp_path, backend.xlen, f".option {mode}\n{asm} .{displacement:+d}")
+        obj = assemble(tmp_path, xlen, f".option {mode}\n{asm} .{displacement:+d}")
         linked = tmp_path / "fixture.elf"
         binutils(
-            "ld", "-m", f"elf{backend.xlen}lriscv", "--no-relax",
+            "ld", "-m", f"elf{xlen}lriscv", "--no-relax",
             f"-Ttext={origin:#x}", "-e", "0", "-o", str(linked), str(obj),
         )
-        assert relocated.original_data == text_bytes(linked)
-        assert relocated.flows_to[0] == Address.absolute(image.base)
+        expected = Image(text_bytes(linked), origin)
+        assert relocated.original_data == expected.data
+        targets = [Address.absolute(image.base)]
+        if fallthrough and displacement != length:
+            targets.append(Address.absolute(origin + length))
+        assert relocated.flows_to == targets
+        assert backend.decode_flows(expected, origin) == DecodedFlow(
+            origin, length, instruction.type, tuple(targets),
+        )
         retargeted = backend.set_instruction_target(instruction, Address.absolute(image.base + displacement))
         assert retargeted.original_data == relocated.original_data
-        assert retargeted.flows_to[0] == Address.absolute(image.base + displacement)
+        assert retargeted.flows_to == [Address.absolute(target.value + displacement) for target in targets]
 
-    for displacement in (displacements[0] - 2, displacements[-1] + 2):
+    for displacement in (-reach - 2, reach):
         origin = image.base - displacement
         assert not backend.can_encode(instruction, origin)
         with pytest.raises(ValueError):

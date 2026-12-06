@@ -130,7 +130,7 @@ Run the listed pcre2 targets with `make -C test <target>`.
 | Target and formats | Codezip compaction | recr hooks and placement limits | End-to-end targets |
 | --- | --- | --- | --- |
 | x86-64 ELF and raw | Function removal and outlining, optional CUDA | Fixed-width entry jumps and trampolines. Dynamic ELF calls use existing PLT entries. | `e2e`, `e2e-recr` |
-| Little-endian RV32 ELF and raw | Function removal and outlining, optional CUDA | Fixed-width jumps must reach their targets. Raw manifests declare the ISA and ABI. | `e2e-recr` |
+| Little-endian RV32 ELF and raw | Function removal and outlining, optional CUDA | Fixed-width jumps must reach their targets. Raw manifests declare the ISA and ABI. | `e2e-riscv32`, `e2e-recr` |
 | Little-endian RV64 ELF and raw | Same as RV32 | Same hook and placement limits as RV32. | `e2e-riscv`, `e2e-recr` |
 | Cortex-M3 soft-float ELF and raw | CPU function removal only | Thumb B.W hooks require contiguous extension sections. Entry windows containing IT blocks or control transfers are rejected. | `e2e-cortex-m3`, `e2e-recr` |
 | AMD64 PE32+ EXE and DLL | Function removal outside protected loader and unwind ranges | Unsigned native images, including classic CFG. COFF sections and replacement tables require contiguous cleared space. CFG extensions use Windows-targeted Clang. | `e2e-recr-pe`, `e2e-recr-pe-cfg` |
@@ -201,13 +201,16 @@ make -C test e2e
 # writes test/build/e2e/x86_64/results/summary.json
 ```
 
-Run the RISC-V end-to-end check with `riscv64-linux-gnu-gcc`, QEMU, and the
+Run the RV64 end-to-end check with `riscv64-linux-gnu-gcc`, QEMU, and the
 matching sysroot. The runner accepts `RISCV64_CC`, `RISCV64_QEMU`, and
-`RISCV64_SYSROOT` overrides.
+`RISCV64_SYSROOT` overrides. The RV32 check uses Zig's static musl target and
+QEMU and accepts `ZIG` and `RISCV32_QEMU` overrides.
 
 ```sh
 make -C test e2e-riscv
 # writes test/build/e2e/riscv64/results/summary.json
+make -C test e2e-riscv32
+# writes test/build/e2e/riscv32/results/summary.json
 ```
 
 ## Parser conventions
