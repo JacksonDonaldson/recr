@@ -7,6 +7,8 @@ register effects, control flow, invalid operand combinations, and every
 proper byte prefix. The corpus covers integer and floating-point arithmetic,
 Advanced SIMD register views, structure and lane transfers, addressing modes,
 pair loads and stores, exclusives, atomics, branches, and system instructions.
+The relocation tests also check that position-independent forms keep their
+assembler bytes when moved and that context-dependent forms reject moves.
 Scalable vector and matrix instruction sets are excluded.
 
 Pointer scans check every mapped byte for both 32-bit and 64-bit little-endian

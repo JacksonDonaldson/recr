@@ -1,5 +1,8 @@
 """Independent assembled instruction corpus for Cortex-M3 state and flow."""
 
+from __future__ import annotations
+
+from dataclasses import replace
 from pathlib import Path
 import re
 import subprocess
@@ -101,6 +104,30 @@ def test_thumb_corpus_rejects_every_proper_prefix(corpus):
             for decode in (isa.disassemble, isa.decode_flows):
                 with pytest.raises(ValueError, match="unmapped|truncated"):
                     decode(prefix, prefix.base)
+
+
+def test_thumb_corpus_relocation(corpus: tuple[tuple[Case, Image], ...]) -> None:
+    isa = create_isa("cortex_m3")
+    for case, image in corpus:
+        # PC-relative operands and direct branches have separate assembler tests.
+        if case.kind is InstructionType.PC_RELATIVE or case.target is not None:
+            continue
+
+        address = image.base + 0x1002
+        instruction = isa.disassemble(image, image.base)
+        if case.kind in (InstructionType.BRANCH, InstructionType.CALL_INDIRECT) or (
+            "system" in (*case.reads.split(), *case.writes.split())
+        ):
+            assert not isa.can_encode(instruction, address), case.asm
+            with pytest.raises(ValueError, match="execution context"):
+                isa.relocate_instruction(instruction, address)
+            continue
+
+        assert isa.can_encode(instruction, address), case.asm
+        assert isa.required_length(instruction, address) == len(image.data), case.asm
+        moved = isa.relocate_instruction(instruction, address)
+        flows = _expected_flows(case, Image(image.data, address))
+        assert moved == replace(instruction, address=address, flows_to=flows), case.asm
 
 
 def test_thumb_range_and_reference_recovery(corpus):

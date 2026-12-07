@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from random import Random
 
 import pytest
@@ -236,6 +236,28 @@ def test_state_corpus(isa, corpus, index):
             assert (state.kind, state.size) == (StateSpaceKind.FLAG, 4)
         else:
             assert (state.kind, state.size) == (StateSpaceKind.REGISTER, 8)
+
+
+def test_state_corpus_relocation(isa: AArch64ISA, corpus: Image) -> None:
+    for index, (assembly, depends, modifies) in enumerate(STATE_CASES):
+        source = corpus.start + index * 4
+        address = source + 0x1000
+        instruction = isa.disassemble(corpus, source)
+        opcode = assembly.split()[0]
+        exclusive_transfer = opcode != "clrex" and "reservation" in (*depends.split(), *modifies.split())
+        if opcode in {"bti", "paciasp", "retaa", "braa", "mrs", "msr"} or exclusive_transfer:
+            assert not isa.can_encode(instruction, address), assembly
+            with pytest.raises(ValueError, match="execution context"):
+                isa.relocate_instruction(instruction, address)
+            continue
+
+        assert isa.can_encode(instruction, address), assembly
+        assert isa.required_length(instruction, address) == 4, assembly
+        moved = isa.relocate_instruction(instruction, address)
+        expected_flows = {
+            "br": [Address.unknown_local()], "ret": [],
+        }.get(opcode, [Address.absolute(address + 4)])
+        assert moved == replace(instruction, address=address, flows_to=expected_flows), assembly
 
 
 def test_truncations_and_alignment(isa, corpus, relocation_corpus):

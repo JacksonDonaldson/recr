@@ -28,10 +28,17 @@ See the backend instruction inventories and rewriting limits.
 - Test invalid operand combinations across encoding families and truncation at
   every byte boundary. Account for any shorter encoding that is itself a valid
   instruction.
-- Verify relocation preserves instruction length and absolute targets, and
-  rejects displacements outside the encoding range. Check applicable
-  relocation forms at their encoding boundaries against an independent
-  assembler where available.
+- Test relocation across the instruction corpus. Move each relocatable
+  position-independent case to a different address. Check that `can_encode`
+  accepts the move, the bytes, length, and state effects stay the same, and
+  any fallthrough follows the relocated instruction. Exercise address
+  alignments that affect relocation. For cases that require their original
+  address or execution context, check that `can_encode` returns `False` and
+  `relocate_instruction` rejects the move.
+- For each supported PC-relative relocation form, verify that the relocated
+  encoding preserves instruction length and the absolute branch or operand
+  target. Check the encoding boundaries against an independent assembler
+  where available and verify rejection just outside the encodable range.
 - Validate external fixtures before declaring an upstream bug. Record the tool,
   version, exact bytes, and evidence in `other_peoples_bugs.md`, and keep the
   test strict `xfail` until the external cause is fixed.

@@ -5,7 +5,8 @@ The [GNU-assembled inventory](../../test/isa/cortex_m3_cases.py) follows the
 Cortex-M3 instruction set and records the state and flow expected for each
 case. The [corpus tests](../../test/isa/test_cortex_m3_corpus.py) check exact
 bytes, GNU instruction widths, canonical reads and writes, flow edges, and
-each proper byte prefix.
+each proper byte prefix. The relocation tests also check fixed encodings at
+the other halfword alignment and rejection of context-dependent moves.
 
 | Corpus group | Instruction forms and operand variants |
 | --- | --- |
