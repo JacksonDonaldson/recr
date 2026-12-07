@@ -796,13 +796,15 @@ def test_cuda_pointer_scan_preserves_segment_boundaries(cuda_device_name: str, o
 
 
 
+@pytest.mark.parametrize("mode", ["x86", "x86_64"])
 @pytest.mark.parametrize("fail_second_batch", [False, True])
 def test_cuda_outline_matches_preserve_cpu_order_and_groups(
-    x86_64_isa: X86_64ISA, cuda_device_name: str, monkeypatch: pytest.MonkeyPatch,
+    mode: str, cuda_device_name: str, monkeypatch: pytest.MonkeyPatch,
     fail_second_batch: bool,
 ) -> None:
     # Duplicate signatures in different instruction orders, an anchor at the
     # 64-bit mask limit, and a wider signature that remains a candidate.
+    isa = create_isa(mode)
     sequences = [
         (0, 1, 2), (2, 1, 0), (0, 1, 3), (0, 1, 4), (0,),
         tuple(range(64)), tuple(range(65)), (62, 63, 65), (65, 63, 62),
@@ -814,15 +816,15 @@ def test_cuda_outline_matches_preserve_cpu_order_and_groups(
         image = _ImageBinary(code + b"\xc3", start)
         function = Function(f"f{number}", -1, start, len(image.data))
         instructions = [
-            x86_64_isa.disassemble(image, address)
+            isa.disassemble(image, address)
             for address in range(start, start + len(code) + 1, 5)
         ]
         function.basic_blocks.append(BasicBlock(Address.absolute(start), function, instructions))
         functions.append(function)
-    index = outliner._build_instruction_index(functions, x86_64_isa)
+    index = outliner._build_instruction_index(functions, isa)
     expected = [
         match for block in index.blocks
-        for match in outliner.find_basic_block_matches(block, index, x86_64_isa)
+        for match in outliner.find_basic_block_matches(block, index, isa)
     ]
     assert any(match.encodings == {b"\xb8\x3e\0\0\0", b"\xb8\x3f\0\0\0"} for match in expected)
 
@@ -850,7 +852,7 @@ def test_cuda_outline_matches_preserve_cpu_order_and_groups(
                  tuple(inst.original_data.hex() for inst in match.common_instructions),
                  match.estimated_savings) for match in matches]
 
-    actual = list(outliner._find_indexed_matches(index, x86_64_isa))
+    actual = list(outliner._find_indexed_matches(index, isa))
     assert describe(actual) == describe(expected)
     assert len(launches) == (2 if fail_second_batch else 3)
     assert len(opened) == 1
@@ -1017,8 +1019,8 @@ def test_cuda_outline_stack_slots_match_cpu(
     actual_verdicts = []
     gpu_check = gpu.outline_stack_slots
 
-    def record(rows, orders, requests):
-        verdicts = gpu_check(rows, orders, requests)
+    def record(rows, orders, requests, *, pointer_size):
+        verdicts = gpu_check(rows, orders, requests, pointer_size=pointer_size)
         actual_verdicts.extend(verdicts)
         return verdicts
 
@@ -1027,7 +1029,7 @@ def test_cuda_outline_stack_slots_match_cpu(
     assert check(sites) == expected
     assert set(actual_verdicts) == {True, False, None}
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise gpu.BackendError("simulated stack-slot batch failure")
 
     monkeypatch.setattr(gpu, "outline_stack_slots", fail)
@@ -1099,3 +1101,81 @@ def test_riscv_cuda_outline_link_liveness(
     isa._outline_liveness.clear()
     isa.prepare_outline_liveness(tuple(functions.values()))
     check()
+
+
+def test_x86_32_cuda_range_references_and_fallback(cuda_device_name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from test.isa.test_x86_32_isa import MALFORMED, STATE_CASES
+
+    isa = create_isa("x86")
+    corpus = [bytes.fromhex(raw) for _, raw, *_ in STATE_CASES]
+    corpus.extend(bytes.fromhex(raw) for raw in MALFORMED)
+    corpus.extend(bytes.fromhex(raw) for raw in (
+        "e801000000", "66e90100", "660f850300", "67e2fd", "66c7f80100", "ffd0", "c3",
+    ))
+    data = b"".join(raw.ljust(16, b"\xcc") for raw in corpus)
+    data += bytes.fromhex("78563412 eb00")
+    base = (1 << 32) - len(data)
+    binary = _ImageBinary(data, base)
+    end = 1 << 32
+    expected = [_cpu_flow(isa, binary, address) for address in range(base, end)]
+    cpu_control = [
+        flow for flow in expected if flow is not None
+        and flow.type not in (InstructionType.ARITHMETIC, InstructionType.NOP)
+    ]
+    targets = {0, 0x12345678, base, *(flow.address for flow in cpu_control)}
+    cpu_pointers = list(ISA.iter_pointer_references(isa, binary, base, end, targets))
+    with gpu.require_cuda(True):
+        assert list(isa.decode_range(binary, base, end)) == expected
+    with gpu.require_cuda(True):
+        assert list(isa.decode_control_flow_range(binary, base, end)) == cpu_control
+    with gpu.require_cuda(True):
+        assert list(isa.iter_pointer_references(binary, base, end, targets)) == cpu_pointers
+    assert (end - 6, 0x12345678) in cpu_pointers
+
+    def fail(*args, **kwargs):
+        raise gpu.BackendError("simulated x86 CUDA launch failure")
+
+    monkeypatch.setattr(gpu.Device, "decode_range", fail)
+    monkeypatch.setattr(gpu.Device, "scan_pointers", fail)
+    assert list(isa.decode_range(binary, base, end)) == expected
+    assert list(isa.decode_control_flow_range(binary, base, end)) == cpu_control
+    assert list(isa.iter_pointer_references(binary, base, end, targets)) == cpu_pointers
+
+
+def test_x86_32_cuda_stack_slots_match_cpu(cuda_device_name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    isa = create_isa("x86")
+    cases = [
+        ("894424fc 8b4424fc c3", True),   # The full four-byte slot is overwritten.
+        ("66894424fc 8b4424fc c3", False),  # A partial store leaves the slot live.
+        ("8b4424f8 c3", True),           # Four bytes immediately below the slot.
+        ("8b4424fc c3", False),          # Reads the slot before any write.
+        ("83ec04 58 c3", False),         # POP reads the slot after SUB.
+    ]
+    functions = []
+    sites = []
+    for index, (suffix, expected) in enumerate(cases):
+        data = bytes.fromhex("894424f0 90 89da 31c9 " + suffix)
+        address = 0x1000 + index * 0x100
+        function = Function(f"slot_{index}", -1, address, len(data))
+        uplifter = Uplifter("x86", _ImageBinary(data, address))
+        uplifter.isa = isa
+        uplifter.uplift_function(function)
+        functions.append(function)
+        block, = function.basic_blocks
+        site = (block, block.instructions, 1, 3)
+        assert isa.can_outline_region(function, *site) is expected
+        sites.append(site)
+    observed = []
+    gpu_check = gpu.outline_stack_slots
+
+    def record(rows, orders, requests, *, pointer_size):
+        assert pointer_size == 4
+        verdicts = gpu_check(rows, orders, requests, pointer_size=pointer_size)
+        observed.extend(verdicts)
+        return verdicts
+
+    monkeypatch.setattr(gpu, "outline_stack_slots", record)
+    check = isa.outline_region_checker()
+    expected = [verdict for _, verdict in cases] * 4
+    assert check(sites * 4) == expected
+    assert observed == expected

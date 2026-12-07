@@ -62,6 +62,7 @@ Run the listed pcre2 targets with `make -C test <target>`.
 
 | Target and formats | Codezip compaction | recr hooks and placement limits | End-to-end targets |
 | --- | --- | --- | --- |
+| x86-32 non-PIE ELF and raw | Function removal and outlining, optional CUDA. Outlining excludes functions with MOV to SS. | System V i386, checked entry trampolines, and contiguous extension sections. Dynamic ELF calls use existing absolute PLT stubs. | `e2e-x86`, `e2e-recr ARCH=x86` |
 | x86-64 ELF and raw | Function removal and outlining, optional CUDA | Fixed-width entry jumps and trampolines. Dynamic ELF calls use existing PLT entries. | `e2e`, `e2e-recr` |
 | Little-endian RV32 ELF and raw | Function removal and outlining, optional CUDA | Fixed-width jumps must reach their targets. Raw manifests declare the ISA and ABI. | `e2e-riscv32`, `e2e-recr` |
 | Little-endian RV64 ELF and raw | Same as RV32 | Same hook and placement limits as RV32. | `e2e-riscv`, `e2e-recr` |
@@ -90,6 +91,10 @@ and access to a CUDA device. The backend loads the shared library built from
 the parsed SLEIGH specification are cached under the system temporary
 directory (`codezip-cuda/`); delete that directory to force a rebuild or a
 fresh parse.
+
+The x86-32 hook tests use GCC with `-m32` and GNU binutils with ELF32 support.
+The pcre2 targets build with Zig and run with `qemu-i386-static` or `qemu-i386`.
+Set `X86_CC` to override the pcre2 compiler and `X86_QEMU` to override QEMU.
 
 Use NASM 2.16.02 or newer. The corpus is generated with NASM 3.02; NASM
 2.16.01 emits PTWRITE without the mandatory `F3` prefix (see

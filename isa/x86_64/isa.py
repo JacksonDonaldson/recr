@@ -110,12 +110,15 @@ _StackRegion = tuple["BasicBlock", list[Instruction], int, int]
 _RIP_MODRM = re.compile(bytes([ord("["), *(5 | reg << 3 for reg in range(8)), ord("]")]))
 
 
-class X86_64ISA(ISA):
-    """x86-64 instruction decoding and relinking."""
+class X86ISA(ISA):
+    """Shared x86 instruction decoding, relinking, and outlining."""
 
-    name = "x86_64"
     supports_outlining = True
     pointer_size = 8
+    display_name = "x86-64"
+    stack_register = "RSP"
+    frame_register = "RBP"
+    sleigher_type = X86Sleigher
 
     # x86 instructions are at most 15 bytes.
     _MAX_INSTRUCTION_LENGTH = 15
@@ -191,7 +194,7 @@ class X86_64ISA(ISA):
     )
 
     def __init__(self) -> None:
-        self._sleigher = X86Sleigher()
+        self._sleigher = self.sleigher_type()
         self._gpu_tables: gpu.GpuTables | None = None
         self._gpu_device: gpu.Device | None = None
         self._gpu_binary: object | None = None
@@ -199,7 +202,7 @@ class X86_64ISA(ISA):
         # The outliner asks about the same function many times.  Functions are
         # not mutated during the planning pass, so the red-zone verdict and
         # block-entry states are stable for the life of the object.
-        self._outline_red_zone: dict[int, bool] = {}
+        self._outline_needs_walk: dict[int, bool] = {}
         self._outline_states: dict[
             int, dict[int, set[tuple[int, int | None]]] | None
         ] = {}
@@ -213,18 +216,19 @@ class X86_64ISA(ISA):
         data = self._read_instruction_bytes(binary, address)
         instruction = self._sleigher.parse(data, address)
         if instruction is None:
-            raise ValueError(f"cannot decode instruction at {address:#x} as x86-64. Available bytes are {data.hex(' ') or '<none>'}")
+            raise ValueError(f"cannot decode instruction at {address:#x} as {self.display_name}. Available bytes are {data.hex(' ') or '<none>'}")
         return instruction
 
     def decode_flows(self, binary: "Binary", address: int) -> DecodedFlow:
         data = self._read_instruction_bytes(binary, address)
         flow = self._sleigher.parse_flow(data, address)
         if flow is None:
-            raise ValueError(f"cannot decode instruction at {address:#x} as x86-64. Available bytes are {data.hex(' ') or '<none>'}")
+            raise ValueError(f"cannot decode instruction at {address:#x} as {self.display_name}. Available bytes are {data.hex(' ') or '<none>'}")
         return flow
 
     def fallthrough_target(self, instruction: Instruction) -> int | None:
-        target = super().fallthrough_target(instruction)
+        next_address = self._sleigher.spec.next_address(instruction.address, instruction.length)
+        target = next_address if Address.absolute(next_address) in instruction.flows_to else None
         if target is not None and instruction.type is InstructionType.BRANCH:
             if self._mnemonic(instruction) == "JMP":
                 return None
@@ -278,17 +282,23 @@ class X86_64ISA(ISA):
 
     def _gpu_chunks(
         self, device: gpu.Device, start: int, end: int
-    ) -> Iterator[tuple]:
+    ) -> Iterator[tuple[int, int, tuple | None]]:
+        import gpu
+
         tables = self.tables()
         context = self._sleigher.context
         position = start
         while position < end:
             count = min(self._RANGE_CHUNK, end - position)
-            avail = device.check_addresses(position, count)
-            batch = device.decode_range(
-                position, count, avail, tables.root, context
-            )
-            yield (position,) + batch
+            try:
+                avail = device.check_addresses(position, count)
+                batch = device.decode_range(
+                    position, count, avail, tables.root, context, pointer_size=self.pointer_size,
+                )
+            except gpu.BackendError as exc:
+                gpu.fail_on_fallback(exc)
+                batch = None
+            yield position, count, batch
             position += count
 
     @staticmethod
@@ -327,10 +337,11 @@ class X86_64ISA(ISA):
             yield from super().decode_range(binary, start, end)
             return
 
-        tables = self.tables()
-        for position, status, types, lengths, targets, kinds in (
-            self._gpu_chunks(device, start, end)
-        ):
+        for position, count, batch in self._gpu_chunks(device, start, end):
+            if batch is None:
+                yield from super().decode_range(binary, position, position + count)
+                continue
+            status, types, lengths, targets, kinds = batch
             for index, state in enumerate(status):
                 address = position + index
                 if state == gpu.STATUS_DEFER:
@@ -357,25 +368,26 @@ class X86_64ISA(ISA):
             yield from super().decode_control_flow_range(binary, start, end)
             return
 
-        for position, status, types, lengths, targets, kinds in (
-            self._gpu_chunks(device, start, end)
-        ):
-            index = status.find(gpu.STATUS_FLOW)
-            while index != -1:
-                yield self._flow_from(
-                    position, index, types, lengths, targets, kinds
-                )
-                index = status.find(gpu.STATUS_FLOW, index + 1)
-
-            index = status.find(gpu.STATUS_DEFER)
-            while index != -1:
-                flow = self._defer(binary, position + index)
-                if flow is not None and flow.type not in (
-                    InstructionType.ARITHMETIC,
-                    InstructionType.NOP,
-                ):
-                    yield flow
-                index = status.find(gpu.STATUS_DEFER, index + 1)
+        for position, count, batch in self._gpu_chunks(device, start, end):
+            if batch is None:
+                # Call the CPU range implementation directly instead of
+                # reentering the GPU override via ISA.decode_control_flow_range.
+                for flow in super().decode_range(binary, position, position + count):
+                    if flow is not None and flow.type not in (InstructionType.ARITHMETIC, InstructionType.NOP):
+                        yield flow
+                continue
+            status, types, lengths, targets, kinds = batch
+            flow_index = status.find(gpu.STATUS_FLOW)
+            defer_index = status.find(gpu.STATUS_DEFER)
+            while flow_index != -1 or defer_index != -1:
+                if defer_index == -1 or 0 <= flow_index < defer_index:
+                    yield self._flow_from(position, flow_index, types, lengths, targets, kinds)
+                    flow_index = status.find(gpu.STATUS_FLOW, flow_index + 1)
+                else:
+                    flow = self._defer(binary, position + defer_index)
+                    if flow is not None and flow.type not in (InstructionType.ARITHMETIC, InstructionType.NOP):
+                        yield flow
+                    defer_index = status.find(gpu.STATUS_DEFER, defer_index + 1)
 
     def iter_pointer_references(
         self,
@@ -384,9 +396,11 @@ class X86_64ISA(ISA):
         end: int,
         targets: AbstractSet[int],
     ) -> Iterator[tuple[int, int]]:
-        device = self.device(binary)
+        import gpu
+
         if not targets:
             return
+        device = self.device(binary)
         if device is None:
             yield from super().iter_pointer_references(
                 binary, start, end, targets
@@ -397,10 +411,13 @@ class X86_64ISA(ISA):
         position = start
         while position < end:
             count = min(self._RANGE_CHUNK, end - position)
-            for address, target in sorted(
-                device.scan_pointers(position, count, entries)
-            ):
-                yield address, target
+            try:
+                references = device.scan_pointers(position, count, entries, pointer_size=self.pointer_size)
+            except gpu.BackendError as exc:
+                gpu.fail_on_fallback(exc)
+                yield from super().iter_pointer_references(binary, position, position + count, entries)
+            else:
+                yield from sorted(references)
             position += count
 
     def iter_address_references(
@@ -593,6 +610,9 @@ class X86_64ISA(ISA):
         walks = self._stack_walks(function, block, instructions, window_start, window_length)
         return walks is not None and all(self._region_stays_clear(function, walk) for walk in walks)
 
+    def _needs_outline_stack_walk(self, function: "Function") -> bool:
+        return self.uses_red_zone(function)
+
     def _stack_walks(
         self,
         function: "Function",
@@ -603,11 +623,11 @@ class X86_64ISA(ISA):
     ) -> list[_StackWalk] | None:
         """Check the prefix and window, then return one walk per entry state."""
         key = id(function)
-        red_zone = self._outline_red_zone.get(key)
-        if red_zone is None:
-            red_zone = self.uses_red_zone(function)
-            self._outline_red_zone[key] = red_zone
-        if not red_zone:
+        needs_walk = self._outline_needs_walk.get(key)
+        if needs_walk is None:
+            needs_walk = self._needs_outline_stack_walk(function)
+            self._outline_needs_walk[key] = needs_walk
+        if not needs_walk:
             return []
         if not function.basic_blocks:
             return None
@@ -697,7 +717,7 @@ class X86_64ISA(ISA):
             submitted.append((index, function, walk))
 
         try:
-            verdicts = gpu.outline_stack_slots(rows, orders, requests) if submitted else ()
+            verdicts = gpu.outline_stack_slots(rows, orders, requests, pointer_size=self.pointer_size) if submitted else ()
         except gpu.BackendError as exc:
             gpu.fail_on_fallback(exc)
             verdicts = (None,) * len(submitted)
@@ -729,7 +749,7 @@ class X86_64ISA(ISA):
                     flags |= _StackFlags.DEFER  # Defer uncommon multi-access instructions.
                 elif access.ranges:
                     register, displacement, width = access.ranges[0]
-                    base = 1 if register == "RSP" else 2
+                    base = 1 if register == self.stack_register else 2
                 if instruction.type is InstructionType.RET:
                     flags |= _StackFlags.RETURN
                     if not self._is_near_return(instruction):
@@ -1143,7 +1163,7 @@ class X86_64ISA(ISA):
                 except _NotAdjustable:
                     unknown = True
                     return
-                if base in ("RSP", "RBP"):
+                if base in (self.stack_register, self.frame_register):
                     if width is None:
                         unknown = True
                         return
@@ -1202,7 +1222,7 @@ class X86_64ISA(ISA):
         if self._sleigher.spec.mnemonic(resolved).upper() == "LEA":
             try:
                 for operand in self._address_operands(resolved):
-                    if self._base_register(operand, data) in ("RSP", "RBP"):
+                    if self._base_register(operand, data) in (self.stack_register, self.frame_register):
                         return True
             except _NotAdjustable:
                 return True
@@ -1212,11 +1232,11 @@ class X86_64ISA(ISA):
             for state in instruction.modifies
             if state.kind is StateSpaceKind.REGISTER
         }
-        if not modified - {"RSP", "RBP"}:
+        if not modified - {self.stack_register, self.frame_register}:
             return False
         return any(
             self._uses_register_as_value(resolved, data, name)
-            for name in ("RSP", "RBP")
+            for name in (self.stack_register, self.frame_register)
         )
 
     def _access_range(
@@ -1227,7 +1247,7 @@ class X86_64ISA(ISA):
         rsp_delta: int,
         rbp_delta: int | None,
     ) -> tuple[int | None, int | None]:
-        origin = rsp_delta if base == "RSP" else rbp_delta
+        origin = rsp_delta if base == self.stack_register else rbp_delta
         if origin is None:
             return None, None
         start = origin + displacement
@@ -1281,8 +1301,8 @@ class X86_64ISA(ISA):
             raise ValueError(f"instruction {data.hex(' ')} at {instruction.address:#x} has no relative target field")
         _, offset, size = relative
 
-        displacement = new_target_address.value - (
-            instruction.address + instruction.length
+        displacement = self._sleigher.spec.relative_displacement(
+            resolved, bytes(data), new_target_address.value, instruction.address, size,
         )
         try:
             encoded = displacement.to_bytes(size, "little", signed=True)
@@ -1313,7 +1333,7 @@ class X86_64ISA(ISA):
         if instruction.type is InstructionType.OUTLINE_RESULT_CALL:
             flows_to = [
                 new_target_address,
-                Address.absolute(instruction.address + instruction.length),
+                Address.absolute(self._sleigher.spec.next_address(instruction.address, instruction.length)),
             ]
         else:
             flows_to = list(decoded.flows_to)
@@ -1438,8 +1458,7 @@ class X86_64ISA(ISA):
             flows_to=list(instruction.flows_to),
         )
 
-    @staticmethod
-    def _is_fallthrough(instruction: Instruction) -> bool:
+    def _is_fallthrough(self, instruction: Instruction) -> bool:
         if not instruction.flows_to:
             # Before code-flow recovery both lists are empty.  Once recovery
             # has run, an instruction with incoming edges but no outgoing edge
@@ -1454,12 +1473,11 @@ class X86_64ISA(ISA):
 
         # flows_from holds predecessor addresses, not the instruction's own
         # address, so the fallthrough is always relative to this instruction.
-        return target.value == instruction.address + instruction.length
+        return target.value == self._sleigher.spec.next_address(instruction.address, instruction.length)
 
-    @staticmethod
-    def _modifies_rsp(instruction: Instruction) -> bool:
+    def _modifies_rsp(self, instruction: Instruction) -> bool:
         return any(
-            state.kind is StateSpaceKind.REGISTER and state.name == "RSP"
+            state.kind is StateSpaceKind.REGISTER and state.name == self.stack_register
             for state in instruction.modifies
         )
 
@@ -1487,7 +1505,7 @@ class X86_64ISA(ISA):
             base = self._base_register(operand, data)
             # Only RSP changes when the outliner replaces the source region
             # with a call.  RBP is callee-saved and must keep its displacement.
-            if base != "RSP":
+            if base != self.stack_register:
                 continue
 
             field = self._modrm_displacement(data, operand.offset)
@@ -1549,12 +1567,12 @@ class X86_64ISA(ISA):
                 base = self._base_register(
                     operand, instruction.original_data
                 )
-                if base not in ("RSP", "RBP"):
+                if base not in (self.stack_register, self.frame_register):
                     continue
                 displacement = self._address_displacement(
                     operand, instruction.original_data
                 )
-                if base == "RSP":
+                if base == self.stack_register:
                     if rsp_delta + displacement < rsp_delta:
                         return True
                 else:
@@ -1610,8 +1628,8 @@ class X86_64ISA(ISA):
         ):
             # Calls restore RSP when they return; returns end the block.
             return _StackOp.KEEP, 0
-        modifies_rsp = self._modifies_register(instruction, "RSP")
-        if not modifies_rsp and not self._modifies_register(instruction, "RBP"):
+        modifies_rsp = self._modifies_register(instruction, self.stack_register)
+        if not modifies_rsp and not self._modifies_register(instruction, self.frame_register):
             return _StackOp.KEEP, 0
         key = instruction.original_data, modifies_rsp
         transfer = self._stack_operation_cache.get(key)
@@ -1632,26 +1650,26 @@ class X86_64ISA(ISA):
         info = self._opcode_info(data)
         if info is None:
             return _StackOp.UNKNOWN, 0
-        rex_w, rex_b, rex_r, has_66, opcode_index, opcode = info
+        full_width, rex_b, rex_r, has_66, opcode_index, opcode = info
 
         if mnemonic == "PUSH":
             if has_66:
                 return _StackOp.UNKNOWN, 0
             return _StackOp.PUSH, -self.pointer_size
-        if mnemonic.startswith("POP"):
-            if has_66:
+        if mnemonic in ("POP", "POPF", "POPFD", "POPFQ"):
+            if has_66 or (self.pointer_size == 4 and opcode == 0x8F):
                 return _StackOp.UNKNOWN, 0
             if opcode == 0x5C and not rex_b:
                 # pop rsp takes its new value from memory.
                 return _StackOp.UNKNOWN, 0
             operation = _StackOp.POP_FRAME if opcode == 0x5D and not rex_b else _StackOp.POP
             return operation, self.pointer_size
-        if mnemonic == "LEAVE":
+        if mnemonic == "LEAVE" and not has_66:
             return _StackOp.LEAVE, self.pointer_size
         if mnemonic == "ENTER":
             return _StackOp.UNKNOWN, 0
 
-        if opcode in (0x89, 0x8B) and rex_w and not has_66:
+        if opcode in (0x89, 0x8B) and full_width and not has_66:
             if opcode_index + 1 >= len(data):
                 return _StackOp.UNKNOWN, 0
             modrm = data[opcode_index + 1]
@@ -1683,7 +1701,7 @@ class X86_64ISA(ISA):
                 return _StackOp.CLEAR_FRAME, 0
 
         if mnemonic in ("SUB", "ADD") and opcode in (0x83, 0x81):
-            if not rex_w or has_66 or rex_b or rex_r:
+            if not full_width or has_66 or rex_b or rex_r:
                 return _StackOp.UNKNOWN, 0
             modrm_index = opcode_index + 1
             if modrm_index >= len(data):
@@ -1734,7 +1752,7 @@ class X86_64ISA(ISA):
                     has_66 = True
                 index += 1
                 continue
-            if 0x40 <= byte <= 0x4F:
+            if self.pointer_size == 8 and 0x40 <= byte <= 0x4F:
                 rex = byte
                 index += 1
                 continue
@@ -1742,7 +1760,7 @@ class X86_64ISA(ISA):
         if index >= len(data):
             return None
         return (
-            bool(rex & 0x08),
+            self.pointer_size == 4 or bool(rex & 0x08),
             bool(rex & 0x01),
             bool(rex & 0x04),
             has_66,
@@ -1845,7 +1863,7 @@ class X86_64ISA(ISA):
     def _uses_rsp_as_value(
         self, resolved: ResolvedConstructor, data: bytes
     ) -> bool:
-        return self._uses_register_as_value(resolved, data, "RSP")
+        return self._uses_register_as_value(resolved, data, self.stack_register)
 
     def _uses_register_as_value(
         self,
@@ -1885,3 +1903,9 @@ class X86_64ISA(ISA):
             return False
 
         return walk(resolved, False)
+
+
+class X86_64ISA(X86ISA):
+    """x86-64 long mode."""
+
+    name = "x86_64"

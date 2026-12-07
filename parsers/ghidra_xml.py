@@ -27,10 +27,13 @@ def is_supported(filename: str) -> bool:
 
     try:
         root = ET.parse(filename).getroot()
-    except (ET.ParseError, OSError):
+        if root.tag != "PROGRAM":
+            return False
+        _detect_isa(root)
+    except (ET.ParseError, OSError, ParseError):
         return False
 
-    return root.tag == "PROGRAM"
+    return True
 
 
 def parse(filename: str) -> ParseResult:
@@ -117,16 +120,21 @@ def _detect_isa(root: ET.Element) -> str:
         raise ParseError("Ghidra XML is missing the PROCESSOR element")
 
     language = processor.get("LANGUAGE_PROVIDER", "")
-    parts = [part.strip().upper() for part in language.split(":") if part.strip()]
+    parts = [part.strip().upper() for part in language.split(":")] if language.strip() else []
     if parts and parts[0] == "X86":
-        if "64" in parts:
+        if parts[1:4] == ["LE", "64", "DEFAULT"]:
             return "x86_64"
-        if "32" in parts:
+        if parts[1:4] == ["LE", "32", "DEFAULT"]:
             return "x86"
+        raise ParseError(f"unsupported Ghidra processor: {language!r}")
 
     name = (processor.get("NAME") or "").lower()
     address_model = (processor.get("ADDRESS_MODEL") or "").lower()
     if name in ("x86", "x86_64", "x86-64"):
+        if (processor.get("ENDIAN") or "little").lower() != "little":
+            raise ParseError(f"unsupported Ghidra processor endianness: {processor.get('ENDIAN')!r}")
+        if "16" in address_model:
+            raise ParseError(f"unsupported Ghidra x86 address model: {address_model!r}")
         return "x86_64" if ("64" in name or "64" in address_model) else "x86"
 
     if parts and parts[0] == "RISCV":

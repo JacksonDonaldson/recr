@@ -116,11 +116,12 @@ def _layout(arch: str) -> Layout:
     )
 
 
+X86_32 = "x86"
 X86_64 = "x86_64"
 RISCV32 = "riscv32"
 RISCV64 = "riscv64"
 AARCH64 = "aarch64"
-ARCHES = (X86_64, RISCV32, RISCV64, AARCH64)
+ARCHES = (X86_64, X86_32, RISCV32, RISCV64, AARCH64)
 X86_LAYOUT = _layout(X86_64)
 
 # Compatibility aliases for mutation_check.py, which mutates the native build.
@@ -137,6 +138,20 @@ def _target(arch: str) -> Target:
             runner=None,
             sysroot=None,
             native=True,
+        )
+
+    if arch == X86_32:
+        return Target(
+            name=arch,
+            configure_host="i686-linux-musl",
+            compiler=os.environ.get("X86_CC") or shlex.join([
+                os.environ.get("ZIG", "zig"), "cc", "-target", "x86-linux-musl",
+            ]),
+            runner=os.environ.get("X86_QEMU") or shutil.which("qemu-i386-static") or shutil.which("qemu-i386"),
+            sysroot=None,
+            native=False,
+            cflags=(*CFLAGS, "-fno-stack-protector", "-fno-sanitize=all"),
+            ldflags=(*LDFLAGS, "-static"),
         )
 
     if arch in (RISCV32, RISCV64, AARCH64):
@@ -1022,6 +1037,9 @@ def main(argv: list[str] | None = None) -> int:
     corpus: grep_corpus.Corpus | None = None
     corpus_expected: dict[str, grep_corpus.RunResult] | None = None
     if not args.baseline_only:
+        if target.name == X86_32:
+            _run([sys.executable, "-m", "pytest", "-q", "test/test_recr_x86.py", "-k", "outline"],
+                 cwd=PROJECT_ROOT, log_name="outline-x86.log", logs=layout.logs)
         if target.name == AARCH64:
             _check_a64_outline(layout, target)
         corpus, corpus_expected = _grep_corpus_baseline(layout, target)

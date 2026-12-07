@@ -12,6 +12,9 @@ from isa.cortex_m3 import encoding as thumb
 from isa.riscv.encoding import JUMP
 
 
+X86_MACHINES = ("EM_386", "EM_X86_64")
+
+
 @dataclass(frozen=True)
 class Target:
     isa: str
@@ -29,7 +32,7 @@ class Target:
             return "x86_64-w64-mingw32-gcc"
         return {
             "EM_AARCH64": "aarch64-linux-gnu-gcc",
-            "EM_X86_64": "gcc", "EM_ARM": "arm-none-eabi-gcc", "EM_RISCV": "riscv64-linux-gnu-gcc",
+            "EM_386": "gcc", "EM_X86_64": "gcc", "EM_ARM": "arm-none-eabi-gcc", "EM_RISCV": "riscv64-linux-gnu-gcc",
         }[self.machine]
 
     @property
@@ -38,22 +41,24 @@ class Target:
 
     @property
     def alignment(self) -> int:
-        if self.machine == "EM_X86_64":
+        if self.machine in X86_MACHINES:
             return 1
         return 2 if self.machine == "EM_ARM" or self.compressed else 4
 
     @property
     def jump_size(self) -> int:
-        return 5 if self.machine == "EM_X86_64" else 4
+        return 5 if self.machine in X86_MACHINES else 4
 
     @property
     def landing_pad(self) -> bytes:
-        return b"\xf3\x0f\x1e\xfa" if self.machine == "EM_X86_64" else b""
+        if self.machine in X86_MACHINES:
+            return b"\xf3\x0f\x1e" + (b"\xfa" if self.bits == 64 else b"\xfb")
+        return b""
 
     @property
     def compiler_flags(self) -> tuple[str, ...]:
-        if self.machine == "EM_X86_64":
-            return ("-m64",)
+        if self.machine in X86_MACHINES:
+            return ("-m64",) if self.bits == 64 else ("-m32", "-ffreestanding")
         if self.machine == "EM_ARM":
             return ("-mcpu=cortex-m3", "-mthumb", "-mfloat-abi=soft", "-ffreestanding")
         if self.machine == "EM_AARCH64":
@@ -72,7 +77,7 @@ class Target:
             or elf.elfclass != self.bits or not elf.little_endian
         ):
             return False
-        if self.machine == "EM_X86_64":
+        if self.machine in X86_MACHINES:
             return True
         if self.machine == "EM_ARM":
             return _is_armv7m(elf)
@@ -89,6 +94,10 @@ class Target:
                 return thumb.jump(source, destination)
             except ValueError as exc:
                 raise ValueError(f"cannot encode Thumb B.W from {source:#x} to {destination:#x}. {exc}") from exc
+        if self.machine == "EM_386":
+            if not 0 <= source < 1 << 32 or not 0 <= destination < 1 << 32:
+                raise ValueError(f"x86-32 jump from {source:#x} to {destination:#x} is outside the 32-bit address space")
+            return b"\xe9" + ((destination - source - 5) & 0xFFFFFFFF).to_bytes(4, "little")
         try:
             if self.machine == "EM_RISCV":
                 if source % self.alignment or destination % self.alignment:
@@ -104,7 +113,7 @@ class Target:
             raise ValueError(f"cannot encode jump from {source:#x} to {destination:#x} using {jump}. {detail}") from exc
 
     def padding(self, size: int) -> bytes:
-        if self.machine == "EM_X86_64":
+        if self.machine in X86_MACHINES:
             return b"\x90" * size
         if self.machine == "EM_ARM":
             if size % 2:
@@ -120,6 +129,7 @@ class Target:
         return b"\x13\x00\x00\x00" * word + (b"\x01\x00" if remainder else b"")
 
 
+X86_32 = Target("x86", "EM_386", 32)
 X86_64 = Target("x86_64", "EM_X86_64", 64)
 CORTEX_M3 = Target("cortex_m3", "EM_ARM", 32, 0x05000200)
 AARCH64 = Target("aarch64", "EM_AARCH64", 64)
@@ -148,6 +158,8 @@ def _is_armv7m(elf: ELFFile) -> bool:
 
 def raw_target(isa: str, riscv: object) -> Target:
     """Select an extension ABI for an image with no executable header."""
+    if isa == X86_32.isa:
+        return X86_32
     if isa == X86_64.isa:
         return X86_64
     if isa == CORTEX_M3.isa:
@@ -180,6 +192,10 @@ def executable_target(elf: ELFFile) -> Target:
         raise ValueError(
             f"recr requires a little-endian loadable ELF. Received a {endian} {elf.header.e_type} ELF"
         )
+    if elf.header.e_machine == "EM_386" and elf.elfclass == 32:
+        if pie:
+            raise ValueError("position-independent x86-32 ELF is unsupported")
+        return X86_32
     if elf.header.e_machine == "EM_X86_64" and elf.elfclass == 64:
         return replace(X86_64, position_independent=True) if pie else X86_64
     if elf.header.e_machine == "EM_AARCH64" and elf.elfclass == 64 and elf.header.e_flags == 0:

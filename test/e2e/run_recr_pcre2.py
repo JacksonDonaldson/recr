@@ -28,11 +28,12 @@ HERE = Path(__file__).resolve().parent
 PE_CFG = "pe-x86_64-cfg"
 PE_DLLS = ("pe-x86_64-dll", PE_CFG)
 PE_ARCHES = ("pe-x86_64", "pe-x86_64-aslr", *PE_DLLS)
-ELF_ARCHES = ("x86_64", "riscv32", "riscv64", "cortex_m3", "aarch64")
+ELF_ARCHES = ("x86_64", "x86", "riscv32", "riscv64", "cortex_m3", "aarch64")
 ARCHES = (*ELF_ARCHES, *PE_ARCHES)
 ARM_FLAGS = ("-mcpu=cortex-m3", "-mthumb", "-mfloat-abi=soft", "-mpure-code")
 RV32_FLAGS = ("-march=rv32imafdc", "-mabi=ilp32d")
 QEMU_RUNNERS = {
+    "x86": ("X86_QEMU", "qemu-i386"),
     "riscv32": ("RISCV32_QEMU", "qemu-riscv32"),
     "riscv64": ("RISCV64_QEMU", "qemu-riscv64"),
     "aarch64": ("AARCH64_QEMU", "qemu-aarch64"),
@@ -88,6 +89,7 @@ def _runner(arch: str) -> str:
 
 def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]:
     arm = arch == "cortex_m3"
+    x86 = arch == "x86"
     rv32 = arch == "riscv32"
     rv64 = arch == "riscv64"
     aarch64 = arch == "aarch64"
@@ -104,6 +106,10 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
         compiler = shlex.split(os.environ.get("RISCV32_CC", "riscv64-linux-gnu-gcc"))
         target_flags = RV32_FLAGS
         cmake_compiler = [os.environ.get("ZIG", "zig"), "cc", "-target", "riscv32-linux-musl"]
+    elif x86:
+        compiler = ["gcc"]
+        target_flags = ("-m32",)
+        cmake_compiler = shlex.split(_target(arch).compiler)
     else:
         compiler = shlex.split(_target(arch).compiler)
         target_flags = ("-mno-relax",) if rv64 else ()
@@ -116,16 +122,16 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
         # Zig's debug instrumentation adds a final non-returning call to some
         # functions and pushes the matchers outside a single JAL's reach.
         build_flags = (*flags, "-mno-relax", "-fno-stack-protector", "-fno-sanitize=all")
-    elif aarch64:
+    elif aarch64 or x86:
         build_flags = (*flags, "-fno-stack-protector", "-fno-sanitize=all")
     options = []
-    if arm or rv32 or rv64 or aarch64 or pe:
+    if arm or rv32 or rv64 or aarch64 or pe or x86:
         options += ["-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY"]
     if arm:
         options += ["-DCMAKE_SYSTEM_NAME=Generic"]
     elif pe:
         options += ["-DCMAKE_SYSTEM_NAME=Windows", "-DCMAKE_SYSTEM_PROCESSOR=x86_64"]
-    elif rv32 or rv64 or aarch64:
+    elif rv32 or rv64 or aarch64 or x86:
         options += ["-DCMAKE_SYSTEM_NAME=Linux", f"-DCMAKE_SYSTEM_PROCESSOR={arch}"]
     build = layout.root / "build"
     _run([
@@ -170,8 +176,10 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
             "-nostartfiles", "--specs=nosys.specs", f"-Wl,-T,{HERE / 'cortex_m3.ld'}",
             str(HERE / "recr_pcre2_cortex_io.c"),
         ]
-    elif rv32 or aarch64:
+    elif rv32 or aarch64 or x86:
         link += ["-static"]
+        if x86 and Path(cmake_compiler[0]).name == "zig":
+            link += ["-Wl,--image-base=0x8048000"]
     elif rv64:
         link += ["-Wl,--no-relax"]
     _run([
@@ -244,11 +252,12 @@ def _typed_export(layout: Layout, binary: Path, arch: str, compiler: list[str],
     bias = 0x10000000 if pe else 0
     symbols = _pe_symbols(binary, compiler) if pe else _symbols(binary)
     path = layout.results / "pcre2test.typed.xml"
-    if arch in ("riscv32", "aarch64") or pe:
+    if arch in ("x86", "riscv32", "aarch64") or pe:
         # Use exact symbol extents for the hooks and spares. This avoids
         # decompiling the several megabytes of statically linked Zig runtime.
         root = ET.Element("PROGRAM")
         language = {
+            "x86": "x86:LE:32:default:gcc",
             "riscv32": "RISCV:LE:32:default:gcc",
             "aarch64": "AARCH64:LE:64:v8A:default",
         }.get(arch, "x86:LE:64:default:windows")
@@ -522,7 +531,7 @@ def _check(layout: Layout, arch: str, *, cuda: bool) -> None:
     _run([*command, "-o", str(output), "-r", str(receipt), "--patchstream", str(patch), *extension],
          cwd=layout.root, log_name="recr.log", logs=layout.logs)
     _verify_codezipped(binary, output, receipt)
-    _replay(binary, output, patch, receipt, 32 if arch in ("riscv32", "cortex_m3") else 64)
+    _replay(binary, output, patch, receipt, 32 if arch in ("x86", "riscv32", "cortex_m3") else 64)
     if arch in PE_ARCHES:
         original, hooked = PE(binary), PE(output)
         relocatable = arch != "pe-x86_64"

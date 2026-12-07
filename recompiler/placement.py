@@ -8,17 +8,21 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from elftools.elf.elffile import ELFFile
-from elftools.elf.enums import ENUM_RELOC_TYPE_x64
+from elftools.elf.enums import ENUM_RELOC_TYPE_i386, ENUM_RELOC_TYPE_x64
 from elftools.elf.relocation import RelocationSection
 
 from ir import Address, Instruction, InstructionType, JumpRange
 from isa.isa import ISA
 from isa.riscv.encoding import UPPER, relative_immediate
-from isa.x86_64 import X86_64ISA
+from isa.x86_64 import X86ISA
 from recompiler import aarch64, arm, coff, riscv
 from recompiler.exports import Exports
 from recompiler.target import X86_64, Target
 
+
+_I386_RELOCATION_NAMES = {value: name for name, value in ENUM_RELOC_TYPE_i386.items()}
+_I386_RELOCATION_FORMATS = {1: (4, False, False), 2: (4, False, True), 4: (4, False, True)}
+_I386_RELOCATION_MASK = (1 << 32) - 1
 
 _X86_RELOCATION_NAMES = {value: name for name, value in ENUM_RELOC_TYPE_x64.items()}
 # R_X86_64_64, PC32, PLT32, 32, 32S, and PC64.
@@ -151,14 +155,21 @@ class Object:
                 if not isinstance(section, RelocationSection) or section["sh_info"] not in sections:
                     continue
                 explicit = section.is_RELA()
-                if not explicit and target.machine != "EM_ARM":
+                if not explicit and target.machine not in ("EM_ARM", "EM_386"):
                     raise ValueError(f"extension relocations require explicit addends. Section {section.name!r} uses REL")
                 destination = sections[section["sh_info"]]
                 for entry in section.iter_relocations():
                     kind = entry["r_info_type"]
                     if kind and not (target.machine == "EM_RISCV" and kind == riscv.RELAX):
                         offset = entry["r_offset"]
-                        addend = entry["r_addend"] if explicit else arm.implicit_addend(destination.data, offset, kind)
+                        if explicit:
+                            addend = entry["r_addend"]
+                        elif target.machine == "EM_386":
+                            if offset + 4 > len(destination.data):
+                                raise ValueError(f"truncated i386 relocation field at {destination.name}+{offset:#x}")
+                            addend = int.from_bytes(destination.data[offset:offset + 4], "little", signed=True)
+                        else:
+                            addend = arm.implicit_addend(destination.data, offset, kind)
                         destination.relocations.append(Relocation(
                             offset, kind, _symbol(symtab.get_symbol(entry["r_info_sym"]), target), addend,
                         ))
@@ -180,6 +191,8 @@ def _relocation_name(kind: int, target: Target) -> str:
         return arm.relocation_name(kind)
     if target.machine == "EM_AARCH64":
         return aarch64.relocation_name(kind)
+    if target.machine == "EM_386":
+        return _I386_RELOCATION_NAMES.get(kind, f"i386 relocation type {kind}")
     return _X86_RELOCATION_NAMES.get(kind, f"x86-64 relocation type {kind}")
 
 
@@ -230,10 +243,13 @@ def validate_relocations(object_: Object, imports: dict[str, int], target: Targe
                 elif target.machine == "EM_AARCH64":
                     width, signed = aarch64.validate_relocation(section, relocation, target.position_independent)
                 else:
-                    if relocation.kind not in _X86_RELOCATION_FORMATS:
-                        raise ValueError(f"unsupported x86-64 relocation {relocation.kind}")
-                    size, signed, relative = _X86_RELOCATION_FORMATS[relocation.kind]
+                    formats = _I386_RELOCATION_FORMATS if target.machine == "EM_386" else _X86_RELOCATION_FORMATS
+                    if relocation.kind not in formats:
+                        raise ValueError(f"unsupported {target.isa} relocation {relocation.kind}")
+                    size, signed, relative = formats[relocation.kind]
                     width = None if relative else size
+                    if target.machine == "EM_386" and value is not None:
+                        value &= _I386_RELOCATION_MASK
                 if target.pe_image_base is None and target.position_independent and target.machine != "EM_AARCH64":
                     kind = relocation.kind
                     absolute = symbol.section == "SHN_ABS"
@@ -431,7 +447,7 @@ def _instructions(section: Section, isa: ISA, target: Target = X86_64) -> list[_
                 if kind in riscv.BRANCH_RELOCS and len(raw) != original.length:
                     section.promoted_branches[offset] = branch_offset
         else:
-            assert isinstance(isa, X86_64ISA)
+            assert isinstance(isa, X86ISA)
             resolved = isa._sleigher.spec.resolve(raw, isa._sleigher.context)
             relative = isa._sleigher.spec.relative_target(resolved, raw, offset)
             for location in range(offset, following):
@@ -590,7 +606,7 @@ def place(
         address = space.allocate(len(section.data), alignment, section.permissions, bounds=bounds, near=near)
         if address is not None:
             section.fragments.append(Fragment(address, bytearray(section.data)))
-        elif target.pe_image_base is not None or target.machine in ("EM_ARM", "EM_AARCH64"):
+        elif target.pe_image_base is not None or target.machine in ("EM_ARM", "EM_AARCH64", "EM_386"):
             raise ValueError(
                 f"insufficient cleared space for {section.name} ({len(section.data)} contiguous bytes). "
                 f"The section {space.describe_capacity(alignment, section.permissions, bounds)}"
@@ -631,7 +647,7 @@ def place(
                 elif target.machine == "EM_AARCH64":
                     aarch64.apply(section, relocation, resolve)
                 else:
-                    _apply_x86(object_, section, relocation, imports, isa)
+                    _apply_x86(object_, section, relocation, imports, isa, target)
             except ValueError as exc:
                 site = relocation.describe(section, _relocation_name(relocation.kind, target))
                 errors.append(f"{site} failed. {exc}")
@@ -654,11 +670,12 @@ def _symbol_address(object_: Object, symbol: Symbol, addend: int, imports: dict[
 
 def _apply_x86(
     object_: Object, section: Section, relocation: Relocation,
-    imports: dict[str, int], isa: ISA,
+    imports: dict[str, int], isa: ISA, target: Target,
 ) -> None:
-    if relocation.kind not in _X86_RELOCATION_FORMATS:
-        raise ValueError(f"unsupported x86-64 relocation {relocation.kind} in {section.name}")
-    width, signed, relative = _X86_RELOCATION_FORMATS[relocation.kind]
+    formats = _I386_RELOCATION_FORMATS if target.machine == "EM_386" else _X86_RELOCATION_FORMATS
+    if relocation.kind not in formats:
+        raise ValueError(f"unsupported {target.isa} relocation {relocation.kind} in {section.name}")
+    width, signed, relative = formats[relocation.kind]
     offset = relocation.offset
     if section.instruction_addresses:
         starts = [start for start in section.instruction_addresses if start <= offset]
@@ -682,4 +699,6 @@ def _apply_x86(
 
     if relative:
         value -= address
+    if target.machine == "EM_386":
+        value &= _I386_RELOCATION_MASK
     section.write_word(address, value, width, signed=signed)

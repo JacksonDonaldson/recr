@@ -1,0 +1,333 @@
+"""IA-32 decode, state effects, reference scanning, and relinking."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import subprocess
+
+import pytest
+
+from binary.raw import RawBinary, Region
+from ir import Address, InstructionType
+from isa import X86_32ISA
+from recompiler.target import X86_32
+
+
+# State pairs are writes and reads, using canonical registers and the width
+# declared by the operand. The cases cover legacy and modern encodings.
+STATE_CASES = (
+    ("inc eax", "40", "EAX:4 flags:1", "EAX:4"),
+    ("mov bl, ah", "88e3", "EBX:4", "EAX:4"),
+    ("inc cx", "6641", "ECX:4 flags:1", "ECX:4"),
+    ("mov eax, [esp+4]", "8b442404", "EAX:4", "ESP:4 ram:4"),
+    ("a16 mov eax, [bp+si+1]", "678b4201", "EAX:4", "EBP:4 ESI:4 SS:2 ram:4"),
+    ("mov eax, [fs:dword 0]", "64a100000000", "EAX:4", "FS:2 FS_OFFSET:4 ram:4"),
+    ("mov eax, [dword 0x12345678]", "a178563412", "EAX:4", "ram:4"),
+    ("mov [dword 0x12345678], eax", "a378563412", "ram:4", "EAX:4"),
+    ("lea eax, [0x12345678]", "8d0578563412", "EAX:4", ""),
+    ("bswap eax", "0fc8", "EAX:4", "EAX:4"),
+    ("rep movsb", "f3a4", "ECX:4 EDI:4 ESI:4 ram:1", "ECX:4 EDI:4 ES:2 ESI:4 flags:1 ram:1"),
+    ("cmovz eax, ebx", "0f44c3", "EAX:4", "EBX:4 flags:1"),
+    ("addps xmm0, xmm1", "0f58c1", "ZMM0:64", "ZMM0:64 ZMM1:64"),
+    ("paddb mm0, mm1", "0ffcc1", "MM0:8", "MM0:8 MM1:8"),
+    ("paddb xmm0, xmm1", "660ffcc1", "ZMM0:64", "ZMM0:64 ZMM1:64"),
+    ("vpaddb xmm0, xmm0, xmm1", "c5f9fcc1", "ZMM0:64", "ZMM0:64 ZMM1:64"),
+    ("vpaddd zmm0, zmm1, zmm2", "62f17548fec2", "ZMM0:64", "ZMM0:64 ZMM1:64 ZMM2:64"),
+    ("fadd st0, st1", "d8c1", "FPUInstructionPointer:4 ST0:10", "ST0:10 ST1:10"),
+    ("fnstsw ax", "dfe0", "EAX:4", "FPUStatusWord:2"),
+    ("fwait", "9b", "", ""),
+    ("mov eax, cr0", "0f20c0", "EAX:4", "CR0:4"),
+    ("lock xadd [eax], ebx", "f00fc118", "EBX:4 flags:1 ram:4", "EAX:4 EBX:4 ram:4"),
+    ("seto al", "0f90c0", "EAX:4", "flags:1"),
+    ("imul eax, ebx, 3", "6bc303", "EAX:4 flags:1", "EAX:4 EBX:4 flags:1"),
+    ("enter 16, 0", "c8100000", "EBP:4 ESP:4 ram:1", "EBP:4 ESP:4"),
+    ("popa", "61", "EAX:4 EBP:4 EBX:4 ECX:4 EDI:4 EDX:4 ESI:4 ESP:4", "ESP:4 ram:1"),
+    ("endbr32", "f30f1efb", "", ""),
+)
+
+MALFORMED = (
+    "0f", "26", "66", "67", "f0", "f2", "f3", "8f", "8ff8", "8dc0",
+    "0f73c001", "c5f8", "c7f9", "d9d1", "fffe", "f089c0",
+)
+
+
+class Image:
+    def __init__(self, data: bytes, base: int = 0x1000) -> None:
+        self.data = data
+        self.base = base
+
+    def read(self, address: int, size: int) -> bytes:
+        offset = address - self.base
+        if not 0 <= offset <= offset + size <= len(self.data):
+            raise ValueError("unmapped read")
+        return self.data[offset:offset + size]
+
+
+@pytest.fixture(scope="module")
+def isa() -> X86_32ISA:
+    return X86_32ISA()
+
+
+@pytest.fixture(scope="module")
+def assembled(tmp_path_factory) -> bytes:
+    directory = tmp_path_factory.mktemp("x86-corpus")
+    source, output = directory / "cases.asm", directory / "cases.bin"
+    source.write_text("bits 32\n" + "\n".join(asm for asm, *_ in STATE_CASES) + "\n")
+    subprocess.run(["nasm", "-f", "bin", source, "-o", output], check=True)
+    return output.read_bytes()
+
+
+def test_assembled_corpus_state_truncation_and_relocation(isa: X86_32ISA, assembled: bytes) -> None:
+    assert assembled == b"".join(bytes.fromhex(raw) for _, raw, *_ in STATE_CASES)
+    for asm, raw, writes, reads in STATE_CASES:
+        data = bytes.fromhex(raw)
+        start, destination = 0x1000, 0x8048001
+        original = isa.disassemble(Image(data, start), start)
+        assert original.original_data == data, asm
+        assert {f"{s.name}:{s.size}" for s in original.modifies} == set(writes.split()), asm
+        assert {f"{s.name}:{s.size}" for s in original.depends_on} == set(reads.split()), asm
+        for length in range(1, len(data)):
+            with pytest.raises(ValueError, match="cannot decode"):
+                isa.disassemble(Image(data[:length], start), start)
+        if asm.startswith(("fadd", "fnstsw", "endbr32")):
+            assert not isa.is_outlinable(original), asm
+            assert not isa.can_encode(original, destination), asm
+            with pytest.raises(ValueError, match="cannot move"):
+                isa.relocate_instruction(original, destination)
+            continue
+        assert isa.can_encode(original, destination), asm
+        assert isa.relocate_instruction(original, destination) == isa.disassemble(Image(data, destination), destination)
+
+
+@pytest.mark.parametrize("data", MALFORMED)
+def test_malformed_encodings(isa: X86_32ISA, data: str) -> None:
+    with pytest.raises(ValueError, match="cannot decode"):
+        isa.disassemble(Image(bytes.fromhex(data)), 0x1000)
+
+
+@pytest.mark.parametrize(("raw", "address", "target", "fallthrough"), [
+    ("ebfd", 0, 0xFFFFFFFF, None),
+    ("7502", 0xFFFFFFFC, 0, 0xFFFFFFFE),
+    ("e9fb000000", 0xFFFFFF00, 0, None),
+    ("660f850300", 0x8041000, 0x1008, 0x8041005),
+    ("66e90100", 0x8041000, 0x1005, None),
+    ("67e2fd", 0x23456, 0x23456, 0x23459),
+    ("66e80100", 0x8041000, 0x1005, 0x8041004),
+    ("66c7f80100", 0x8041000, 0x8041006, 0x8041005),
+])
+def test_flow_targets(isa, raw, address, target, fallthrough) -> None:
+    image = Image(bytes.fromhex(raw), address)
+    flow = isa.decode_flows(image, address)
+    instruction = isa.disassemble(image, address)
+    assert tuple(instruction.flows_to) == flow.flows_to
+    assert flow.flows_to[0] == Address.absolute(target)
+    assert isa.fallthrough_target(instruction) == fallthrough
+
+
+@pytest.mark.parametrize(("mnemonic", "opcode", "size", "target", "destination"), [
+    ("jmp short", "eb", 1, 0x1081, 0x1000),
+    ("jnz short", "75", 1, 0x0f82, 0x1000),
+    ("jmp near", "e9", 4, 0xF0000100, 0x1000),
+    ("jnz near", "0f85", 4, 0x100, 0xF0001000),
+    ("jmp near word", "66e9", 2, 0x80, 0x1000),
+])
+def test_branch_retarget_matches_nasm(isa, tmp_path, mnemonic, opcode, size, target, destination) -> None:
+    template = Image(bytes.fromhex(opcode) + bytes(size), destination)
+    original = isa.disassemble(template, destination)
+    updated = isa.set_instruction_target(original, Address.absolute(target))
+    source, output = tmp_path / "branch.asm", tmp_path / "branch.bin"
+    # The NASM comparison uses the signed modular displacement explicitly for
+    # wrapped targets, which do not fit NASM's linear absolute-address syntax.
+    mask = (1 << (size * 8)) - 1
+    displacement = (target - destination - original.length) & mask
+    if displacement > mask // 2:
+        displacement -= mask + 1
+    source.write_text(f"bits 32\n{mnemonic} $ + ({original.length + displacement})\n")
+    subprocess.run(["nasm", "-f", "bin", source, "-o", output], check=True)
+    assert updated.original_data == output.read_bytes()
+    assert isa.can_encode(updated, destination + 1) == (size != 1 or displacement != -128)
+    if isa.can_encode(updated, destination + 1):
+        relocated = isa.relocate_instruction(updated, destination + 1)
+        assert relocated.flows_to[0] == Address.absolute(target)
+    else:
+        with pytest.raises(ValueError):
+            isa.relocate_instruction(updated, destination + 1)
+    if size == 1:
+        for distance in (-129, 128):
+            with pytest.raises(ValueError, match="does not fit"):
+                isa.set_instruction_target(original, Address.absolute(destination + original.length + distance))
+
+
+def test_call_stack_bias_and_pointer_scan(isa: X86_32ISA, tmp_path: Path) -> None:
+    call = isa.disassemble(Image(bytes.fromhex("e801000000")), 0x1000)
+    assert {state.name for state in call.depends_on} >= {"ESP", "EAX", "ECX", "EDX", "ram"}
+    assert not ({state.name for state in call.modifies} & {"EBP", "EBX", "ESI", "EDI"})
+    assert not isa.can_encode(call, 0x2000)
+    assert X86_32.jump(0x1000, 0xF0001000) == bytes.fromhex("e9fbffffef")
+    assert isa.set_instruction_target(isa.make_call_instruction(), Address.absolute(0xF0000000)).flows_to[0] == Address.absolute(0xF0000000)
+
+    mov = isa.disassemble(Image(bytes.fromhex("8b442404")), 0x1000)
+    assert isa.add_extra_stack_space(mov, 4).original_data == bytes.fromhex("8b442408")
+    # The absolute offset in a moffs operand can resemble ModRM/SIB bytes.
+    assert isa.is_outlinable(isa.disassemble(Image(bytes.fromhex("a104280000")), 0x1000))
+    for raw in (
+        "8b0424", "8b44247c", "8b440cff", "8b5429fc", "8b146d78563412",
+        "648b4424ff", "678b4201", "89e0", "bc24000000",
+    ):
+        assert not isa.is_outlinable(isa.disassemble(Image(bytes.fromhex(raw)), 0x1000)), raw
+
+    path = tmp_path / "pointers"
+    path.write_bytes(bytes.fromhex("78563412efcdab"))
+    image = RawBinary(path, [Region(0x1000, 0, 4, 5), Region(0x2000, 4, 3, 5)])
+    assert isa.try_interpret_as_pointer(image, 0x1000) == {Address.absolute(0x12345678)}
+    assert not isa.try_interpret_as_pointer(image, 0x1001)
+    assert not isa.try_interpret_as_pointer(image, 0x2000)
+
+
+def test_pc_relative_address_references(isa: X86_32ISA) -> None:
+    # call next; pop ebx; lea eax,[ebx+0x12f]; call thunk; add edx,0x128
+    # The thunk copies the saved EIP into EDX and returns.
+    image = Image(bytes.fromhex("e800000000 5b 8d832f010000 e806000000 81c228010000 8b1424c3"))
+    targets = {0x1134, 0x1139}
+    assert list(isa.iter_address_references(image, 0x1000, 0x101B, targets)) == [
+        (0x1006, 0x1134), (0x1011, 0x1139),
+    ]
+    assert list(isa.iter_address_references(image, 0x1000, 0x1006, targets)) == []
+
+
+@pytest.mark.parametrize(("split", "permissions", "gap", "found"), [
+    (3, 5, 0, True),  # Inside CALL.
+    (5, 5, 0, True),  # Between CALL and POP.
+    (6, 5, 0, True),  # Between POP and ADD.
+    (12, 5, 0, True),  # Between ADDs.
+    (15, 5, 0, True),  # Between ADD and LEA.
+    (16, 5, 0, True),  # Inside LEA.
+    (5, 4, 0, False),
+    (5, 5, 1, False),
+])
+def test_pc_relative_references_across_raw_mappings(
+    isa: X86_32ISA, tmp_path: Path, split: int, permissions: int, gap: int, found: bool,
+) -> None:
+    # CALL next; POP EBX; ADD EBX,1; ADD EBX,1; LEA EAX,[EBX+0x12d].
+    data = bytes.fromhex("e800000000 5b 81c301000000 83c301 8d832d010000")
+    path = tmp_path / "image"
+    path.write_bytes(data[:split] + b"unmapped" + data[split:])
+    start = 0x1000
+    second = start + split + gap
+    image = RawBinary(path, [
+        Region(start, 0, split, 5),
+        Region(second, split + len(b"unmapped"), len(data) - split, permissions),
+    ])
+    references = [
+        reference
+        for address, length in image.mapped_ranges()
+        for reference in isa.iter_address_references(image, address, address + length, {0x1134})
+    ]
+    assert references == ([(0x100F, 0x1134)] if found else [])
+    if found:
+        image.write(0x1011, b"\x2e")
+        assert list(isa.iter_address_references(image, start, start + len(data), {0x1134, 0x1135})) == [
+            (0x100F, 0x1135),
+        ]
+
+
+def test_modrm_and_sib_addressing_matrix(isa: X86_32ISA) -> None:
+    registers = ("EAX", "ECX", "EDX", "EBX", "ESP", "EBP", "ESI", "EDI")
+
+    def check(encoding: bytes, dependencies: set[str]) -> None:
+        instruction = isa.disassemble(Image(encoding), 0x1000)
+        assert instruction.original_data == encoding
+        assert {state.name for state in instruction.modifies} == {"EDX"}
+        assert {state.name for state in instruction.depends_on} == dependencies
+        assert isa.can_encode(instruction, 0x2011)
+        assert isa.relocate_instruction(instruction, 0x2011) == isa.disassemble(Image(encoding, 0x2011), 0x2011)
+
+    for mod in range(3):
+        displacement = (b"", b"\x80", bytes.fromhex("00000080"))[mod]
+        for rm, register in enumerate(registers):
+            if rm == 4:
+                continue
+            absolute = mod == 0 and rm == 5
+            encoded_displacement = bytes.fromhex("12345678") if absolute else displacement
+            check(bytes((0x8B, mod << 6 | 2 << 3 | rm)) + encoded_displacement,
+                  {"ram"} if absolute else {"ram", register})
+
+        for base, base_register in enumerate(registers):
+            for index, index_register in enumerate(registers):
+                for scale in range(4):
+                    absolute = mod == 0 and base == 5
+                    encoded_displacement = bytes.fromhex("12345678") if absolute else displacement
+                    encoding = bytes((0x8B, mod << 6 | 2 << 3 | 4, scale << 6 | index << 3 | base))
+                    dependencies = {"ram"}
+                    if not absolute:
+                        dependencies.add(base_register)
+                    if index != 4:
+                        dependencies.add(index_register)
+                    check(encoding + encoded_displacement, dependencies)
+
+    for rm, register in enumerate(registers):
+        check(bytes((0x8B, 0xD0 | rm)), {register})
+
+
+def test_condition_code_encodings(isa: X86_32ISA) -> None:
+    for condition in range(16):
+        for prefix, opcode, field in (
+            (b"", bytes((0x70 + condition,)), b"\x7f"),
+            (b"", bytes((0x0F, 0x80 + condition)), bytes.fromhex("f0ffffff")),
+            (b"\x66", bytes((0x0F, 0x80 + condition)), b"\xf0\xff"),
+        ):
+            encoding = prefix + opcode + field
+            address = 0x8048000
+            instruction = isa.disassemble(Image(encoding, address), address)
+            assert instruction.type is InstructionType.BRANCH
+            assert {state.name for state in instruction.depends_on} == {"flags"}
+            assert not instruction.modifies
+            target = address + len(encoding) + int.from_bytes(field, "little", signed=True)
+            if prefix:
+                target &= 0xFFFF
+            assert instruction.flows_to == [Address.absolute(target), Address.absolute(address + len(encoding))]
+            for length in range(1, len(encoding)):
+                with pytest.raises(ValueError, match="cannot decode"):
+                    isa.decode_flows(Image(encoding[:length], address), address)
+
+
+@pytest.mark.parametrize(("prefix", "suffix", "safe"), [
+    ("51 83c404", "83ec04 8b0424 83c404", False),  # Read the old push slot.
+    ("51 83c404", "83ec04 891424 8b0424 83c404", True),  # Overwrite it first.
+    ("8d5424fc", "8b02", False),  # LEA EDX,[ESP-4]; ...; MOV EAX,[EDX]
+    ("89e5 31c9 895424fc", "8b5429fc", False),  # MOV EDX,[ECX+EBP-4]
+    ("89e5 895424fc", "8b55f8", True),  # MOV EDX,[EBP-8]
+    ("895424fc 892500200000", "8b0d00200000 8b51fc", False),  # Spill ESP, then reload it.
+    ("89e5 895424fc 892d00200000", "8b0d00200000 8b51fc", False),  # Spill EBP.
+    ("895424fc 89542404", "8b5424f8", True),  # Store EDX through ESP.
+])
+def test_outlining_checks_stack_addresses_across_window(prefix: str, suffix: str, safe: bool) -> None:
+    from ir import Function
+    from uplifter import Uplifter
+
+    before = bytes.fromhex(prefix)
+    data = before + b"\x40" * 6 + bytes.fromhex(suffix) + b"\xc3"
+    function = Function("stack_slot", -1, 0x1000, len(data))
+    uplifter = Uplifter("x86", Image(data))
+    uplifter.uplift_function(function)
+    block, = function.basic_blocks
+    start = next(i for i, instruction in enumerate(block.instructions) if instruction.address == 0x1000 + len(before))
+    assert uplifter.isa.can_outline_region(function, block, block.instructions, start, 6) is safe
+
+@pytest.mark.parametrize("encoding", ["8ed2", "668ed2", "8e1424"])
+def test_mov_to_ss_is_an_outline_and_reordering_barrier(isa: X86_32ISA, encoding: str) -> None:
+    instruction = isa.disassemble(Image(bytes.fromhex(encoding)), 0x1000)
+    assert not isa.is_outlinable(instruction)
+    assert not isa.can_reorder_across(instruction)
+
+
+def test_outlining_preserves_mov_to_ss_successor() -> None:
+    from ir import Function
+    from uplifter import Uplifter
+
+    data = bytes.fromhex("8ed2") + b"\x40" * 6 + b"\xc3"
+    function = Function("load_ss", -1, 0x1000, len(data))
+    uplifter = Uplifter("x86", Image(data))
+    uplifter.uplift_function(function)
+    block, = function.basic_blocks
+    assert not uplifter.isa.can_outline_region(function, block, block.instructions, 1, 6)

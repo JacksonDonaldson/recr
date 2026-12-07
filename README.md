@@ -43,7 +43,7 @@ writes the modified binary.
 | `isa/isa.py` | ISA superclass and encoding contract |
 | [`isa/README.md`](isa/README.md) | ISA implementation guide |
 | `isa/sleigher/` | Direct parser/interpreter for compiled SLEIGH `.sla` files |
-| `isa/x86_64/`, `isa/riscv/` | x86-64, RV32, and RV64 backends with pinned SLEIGH specs |
+| `isa/x86_32.py`, `isa/x86_64/`, `isa/riscv/` | x86-32, x86-64, RV32, and RV64 backends with pinned SLEIGH specs |
 | `isa/cortex_m3/` | ARMv7-M Thumb-2 backend |
 | `isa/aarch64/` | Little-endian AArch64 backend |
 | `optimizers/function_remover.py` | Unreferenced-function removal |
@@ -102,7 +102,7 @@ modified:
 
 ## Recompilation with recr
 
-`recr` compiles a C extension for an x86-64, RV32, RV64, Cortex-M3, or AArch64 ELF using a
+`recr` compiles a C extension for an x86-32, x86-64, RV32, RV64, Cortex-M3, or AArch64 ELF using a
 typed Ghidra XML export. On x86-64, RISC-V, and AArch64, both `codezip` and `recr` accept
 statically and dynamically linked executables, including PIE, and shared objects.
 They translate Ghidra's PIE image base to ELF link-time addresses, which are
@@ -135,7 +135,7 @@ needs to use reclaimed space. With `-p`, the output binary is byte-for-byte
 identical to the original with the stream applied. If you also request a
 receipt, `modified` lists the stream's changed ranges and `freed` is empty.
 Each record contains a virtual address, a byte count, and that many replacement
-bytes. The address and count are unsigned little-endian words, 4 bytes on RV32
+bytes. The address and count are unsigned little-endian words, 4 bytes on x86-32, RV32,
 and Cortex-M3 and 8 bytes on RV64, x86-64, and AArch64. Records cover contiguous changed
 bytes within a file-backed mapping. A single all-`0xff` address word terminates
 the stream.
@@ -310,6 +310,13 @@ Each extension section needs one contiguous range. Hook jumps use Thumb `B.W` wi
 encoding range. Entry windows containing an IT block or a control transfer
 are rejected.
 
+### x86-32
+
+Use `isa: x86` in YAML or export `x86:LE:32:default` from Ghidra. Codezip and
+recr accept non-PIE Linux ELF32 executables and flat raw images. Recr compiles
+System V i386 extensions with `gcc -m32`. See the
+[x86-32 instruction inventory and rewriting limits](isa/x86_32.md).
+
 ### AArch64
 
 Use `isa: aarch64` in YAML or the Ghidra language `AARCH64:LE:64:v8A`.
@@ -345,10 +352,10 @@ network access, about 4 minutes):
 make -C test e2e
 ```
 
-The full check also runs on RV32 and RV64 under QEMU. Both backends support
-function removal, instruction relocation, and outlining.
+The full check also runs on x86-32, RV32, RV64, and AArch64 under QEMU.
 
 ```sh
+make -C test e2e-x86
 make -C test e2e-riscv
 make -C test e2e-riscv32
 make -C test e2e-aarch64
@@ -361,7 +368,7 @@ workload before and after codezip in a Cortex-M3 emulator.
 make -C test e2e-cortex-m3
 ```
 
-Run the stateful `recr` hook check against upstream `pcre2test` on x86-64,
+Run the stateful `recr` hook check against upstream `pcre2test` on x86-32, x86-64,
 RV32, RV64, Cortex-M3, and AArch64 ELF and on AMD64 Windows PE. See the [end-to-end test prerequisites](test/e2e/README.md#recr-hooks-in-upstream-pcre2test).
 
 ```sh

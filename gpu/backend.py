@@ -211,6 +211,7 @@ class Library:
             ctypes.c_int,
             ctypes.c_int64,
             ctypes.c_int64,
+            ctypes.c_int,
             ctypes.POINTER(ctypes.c_uint8),
             ctypes.POINTER(ctypes.c_uint8),
             ctypes.POINTER(ctypes.c_uint16),
@@ -275,7 +276,7 @@ class Library:
         lib.codezip_outline_stack_slots.argtypes = [
             ctypes.POINTER(ctypes.c_int32), ctypes.c_int,
             ctypes.POINTER(ctypes.c_int32), ctypes.c_int,
-            ctypes.POINTER(ctypes.c_int32), ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int32), ctypes.c_int, ctypes.c_int,
             ctypes.POINTER(ctypes.c_uint8),
         ]
         lib.codezip_outline_stack_slots.restype = ctypes.c_int
@@ -427,7 +428,9 @@ def outline_conflicts(rows: array) -> tuple[int, ...]:
     return tuple(out)
 
 
-def outline_stack_slots(rows: array, orders: array, sites: array) -> tuple[bool | None, ...]:
+def outline_stack_slots(
+    rows: array, orders: array, sites: array, *, pointer_size: int = 8,
+) -> tuple[bool | None, ...]:
     """Return dead-slot verdicts, with None for walks deferred to the CPU."""
     if not sites:
         return ()
@@ -435,8 +438,9 @@ def outline_stack_slots(rows: array, orders: array, sites: array) -> tuple[bool 
     count = len(sites) // 8
     out = (ctypes.c_uint8 * count)()
     code = driver.lib.codezip_outline_stack_slots(
-        _pointer(ctypes.c_int32, rows), len(rows), _pointer(ctypes.c_int32, orders), len(orders),
-        _pointer(ctypes.c_int32, sites), count, out,
+        _pointer(ctypes.c_int32, rows), len(rows),
+        _pointer(ctypes.c_int32, orders), len(orders),
+        _pointer(ctypes.c_int32, sites), count, pointer_size, out,
     )
     if code != 0:
         raise BackendError(f"CUDA outline stack check failed. {driver.error(code)}")
@@ -550,6 +554,8 @@ class Device:
         avail: bytes,
         root: int,
         context: int,
+        *,
+        pointer_size: int = 8,
     ):
         """Decode every address in one batch.
 
@@ -573,6 +579,7 @@ class Device:
             root,
             context & 0xFFFFFFFF,
             (context >> 32) & 0xFFFFFFFF,
+            pointer_size,
             status,
             types,
             length,

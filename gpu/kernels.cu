@@ -769,6 +769,7 @@ __device__ bool relative_target(
     const uint8_t *win,
     int available,
     int64_t address,
+    int pointer_size,
     int64_t *out
 ) {
     if (!res->has_rel) {
@@ -787,7 +788,27 @@ __device__ bool relative_target(
     if (bits < 64 && (displacement & (1ll << (bits - 1)))) {
         displacement -= (1ll << bits);
     }
-    *out = address + res->length + displacement;
+    int64_t target = address + res->length + displacement;
+    if (pointer_size == 4 && offset >= 2 && win[offset - 2] == 0xC7 && win[offset - 1] == 0xF8) {
+        // XBEGIN rel16 sign-extends its displacement without narrowing EIP.
+        target &= UINT32_MAX;
+    } else if (pointer_size == 4) {
+        uint32_t mask = size == 2 ? UINT16_MAX : UINT32_MAX;
+        for (int i = 0; i < offset; ++i) {
+            uint8_t byte = win[i];
+            if (byte == 0x66) {
+                mask = UINT16_MAX;
+                break;
+            }
+            if (byte != 0x26 && byte != 0x2E && byte != 0x36 && byte != 0x3E &&
+                byte != 0x64 && byte != 0x65 && byte != 0x67 &&
+                byte != 0xF0 && byte != 0xF2 && byte != 0xF3) {
+                break;
+            }
+        }
+        target &= mask;
+    }
+    *out = target;
     return true;
 }
 
@@ -797,10 +818,14 @@ __device__ int build_flows(
     const uint8_t *win,
     int available,
     int64_t address,
+    int pointer_size,
     int64_t *targets,
     uint8_t *kinds
 ) {
     int64_t next = address + res->length;
+    if (pointer_size == 4) {
+        next &= UINT32_MAX;
+    }
     uint32_t mask = res->opcode_mask;
 
     if (res->type_class == TYPE_RET) {
@@ -817,7 +842,7 @@ __device__ int build_flows(
             return 1;
         }
         int64_t target;
-        if (!relative_target(res, win, available, address, &target)) {
+        if (!relative_target(res, win, available, address, pointer_size, &target)) {
             kinds[0] = KIND_UNK_LOCAL;
             return 1;
         }
@@ -840,7 +865,7 @@ __device__ int build_flows(
         int64_t target;
         if (mask & OPCODE_CALLIND) {
             kinds[0] = KIND_UNK_NONLOCAL;
-        } else if (relative_target(res, win, available, address, &target)) {
+        } else if (relative_target(res, win, available, address, pointer_size, &target)) {
             targets[0] = target;
             kinds[0] = KIND_ABSOLUTE;
         } else {
@@ -987,6 +1012,7 @@ __global__ void decode_range_kernel(
     const uint8_t *avail,
     int root,
     uint64_t context,
+    int pointer_size,
     uint8_t *out_status,
     uint8_t *out_type,
     uint16_t *out_length,
@@ -1036,7 +1062,7 @@ __global__ void decode_range_kernel(
 
     int64_t targets[2] = {0, 0};
     uint8_t kinds[2] = {KIND_NONE, KIND_NONE};
-    build_flows(&res, window, available, address, targets, kinds);
+    build_flows(&res, window, available, address, pointer_size, targets, kinds);
 
     if (res.type_class == TYPE_NONE) {
         out_status[i] = STATUS_DEFER;
@@ -1494,12 +1520,12 @@ struct StackPosition {
     int64_t rbp;
 };
 
-__device__ bool slot_overlaps(int64_t start, int64_t end, int64_t site_rsp) {
-    return start < site_rsp && site_rsp - 8 < end;
+__device__ bool slot_overlaps(int64_t start, int64_t end, int64_t site_rsp, int pointer_size) {
+    return start < site_rsp && site_rsp - pointer_size < end;
 }
 
 __device__ StackVerdict check_stack_slot(const int32_t *rows, const int32_t *orders,
-                                         const int32_t *site) {
+                                         const int32_t *site, int pointer_size) {
     rows += (size_t)site[0] * 8;
     int block_start = site[1], block_end = site[2];
     int window_start = site[3], window_end = site[4], order = site[5];
@@ -1561,17 +1587,17 @@ __device__ StackVerdict check_stack_slot(const int32_t *rows, const int32_t *ord
                 }
                 int64_t start = origin + row[3];
                 int64_t end = start + row[4];
-                if (slot_overlaps(start, end, site_rsp)) {
+                if (slot_overlaps(start, end, site_rsp, pointer_size)) {
                     if ((flags & READS) || !(flags & WRITES)) {
                         return SLOT_LIVE;
                     }
-                    if (start <= site_rsp - 8 && end >= site_rsp) {
+                    if (start <= site_rsp - pointer_size && end >= site_rsp) {
                         break;
                     }
                 }
             }
             if (flags & RETURN) {
-                if ((flags & FAR_RETURN) || slot_overlaps(state.rsp, state.rsp + 8, site_rsp)) {
+                if ((flags & FAR_RETURN) || slot_overlaps(state.rsp, state.rsp + pointer_size, site_rsp, pointer_size)) {
                     return SLOT_LIVE;
                 }
                 break;
@@ -1586,11 +1612,11 @@ __device__ StackVerdict check_stack_slot(const int32_t *rows, const int32_t *ord
                 break;
             }
             if ((op == POP || op == POP_FRAME) &&
-                slot_overlaps(state.rsp, state.rsp + 8, site_rsp)) {
+                slot_overlaps(state.rsp, state.rsp + pointer_size, site_rsp, pointer_size)) {
                 return SLOT_LIVE;
             }
             if (op == LEAVE && (state.rbp == unknown_rbp ||
-                slot_overlaps(state.rbp, state.rbp + 8, site_rsp))) {
+                slot_overlaps(state.rbp, state.rbp + pointer_size, site_rsp, pointer_size))) {
                 return SLOT_LIVE;
             }
             switch (op) {
@@ -1630,10 +1656,10 @@ __device__ StackVerdict check_stack_slot(const int32_t *rows, const int32_t *ord
 }
 
 __global__ void outline_stack_slots_kernel(const int32_t *rows, const int32_t *orders,
-                                            const int32_t *sites, int count, uint8_t *out) {
+                                            const int32_t *sites, int count, int pointer_size, uint8_t *out) {
     int index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index < count) {
-        out[index] = check_stack_slot(rows, orders, sites + (size_t)index * 8);
+        out[index] = check_stack_slot(rows, orders, sites + (size_t)index * 8, pointer_size);
     }
 }
 
@@ -1757,7 +1783,7 @@ extern "C" int codezip_riscv_link_liveness(
 
 extern "C" int codezip_outline_stack_slots(
     const int32_t *rows, int row_words, const int32_t *orders, int order_words,
-    const int32_t *sites, int count, uint8_t *out
+    const int32_t *sites, int count, int pointer_size, uint8_t *out
 ) {
     size_t row_bytes = (size_t)row_words * sizeof(int32_t);
     size_t order_bytes = (size_t)order_words * sizeof(int32_t);
@@ -1780,7 +1806,7 @@ extern "C" int codezip_outline_stack_slots(
     if (error == cudaSuccess) {
         int blocks, threads;
         launch_1d(count, &blocks, &threads);
-        outline_stack_slots_kernel<<<blocks, threads>>>(device, d_orders, d_sites, count, d_out);
+        outline_stack_slots_kernel<<<blocks, threads>>>(device, d_orders, d_sites, count, pointer_size, d_out);
         error = cudaGetLastError();
     }
     if (error == cudaSuccess) {
@@ -2077,6 +2103,7 @@ extern "C" int codezip_decode_range(
     int root,
     int64_t context_low,
     int64_t context_high,
+    int pointer_size,
     uint8_t *out_status,
     uint8_t *out_type,
     uint16_t *out_length,
@@ -2134,6 +2161,7 @@ extern "C" int codezip_decode_range(
             d_avail,
             root,
             context,
+            pointer_size,
             d_status,
             d_type,
             d_length,

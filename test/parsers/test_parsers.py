@@ -294,6 +294,39 @@ def _processor_export(tmp_path: Path, provider: str, name: str) -> Path:
     return path
 
 
+@pytest.mark.parametrize(("language", "isa"), [
+    ("x86:LE:32:default:gcc", "x86"),
+    ("x86:LE:64:default:gcc", "x86_64"),
+])
+def test_ghidra_detects_x86_mode(tmp_path: Path, language: str, isa: str) -> None:
+    path = _processor_export(tmp_path, language, "x86")
+    assert ghidra_xml.is_supported(str(path))
+    assert parse_re_file(str(path)).isa == isa
+
+
+@pytest.mark.parametrize("language", [
+    "x86:LE:16:Real Mode", "x86:LE:16:Protected Mode",
+    "x86:LE:32:System Management Mode", "x86:LE:64:compat32", "x86:BE:32:default",
+])
+def test_ghidra_rejects_unsupported_x86_mode(tmp_path: Path, language: str) -> None:
+    path = _processor_export(tmp_path, language, "x86")
+    with pytest.raises(ParseError, match="unsupported Ghidra processor"):
+        parse_re_file(str(path))
+    assert not ghidra_xml.is_supported(str(path))
+
+
+def test_ghidra_checks_legacy_x86_address_model(tmp_path: Path) -> None:
+    path = tmp_path / "processor.xml"
+    template = '<PROGRAM><PROCESSOR NAME="x86" ADDRESS_MODEL="{}" ENDIAN="little"/></PROGRAM>'
+    path.write_text(template.format("32-bit"))
+    assert parse_re_file(str(path)).isa == "x86"
+
+    path.write_text(template.format("16-bit"))
+    with pytest.raises(ParseError, match="unsupported Ghidra x86 address model: '16-bit'"):
+        parse_re_file(str(path))
+    assert not ghidra_xml.is_supported(str(path))
+
+
 def test_ghidra_detects_riscv64(tmp_path: Path) -> None:
     path = _processor_export(
         tmp_path, "RISCV:LE:64:default:gcc", "RISCV"

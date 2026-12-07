@@ -17,6 +17,17 @@ _start:
     li a7, 93
     ecall
 1:  j 1b
+#elif defined(__i386__)
+    movl $11, runtime_counter
+    push $7
+    call transform_thunk
+    add $4, %esp
+    push %eax
+    call *dispatch
+    mov %eax, %ebx
+    mov $1, %eax
+    int $0x80
+1:  jmp 1b
 #else
     movl $11, runtime_counter(%rip)
     mov $7, %edi
@@ -34,6 +45,10 @@ transform:
     addi a0, a0, 1
     addi a0, a0, 2
     nop
+    ret
+#elif defined(__i386__)
+    mov 4(%esp), %eax
+    add $3, %eax
     ret
 #else
     mov %edi, %eax
@@ -53,6 +68,9 @@ transform_thunk:
 dispatched:
 #ifdef __riscv
     addi a0, a0, 4
+#elif defined(__i386__)
+    mov 4(%esp), %eax
+    add $4, %eax
 #else
     lea 4(%rdi), %eax
 #endif
@@ -78,7 +96,11 @@ counter:
     .long 3
     .size counter, .-counter
 dispatch:
+#ifdef __i386__
+    .long dispatched
+#else
     .quad dispatched
+#endif
     .global notify_format
     .type notify_format, @object
 notify_format:

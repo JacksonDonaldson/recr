@@ -21,7 +21,7 @@ GHIDRA_PROJECT_DIR ?= /tmp/opencode/ghidra_projects
 GHIDRA_PROJECT ?= codezip_sample
 GHIDRA_XML := $(BUILD_DIR)/sample_ghidra.xml
 
-.PHONY: all run ghidra-xml e2e e2e-riscv e2e-riscv32 e2e-cortex-m3 e2e-aarch64 e2e-recr e2e-recr-pe e2e-recr-pe-cfg e2e-mutation clean
+.PHONY: all run ghidra-xml e2e e2e-x86 e2e-riscv e2e-riscv32 e2e-cortex-m3 e2e-aarch64 e2e-recr e2e-recr-pe e2e-recr-pe-cfg e2e-mutation clean
 
 all: $(TARGET) $(RED_ZONE_OBJECT)
 
@@ -56,6 +56,9 @@ e2e:
 
 # RISC-V end-to-end check. The original and codezipped executables run under
 # QEMU. Needs riscv64-linux-gnu-gcc and qemu-riscv64 on PATH.
+e2e-x86:
+	$(CURDIR)/e2e/run_e2e.py --arch x86
+
 e2e-riscv:
 	$(CURDIR)/e2e/run_e2e.py --arch riscv64
 

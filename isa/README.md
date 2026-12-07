@@ -5,7 +5,7 @@ Read the rewriting constraints in [AGENTS.md](../AGENTS.md) and the normative
 `isa/__init__.py` so the CLI can select them.
 
 See the backend instruction inventories and rewriting limits.
-[Cortex-M3](cortex_m3/README.md) and [AArch64](aarch64/README.md).
+[x86-32](x86_32.md), [Cortex-M3](cortex_m3/README.md) and [AArch64](aarch64/README.md).
 
 ## Decoder implementation
 

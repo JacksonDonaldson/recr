@@ -32,7 +32,7 @@ from isa import ISA_REGISTRY
 from optimizers import function_remover, outliner
 from parsers.base import ParseResult
 from recompiler.aarch64 import has_branch_protection
-from recompiler.target import AARCH64, CORTEX_M3, executable_target
+from recompiler.target import AARCH64, CORTEX_M3, X86_32, executable_target
 from uplifter import FunctionExtentError, FunctionFallthroughError, Uplifter
 
 LOGGER = logging.getLogger("codezip")
@@ -50,7 +50,7 @@ def _has_arm_unwind(elf: ELFFile) -> bool:
                for data in indexes)
 
 
-def _aarch64_unwind_ranges(elf: ELFFile) -> list[tuple[int, int]] | None:
+def _dwarf_unwind_ranges(elf: ELFFile) -> list[tuple[int, int]] | None:
     section = elf.get_section_by_name(".eh_frame")
     if section is None:
         # A stripped section table can still leave runtime CFI discoverable.
@@ -239,6 +239,8 @@ def run_pipeline(
     fixed_target = None
     if isa_name == CORTEX_M3.isa:
         fixed_target = CORTEX_M3
+    elif isa_name == X86_32.isa or isinstance(binary, ELF) and binary.machine == X86_32.machine:
+        fixed_target = X86_32
     elif isa_name == AARCH64.isa or isinstance(binary, ELF) and binary.machine == AARCH64.machine:
         fixed_target = AARCH64
     if fixed_target is not None and isinstance(binary, ELF):
@@ -251,10 +253,10 @@ def run_pipeline(
                 if fixed_target == CORTEX_M3 and _has_arm_unwind(elf):
                     outline_image = False
                     LOGGER.info("skipping Thumb outlining for an ELF with EHABI unwind recipes")
-                if fixed_target == AARCH64:
-                    a64_unwind = _aarch64_unwind_ranges(elf)
-                    outline_image = a64_unwind is not None and not has_branch_protection(elf)
-                    unwind_ranges = a64_unwind or []
+                if fixed_target in (AARCH64, X86_32):
+                    unwind = _dwarf_unwind_ranges(elf)
+                    outline_image = unwind is not None and (fixed_target != AARCH64 or not has_branch_protection(elf))
+                    unwind_ranges = unwind or []
             for function in parsed.functions:
                 start = function.start_address
                 end = start + function.length
@@ -269,6 +271,12 @@ def run_pipeline(
         except (ELFError, OSError, ValueError) as exc:
             LOGGER.error("cannot use %s ELF %s. %s", fixed_target.isa, args.binary, exc)
             return 1
+
+    if isa_name == X86_32.isa and any(
+        start < 0 or start + length > 1 << 32 for start, length in binary.mapped_ranges()
+    ):
+        LOGGER.error("x86-32 mappings must fit in the 32-bit address space")
+        return 1
 
     if parsed.functions and isa_name in ISA_REGISTRY and ISA_REGISTRY[isa_name].supports_outlining:
         prepare_cuda()

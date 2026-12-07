@@ -1296,6 +1296,7 @@ class SlaSpec:
     _callee_saved_registers = _CALLEE_SAVED_REGISTERS
     _call_argument_registers = _CALL_ARGUMENT_REGISTERS
     _opaque_transfer_mnemonics = _OPAQUE_TRANSFER_MNEMONICS
+    conditional_transfer_mnemonics: frozenset[str] = frozenset()
 
     # Decoding the same bytes in the same context always yields the same
     # constructor tree and state effects, so both are cached.  The bound keeps
@@ -1817,8 +1818,14 @@ class SlaSpec:
         size = self._const_value(
             handle.size, owner, data, context, address, memo
         )
-        if space is None or offset is None or size is None:
+        if space is None or size is None:
             return None
+        if offset is None:
+            # An immediate or dynamic address may be unavailable as a
+            # varnode. The IR aliases all accesses to the same memory space.
+            if self.spaces[space].name != self.default_space:
+                return None
+            offset = 0
         return VarnodeInfo(-1, "", space, offset, size)
 
     def _location_for_operand(
@@ -2057,7 +2064,7 @@ class SlaSpec:
             return InstructionType.CALL
         if mnemonic.startswith("RET") or mnemonic.startswith("IRET"):
             return InstructionType.RET
-        if mnemonic.startswith("J") or mnemonic.startswith("LOOP"):
+        if mnemonic.startswith(("J", "LOOP")) or mnemonic in self.conditional_transfer_mnemonics:
             return InstructionType.BRANCH
         if mnemonic == "NOP":
             return InstructionType.NOP
@@ -2121,7 +2128,22 @@ class SlaSpec:
         displacement = int.from_bytes(
             data[offset : offset + size], "little", signed=True
         )
-        return address + resolved.length + displacement, offset, size
+        target = self.next_address(address, resolved.length) + displacement
+        return self.normalize_relative_target(resolved, data, target, size), offset, size
+
+    @staticmethod
+    def next_address(address: int, length: int) -> int:
+        return address + length
+
+    def normalize_relative_target(
+        self, resolved: ResolvedConstructor, data: bytes, target: int, size: int,
+    ) -> int:
+        return target
+
+    def relative_displacement(
+        self, resolved: ResolvedConstructor, data: bytes, target: int, address: int, size: int,
+    ) -> int:
+        return target - self.next_address(address, resolved.length)
 
     @staticmethod
     def _unique_addresses(addresses: list[Address]) -> list[Address]:
@@ -2147,7 +2169,7 @@ class SlaSpec:
         """
         if instruction_type is None:
             instruction_type = self.instruction_type(resolved)
-        next_address = Address.absolute(address + resolved.length)
+        next_address = Address.absolute(self.next_address(address, resolved.length))
 
         if instruction_type is InstructionType.RET:
             return []
@@ -2156,7 +2178,8 @@ class SlaSpec:
             opcodes = {op.opcode for op, _ in self._semantic_ops(resolved)}
             if OP_BRANCHIND in opcodes:
                 return [Address.unknown_local()]
-            if OP_BRANCH not in opcodes and OP_CBRANCH not in opcodes:
+            conditional = OP_CBRANCH in opcodes or self.mnemonic(resolved).upper() in self.conditional_transfer_mnemonics
+            if OP_BRANCH not in opcodes and not conditional:
                 return [Address.unknown_local()]
 
             relative = self.relative_target(resolved, data, address)
@@ -2164,7 +2187,7 @@ class SlaSpec:
                 return [Address.unknown_local()]
 
             target = Address.absolute(relative[0])
-            if OP_CBRANCH in opcodes:
+            if conditional:
                 return self._unique_addresses([target, next_address])
             return [target]
 

@@ -435,6 +435,9 @@ class _Builder:
         self.build_operands.extend(_mask(value) for value in build_ids)
 
         instruction_type = constructor_type(constructor)
+        if constructor.printed_mnemonic.upper() in self.spec.conditional_transfer_mnemonics:
+            instruction_type = InstructionType.BRANCH
+            opcode_mask |= _OPCODE_BITS[OP_CBRANCH]
         type_code = _TYPE_CODES.get(instruction_type, TYPE_NONE)
 
         self.constructors.append(constructor)

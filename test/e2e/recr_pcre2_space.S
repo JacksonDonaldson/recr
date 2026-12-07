@@ -24,7 +24,14 @@
     .size \name, . - \name
 .endm
 
+#if defined(__i386__)
+/* Separate the spare from short branches decoded in adjacent code. */
+.section .recrx,"ax",%progbits
+.space 256, 0
+spare recr_pcre2_spare_code, .recrx, ax, 768
+#else
 spare recr_pcre2_spare_code, .text.recr_pcre2_spare, ax, 768
+#endif
 
 /* Leave room for placement even when conservative scans retain a spare. */
 .section .recr_storage,"awx",%progbits

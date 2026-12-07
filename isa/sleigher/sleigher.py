@@ -15,9 +15,10 @@ class Sleigher:
     """Decode a byte stream with a parsed SLEIGH specification."""
 
     context_defaults: ClassVar[dict[str, int]] = {}
+    spec_type = SlaSpec
 
     def __init__(self, spec_path: str | Path) -> None:
-        self.spec = SlaSpec(spec_path)
+        self.spec = self.spec_type(spec_path)
         self.context = self.spec.build_context(self.context_defaults)
 
     def parse(self, data: bytes, address: int = 0) -> Instruction | None:
@@ -80,10 +81,10 @@ class Sleigher:
             )
             if relative is not None:
                 target, offset, size = relative
-                displacement = target - (new_address + instruction.length)
                 try:
+                    displacement = self.spec.relative_displacement(resolved, data, target, new_address, size)
                     encoded = displacement.to_bytes(size, "little", signed=True)
-                except OverflowError:
+                except (OverflowError, ValueError):
                     return None
                 data = (
                     data[:offset]

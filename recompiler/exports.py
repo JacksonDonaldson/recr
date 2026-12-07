@@ -15,7 +15,7 @@ from binary.pe import PE
 from ir import Function
 from parsers.ghidra_xml import _parse_hex, is_switch_case
 from recompiler import aarch64, riscv, x86
-from recompiler.target import X86_64, Target, executable_target
+from recompiler.target import X86_64, X86_MACHINES, Target, executable_target
 
 
 IDENTIFIER = re.compile(r"[A-Za-z_]\w*", re.ASCII)
@@ -31,6 +31,12 @@ _TYPE_NAMES = {
     "ulong": "unsigned long", "longlong": "long long",
     "ulonglong": "unsigned long long", "word": "uint16_t", "dword": "uint32_t",
     "qword": "uint64_t",
+}
+_I386_UNSUPPORTED_CONVENTIONS = {
+    "MSABI", "__cdeclf", "__cdecl16far", "__cdecl16near", "__fastcall",
+    "__pascal", "__regcall", "__register", "__regparm1", "__regparm2", "__regparm3",
+    "__stdcall", "__stdcall16far", "__stdcall16near", "__thiscall", "__vectorcall",
+    "abi-internal", "abi0", "processEntry", "syscall",
 }
 
 
@@ -52,6 +58,7 @@ class Exports:
     references: set[int]
     target: Target = X86_64
     function_declarations: dict[tuple[str, int], str] = field(default_factory=dict)
+    unsupported_hook_conventions: dict[tuple[str, int], str] = field(default_factory=dict)
 
     def address(self, name: str, *, ignored_entry: int | None = None) -> int:
         values = self.addresses.get(name, set())
@@ -166,7 +173,7 @@ def read_exports(binary: Path, xml: Path, functions: list[Function], *, bias: in
                 aarch64.require_rewritable(elf)
         except (ValueError, ELFError) as exc:
             raise ValueError(f"cannot use ELF input {binary}. {exc}") from exc
-        if target.machine == "EM_X86_64":
+        if target.machine in X86_MACHINES:
             imports = x86.plt_addresses(elf)
         elif target.machine == "EM_RISCV":
             imports = riscv.plt_addresses(elf)
@@ -219,6 +226,7 @@ def read_ghidra_exports(
     addresses: dict[str, set[int]] = defaultdict(set)
     prototypes: dict[str, set[str]] = defaultdict(set)
     function_declarations: dict[tuple[str, int], str] = {}
+    unsupported_hook_conventions: dict[tuple[str, int], str] = {}
     for function in functions:
         name = function.name.rpartition("::")[2]
         if not IDENTIFIER.fullmatch(name):
@@ -228,12 +236,18 @@ def read_ghidra_exports(
         node = function_nodes.get(function.start_address)
         if node is None:
             raise ValueError(f"no typed entry for {function.name!r} at {function.start_address:#x} in {xml}")
-        thiscall = "__thiscall" in node.findtext("TYPEINFO_CMT", "").partition("(")[0].split()
+        signature_head = node.findtext("TYPEINFO_CMT", "").partition("(")[0]
+        head = signature_head.rsplit(None, 2)
+        key = name, function.start_address
+        if target.machine == "EM_386" and len(head) == 3 and head[1] in _I386_UNSUPPORTED_CONVENTIONS:
+            unsupported_hook_conventions[key] = head[1]
+            continue
+        thiscall = "__thiscall" in signature_head.split()
         receiver = _riscv_receiver(node, target, structures) if thiscall else None
         # Named datatypes can be shared by multiple entries and omit variadic details.
         hook_declaration = _signature(name, node, None, typedefs, for_hook=True, receiver=receiver)
         if hook_declaration:
-            function_declarations[name, function.start_address] = hook_declaration
+            function_declarations[key] = hook_declaration
         definition = definitions.get(function.name, definitions.get(name))
         declaration = hook_declaration if thiscall else _signature(name, node, definition, typedefs)
         if declaration:
@@ -304,4 +318,5 @@ def read_ghidra_exports(
     return Exports(
         by_name, addresses, declarations, segments, relro or [], reference_addresses, target,
         function_declarations=function_declarations,
+        unsupported_hook_conventions=unsupported_hook_conventions,
     )

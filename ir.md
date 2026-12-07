@@ -176,6 +176,14 @@ ISA contract:
         RSP- or RBP-relative address with LEA, reject the site because the
         analysis cannot follow the alias.
 
+        On x86-32 the same stack-slot proof tracks ESP and EBP. The call
+        pushes four bytes. Rewriting rejects indexed or segmented stack
+        accesses and 16-bit stack addressing when it cannot prove the slot
+        dead. The proof follows later ESP adjustments even when all stack
+        accesses are at or above ESP. Functions containing MOV to SS are
+        excluded from outlining to preserve the protected successor, and
+        MOV to SS is a reordering barrier.
+
         On RISC-V the call writes the alternate link register x5 (t0) and
         leaves SP alone. The register must be dead at the reordered window's
         exit and the window must neither read nor write it. Functions with
@@ -275,6 +283,16 @@ ISA contract:
             calls, returns, and indirect branches clobber every tracked state
             space except callee-saved RBX, RBP, R12-R15
 
+        On x86-32, the full-width integer register is the canonical state
+        for each subregister (for example AH aliases EAX). Calls depend on
+        stack and memory state, argument registers used by register-passing
+        conventions, and SIMD argument registers. EBX, EBP, ESI, and EDI
+        are callee-saved. The decoder reports unsigned 32-bit EIP values.
+        Relative CALL, JMP, Jcc and LOOP forms with a 16-bit operand size
+        use a truncated branch target. XBEGIN sign-extends its displacement
+        and keeps the full EIP. The reference scan also recognizes common
+        call/pop and PC-thunk ADD and LEA sequences.
+
         On RISC-V, state uses ABI register names at their full width. The
         immutable zero register contributes no state. CSR accesses share one
         csreg space and alias floating-point status and rounding state. Calls
@@ -315,6 +333,9 @@ ISA contract:
         relocate_instruction preserves the instruction's absolute target(s):
             a moved call still calls the same address, and a moved rip-relative
             load still reads the same location.  It may return a different length.
+            The x86-32 backend keeps call sites fixed because the callee
+            can consume the pushed EIP. A relative rel32 reaches any
+            32-bit address through wrapping EIP arithmetic.
             RISC-V re-encodes B, J, CB, and CJ displacements from the current
             PC. AUIPC can move only when its original result remains encodable
             in the existing upper-immediate field, without changing a consumer.

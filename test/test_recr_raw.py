@@ -25,6 +25,7 @@ from recompiler.placement import Object, Relocation, Section, Space, Symbol
 from recompiler.raw import read_raw_input
 from test.test_recr import _apply_patchstream
 from test.test_recr_riscv import RISCV64_CC, _qemu_command
+from test.test_recr_x86 import run_x86
 
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -48,16 +49,18 @@ class Firmware:
             wrapper[elf_offset:elf_offset + length] = data[binary_offset:binary_offset + length]
         executable.write_bytes(wrapper)
         executable.chmod(0o755)
+        if self.isa == "x86":
+            return run_x86(executable)
         command = _qemu_command(executable, 64) if self.isa == "riscv64" else [executable]
         return subprocess.run(command).returncode
 
 
-@pytest.fixture(params=["x86_64", "riscv64"])
+@pytest.fixture(params=["x86_64", "riscv64", "x86"])
 def firmware(request: pytest.FixtureRequest, tmp_path: Path) -> Firmware:
     isa = request.param
     compiler = RISCV64_CC if isa == "riscv64" else ["gcc"]
     arch = (
-        ["-march=rv64ic", "-mabi=lp64", "-Wl,--no-relax"] if isa == "riscv64" else ["-m64"]
+        ["-march=rv64ic", "-mabi=lp64", "-Wl,--no-relax"] if isa == "riscv64" else ["-m32" if isa == "x86" else "-m64"]
     )
     wrapper = tmp_path / "runner.elf"
     subprocess.run([
@@ -696,7 +699,7 @@ def test_recr_patchstream_hooks_raw_image(firmware: Firmware, tmp_path: Path) ->
     before = firmware.binary.read_bytes()
     assert main([*args, "-p", str(patch)]) == 0
     raw = read_raw_input(firmware.manifest)
-    replay = _apply_patchstream(raw.binary, patch.read_bytes(), "Q")
+    replay = _apply_patchstream(raw.binary, patch.read_bytes(), "I" if firmware.isa == "x86" else "Q")
     assert replay == output.read_bytes()
     assert firmware.run(output, tmp_path / "hooked") == 24
     assert firmware.binary.read_bytes() == before
@@ -755,7 +758,7 @@ def test_codezipless_uses_manifest_space(
     assert replay == after
 
     assert main([*args, "-p", str(patch)]) == 0
-    assert _apply_patchstream(raw.binary, patch.read_bytes(), "Q") == output.read_bytes() == after
+    assert _apply_patchstream(raw.binary, patch.read_bytes(), "I" if firmware.isa == "x86" else "Q") == output.read_bytes() == after
     assert yaml.safe_load(receipt.read_text())["freed"] == []
     assert firmware.binary.read_bytes() == before
 
@@ -799,7 +802,10 @@ def test_codezipless_rejects_unusable_space(
 
 def _write_ghidra_export(firmware: Firmware, output: Path, *, transform_name: str = "transform") -> None:
     root = ET.Element("PROGRAM")
-    language = "RISCV:LE:64:default:gcc" if firmware.isa == "riscv64" else "x86:LE:64:default:gcc"
+    language = {
+        "riscv64": "RISCV:LE:64:default:gcc", "x86_64": "x86:LE:64:default:gcc",
+        "x86": "x86:LE:32:default:gcc",
+    }[firmware.isa]
     ET.SubElement(root, "PROCESSOR", LANGUAGE_PROVIDER=language)
     functions = ET.SubElement(root, "FUNCTIONS")
     for name, record in firmware.layout["functions"].items():
@@ -1009,7 +1015,7 @@ def test_recr_rejects_a_hook_whose_extent_falls_through(
     firmware: Firmware, tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
     transform = firmware.layout["functions"]["transform"]
-    transform["length"] -= 1 if firmware.isa == "x86_64" else 2  # Omit the return.
+    transform["length"] -= 2 if firmware.isa == "riscv64" else 1  # Omit the return.
     firmware.manifest.write_text(yaml.safe_dump(firmware.layout))
     output, receipt = tmp_path / "output", tmp_path / "receipt"
     output.write_bytes(b"previous output")

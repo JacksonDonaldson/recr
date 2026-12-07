@@ -1,10 +1,11 @@
-"""Find x86-64 function imports that already have an ELF PLT stub."""
+"""Find x86 function imports that already have an ELF PLT stub."""
 
 from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 
 
 def plt_addresses(elf: ELFFile) -> dict[str, set[int]]:
+    landing_pad = b"\xf3\x0f\x1e" + (b"\xfa" if elf.elfclass == 64 else b"\xfb")
     slots = {}
     for section in elf.iter_sections():
         if not isinstance(section, RelocationSection) or not section["sh_flags"] & 2:
@@ -24,17 +25,23 @@ def plt_addresses(elf: ELFFile) -> dict[str, set[int]]:
         if section is None:
             continue
         code = section.data()
+        # GNU i386 can report the PLT's four-byte word size here.
         stride = section["sh_entsize"] or default_stride
+        if elf.elfclass == 32:
+            stride = max(stride, default_stride)
         for offset in range(0, len(code), stride):
             stub = code[offset:offset + stride]
-            opcode = 4 if stub.startswith(b"\xf3\x0f\x1e\xfa") else 0
+            opcode = 4 if stub.startswith(landing_pad) else 0
             if stub[opcode:opcode + 1] == b"\xf2":
                 opcode += 1
             if len(stub) < opcode + 6 or stub[opcode:opcode + 2] != b"\xff\x25":
                 continue
             address = section["sh_addr"] + offset
-            displacement = int.from_bytes(stub[opcode + 2:opcode + 6], "little", signed=True)
-            slot = address + opcode + 6 + displacement
+            operand = stub[opcode + 2:opcode + 6]
+            if elf.elfclass == 64:
+                slot = address + opcode + 6 + int.from_bytes(operand, "little", signed=True)
+            else:
+                slot = int.from_bytes(operand, "little")
             if slot in slots and slot not in matched_slots:
                 entries.setdefault(slots[slot], set()).add(address)
                 matched_slots.add(slot)

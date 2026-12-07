@@ -156,9 +156,9 @@ class ELF(Binary):
         machine = elf.header.e_machine
         # RELATIVE, IRELATIVE, and x86-64 RELATIVE64 carry an image address.
         relative_types = {
-            "EM_X86_64": {8, 37, 38}, "EM_RISCV": {3, 58}, "EM_ARM": {23, 160}, "EM_AARCH64": {1027, 1032},
+            "EM_386": {8, 42}, "EM_X86_64": {8, 37, 38}, "EM_RISCV": {3, 58}, "EM_ARM": {23, 160}, "EM_AARCH64": {1027, 1032},
         }.get(machine, set())
-        copy_type = {"EM_X86_64": 5, "EM_RISCV": 4, "EM_ARM": 20, "EM_AARCH64": 1024}.get(machine)
+        copy_type = {"EM_386": 5, "EM_X86_64": 5, "EM_RISCV": 4, "EM_ARM": 20, "EM_AARCH64": 1024}.get(machine)
         code_mask = ~1 if machine == "EM_ARM" else -1
         width = elf.elfclass // 8
         byteorder = "little" if elf.little_endian else "big"

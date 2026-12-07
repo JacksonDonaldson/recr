@@ -447,7 +447,15 @@ def _build(
         except (ValueError, WarningError) as exc:
             hook_errors[name] = str(exc)
             continue
-        declaration = exports.function_declarations.get((name, function.start_address))
+        key = name, function.start_address
+        convention = exports.unsupported_hook_conventions.get(key)
+        if convention is not None:
+            hook_errors[name] = (
+                f"hook {function.name!r} at {function.start_address:#x} has unsupported i386 calling "
+                f"convention {convention!r}. Hooks require the System V i386 ABI."
+            )
+            continue
+        declaration = exports.function_declarations.get(key)
         if declaration is None:
             if args.re_file.suffix.lower() in YAML_EXTENSIONS:
                 hook_errors[name] = (
@@ -488,7 +496,7 @@ def _build(
     if errors:
         raise ValueError("\n  ".join(errors))
 
-    scan_interior = target.position_independent or isinstance(image, PE)
+    scan_interior = target.position_independent or isinstance(image, PE) or target.machine == "EM_386"
     if (target.machine == "EM_ARM" or scan_interior) and hooks:
         alignment = target.alignment
         interior = {
@@ -506,7 +514,7 @@ def _build(
             image.executable_file_ranges() if isinstance(image, (ELF, PE)) and scan_interior
             else [(start, start + size) for start, size in image.mapped_ranges()]
         )
-        if isinstance(image, PE) and targets:
+        if (isinstance(image, PE) or target.machine == "EM_386") and targets:
             for start, size in image.mapped_ranges():
                 for source, destination in isa.iter_pointer_references(image, start, start + size, targets):
                     hook = interior[destination]
