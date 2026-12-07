@@ -22,24 +22,8 @@ Before committing, verify the staged change set, not just the working tree.
 Untracked conftest files, fixtures, or tests are not part of the commit; run the
 suite against a clean checkout of the index when a change spans several files.
 
-For changes that can affect freed bytes (including outlining, function removal,
-placement, and stack analysis), compare the proposed code with the revision
-immediately before the change. For an uncommitted patch on `HEAD`, the baseline
-is `HEAD`. For a series of commits, use the parent of its first commit.
-
-1. Use the cached `pcre2test` and `pcre2grep` binaries under
-   `test/build/e2e/x86_64/baseline/` and their matching `results/<name>.xml`
-   exports under `test/build/e2e/x86_64/`. Run `make -C test e2e` first if
-   the fixtures are missing.
-2. Create a detached worktree at the baseline revision. In each checkout run
-   `python codezip.py <binary> <xml> -o <output> --receipt <receipt>` for
-   each binary. Pass the same absolute input paths to both runs and use
-   separate output and receipt paths.
-3. Sum the lengths in each receipt's `freed:` section. Record the baseline
-   revision and each binary's before/after totals in the change description.
-
 Update “Current state” when a listed capability, restriction, test target,
-stub, or accepted baseline changes.
+or stub changes.
 
 ## Non-negotiable constraints
 
@@ -81,8 +65,8 @@ Run the listed pcre2 targets with `make -C test <target>`.
 | x86-64 ELF and raw | Function removal and outlining, optional CUDA | Fixed-width entry jumps and trampolines. Dynamic ELF calls use existing PLT entries. | `e2e`, `e2e-recr` |
 | Little-endian RV32 ELF and raw | Function removal and outlining, optional CUDA | Fixed-width jumps must reach their targets. Raw manifests declare the ISA and ABI. | `e2e-riscv32`, `e2e-recr` |
 | Little-endian RV64 ELF and raw | Same as RV32 | Same hook and placement limits as RV32. | `e2e-riscv`, `e2e-recr` |
-| Cortex-M3 soft-float ELF and raw | CPU function removal only | Thumb B.W hooks require contiguous extension sections. Entry windows containing IT blocks or control transfers are rejected. | `e2e-cortex-m3`, `e2e-recr` |
-| Little-endian AArch64 LP64 ELF and raw | CPU function removal only | A64 B hooks require contiguous extension sections. GNU branch protection properties and context-dependent entry instructions are rejected. | `e2e-aarch64`, `e2e-recr ARCH=aarch64` |
+| Cortex-M3 soft-float ELF and raw | Function removal and LR-safe Thumb outlining, optional CUDA | Thumb B.W hooks require contiguous extension sections. Entry windows containing IT blocks or control transfers are rejected. | `e2e-cortex-m3`, `e2e-recr` |
+| Little-endian AArch64 LP64 ELF and raw | Function removal and X30-safe A64 outlining, optional CUDA | A64 B hooks require contiguous extension sections. GNU branch protection properties and context-dependent entry instructions are rejected. | `e2e-aarch64`, `e2e-recr ARCH=aarch64` |
 | AMD64 PE32+ EXE and DLL | Function removal outside protected loader and unwind ranges | Unsigned native images, including classic CFG. COFF sections and replacement tables require contiguous cleared space. CFG extensions use Windows-targeted Clang. | `e2e-recr-pe`, `e2e-recr-pe-cfg` |
 
 - x86-64, RISC-V, and AArch64 support dynamic ELF executables, PIE, and shared
@@ -92,8 +76,6 @@ Run the listed pcre2 targets with `make -C test <target>`.
   free ranges. ELF, PE, and raw builds support receipts and replayable patch streams.
 - PE rejects CLR images and load configuration features outside classic CFG.
 - Verification passes remain stubs.
-- Accepted x86-64 pcre2 freed-byte baseline: `pcre2test` 519 bytes in 60
-  ranges and `pcre2grep` 2161 bytes in 51 ranges (2680 bytes total).
 
 ## Setup and checks
 

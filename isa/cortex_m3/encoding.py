@@ -47,6 +47,8 @@ BC16 = Branch(9, ((0, 1, 8),))
 CB = Branch(7, ((3, 1, 5), (9, 6, 1)), signed=False)
 BC32 = Branch(21, ((16, 1, 11), (0, 12, 6), (29, 18, 1), (27, 19, 1), (10, 20, 1)))
 B32 = Branch(25, ((16, 1, 11), (0, 12, 10), (27, 22, 1), (29, 23, 1), (10, 24, 1)), complemented_j=True)
+BL = 0xF800F000  # BL with displacement zero from PC + 4.
+BLX_REGISTER = 0x4780
 JUMP_RANGE = JumpRange(4 - (1 << 24), 2 + (1 << 24))
 
 
@@ -86,6 +88,15 @@ def mov_immediate(word: int) -> int:
     return ((word & 15) << 12) | ((word & 0x400) << 1) | ((word >> 20) & 0x700) | ((word >> 16) & 255)
 
 
+def wide_move(word: int, length: int) -> tuple[int, int] | None:
+    """Return the MOVW/MOVT opcode and immediate if the destination is legal."""
+    opcode = word & 0xFBF0
+    if (length == 4 and opcode in (0xF240, 0xF2C0) and not word & (1 << 31)
+            and (word >> 24) & 15 not in (13, 15)):
+        return opcode, mov_immediate(word)
+    return None
+
+
 def set_mov_immediate(word: int, value: int) -> int:
     return (
         (word & ~0x70FF040F) | ((value >> 12) & 15) | ((value >> 1) & 0x400)
@@ -101,20 +112,40 @@ def pc_data_offset(word: int, length: int) -> int | None:
     elif word & 0xFF7F in (0xF81F, 0xF83F, 0xF85F, 0xF91F, 0xF93F):
         offset = (word >> 16) & 0xFFF
         return offset if word & 0x80 else -offset
+    elif word & 0xFF7F == 0xE95F:  # LDRD literal encodes a scaled imm8.
+        offset = ((word >> 16) & 255) * 4
+        return offset if word & 0x80 else -offset
     elif word & 0xFBFF in (0xF20F, 0xF2AF):
         offset = mov_immediate(word) & 0xFFF
         return -offset if word & 0x80 else offset
     return None
 
 
+def pc_data_displacement_range(word: int, length: int) -> tuple[int, int]:
+    if length == 2:
+        return 0, 1020
+    if word & 0xFF7F == 0xE95F:
+        return -1020, 1020
+    return -4095, 4095
+
+
 def encode_pc_data(word: int, length: int, offset: int) -> bytes:
-    if length == 2 and 0 <= offset <= 1020 and offset % 4 == 0:
+    minimum, maximum = pc_data_displacement_range(word, length)
+    if not minimum <= offset <= maximum:
+        raise ValueError(f"Thumb PC-relative data offset {offset:+#x} does not fit its {length}-byte encoding")
+    if length == 2:
+        if offset % 4:
+            raise ValueError(f"Thumb narrow PC-relative data offset {offset:+#x} must be word aligned")
         return ((word & ~255) | (offset // 4)).to_bytes(2, "little")
-    if length == 4 and abs(offset) <= 4095:
-        if word & 0xFBFF in (0xF20F, 0xF2AF):
-            word = set_mov_immediate(word, abs(offset)) | 15
-            word = (word | 0xA0) if offset < 0 else (word & ~0xA0)
-        else:
-            word = (word & ~0x0FFF0080) | (abs(offset) << 16) | (0x80 if offset >= 0 else 0)
-        return word.to_bytes(4, "little")
-    raise ValueError(f"Thumb PC-relative data offset {offset:+#x} does not fit its {length}-byte encoding")
+    if length != 4:
+        raise ValueError(f"invalid Thumb PC-relative instruction width {length}")
+    if word & 0xFF7F == 0xE95F:
+        if offset % 4:
+            raise ValueError(f"Thumb LDRD literal offset {offset:+#x} must be word aligned")
+        word = (word & ~0x00FF0080) | ((abs(offset) // 4) << 16) | (0x80 if offset >= 0 else 0)
+    elif word & 0xFBFF in (0xF20F, 0xF2AF):
+        word = set_mov_immediate(word, abs(offset)) | 15
+        word = (word | 0xA0) if offset < 0 else (word & ~0xA0)
+    else:
+        word = (word & ~0x0FFF0080) | (abs(offset) << 16) | (0x80 if offset >= 0 else 0)
+    return word.to_bytes(4, "little")

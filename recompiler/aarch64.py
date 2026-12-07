@@ -32,7 +32,7 @@ def relocation_name(kind: int) -> str:
     return _NAMES.get(kind, f"AArch64 relocation type {kind}")
 
 
-def require_rewritable(elf: ELFFile) -> None:
+def has_branch_protection(elf: ELFFile) -> bool:
     for segment in elf.iter_segments():
         if not isinstance(segment, NoteSegment):
             continue
@@ -41,7 +41,13 @@ def require_rewritable(elf: ELFFile) -> None:
                 continue
             for prop in note["n_desc"]:
                 if prop.pr_type == "GNU_PROPERTY_AARCH64_FEATURE_1_AND" and prop.pr_data:
-                    raise ValueError("recr does not support AArch64 ELF with GNU branch protection properties")
+                    return True
+    return False
+
+
+def require_rewritable(elf: ELFFile) -> None:
+    if has_branch_protection(elf):
+        raise ValueError("recr does not support AArch64 ELF with GNU branch protection properties")
 
 
 def _valid_opcode(kind: int, word: int) -> bool:

@@ -4,6 +4,9 @@ Read the rewriting constraints in [AGENTS.md](../AGENTS.md) and the normative
 [IR and ISA contract](../ir.md). Add new backends to `ISA_REGISTRY` in
 `isa/__init__.py` so the CLI can select them.
 
+See the backend instruction inventories and rewriting limits.
+[Cortex-M3](cortex_m3/README.md) and [AArch64](aarch64/README.md).
+
 ## Decoder implementation
 
 ### Every ISA

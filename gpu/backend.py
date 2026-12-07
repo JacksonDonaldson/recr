@@ -21,8 +21,12 @@ from pathlib import Path
 import shutil
 import subprocess
 from threading import Lock, Thread
+from typing import TYPE_CHECKING
 
 import cache
+
+if TYPE_CHECKING:
+    from binary.binary import Binary
 
 SOURCE = Path(__file__).with_name("kernels.cu")
 CACHE_ROOT = cache.CACHE_ROOT
@@ -225,11 +229,19 @@ class Library:
             ctypes.c_int64,
             ctypes.c_int,
             ctypes.c_int,
-            ctypes.c_bool,
+            ctypes.c_int,
             ctypes.POINTER(ctypes.POINTER(ctypes.c_uint64)),
             ctypes.POINTER(ctypes.c_int),
         ]
         lib.codezip_scan_references.restype = ctypes.c_int
+        lib.codezip_decode_thumb.argtypes = [
+            ctypes.c_void_p, ctypes.c_int64, ctypes.c_int, ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.codezip_decode_thumb.restype = ctypes.c_int
+        lib.codezip_decode_a64.argtypes = [
+            ctypes.c_void_p, ctypes.c_int64, ctypes.c_int, ctypes.POINTER(ctypes.c_uint64),
+        ]
+        lib.codezip_decode_a64.restype = ctypes.c_int
 
         lib.codezip_open_outline_matcher.argtypes = [
             ctypes.POINTER(ctypes.c_uint32), ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -457,6 +469,16 @@ class Segment:
 class Device:
     """Decode tables and a binary image resident on one CUDA device."""
 
+    @classmethod
+    def from_nonoverlapping_image(cls, binary: Binary) -> Device:
+        """Upload a table-free image whose scalar and CUDA mapping rules agree."""
+        segments = sorted((Segment(*row) for row in binary.mapped_segments()),
+                          key=lambda segment: segment.virtual_address)
+        if any(left.virtual_address + left.memory_size > right.virtual_address
+               for left, right in zip(segments, segments[1:])):
+            raise BackendError("overlapping image mappings cannot be scanned with CUDA")
+        return cls(None, binary.image_bytes(), segments)
+
     def __init__(
         self,
         tables: array | None,
@@ -566,7 +588,7 @@ class Device:
         self, start: int, count: int, entries: Collection[int], *, pointer_size: int = 8,
     ) -> list[tuple[int, int]]:
         """Return ``(address, target)`` for pointer readings of known entries."""
-        return self._scan_references(start, count, entries, pointer_size, control_flow=False)
+        return self._scan_references(start, count, entries, pointer_size, flow_isa=0)
 
     def riscv_states(
         self, start: int, size: int, root: int, context: int, recipes: int, xlen: int,
@@ -589,11 +611,43 @@ class Device:
         self, start: int, count: int, entries: Collection[int], pointer_size: int,
     ) -> list[tuple[int, int]]:
         """Return ``(address, word)`` for parcels that could reference an entry."""
-        return self._scan_references(start, count, entries, pointer_size, control_flow=True)
+        return self._scan_references(start, count, entries, pointer_size, flow_isa=1)
+
+    def scan_thumb_flow_candidates(
+        self, start: int, count: int, entries: Collection[int],
+    ) -> list[tuple[int, int]]:
+        """Return Thumb parcel addresses and words that could reference an entry."""
+        return self._scan_references(start, count, entries, 4, flow_isa=2)
+
+    def decode_thumb(self, start: int, parcels: int) -> bytes:
+        """Return a (word, width and kind, target) record per aligned Thumb parcel."""
+        result = (ctypes.c_uint32 * (parcels * 3))()
+        with self._scan_lock:
+            code = self._library.lib.codezip_decode_thumb(self._handle, start, parcels, result)
+        if code != 0:
+            raise BackendError(f"CUDA Thumb decode failed from {start:#x}. {self._library.error(code)}")
+        _record_scan()
+        return bytes(result)
+
+    def scan_a64_flow_candidates(
+        self, start: int, count: int, entries: Collection[int],
+    ) -> list[tuple[int, int]]:
+        """Return aligned A64 words that could reference an entry."""
+        return self._scan_references(start, count, entries, 8, flow_isa=3)
+
+    def decode_a64(self, start: int, count: int) -> bytes:
+        """Return a (word, kind, target) record per aligned A64 instruction."""
+        result = (ctypes.c_uint64 * (2 * count))()
+        with self._scan_lock:
+            code = self._library.lib.codezip_decode_a64(self._handle, start, count, result)
+        if code != 0:
+            raise BackendError(f"CUDA AArch64 decode failed from {start:#x}. {self._library.error(code)}")
+        _record_scan()
+        return bytes(result)
 
     def _scan_references(
         self, start: int, count: int, entries: Collection[int], pointer_size: int, *,
-        control_flow: bool,
+        flow_isa: int,
     ) -> list[tuple[int, int]]:
         if count <= 0 or not entries:
             return []
@@ -612,10 +666,10 @@ class Device:
                     raise BackendError(f"CUDA reference target upload failed. {self._library.error(code)}")
                 self._reference_targets = immutable
             code = self._library.lib.codezip_scan_references(
-                self._handle, start, count, pointer_size, control_flow, ctypes.byref(hits), ctypes.byref(written),
+                self._handle, start, count, pointer_size, flow_isa, ctypes.byref(hits), ctypes.byref(written),
             )
             if code != 0:
-                scan = "RISC-V flow" if control_flow else "pointer"
+                scan = ("pointer", "RISC-V flow", "Thumb flow", "AArch64 flow")[flow_isa]
                 raise BackendError(f"CUDA {scan} scan failed for {count} addresses from {start:#x}. {self._library.error(code)}")
             _record_scan()
             return [(hits[index * 2], hits[index * 2 + 1]) for index in range(written.value)]

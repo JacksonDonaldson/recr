@@ -214,7 +214,6 @@ def test_state_corpus(isa, corpus, index):
     instruction = isa.disassemble(corpus, source)
     assert instruction.length == 4
     assert instruction.original_data == corpus.read(source, 4)
-    assert not isa.is_outlinable(instruction)
     opcode = assembly.split()[0]
     if opcode in ("ret", "retaa"):
         kind, flows = Kind.RET, ()
@@ -477,3 +476,14 @@ def test_indirect_edges_and_range_api(isa):
     assert {s.name for s in indirect.depends_on} == CALL_INPUTS
     assert {s.name for s in indirect.modifies} == CALL_CLOBBERS
     assert not isa.can_encode(isa.disassemble(image, BASE + 12), BASE + 4)
+
+
+def test_a64_wide_move_address_can_span_adjacent_ranges(isa, tmp_path):
+    from binary.raw import RawBinary, Region
+
+    data = section(build(tmp_path, "movz x4,#0x5678\nmovk x4,#0x1234,lsl #16", "wide-address"))
+    path = tmp_path / "wide-address.bin"
+    path.write_bytes(data)
+    image = RawBinary(path, [Region(BASE, 0, 4, 5), Region(BASE + 4, 4, 4, 5)])
+    assert list(isa.iter_address_references(image, BASE, BASE + 4, {0x12345678})) == [(BASE, 0x12345678)]
+    assert not list(isa.iter_address_references(image, BASE, BASE + 4, {0x1234567C}))

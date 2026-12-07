@@ -23,8 +23,14 @@ from isa import create_isa
 from isa.isa import ISA
 from isa.x86_64 import X86_64ISA
 from optimizers import outliner
+from test.aarch64_toolchain import build as build_a64, section as section_a64
+from test.isa.test_aarch64 import STATE_CASES as A64_STATE_CASES
+from test.isa.test_cortex_m3 import assemble as assemble_thumb
+from test.optimizers.test_aarch64_outliner import BODY as A64_OUTLINE_BODY
+from test.optimizers.test_cortex_m3_outliner import BODY as THUMB_OUTLINE_BODY
 from test.optimizers.test_riscv_outliner import fixture_builder
 from test.test_recr import FIXTURES, input_image
+from uplifter import Uplifter
 
 
 class _ImageBinary:
@@ -400,6 +406,246 @@ def test_rv32_cuda_control_flow_wraps_at_xlen(cuda_device_name: str) -> None:
         (0xfffffffc, 4), (0xfffffffc, 0),
     ]
     assert isa.device(binary) is device
+
+
+def test_thumb_cuda_flow_matches_scalar_corpus(tmp_path: Path, cuda_device_name: str, monkeypatch) -> None:
+    payload = assemble_thumb(tmp_path, """
+        cbz r0,.+130
+        cbnz r7,.+68
+        beq.w .+1048578
+        blt.w .-1048572
+        b.w .+16777218
+        bl .-16777212
+        bl .+4
+        bx lr
+        adr r2,.+12
+        .inst.w 0xf2412d34
+    """)
+    parcels = b"".join(value.to_bytes(2, "little") for value in range(1 << 16))
+    image = _ImageBinary(b"\xff" + parcels + payload + b"\x00\xf0", 0x08001001)
+    ranges = [(image.base, image.base + len(image.data)),
+              (image.base + len(parcels) + 1, image.base + len(image.data) - 3)]
+    isa = create_isa("cortex_m3")
+    assert isa.device(image) is not None
+    launches = []
+    decode = gpu.Device.decode_thumb
+    scan = gpu.Device.scan_thumb_flow_candidates
+
+    def decode_on_device(self, start, count):
+        launches.append("decode")
+        return decode(self, start, count)
+
+    def scan_on_device(self, start, count, targets):
+        launches.append("references")
+        return scan(self, start, count, targets)
+
+    monkeypatch.setattr(gpu.Device, "decode_thumb", decode_on_device)
+    monkeypatch.setattr(gpu.Device, "scan_thumb_flow_candidates", scan_on_device)
+    for start, end in ranges:
+        expected = list(ISA.decode_range(isa, image, start, end))
+        assert list(isa.decode_range(image, start, end)) == expected
+        expected_control = [flow for flow in expected if flow is not None and flow.type not in (
+            InstructionType.ARITHMETIC, InstructionType.NOP,
+        )]
+        assert list(isa.decode_control_flow_range(image, start, end)) == expected_control
+        targets = frozenset(
+            target.value for flow in expected_control for target in flow.flows_to
+            if target.kind is AddressKind.ABSOLUTE
+        )
+        with monkeypatch.context() as cpu:
+            cpu.setattr(gpu, "available", lambda: False)
+            wanted = list(isa.iter_control_flow_references(image, start, end, targets))
+        assert list(isa.iter_control_flow_references(image, start, end, targets)) == wanted
+    assert launches == ["decode", "decode", "references"] * len(ranges)
+
+
+def test_thumb_cuda_crosses_mappings_and_resumes_on_failure(
+    tmp_path: Path, cuda_device_name: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from isa.cortex_m3.encoding import jump
+
+    base = 0x08001000
+    target = base + 0x40
+    path = tmp_path / "thumb.bin"
+    path.write_bytes(jump(base + 2, target) + (target | 1).to_bytes(4, "little") + b"\x00\xf0")
+    image = RawBinary(path, [
+        Region(base + 2, 0, 3, 5), Region(base + 5, 3, 5, 5), Region(base + 12, 8, 2, 5),
+    ])
+    isa = create_isa("cortex_m3")
+    monkeypatch.setattr(isa, "_RANGE_CHUNK", 5)
+    device = isa.device(image)
+    assert device is not None
+    assert device.scan_thumb_flow_candidates(base + 2, 1, {target})
+    assert list(isa.iter_control_flow_references(image, base + 2, base + 14, {target})) == [(base + 2, target)]
+    assert list(isa.iter_pointer_references(image, base + 2, base + 14, {target})) == [(base + 6, target)]
+    assert not list(isa.iter_pointer_references(image, base + 2, base + 14, {target | 1}))
+    expected = list(ISA.decode_range(isa, image, base + 1, base + 14))
+    assert list(isa.decode_range(image, base + 1, base + 14)) == expected
+
+    decode = device.decode_thumb
+    launches = []
+
+    def fail_second(start, parcels):
+        launches.append(start)
+        if len(launches) == 2:
+            raise gpu.BackendError("simulated Thumb CUDA decode failure")
+        return decode(start, parcels)
+
+    monkeypatch.setattr(device, "decode_thumb", fail_second)
+    assert list(isa.decode_range(image, base + 1, base + 14)) == expected
+    assert len(launches) == 2
+    assert isa.device(image) is None
+    assert list(isa.iter_pointer_references(image, base + 2, base + 14, {target})) == [(base + 6, target)]
+
+
+def test_thumb_cuda_outline_matcher(tmp_path: Path, cuda_device_name: str, monkeypatch) -> None:
+    code = assemble_thumb(tmp_path, f"push {{r4,lr}}\n{THUMB_OUTLINE_BODY}\npop {{r4,pc}}")
+    image = _ImageBinary(code * 3, 0x08001000)
+    uplifter = Uplifter("cortex_m3", image)
+    isa = uplifter.isa
+    for index in range(3):
+        offset = index * len(code)
+        uplifter.uplift_function(Function(f"site_{index}", offset, image.base + offset, len(code)))
+    index = outliner._build_instruction_index(list(uplifter.function_map.values()), isa)
+    with monkeypatch.context() as cpu:
+        cpu.setattr(gpu, "available", lambda: False)
+        expected = list(outliner._find_indexed_matches(index, isa))
+    assert expected
+    scan = gpu.OutlineMatcher.intersections
+    launches = []
+
+    def record(self, anchors, call_length):
+        launches.append(call_length)
+        return scan(self, anchors, call_length)
+
+    monkeypatch.setattr(outliner, "_CUDA_MIN_SIGNATURES", 1)
+    monkeypatch.setattr(gpu.OutlineMatcher, "intersections", record)
+    assert list(outliner._find_indexed_matches(index, isa)) == expected
+    assert launches and set(launches) == {4}
+
+
+def test_a64_cuda_range_decoding_and_direct_references(tmp_path: Path, cuda_device_name: str, monkeypatch) -> None:
+    branches = """
+        b .+4
+        bl .+4
+        b.eq .-8
+        cbnz x0,.+8
+        tbz w1,#16,.-16
+        adr x2,.+7
+        adrp x2,0
+        ldr x5,.+32
+        blr x4
+        br x3
+        ret
+        .word 0
+        .word 0xffffffff
+    """
+    corpus = "\n".join(case[0] for case in A64_STATE_CASES)
+    data = section_a64(build_a64(tmp_path, branches + corpus, "gpu-a64"))
+    rng = Random(64)
+    data += b"".join(rng.getrandbits(32).to_bytes(4, "little") for _ in range(4096))
+    image = _ImageBinary(b"\0" + data + b"\x00\x00\x00", 3)
+    start, end = image.base, image.base + len(image.data)
+    isa = create_isa("aarch64")
+    assert isa.device(image) is not None
+    launches = []
+    decode = gpu.Device.decode_a64
+    scan = gpu.Device.scan_a64_flow_candidates
+
+    def decode_on_device(self, start, count):
+        launches.append("decode")
+        return decode(self, start, count)
+
+    def scan_on_device(self, start, count, targets):
+        launches.append("references")
+        return scan(self, start, count, targets)
+
+    monkeypatch.setattr(gpu.Device, "decode_a64", decode_on_device)
+    monkeypatch.setattr(gpu.Device, "scan_a64_flow_candidates", scan_on_device)
+    expected = list(ISA.decode_range(isa, image, start, end))
+    assert list(isa.decode_range(image, start, end)) == expected
+    flows = [flow for flow in expected if flow is not None and flow.type not in (
+        InstructionType.ARITHMETIC, InstructionType.NOP,
+    )]
+    assert list(isa.decode_control_flow_range(image, start, end)) == flows
+    targets = frozenset(target.value for flow in flows for target in flow.flows_to if target.kind is AddressKind.ABSOLUTE)
+    with monkeypatch.context() as cpu:
+        cpu.setattr(gpu, "available", lambda: False)
+        references = list(isa.iter_control_flow_references(image, start, end, targets))
+    assert (8, 12) in references  # BL to its own continuation.
+    assert list(isa.iter_control_flow_references(image, start, end, targets)) == references
+    assert launches == ["decode", "decode", "references"]
+
+
+def test_a64_cuda_split_mappings_pointers_and_failed_decode(
+    tmp_path: Path, cuda_device_name: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base = 0x400000
+    target = 0x123456789ABCDEF0
+    path = tmp_path / "a64-image"
+    path.write_bytes(bytes.fromhex("08000014") + target.to_bytes(8, "little") + b"\x1f\x20\x03")
+    image = RawBinary(path, [
+        Region(base, 0, 2, 5), Region(base + 2, 2, 5, 5),
+        Region(base + 7, 7, 5, 5), Region(base + 16, 12, 3, 5),
+    ])
+    isa = create_isa("aarch64")
+    monkeypatch.setattr(isa, "_RANGE_CHUNK", 5)
+    device = isa.device(image)
+    assert device is not None
+    assert list(isa.iter_control_flow_references(image, base, base + 1, {base + 32})) == [(base, base + 32)]
+    targets = {target, target & 0xFFFFFFFF}
+    pointers = [
+        (base + 4, target & 0xFFFFFFFF), (base + 4, target),
+    ]
+    assert list(isa.iter_pointer_references(image, base, base + 19, targets)) == pointers
+    with monkeypatch.context() as cpu:
+        cpu.setattr(gpu, "available", lambda: False)
+        assert list(isa.iter_pointer_references(image, base, base + 19, targets)) == pointers
+    expected = list(ISA.decode_range(isa, image, base, base + 19))
+    assert list(isa.decode_range(image, base, base + 19)) == expected
+
+    decode = device.decode_a64
+    launches = []
+
+    def fail_second(start, count):
+        launches.append(start)
+        if len(launches) == 2:
+            raise gpu.BackendError("simulated AArch64 CUDA decode failure")
+        return decode(start, count)
+
+    monkeypatch.setattr(device, "decode_a64", fail_second)
+    assert list(isa.decode_range(image, base, base + 19)) == expected
+    assert len(launches) == 2
+    assert isa.device(image) is None
+    image.write(base + 4, b"\0")
+    assert list(isa.iter_pointer_references(image, base, base + 19, targets)) == []
+    assert isa.device(image) not in (None, device)
+
+
+def test_a64_cuda_outline_matcher(tmp_path: Path, cuda_device_name: str, monkeypatch) -> None:
+    code = section_a64(build_a64(tmp_path, f"{A64_OUTLINE_BODY}\nret", "gpu-outline"))
+    image = _ImageBinary(code * 3, 0x00400000)
+    uplifter = Uplifter("aarch64", image)
+    for index in range(3):
+        offset = index * len(code)
+        uplifter.uplift_function(Function(f"site_{index}", offset, image.base + offset, len(code)))
+    isa = uplifter.isa
+    index = outliner._build_instruction_index(list(uplifter.function_map.values()), isa)
+    with monkeypatch.context() as cpu:
+        cpu.setattr(gpu, "available", lambda: False)
+        expected = list(outliner._find_indexed_matches(index, isa))
+    assert expected
+    scan = gpu.OutlineMatcher.intersections
+    launches = []
+
+    def launch(self, anchors, call_length):
+        launches.append(call_length)
+        return scan(self, anchors, call_length)
+
+    monkeypatch.setattr(outliner, "_CUDA_MIN_SIGNATURES", 1)
+    monkeypatch.setattr(gpu.OutlineMatcher, "intersections", launch)
+    assert list(outliner._find_indexed_matches(index, isa)) == expected
+    assert launches and set(launches) == {4}
 
 
 @pytest.mark.parametrize("xlen", [32, 64])

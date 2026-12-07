@@ -27,7 +27,7 @@ import gpu
 from input_parser import ParseError, ParseResult, parse_re_file
 from ir import Address, AddressKind, FreeSpace, Function, Instruction, InstructionType
 from isa.aarch64.encoding import data_immediate as a64_data_immediate
-from isa.cortex_m3.encoding import it_mask, pc_data_offset
+from isa.cortex_m3.encoding import it_mask, pc_data_displacement_range, pc_data_offset
 from isa.isa import ISA
 from isa.riscv.encoding import UPPER, relative_immediate
 from optimizers.outliner import FunctionRewrite
@@ -234,11 +234,12 @@ def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow
         for instruction in hook.instructions:
             if instruction.type is not InstructionType.PC_RELATIVE:
                 continue
-            offset = pc_data_offset(int.from_bytes(instruction.original_data, "little"), instruction.length)
+            word = int.from_bytes(instruction.original_data, "little")
+            offset = pc_data_offset(word, instruction.length)
             if offset is None:
                 continue
             destination = ((instruction.address + 4) & ~3) + offset
-            lo, hi = (0, 1020) if instruction.length == 2 else (-4095, 4095)
+            lo, hi = pc_data_displacement_range(word, instruction.length)
             bias = instruction.address - hook.start + 4
             # The PC used for literal loads and ADR is word-aligned.
             lower = max(lower, ((destination - hi + 3) & ~3) - bias)
@@ -431,8 +432,6 @@ def _build(
     if isa_name != target.isa:
         selection = "--isa" if args.isa else str(args.re_file)
         raise ValueError(f"{selection} selects {isa_name!r}, but {args.binary} uses {target.isa!r}")
-    if target.machine in ("EM_ARM", "EM_AARCH64") and args.cuda:
-        raise ValueError(f"{'Cortex-M3' if target.machine == 'EM_ARM' else 'AArch64'} compaction does not support --cuda")
     try:
         source = args.rec.read_text(encoding="utf-8")
     except UnicodeDecodeError as exc:

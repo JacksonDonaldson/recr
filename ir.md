@@ -182,6 +182,16 @@ ISA contract:
         LR/SC instructions are ineligible because a new jump can change the
         reservation sequence's forward-progress guarantees.
 
+        On Cortex-M3, BL writes LR and leaves SP alone. The outlined window
+        must neither read nor write LR. The reordered continuation and all
+        successor paths must leave the old LR dead. An unpredicated link
+        write or an ABI return through the stack can end the proof.
+
+        On AArch64, BL writes X30 and leaves SP alone. The outlined window
+        must neither read nor write X30. Every continuation must overwrite
+        the old value before reading it or return through a different
+        register.
+
         can_reorder_across allows architectures to mark barriers in addition
         to the outliner's register and memory dependency checks. RISC-V keeps
         calls, atomics, system instructions, and PC-relative instructions in

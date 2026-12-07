@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 import shlex
 import xml.etree.ElementTree as ET
 
@@ -13,6 +14,7 @@ import yaml
 from binary.binary import Binary
 import codezip
 from input_parser import ParseError, parse_re_file
+from ir import InstructionType
 from isa import create_isa
 from recr import main
 from recompiler.aarch64 import plt_addresses
@@ -138,6 +140,44 @@ def test_codezip_preserves_direct_and_page_address_targets(firmware, tmp_path):
     ranges = {(item["address"], item["length"]) for item in report["freed"]}
     assert ranges == {(records[name]["start_address"], records[name]["length"]) for name in ("helper", "spare")}
     assert output.stat().st_size == elf.stat().st_size
+    original = Binary(elf)
+    isa = create_isa("aarch64")
+    entry = records["_start"]["start_address"]
+    target = records["address_target"]["start_address"]
+    assert not list(isa.iter_control_flow_references(original, entry, entry + 28, {target}))
+    # ADRP and its consumer are separated by two instructions. The consumer
+    # is mapped just past the end of the scanned range.
+    assert list(isa.iter_address_references(original, entry + 8, entry + 20, {target})) == [(entry + 8, target)]
+
+
+def test_codezip_leaves_a64_unwind_sources_and_destinations_out_of_outlining(tmp_path):
+    source = Path(__file__).parent / "e2e" / "aarch64_outline.S"
+    elf = build(tmp_path, ".set OUTLINE_UNWIND,1\n" + source.read_text(), "unwind.elf", "-static", "-no-pie")
+    export, output, receipt = (tmp_path / name for name in ("functions.yaml", "compacted", "receipt.yaml"))
+    with elf.open("rb") as stream:
+        image = ELFFile(stream)
+        symbols = image.get_section_by_name(".symtab")
+        records = {}
+        for name in ("_start", "outline_a", "outline_b", "outline_c", "spare_unwind", "spare_plain"):
+            symbol, = symbols.get_symbol_by_name(name)
+            records[name] = {"start_address": symbol["st_value"], "length": symbol["st_size"], "file_offset": -1}
+    export.write_text(yaml.safe_dump({"isa": "aarch64", "functions": records}))
+    assert codezip.main([str(elf), str(export), "-o", str(output), "-r", str(receipt)]) == 0
+    assert run(elf) == run(output) == 0
+    original, compacted = Binary(elf), Binary(output)
+    protected = records["outline_a"]
+    start, length = protected["start_address"], protected["length"]
+    assert compacted.read(start, length) == original.read(start, length)
+    isa = create_isa("aarch64")
+    destinations = set()
+    for name in ("outline_b", "outline_c"):
+        start = records[name]["start_address"] + 4
+        call = isa.decode_flows(compacted, start)
+        assert call.type is InstructionType.CALL
+        destinations.add(call.flows_to[0].value)
+    assert destinations == {records["spare_plain"]["start_address"]}
+    reclaimed = yaml.safe_load(receipt.read_text())["freed"]
+    assert any(row["address"] == records["spare_unwind"]["start_address"] for row in reclaimed)
 
 
 @pytest.mark.parametrize("mode", ("elf", "pie", "raw", "codezipless"))

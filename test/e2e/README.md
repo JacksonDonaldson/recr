@@ -15,6 +15,8 @@ make -C test e2e
 The RISC-V and AArch64 targets cross-compile the same fixture and run the
 original and codezipped executables under QEMU. AArch64 uses static musl via
 Zig by default and accepts `ZIG`, `AARCH64_CC`, and `AARCH64_QEMU` overrides.
+The AArch64 target also builds a small ELF without unwind metadata, verifies
+that three call sites share a single outlined body, and runs both images.
 
 ```sh
 make -C test e2e-riscv
@@ -50,8 +52,7 @@ archive using GCC arguments after `--`. The test compares the receipt with
 the patch-stream records and requires replay to reconstruct the patched image
 byte for byte. Cortex-M3 also runs the same hook with raw-image manifest
 metadata, both with compaction and using `--codezipless`.
-Use `make -C test e2e-recr CUDA=1` to require CUDA for the x86-64 ELF and PE
-and RISC-V scans.
+Use `make -C test e2e-recr CUDA=1` to require CUDA during compaction.
 
 In addition to Ghidra and the JDK, this target needs CMake, GCC and binutils,
 `riscv64-linux-gnu-gcc`, an RV64 Linux sysroot, and both QEMU user-mode
@@ -122,8 +123,9 @@ compile results, match results, and capture offsets. The host comparison
 permits different resource-limit errors because pcre2's 32-bit and 64-bit
 recursion frames use different amounts of memory. Unicorn runs the original
 firmware, then the image compacted using a Cortex Ghidra export. The two ARM
-result streams must match byte for byte. The test requires nonzero freed
-space and verifies the codezip receipt.
+result streams must match byte for byte. The test also executes three Thumb
+routines that must call a shared outlined body after compaction. It requires
+nonzero freed space and verifies the codezip receipt.
 Build logs, the export, the receipt, and the summary are under
 `test/build/e2e/cortex_m3/`.
 

@@ -7,6 +7,7 @@ import subprocess
 import pytest
 from elftools.elf.elffile import ELFFile
 
+from binary.raw import RawBinary, Region
 from ir import Address, Function, InstructionType
 from isa import create_isa
 from isa.cortex_m3.encoding import jump
@@ -263,11 +264,53 @@ def test_thumb_adr_minimizes_only_displacement_and_keeps_original_width(tmp_path
         assert isa.relocate_instruction(instruction, address).original_data == expected
     for offset in (-4, 1024):
         assert not isa.can_encode(instruction, target - offset - 4)
-    for asm in ("mov.n r7,pc", "ldrd r8,r10,[pc,#1020]", "tbb [pc,r5]"):
+    for asm in ("mov.n r7,pc", "tbb [pc,r5]"):
         unsupported = isa.disassemble(Image(assemble(tmp_path, asm), base), base)
         assert not isa.can_encode(unsupported, base + 4), asm
         with pytest.raises(ValueError):
             isa.relocate_instruction(unsupported, base + 4)
+
+
+def test_thumb_ldrd_literal_relocation_at_both_displacement_limits(tmp_path):
+    isa = create_isa("cortex_m3")
+    target = 0x08001000
+    original = Image(assemble(tmp_path, "ldrd r8,r10,[pc,#0]"), target - 4)
+    instruction = isa.disassemble(original, original.base)
+    for offset in (-1020, -4, 0, 4, 1020):
+        expected = assemble(tmp_path, f"ldrd r8,r10,[pc,#{offset}]")
+        for residue in (0, 2):
+            address = target - 4 - offset + residue
+            moved = isa.relocate_instruction(instruction, address)
+            assert moved.length == 4
+            assert moved.original_data == expected
+            assert list(isa.iter_address_references(Image(expected, address), address, address + 1, {target})) == [
+                (address, target),
+            ]
+    for offset in (-1024, 1024):
+        assert not isa.can_encode(instruction, target - 4 - offset)
+
+
+def test_thumb_address_references_survive_split_reads_and_repeated_immediates(tmp_path):
+    isa = create_isa("cortex_m3")
+    base = 0x08001000
+    data = assemble(tmp_path, """
+        adr.n r2,.+16
+        nop
+        movw r2,#0x1041
+        movw r3,#0x1041
+        movt r2,#0x0800
+        movt r3,#0x0800
+        ldr.n r0,[pc,#16]
+    """)
+    path = tmp_path / "thumb.bin"
+    path.write_bytes(data)
+    binary = RawBinary(path, [
+        Region(base, 0, 5, 5), Region(base + 5, 5, 7, 5), Region(base + 12, 12, len(data) - 12, 5),
+    ])
+    targets = {base + 16, base + 40, base + 64}
+    refs = set(isa.iter_address_references(binary, base, base + len(data), targets))
+    assert {(base, base + 16), (base + 20, base + 40), (base + 4, base + 64), (base + 8, base + 64)} <= refs
+    assert list(isa.iter_address_references(binary, base + 5, base + 12, {base + 64})) == [(base + 8, base + 64)]
 
 
 def test_it_context_distinguishes_implicit_and_explicit_flag_updates(tmp_path):

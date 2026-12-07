@@ -15,9 +15,11 @@ import argparse
 from collections.abc import Callable
 import logging
 from pathlib import Path
+import struct
 import sys
 
-from elftools.common.exceptions import ELFError
+from elftools.common.exceptions import DWARFError, ELFError
+from elftools.dwarf.callframe import FDE
 from elftools.elf.elffile import ELFFile
 
 from binary.binary import Binary
@@ -29,10 +31,40 @@ from ir import Address, FreeSpace, Function
 from isa import ISA_REGISTRY
 from optimizers import function_remover, outliner
 from parsers.base import ParseResult
+from recompiler.aarch64 import has_branch_protection
 from recompiler.target import AARCH64, CORTEX_M3, executable_target
 from uplifter import FunctionExtentError, FunctionFallthroughError, Uplifter
 
 LOGGER = logging.getLogger("codezip")
+
+
+def _has_arm_unwind(elf: ELFFile) -> bool:
+    # EHABI index entries pair a PREL31 start with an unwind descriptor.
+    # EXIDX_CANTUNWIND (1) describes code with no unwind recipe.
+    indexes = [segment.data() for segment in elf.iter_segments() if segment["p_type"] == "PT_ARM_EXIDX"]
+    if not indexes:
+        section = elf.get_section_by_name(".ARM.exidx")
+        if section is not None:
+            indexes.append(section.data())
+    return any(len(data) % 8 or any(recipe != 1 for _, recipe in struct.iter_unpack("<II", data))
+               for data in indexes)
+
+
+def _aarch64_unwind_ranges(elf: ELFFile) -> list[tuple[int, int]] | None:
+    section = elf.get_section_by_name(".eh_frame")
+    if section is None:
+        # A stripped section table can still leave runtime CFI discoverable.
+        return None if any(elf.iter_segments("PT_GNU_EH_FRAME")) else []
+    if not section["sh_flags"] & 2:  # SHF_ALLOC
+        return []
+    try:
+        entries = elf.get_dwarf_info(follow_links=False).EH_CFI_entries()
+    except (DWARFError, ELFError, ValueError, struct.error):
+        return None
+    return [
+        (entry["initial_location"], entry["initial_location"] + entry["address_range"])
+        for entry in entries if isinstance(entry, FDE) and entry["address_range"]
+    ]
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -171,6 +203,9 @@ def run_pipeline(
             return 1
 
     scan_interior = isinstance(binary, PE) or isinstance(binary, ELF) and binary.position_independent
+    # Moving Windows code requires updating its unwind and exception ranges.
+    outline_image = not isinstance(binary, PE)
+    unwind_ranges: list[tuple[int, int]] = []
     if isinstance(binary, (ELF, PE)):
         try:
             if isinstance(binary, PE):
@@ -213,6 +248,13 @@ def run_pipeline(
                 if executable_target(elf).isa != fixed_target.isa or isa_name != fixed_target.isa:
                     raise ValueError(f"expected an ELF and function export for {fixed_target.isa}, got ISA {isa_name!r}")
                 entry = elf.header.e_entry & (~1 if fixed_target == CORTEX_M3 else -1)
+                if fixed_target == CORTEX_M3 and _has_arm_unwind(elf):
+                    outline_image = False
+                    LOGGER.info("skipping Thumb outlining for an ELF with EHABI unwind recipes")
+                if fixed_target == AARCH64:
+                    a64_unwind = _aarch64_unwind_ranges(elf)
+                    outline_image = a64_unwind is not None and not has_branch_protection(elf)
+                    unwind_ranges = a64_unwind or []
             for function in parsed.functions:
                 start = function.start_address
                 end = start + function.length
@@ -294,7 +336,7 @@ def run_pipeline(
             fail_on_fallback(exc)
         LOGGER.error("failed to recover cross-references in %s using %s. %s", args.binary, isa_name, exc)
         return 1
-    if scan_interior:
+    if scan_interior or uplifter.isa.track_interior_references:
         protected_entries |= {
             function.start_address for function in uplifter.function_map.values()
             if any(ref.to.value != function.start_address for ref in function.incoming_references)
@@ -338,12 +380,26 @@ def run_pipeline(
             space.size,
             space.diagnostic,
         )
+    outline_entries = protected_entries
+    outline_space = free_space
+    unwind_space = []
+    if unwind_ranges:
+        def overlaps_unwind(start: int, length: int) -> bool:
+            return any(start < end and first < start + length for first, end in unwind_ranges)
+
+        outline_entries |= {
+            function.start_address for function in uplifter.function_map.values()
+            if overlaps_unwind(function.start_address, function.length)
+        }
+        outline_space = []
+        for space in free_space:
+            (unwind_space if overlaps_unwind(space.start.value, space.size) else outline_space).append(space)
 
     if args.report_outline_matches:
         LOGGER.info("searching for profitable outline matches")
         try:
-            outline_result = None if isinstance(binary, PE) else outliner.extract_instruction_regions(
-                binary, uplifter, uplifter.isa, protected_entries=protected_entries, warn=warn,
+            outline_result = None if not outline_image else outliner.extract_instruction_regions(
+                binary, uplifter, uplifter.isa, protected_entries=outline_entries, warn=warn,
             )
         except (ValueError, NotImplementedError) as exc:
             LOGGER.error("cannot report outline matches in %s using %s. %s", args.binary, isa_name, exc)
@@ -364,9 +420,8 @@ def run_pipeline(
 
     LOGGER.info("outlining repeated instruction regions")
     try:
-        # Moving Windows code requires updating its unwind and exception ranges.
-        outline_result = None if isinstance(binary, PE) else outliner.run_optimizer(
-            binary, uplifter, uplifter.isa, free_space, protected_entries=protected_entries, warn=warn,
+        outline_result = None if not outline_image else outliner.run_optimizer(
+            binary, uplifter, uplifter.isa, outline_space, protected_entries=outline_entries, warn=warn,
         )
     except (ValueError, NotImplementedError) as exc:
         LOGGER.error("outlining failed for %s using %s. %s", args.binary, isa_name, exc)
@@ -380,6 +435,8 @@ def run_pipeline(
         )
         if outline_rewrites is not None:
             outline_rewrites.extend(outline_result.function_rewrites())
+        if unwind_ranges:
+            free_space = sorted((*outline_space, *unwind_space), key=lambda space: space.start.value)
 
     LOGGER.info("filling %d free space range(s) with 0xff", len(free_space))
     for space in free_space:

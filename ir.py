@@ -88,7 +88,7 @@ class InstructionType(Enum):
     NOP = auto()
     ARITHMETIC = auto()
     RIP_RELATIVE = auto()
-    OUTLINE_RESULT_CALL = auto()
+    OUTLINE_RESULT_CALL = auto()  # Synthesized call with architecture-specific link or stack effects.
     PC_RELATIVE = auto()  # Forms a PC-relative data address without branching.
 
 
@@ -106,7 +106,7 @@ class Instruction:
     modifies: list[StateSpace] = field(default_factory=list)
     depends_on: list[StateSpace] = field(default_factory=list)
     flows_from: list[Address] = field(default_factory=list)
-    # A target equal to the next address may be an explicit jump.
+    # A target equal to the next address may be an explicit branch or call.
     flows_to: list[Address] = field(default_factory=list)
     context_dependent: bool = False  # Requires its original execution context.
 

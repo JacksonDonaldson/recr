@@ -553,7 +553,7 @@ def _check(layout: Layout, arch: str, *, cuda: bool) -> None:
     if _execute(output, arch, control) != expected:
         _fail(f"{output} changed the upstream control output")
     if arch == "cortex_m3":
-        _check_raw(layout, binary, compiler, extension)
+        _check_raw(layout, binary, compiler, extension, cuda=cuda)
     print(f"PASS: {arch} upstream pcre2test stdout and patch replay")
 
 
@@ -570,7 +570,7 @@ def _check_cfg_dispatch(hooked: PE, after: GuardCF, before: GuardCF, layout: Lay
 
 
 
-def _check_raw(layout: Layout, binary: Path, compiler: list[str], extension: list[str]) -> None:
+def _check_raw(layout: Layout, binary: Path, compiler: list[str], extension: list[str], *, cuda: bool) -> None:
     """Feed recr a headerless Cortex image, then rewrap its segments for Unicorn."""
     symbols = _symbols(binary)
     image = bytearray()
@@ -614,7 +614,7 @@ def _check_raw(layout: Layout, binary: Path, compiler: list[str], extension: lis
         "symbols": {PERIOD: dict(address=symbols[PERIOD][0], declaration=f"extern unsigned int {PERIOD};")},
         "freed": [dict(address=symbols[name][0] & ~1, length=symbols[name][1]) for name in SPARES],
     }))
-    for mode, options in (("raw", []), ("codezipless", ["--codezipless"])):
+    for mode, options in (("raw", ["--cuda"] if cuda else []), ("codezipless", ["--codezipless"])):
         output = layout.results / f"pcre2test.{mode}.bin"
         receipt = output.with_suffix(".yaml")
         _run([
@@ -653,10 +653,10 @@ def main() -> int:
     parser.add_argument("--arch", choices=ARCHES, action="append",
                         help="target to test (repeatable, defaults to the ELF targets)")
     parser.add_argument("--cuda", action="store_true",
-                        help="require CUDA on x86-64 ELF and PE, and RISC-V")
+                        help="require CUDA during compaction")
     args = parser.parse_args()
     for arch in args.arch or ELF_ARCHES:
-        _check(_source(arch), arch, cuda=args.cuda and arch not in ("cortex_m3", "aarch64"))
+        _check(_source(arch), arch, cuda=args.cuda)
     return 0
 
 

@@ -11,12 +11,15 @@ import yaml
 
 from binary.binary import Binary
 import codezip
+from ir import InstructionType
 from isa import create_isa
-from recr import main
+from recr import Hook, _trampoline_at, _trampoline_window, main
 from recompiler.exports import Exports, Segment
 from recompiler.placement import Object, Space, place, validate_relocations
 from recompiler.raw import read_raw_input
 from recompiler.target import CORTEX_M3
+from test.isa.test_cortex_m3 import Image, assemble
+from test.optimizers.test_cortex_m3_outliner import BODY
 from test.test_recr import _apply_patchstream
 
 
@@ -174,12 +177,86 @@ def test_hook_calls_original_and_thumb_function_pointer(firmware, tmp_path, mode
 
 
 def test_codezip_preserves_entry_and_vector_targets(firmware, tmp_path):
-    elf, xml, _, _, records, _ = firmware
+    elf, xml, raw, _, records, _ = firmware
     output, receipt = tmp_path / "compacted", tmp_path / "receipt.yaml"
     assert codezip.main([str(elf), str(xml), "-o", str(output), "--receipt", str(receipt)]) == 0
     assert _run(output) == 16
     freed = {record["address"] for record in yaml.safe_load(receipt.read_text())["freed"]}
     assert freed == {records[name]["start_address"] for name in ("spare", "helper")}
+    original, compacted = Binary(elf), Binary(output)
+    target = records["address_target"]["start_address"]
+    entry = records["_start"]["start_address"]
+    isa = create_isa("cortex_m3")
+    assert not list(isa.iter_pointer_references(original, _BASE, _BASE + raw.stat().st_size, {target}))
+    assert (entry, target) in set(isa.iter_address_references(original, entry, entry + 8, {target}))
+    assert compacted.read(target, 2) == original.read(target, 2)
+
+
+@pytest.mark.parametrize("guard", ["interior_reference", "unwind_recipe"])
+def test_codezip_guards_thumb_outline_sites(tmp_path, guard):
+    unwind = guard == "unwind_recipe"
+    source = r"""
+.syntax unified
+.thumb
+.text
+.macro start name
+    .type \name,%function
+    .thumb_func
+\name:
+.endm
+.macro end name
+    .size \name, .-\name
+.endm
+.global _start
+start _start
+    movs r0,#5
+    bl site_a
+    bl site_b
+    bl site_c
+    movs r7,#1
+    svc #0
+    bx lr
+end _start
+"""
+    if unwind:
+        source += ".global __aeabi_unwind_cpp_pr0\n.thumb_set __aeabi_unwind_cpp_pr0,_start\n"
+    sites = ("site_a", "site_b", "site_c")
+    for name in sites:
+        source += f"start {name}\n"
+        if unwind:
+            source += ".fnstart\n.save {r4,lr}\n"
+        source += f"push {{r4,lr}}\n{BODY}\npop {{r4,pc}}\nend {name}\n"
+        if unwind:
+            source += ".fnend\n"
+    source += "start spare\n.rept 32\nnop\n.endr\nbx lr\nend spare\n"
+    if not unwind:
+        source += ".balign 4\n.word site_a + 2\n"
+    elf = build(tmp_path, source)
+    export, output, receipt = (tmp_path / name for name in ("functions.yaml", "compacted", "receipt.yaml"))
+    with elf.open("rb") as stream:
+        image = ELFFile(stream)
+        symbols = image.get_section_by_name(".symtab")
+        records = {}
+        for name in ("_start", *sites, "spare"):
+            symbol, = symbols.get_symbol_by_name(name)
+            records[name] = {"start_address": symbol["st_value"] & ~1, "length": symbol["st_size"], "file_offset": -1}
+        assert codezip._has_arm_unwind(image) is unwind
+    export.write_text(yaml.safe_dump({"isa": "cortex_m3", "functions": records}))
+    assert codezip.main([str(elf), str(export), "-o", str(output), "-r", str(receipt)]) == 0
+    assert output.stat().st_size == elf.stat().st_size
+    assert _run(output) == _run(elf)
+    original, compacted = Binary(elf), Binary(output)
+    isa = create_isa("cortex_m3")
+    for name in sites:
+        start, length = records[name]["start_address"], records[name]["length"]
+        if unwind or name == "site_a":
+            assert compacted.read(start, length) == original.read(start, length)
+        else:
+            assert isa.decode_flows(compacted, start + 2).type is InstructionType.CALL
+    ranges = yaml.safe_load(receipt.read_text())
+    spare = records["spare"]["start_address"]
+    assert any(spare <= row["address"] < spare + records["spare"]["length"] for row in ranges["freed"])
+    assert bool(ranges.get("modified")) is not unwind
 
 
 def test_thumb_pointer_into_hook_window_preserves_existing_outputs(firmware, tmp_path, capsys):
@@ -209,6 +286,20 @@ def test_thumb_it_in_hook_window_is_rejected(firmware, tmp_path, capsys):
     assert main([str(manifest), str(source)]) == 1
     assert "cannot move Thumb control flow or an IT block" in capsys.readouterr().err
     assert not raw.with_suffix(".bin.recr").exists()
+
+
+def test_thumb_ldrd_hook_trampoline_bounds_match_the_encoder(tmp_path):
+    isa = create_isa("cortex_m3")
+    image = Image(assemble(tmp_path, "ldrd r8,r10,[pc,#0]"), _BASE)
+    instruction = isa.disassemble(image, image.base)
+    hook = Hook("transform", image.base, (instruction,), b"")
+    window = _trampoline_window(hook, isa, CORTEX_M3)
+    assert window.bounds == (_BASE - 1020, _BASE + 1023)
+    for address, offset in ((_BASE - 1020, 1020), (_BASE + 1022, -1020)):
+        result = _trampoline_at(hook, address, isa, CORTEX_M3)
+        assert result.data[:4] == assemble(tmp_path, f"ldrd r8,r10,[pc,#{offset}]")
+    with pytest.raises(ValueError, match="Thumb PC-relative data offset"):
+        _trampoline_at(hook, _BASE + 1024, isa, CORTEX_M3)
 
 
 def test_rejects_armv7em_elf(tmp_path, capsys):

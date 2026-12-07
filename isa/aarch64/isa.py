@@ -4,20 +4,24 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import replace
-from struct import iter_unpack
+from itertools import chain
+from struct import Struct, iter_unpack
 from typing import TYPE_CHECKING, AbstractSet, Iterator
 
 from capstone import CS_ARCH_AARCH64, CS_MODE_LITTLE_ENDIAN, Cs, CsInsn, aarch64
 
+import gpu
 from ir import Address, AddressKind, Instruction, InstructionType, JumpRange, StateSpace, StateSpaceKind
 from isa.aarch64.encoding import (
     ADDRESS_MASK, ADR, ADRP, BRANCH26, LITERAL, PAGE_MASK, branch_immediate, check_address,
     data_immediate, load_store_scale,
 )
 from isa.isa import DecodedFlow, ISA
+from isa.link_liveness import link_dead_after_window
 
 if TYPE_CHECKING:
     from binary.binary import Binary
+    from ir import BasicBlock, Function
 
 
 def _register(name: str, size: int = 8) -> StateSpace:
@@ -25,6 +29,7 @@ def _register(name: str, size: int = 8) -> StateSpace:
 
 
 _X = tuple(_register(f"x{i}") for i in range(31))
+_LINK = _X[30]
 _V = tuple(_register(f"v{i}", 16) for i in range(32))
 _SP = _register("sp")
 _PC = _register("pc")
@@ -33,6 +38,8 @@ _SYSTEM = _register("system")
 _RESERVATION = _register("reservation")
 _FLAGS = StateSpace(StateSpaceKind.FLAG, "nzcv", 4)
 _MEMORY = StateSpace(StateSpaceKind.MEMORY, "mem", 0)
+_OUTLINE_WRITES = frozenset((*_X[:30], _FLAGS))
+_OUTLINE_READS = _OUTLINE_WRITES | {_SP}
 _CALL_INPUTS = {*_X[:9], _X[18], *_V[:8], _SP, _MEMORY, _FP}
 # AAPCS64 preserves only the low 64 bits of v8-v15.
 _CALL_CLOBBERS = {*_X[:19], _X[30], *_V, _FLAGS, _MEMORY, _FP, _RESERVATION}
@@ -64,6 +71,60 @@ _FLAGS_READ = {
     aarch64.AARCH64_INS_ADC, aarch64.AARCH64_INS_ADCS, aarch64.AARCH64_INS_SBC, aarch64.AARCH64_INS_SBCS,
     aarch64.AARCH64_INS_RMIF, aarch64.AARCH64_INS_SETF8, aarch64.AARCH64_INS_SETF16,
 }
+_BL = 0x94000000
+_RET = bytes.fromhex("c0035fd6")
+_CALLS = (InstructionType.CALL, InstructionType.CALL_INDIRECT)
+_STRAIGHT = (InstructionType.ARITHMETIC, InstructionType.NOP)
+_CUDA_ROW = Struct("<IIQ")
+# Match A64Kind in gpu/kernels.cu.
+_UNMAPPED, _DEFER, _ARITHMETIC, _NOP, _BRANCH, _CONDITIONAL, _CALL = range(7)
+
+
+def _may_have_control_flow(word: int) -> bool:
+    return word & 0x1C000000 == 0x14000000 or data_immediate(word) is not None or word & 0xFFE0001F == 0
+
+
+class _WideMoves:
+    def __init__(self) -> None:
+        self.seeds: dict[tuple[int, int], tuple[int, int]] = {}
+        self.inserts: list[set[int]] = [set() for _ in range(4)]
+
+    def record(self, address: int, word: int, *, include_seed: bool = True) -> None:
+        if word & 0x1F800000 != 0x12800000 or word & 31 == 31:
+            return
+        shift = (word >> 21) & 3
+        wide = bool(word & 0x80000000)
+        if not wide and shift > 1:
+            return
+        value = (word >> 5) & 0xFFFF
+        opcode = (word >> 29) & 3
+        if opcode == 3:
+            self.inserts[shift].add(value)
+        elif include_seed and opcode in (0, 2):  # MOVN / MOVZ
+            seed = value << (16 * shift)
+            if opcode == 0:
+                seed ^= ADDRESS_MASK if wide else 0xFFFFFFFF
+            first, _ = self.seeds.get((shift, seed), (address, address))
+            self.seeds[shift, seed] = first, address
+
+    def references(self, targets: AbstractSet[int]) -> Iterator[tuple[int, int]]:
+        if not self.seeds:
+            return
+        for target in targets:
+            chunks = tuple((target >> (16 * index)) & 0xFFFF for index in range(4))
+            for shift, value in enumerate(chunks):
+                field = 0xFFFF << (16 * shift)
+                for fill in (0, 0xFFFFFFFF, ADDRESS_MASK):
+                    seed = (fill & ~field) | (value << (16 * shift))
+                    sources = self.seeds.get((shift, seed))
+                    if sources is not None and all(
+                        (seed >> (16 * index)) & 0xFFFF == chunk or chunk in self.inserts[index]
+                        for index, chunk in enumerate(chunks)
+                    ):
+                        first, last = sources
+                        yield first, target
+                        if first != last:
+                            yield last, target
 
 
 def _state(name: str | None) -> StateSpace | None:
@@ -156,7 +217,8 @@ def _correct_operand_access(insn: CsInsn, depends: set[StateSpace], modifies: se
 
 def _words(binary: Binary, start: int, end: int) -> Iterator[tuple[int, int]]:
     """Read aligned words, including a full instruction starting before end."""
-    first = (start + 3) & ~3
+    first = (max(0, start) + 3) & ~3
+    end = min(end, ADDRESS_MASK + 1)
     if first >= end:
         return
     for base in range(first, end, 65536):
@@ -210,10 +272,13 @@ class AArch64ISA(ISA):
     name = "aarch64"
     pointer_size = 8
     track_interior_references = True
+    supports_outlining = True
+    _RANGE_CHUNK = 1 << 18
 
     def __init__(self) -> None:
         self._decoder = Cs(CS_ARCH_AARCH64, CS_MODE_LITTLE_ENDIAN)
         self._decoder.detail = True
+        self._cuda_image: tuple[Binary, int, gpu.Device | None] | None = None
 
     def _decode(self, data: bytes, address: int) -> CsInsn:
         check_address(address)
@@ -325,6 +390,91 @@ class AArch64ISA(ISA):
     def jump_displacement_range(self) -> JumpRange:
         return BRANCH26.displacement_range
 
+    def call_instruction_length(self) -> int:
+        return 4
+
+    def ret_instruction_length(self) -> int:
+        return 4
+
+    def make_call_instruction(self) -> Instruction:
+        return Instruction(_BL.to_bytes(4, "little"), InstructionType.OUTLINE_RESULT_CALL, 4,
+                           depends_on=[_PC], modifies=[_LINK, _PC])
+
+    def make_return_instruction(self) -> Instruction:
+        return self._instruction(self._decode(_RET, 0))
+
+    def outline_call_target_bounds(self, first: int, last: int) -> tuple[int, int]:
+        bounds = self.jump_displacement_range()
+        return max(0, last + bounds.minimum), min(ADDRESS_MASK & ~3, first + bounds.maximum)
+
+    def outline_call_target_intervals(self, first: int, last: int) -> tuple[tuple[int, int], ...]:
+        bounds = self.jump_displacement_range()
+        return ((max(0, first + bounds.minimum), min(ADDRESS_MASK & ~3, last + bounds.maximum)),)
+
+    def is_outlinable(self, instruction: Instruction) -> bool:
+        if (
+            instruction.context_dependent or instruction.type not in _STRAIGHT
+            or instruction.flows_to != [Address.absolute(instruction.address + 4)]
+            or not _OUTLINE_READS.issuperset(instruction.depends_on)
+            or not _OUTLINE_WRITES.issuperset(instruction.modifies)
+        ):
+            return False
+        if instruction.type is InstructionType.NOP:
+            return True
+        word = int.from_bytes(instruction.original_data, "little")
+        # Only nontrapping integer data-processing forms with modeled operands.
+        return (
+            word & 0x1F800000 in (0x11000000, 0x12000000, 0x12800000, 0x13000000, 0x13800000)
+            or word & 0x1F000000 in (0x0A000000, 0x0B000000)
+            or word & 0x1FE00000 in (0x1A000000, 0x1A800000, 0x1AC00000)
+            or word & 0x1F000000 == 0x1B000000
+        )
+
+    def can_reorder_across(self, instruction: Instruction) -> bool:
+        return self.is_outlinable(instruction)
+
+    def add_extra_stack_space(self, instruction: Instruction, pointer_size: int) -> Instruction:
+        return instruction
+
+    def can_outline_region(
+        self, function: Function, block: BasicBlock, instructions: list[Instruction],
+        window_start: int, window_length: int,
+    ) -> bool:
+        end = window_start + window_length
+        if not 0 <= window_start < end <= len(instructions) or not all(
+            self.is_outlinable(item) for item in instructions[window_start:end]
+        ):
+            return False
+        by_address = {
+            item.address: item for basic_block in function.basic_blocks for item in basic_block.instructions
+        }
+        moves = _WideMoves()
+        for item in by_address.values():
+            if (item.context_dependent or item.type is InstructionType.PC_RELATIVE
+                    or _SYSTEM in item.depends_on or _SYSTEM in item.modifies
+                    or _RESERVATION in item.depends_on
+                    or _RESERVATION in item.modifies and item.type not in _CALLS):
+                return False
+            if item.type is InstructionType.CALL and item.flows_to[0].value in by_address:
+                return False
+            moves.record(item.address, int.from_bytes(item.original_data, "little"))
+        interior = set(by_address) - {function.start_address}
+        if next(moves.references(interior), None) is not None:
+            return False
+        return link_dead_after_window(instructions, end, by_address, self._link_is_dead)
+
+    def _link_is_dead(self, instruction: Instruction) -> bool | None:
+        if _LINK in instruction.depends_on:
+            return False
+        if instruction.type is InstructionType.RET or instruction.type in _CALLS:
+            return True
+        if _LINK in instruction.modifies:
+            insn = self._decode(instruction.original_data, instruction.address)
+            if insn.id in (aarch64.AARCH64_INS_LDP, aarch64.AARCH64_INS_LDR, aarch64.AARCH64_INS_MOVZ,
+                           aarch64.AARCH64_INS_MOVN) or insn.alias_id == aarch64.AARCH64_INS_ALIAS_MOV:
+                return True
+        return None
+
     def _relocated_bytes(self, instruction: Instruction, address: int) -> bytes:
         check_address(address)
         if instruction.length != 4 or len(instruction.original_data) != 4:
@@ -334,6 +484,8 @@ class AArch64ISA(ISA):
         if instruction.context_dependent:
             raise ValueError("AArch64 instruction requires its original execution context")
         word = int.from_bytes(instruction.original_data, "little")
+        if instruction.type is InstructionType.OUTLINE_RESULT_CALL and not instruction.flows_to:
+            return instruction.original_data
         immediate = branch_immediate(word) or data_immediate(word)
         if immediate is not None:
             target = immediate.target(word, instruction.address)
@@ -346,16 +498,24 @@ class AArch64ISA(ISA):
         raw = self._relocated_bytes(instruction, new_base_address)
         if new_base_address == instruction.address:
             return replace(instruction, flows_from=[])
+        if instruction.type is InstructionType.OUTLINE_RESULT_CALL:
+            flows = list(self._flow(self._decode(raw, new_base_address)).flows_to) if instruction.flows_to else []
+            return replace(instruction, original_data=raw, address=new_base_address, flows_from=[], flows_to=flows)
         return self._instruction(self._decode(raw, new_base_address))
 
     def set_instruction_target(self, instruction: Instruction, new_target_address: Address) -> Instruction:
         word = int.from_bytes(instruction.original_data, "little")
         immediate = branch_immediate(word)
-        if immediate is None or new_target_address.kind is not AddressKind.ABSOLUTE:
+        if immediate is None or new_target_address.kind is not AddressKind.ABSOLUTE or instruction.context_dependent:
             raise ValueError("expected an absolute target and a direct AArch64 branch or call")
+        check_address(instruction.address)
         check_address(new_target_address.value)
         encoded = immediate.encode(word, instruction.address, new_target_address.value)
-        return self._instruction(self._decode(encoded.to_bytes(4, "little"), instruction.address))
+        raw = encoded.to_bytes(4, "little")
+        decoded = self._decode(raw, instruction.address)
+        if instruction.type is InstructionType.OUTLINE_RESULT_CALL:
+            return replace(instruction, original_data=raw, flows_from=[], flows_to=list(self._flow(decoded).flows_to))
+        return self._instruction(decoded)
 
     def can_encode(self, instruction: Instruction, address: int) -> bool:
         try:
@@ -377,32 +537,143 @@ class AArch64ISA(ISA):
             pointers.add(Address.absolute(value))
         return pointers
 
-    def decode_control_flow_range(self, binary: Binary, start: int, end: int) -> Iterator[DecodedFlow]:
-        for address, word in _words(binary, start, end):
-            # Branches/system and literal loads/ADR occupy separate encoding classes.
-            if word & 0x1C000000 == 0x14000000 or data_immediate(word) is not None or word & 0xFFE0001F == 0:
+    def device(self, binary: Binary) -> gpu.Device | None:
+        if not hasattr(binary, "mapped_segments") or not gpu.available():
+            return None
+        revision = binary.image_revision()
+        cached = self._cuda_image
+        if cached is not None and cached[0] is binary and cached[1] == revision:
+            return cached[2]
+        device = None
+        try:
+            device = gpu.Device.from_nonoverlapping_image(binary)
+        except gpu.BackendError as exc:
+            gpu.fail_on_fallback(exc)
+        self._cuda_image = (binary, revision, device)
+        return device
+
+    def _cuda_failed(self, binary: Binary, error: gpu.BackendError) -> None:
+        self._cuda_image = (binary, binary.image_revision(), None)
+        gpu.fail_on_fallback(error)
+
+    def _range_device(self, binary: Binary, start: int, end: int) -> gpu.Device | None:
+        return self.device(binary) if 0 <= start < end <= (1 << 63) - 8 else None
+
+    def _decoded_range(
+        self, binary: Binary, start: int, end: int, *, control_only: bool,
+    ) -> Iterator[DecodedFlow]:
+        device = self._range_device(binary, start, end)
+        if device is not None:
+            while start < end:
+                stop = min(start + self._RANGE_CHUNK, end)
+                aligned = (start + 3) & ~3
+                count = (stop - aligned + 3) // 4
                 try:
-                    flow = self._flow(self._decode(word.to_bytes(4, "little"), address))
-                except ValueError:
-                    continue
-                if flow.type not in (InstructionType.ARITHMETIC, InstructionType.NOP):
+                    rows = device.decode_a64(aligned, count) if count else b""
+                except gpu.BackendError as exc:
+                    self._cuda_failed(binary, exc)
+                    break
+                for index, (word, kind, target) in enumerate(_CUDA_ROW.iter_unpack(rows)):
+                    if kind == _UNMAPPED:
+                        continue
+                    if control_only and kind < _BRANCH and not (kind == _DEFER and _may_have_control_flow(word)):
+                        continue
+                    address = aligned + 4 * index
+                    flow = self._batch_flow(address, word, kind, target)
+                    if flow is not None and (not control_only or flow.type not in _STRAIGHT):
+                        yield flow
+                start = stop
+        for address, word in _words(binary, start, end):
+            if not control_only or _may_have_control_flow(word):
+                flow = self._batch_flow(address, word, _DEFER, 0)
+                if flow is not None and (not control_only or flow.type not in _STRAIGHT):
                     yield flow
+
+    def _batch_flow(self, address: int, word: int, kind: int, target: int) -> DecodedFlow | None:
+        next_address = Address.absolute((address + 4) & ADDRESS_MASK)
+        if kind == _ARITHMETIC:
+            return DecodedFlow(address, 4, InstructionType.ARITHMETIC, (next_address,))
+        if kind == _NOP:
+            return DecodedFlow(address, 4, InstructionType.NOP, (next_address,))
+        try:
+            decoded = self._decode(word.to_bytes(4, "little"), address)
+        except ValueError:
+            return None
+        if kind >= _BRANCH:
+            instruction_type = InstructionType.CALL if kind == _CALL else InstructionType.BRANCH
+            flows = (Address.absolute(target),)
+            if kind != _BRANCH:
+                flows += (next_address,)
+            return DecodedFlow(address, 4, instruction_type, flows)
+        return self._flow(decoded)
+
+    def decode_range(self, binary: Binary, start: int, end: int) -> Iterator[DecodedFlow | None]:
+        for flow in self._decoded_range(binary, start, end, control_only=False):
+            for _ in range(start, flow.address):
+                yield None
+            yield flow
+            start = flow.address + 1
+        for _ in range(start, end):
+            yield None
+
+    def decode_control_flow_range(self, binary: Binary, start: int, end: int) -> Iterator[DecodedFlow]:
+        yield from self._decoded_range(binary, start, end, control_only=True)
+
+    def iter_pointer_references(
+        self, binary: Binary, start: int, end: int, targets: AbstractSet[int],
+    ) -> Iterator[tuple[int, int]]:
+        if not targets:
+            return
+        device = self._range_device(binary, start, end)
+        if device is not None:
+            entries = frozenset(targets)
+            while start < end:
+                count = min(self._RANGE_CHUNK, end - start)
+                try:
+                    hits = device.scan_pointers(start, count, entries, pointer_size=8)
+                except gpu.BackendError as exc:
+                    self._cuda_failed(binary, exc)
+                    break
+                yield from sorted(hits)
+                start += count
+        for address in range(start, end):
+            matches = sorted(pointer.value for pointer in self.try_interpret_as_pointer(binary, address)
+                             if pointer.value in targets)
+            for target in matches:
+                yield address, target
 
     def iter_control_flow_references(
         self, binary: Binary, start: int, end: int, targets: AbstractSet[int],
     ) -> Iterator[tuple[int, int]]:
+        if not targets:
+            return
+        device = self._range_device(binary, start, end)
+        if device is not None:
+            entries = frozenset(targets)
+            while start < end:
+                count = min(self._RANGE_CHUNK, end - start)
+                try:
+                    hits = device.scan_a64_flow_candidates(start, count, entries)
+                except gpu.BackendError as exc:
+                    self._cuda_failed(binary, exc)
+                    break
+                for address, word in sorted(hits):
+                    yield from self._flow_references(address, word, targets)
+                start += count
         for address, word in _words(binary, start, end):
-            if (immediate := branch_immediate(word)) is not None:
-                target = immediate.target(word, address)
-                if target in targets or address + 4 in targets:
-                    try:
-                        flow = self._flow(self._decode(word.to_bytes(4, "little"), address))
-                    except ValueError:
-                        continue
-                    if flow.type is InstructionType.CALL and target == address + 4 and target in targets:
-                        yield address, target  # This is also the explicit call destination.
-                    else:
-                        yield from flow.references(targets)
+            immediate = branch_immediate(word)
+            following = address + 4
+            if (immediate is not None and (immediate.target(word, address) in targets or following in targets)
+                    or following > ADDRESS_MASK and 0 in targets):
+                yield from self._flow_references(address, word, targets)
+
+    def _flow_references(self, address: int, word: int, targets: AbstractSet[int]) -> Iterator[tuple[int, int]]:
+        flow = self._batch_flow(address, word, _DEFER, 0)
+        if flow is None or flow.type in _STRAIGHT:
+            return
+        if flow.type is InstructionType.CALL and flow.flows_to[0].value == address + 4 and address + 4 in targets:
+            yield address, address + 4  # BL can explicitly call its continuation.
+        yield from flow.references(targets)
 
     def iter_address_references(
         self, binary: Binary, start: int, end: int, targets: AbstractSet[int],
@@ -415,15 +686,14 @@ class AArch64ISA(ISA):
         # or be copied across basic blocks.
         page_sources: dict[int, tuple[int, int]] = {}
         offsets = {0}
-        seeds: dict[tuple[int, int], tuple[int, int]] = {}
-        inserts: list[set[int]] = [set() for _ in range(4)]
-        for address, word in _words(binary, start, end):
+        moves = _WideMoves()
+        for address, word in chain(_words(binary, start, end), _words(binary, end, end + 4)):
             immediate = data_immediate(word)
-            if immediate is ADRP and word & 31 != 31:
+            if immediate is ADRP and address < end and word & 31 != 31:
                 page = ADRP.target(word, address)
                 first, _ = page_sources.get(page, (address, address))
                 page_sources[page] = first, address
-            elif immediate in (ADR, LITERAL):
+            elif immediate in (ADR, LITERAL) and address < end:
                 target = immediate.target(word, address) & ~3
                 if target in targets:
                     yield address, target
@@ -434,21 +704,8 @@ class AArch64ISA(ISA):
                 offsets.add(-offset if word & 0x40000000 else offset)
             elif (scale := load_store_scale(word)) is not None:
                 offsets.add(((word >> 10) & 0xFFF) << scale)
-            elif word & 0x1F800000 == 0x12800000 and word & 31 != 31:
-                shift = (word >> 21) & 3
-                wide = bool(word & 0x80000000)
-                if not wide and shift > 1:
-                    continue
-                value = (word >> 5) & 0xFFFF
-                opcode = (word >> 29) & 3
-                if opcode == 3:  # MOVK
-                    inserts[shift].add(value)
-                elif opcode in (0, 2):  # MOVN / MOVZ
-                    seed = value << (16 * shift)
-                    if opcode == 0:
-                        seed ^= ADDRESS_MASK if wide else 0xFFFFFFFF
-                    first, _ = seeds.get((shift, seed), (address, address))
-                    seeds[shift, seed] = first, address
+            else:
+                moves.record(address, word, include_seed=address < end)
         # A scaled load/store or a shifted ADD/SUB can extend beyond one page.
         offsets_by_page = defaultdict(set)
         for offset in offsets:
@@ -460,18 +717,4 @@ class AArch64ISA(ISA):
                         yield first, target
                         if first != last:
                             yield last, target
-        for target in targets:
-            chunks = tuple((target >> (16 * index)) & 0xFFFF for index in range(4))
-            for shift, value in enumerate(chunks):
-                for fill in (0, 0xFFFFFFFF, ADDRESS_MASK):
-                    field = 0xFFFF << (16 * shift)
-                    seed = (fill & ~field) | (value << (16 * shift))
-                    sources = seeds.get((shift, seed))
-                    if sources is not None and all(
-                        (seed >> (16 * index)) & 0xFFFF == chunk or chunk in inserts[index]
-                        for index, chunk in enumerate(chunks)
-                    ):
-                        first, last = sources
-                        yield first, target
-                        if first != last:
-                            yield last, target
+        yield from moves.references(targets)

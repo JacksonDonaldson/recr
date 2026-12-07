@@ -24,6 +24,7 @@ import sys
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
+from elftools.elf.elffile import ELFFile
 
 TEST_DIR = Path(__file__).resolve().parent.parent
 PROJECT_ROOT = TEST_DIR.parent
@@ -33,6 +34,8 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from binary.binary import Binary  # noqa: E402
 import grep_corpus  # noqa: E402
 from input_parser import ParseError, parse_re_file  # noqa: E402
+from ir import Address, InstructionType  # noqa: E402
+from isa.aarch64 import AArch64ISA  # noqa: E402
 
 BUILD_ROOT = TEST_DIR / "build" / "e2e"
 GHIDRA_SCRIPT_DIR = TEST_DIR / "ghidra_scripts"
@@ -794,6 +797,54 @@ def _codezip_all(layout: Layout, target: Target) -> dict[str, dict[str, int]]:
     return stats
 
 
+def _check_a64_outline(layout: Layout, target: Target) -> None:
+    source = TEST_DIR / "e2e" / "aarch64_outline.S"
+    original = layout.results / "aarch64-outline"
+    output = original.with_suffix(".codezip")
+    export, receipt = (original.with_suffix(suffix) for suffix in (".xml", ".receipt.yaml"))
+    _run([*shlex.split(target.compiler), "-nostdlib", "-static", "-no-pie", str(source), "-o", str(original)],
+         cwd=layout.root, log_name="outline-link.log", logs=layout.logs)
+    runner = [target.runner]
+    if target.sysroot:
+        runner += ["-L", str(target.sysroot)]
+    _run([*runner, str(original)], cwd=layout.root, log_name="outline-baseline.log", logs=layout.logs)
+
+    program = ET.Element("PROGRAM")
+    ET.SubElement(program, "PROCESSOR", LANGUAGE_PROVIDER="AARCH64:LE:64:v8A:default", ENDIAN="little")
+    functions = ET.SubElement(program, "FUNCTIONS")
+    sites = []
+    with original.open("rb") as stream:
+        symbols = ELFFile(stream).get_section_by_name(".symtab")
+        for name in ("_start", "outline_a", "outline_b", "outline_c", "spare_plain"):
+            symbol, = symbols.get_symbol_by_name(name)
+            start, length = symbol["st_value"], symbol["st_size"]
+            function = ET.SubElement(functions, "FUNCTION", NAME=name, ENTRY_POINT=f"{start:x}")
+            ET.SubElement(function, "ADDRESS_RANGE", START=f"{start:x}", END=f"{start + length - 1:x}")
+            if name.startswith("outline_"):
+                sites.append(start + 4)
+    ET.ElementTree(program).write(export)
+    _run([sys.executable, str(PROJECT_ROOT / "codezip.py"), str(original), str(export),
+          "-o", str(output), "--receipt", str(receipt)],
+         cwd=layout.root, log_name="outline-codezip.log", logs=layout.logs)
+    _verify_codezipped(original, output, receipt)
+
+    image = Binary(output)
+    isa = AArch64ISA()
+    destinations = set()
+    for site in sites:
+        flow = isa.decode_flows(image, site)
+        if flow.type is not InstructionType.CALL or flow.flows_to[1] != Address.absolute(site + 4):
+            _fail(f"expected an AArch64 outline call with continuation at {site:#x}")
+        destinations.add(flow.flows_to[0].value)
+    if len(destinations) != 1:
+        _fail("the AArch64 outline calls did not share a body")
+    (destination,) = destinations
+    if isa.decode_flows(image, destination + 32).type is not InstructionType.RET:
+        _fail("the outlined AArch64 body did not end in RET")
+    _run([*runner, str(output)], cwd=layout.root, log_name="outline-rewritten.log", logs=layout.logs)
+    print("  AArch64 shared body executed from all three call sites")
+
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -971,6 +1022,8 @@ def main(argv: list[str] | None = None) -> int:
     corpus: grep_corpus.Corpus | None = None
     corpus_expected: dict[str, grep_corpus.RunResult] | None = None
     if not args.baseline_only:
+        if target.name == AARCH64:
+            _check_a64_outline(layout, target)
         corpus, corpus_expected = _grep_corpus_baseline(layout, target)
 
     languages: dict[str, str] = {}

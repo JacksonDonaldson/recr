@@ -68,7 +68,31 @@ static int run_cases(void)
 }
 
 #ifdef CORTEX_M3
-__attribute__((noinline, noreturn)) void cortex_done(void)
+#define OUTLINE_SITE(name)                                            \
+    __attribute__((naked, noinline)) uint32_t name(uint32_t value)     \
+    {                                                                 \
+        __asm__ volatile ("push {r4,lr}\n"                             \
+                          "adds r0,#3\n"                              \
+                          "lsls r0,r0,#1\n"                           \
+                          "subs r0,#7\n"                              \
+                          "movs r1,#9\n"                              \
+                          "eors r0,r1\n"                             \
+                          "adds r0,#13\n"                             \
+                          "lsrs r0,r0,#1\n"                           \
+                          "adds r0,#1\n"                              \
+                          "pop {r4,pc}");                              \
+    }
+
+OUTLINE_SITE(cortex_outline_a)
+OUTLINE_SITE(cortex_outline_b)
+OUTLINE_SITE(cortex_outline_c)
+
+static uint32_t outline_expected(uint32_t value)
+{
+    return (((((value + 3) * 2 - 7) ^ 9) + 13) >> 1) + 1;
+}
+
+__attribute__((noinline)) void cortex_done(void)
 {
     __asm__ volatile ("bkpt #0xab");
     for (;;) {}
@@ -76,7 +100,10 @@ __attribute__((noinline, noreturn)) void cortex_done(void)
 
 void cortex_entry(void)
 {
-    if (!run_cases())
+    if (cortex_outline_a(42) != outline_expected(42)
+        || cortex_outline_b(732) != outline_expected(732)
+        || cortex_outline_c(931) != outline_expected(931)
+        || !run_cases())
         cortex_words = 0;
     cortex_done();
 }

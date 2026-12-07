@@ -300,12 +300,13 @@ Recr uses `arm-none-eabi-gcc` with `-mcpu=cortex-m3 -mthumb -mfloat-abi=soft`.
 Function records use even code addresses. Raw `entry_points` also accept
 Thumb pointers with bit 0 set.
 
-Codezip reclaims unreferenced function extents on the CPU. List externally
+Codezip reclaims unreferenced function extents and outlines repeated Thumb
+instructions when the link register is dead at the continuation. CUDA can
+accelerate reference scanning and outline matching. List externally
 reachable and application-specific indirect entry points in raw manifests,
 and include the mapped region containing the interrupt vector table.
 Provide contiguous code extents that exclude embedded literal pools.
-Outlining and CUDA acceleration are unavailable on Cortex-M3. Each extension
-section needs one contiguous range. Hook jumps use Thumb `B.W` within its
+Each extension section needs one contiguous range. Hook jumps use Thumb `B.W` within its
 encoding range. Entry windows containing an IT block or a control transfer
 are rejected.
 
@@ -313,12 +314,14 @@ are rejected.
 
 Use `isa: aarch64` in YAML or the Ghidra language `AARCH64:LE:64:v8A`.
 Both tools accept little-endian LP64 ELF and raw images. Codezip reclaims
-unreferenced functions on the CPU. Recr defaults to `aarch64-linux-gnu-gcc`,
+unreferenced functions and outlines repeated instructions when the old X30
+value is dead. CUDA can accelerate reference scans and outline matching.
+Recr defaults to `aarch64-linux-gnu-gcc`,
 places each extension section in a contiguous range, and uses a single
 `B` instruction for each hook entry and trampoline return.
 Recr rejects ELF branch protection properties and entry instructions that
-depend on their original execution context. AArch64 supports function removal
-and relocation. Outlining, CUDA, and scalable vector instructions are unsupported.
+depend on their original execution context. The decoder supports Advanced
+SIMD. See the [AArch64 instruction inventory and rewriting limits](isa/aarch64/README.md).
 
 ## Development
 

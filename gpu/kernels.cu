@@ -1198,7 +1198,7 @@ __global__ void scan_pointers_kernel(
     }
 }
 
-__device__ int32_t riscv_signed(uint32_t value, unsigned bits) {
+__device__ int32_t sign_extend(uint32_t value, unsigned bits) {
     uint32_t sign = 1u << (bits - 1);
     return (int32_t)(value ^ sign) - (int32_t)sign;
 }
@@ -1212,18 +1212,18 @@ __device__ bool riscv_direct_target(
     if (length == 4) {
         switch (word & 0x7f) {
         case 0x63:  // B-type branches
-            offset = riscv_signed(((word >> 7) & 0x1e) | ((word >> 20) & 0x7e0) |
+            offset = sign_extend(((word >> 7) & 0x1e) | ((word >> 20) & 0x7e0) |
                                   ((word << 4) & 0x800) | ((word >> 19) & 0x1000), 13);
             break;
         case 0x6f:  // JAL
-            offset = riscv_signed(((word >> 20) & 0x7fe) | ((word >> 9) & 0x800) |
+            offset = sign_extend(((word >> 20) & 0x7fe) | ((word >> 9) & 0x800) |
                                   (word & 0xff000) | ((word >> 11) & 0x100000), 21);
             break;
         case 0x67:  // JALR with the zero register as the base
             if ((word >> 15) & 31) {
                 return false;
             }
-            *target = (uint64_t)riscv_signed(word >> 20, 12) & mask & ~1ull;
+            *target = (uint64_t)sign_extend(word >> 20, 12) & mask & ~1ull;
             return true;
         default:
             return false;
@@ -1234,11 +1234,11 @@ __device__ bool riscv_direct_target(
         }
         unsigned funct3 = word >> 13;
         if (funct3 >= 6) {  // C.BEQZ / C.BNEZ
-            offset = riscv_signed(((word >> 2) & 0x6) | ((word >> 7) & 0x18) |
+            offset = sign_extend(((word >> 2) & 0x6) | ((word >> 7) & 0x18) |
                                   ((word << 3) & 0x20) | ((word << 1) & 0xc0) |
                                   ((word >> 4) & 0x100), 9);
         } else if (funct3 == 5 || (funct3 == 1 && mask == UINT32_MAX)) {  // C.J / RV32 C.JAL
-            offset = riscv_signed(((word >> 2) & 0xe) | ((word >> 7) & 0x10) |
+            offset = sign_extend(((word >> 2) & 0xe) | ((word >> 7) & 0x10) |
                                   ((word << 3) & 0x20) | ((word >> 1) & 0x40) |
                                   ((word << 1) & 0x80) | ((word >> 1) & 0x300) |
                                   ((word << 2) & 0x400) | ((word >> 1) & 0x800), 12);
@@ -1278,6 +1278,153 @@ __global__ void scan_riscv_flow_kernel(
         (riscv_direct_target(word, length, address, mask, &target) &&
          find_entry(entries, nentries, target) >= 0)) {
         record_hit(hits, counter, address, word);
+    }
+}
+
+enum ThumbFlowKind {
+    THUMB_DEFER, THUMB_ARITHMETIC, THUMB_NOP, THUMB_BRANCH, THUMB_CONDITIONAL, THUMB_CALL,
+};
+
+struct ThumbFlow {
+    uint32_t word;
+    uint32_t info;  // Width in the low byte, ThumbFlowKind in the next byte.
+    uint32_t target;
+};
+
+__device__ ThumbFlow thumb_flow(const Env &env, int64_t address) {
+    uint8_t bytes[4] = {};
+    if ((uint64_t)address >= UINT32_MAX || !read_bytes(&env, address, 2, bytes)) {
+        return {};
+    }
+    unsigned first = bytes[0] | bytes[1] << 8;
+    unsigned length = first >= 0xe800 ? 4 : 2;
+    if (length == 4 && ((uint64_t)address > UINT32_MAX - 3 ||
+                        !read_bytes(&env, address + 2, 2, bytes + 2))) {
+        return {};
+    }
+    unsigned second = bytes[2] | bytes[3] << 8;
+    ThumbFlowKind kind = THUMB_DEFER;
+    int32_t offset = 0;
+    if (length == 2) {
+        if ((first & 0xf800) == 0xe000) {
+            kind = THUMB_BRANCH;
+            offset = sign_extend((first & 0x7ff) << 1, 12);
+        } else if ((first & 0xf000) == 0xd000 && (first & 0xf00) < 0xe00) {
+            kind = THUMB_CONDITIONAL;
+            offset = sign_extend((first & 0xff) << 1, 9);
+        } else if ((first & 0xf500) == 0xb100) {
+            kind = THUMB_CONDITIONAL;
+            offset = ((first >> 3) & 0x40) | ((first >> 2) & 0x3e);
+        } else if (first >= 0x2000 && first < 0x4000) {
+            kind = THUMB_ARITHMETIC;  // MOV/CMP/ADD/SUB imm8, all low registers.
+        } else if (first == 0xbf00) {
+            kind = THUMB_NOP;
+        }
+    } else if ((first & 0xf800) == 0xf000) {
+        unsigned opcode = second & 0xd000;
+        if (opcode == 0x9000 || opcode == 0xd000) {
+            kind = opcode == 0xd000 ? THUMB_CALL : THUMB_BRANCH;
+            unsigned s = (first >> 10) & 1;
+            unsigned i1 = 1 ^ ((second >> 13) & 1) ^ s;
+            unsigned i2 = 1 ^ ((second >> 11) & 1) ^ s;
+            offset = sign_extend((s << 24) | (i1 << 23) | (i2 << 22) |
+                                 ((first & 0x3ff) << 12) | ((second & 0x7ff) << 1), 25);
+        } else if (opcode == 0x8000 && (first & 0x3c0) < 0x380) {
+            kind = THUMB_CONDITIONAL;
+            offset = sign_extend(((first & 0x400) << 10) | ((second & 0x800) << 8) |
+                                 ((second & 0x2000) << 5) | ((first & 0x3f) << 12) |
+                                 ((second & 0x7ff) << 1), 21);
+        }
+    }
+    return {first | second << 16, length | (unsigned)kind << 8, (uint32_t)(address + 4 + offset)};
+}
+
+__global__ void decode_thumb_kernel(const Env env, int64_t start, int parcels, ThumbFlow *out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < parcels) {
+        out[i] = thumb_flow(env, start + i * 2);
+    }
+}
+
+__global__ void scan_thumb_flow_kernel(
+    const Env env, int64_t start, int count,
+    const uint64_t *entries, int nentries, uint64_t *hits, int *counter
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int offset = i * 2 + (start & 1);
+    if (offset >= count) {
+        return;
+    }
+    int64_t address = start + offset;
+    ThumbFlow flow = thumb_flow(env, address);
+    unsigned kind = flow.info >> 8;
+    unsigned length = flow.info & 0xff;
+    if (length && ((kind >= THUMB_BRANCH && find_entry(entries, nentries, flow.target) >= 0) ||
+                   (kind == THUMB_CONDITIONAL &&
+                    find_entry(entries, nentries, (uint32_t)(address + length)) >= 0) ||
+                   (address + length > UINT32_MAX &&
+                    find_entry(entries, nentries, (uint32_t)(address + length)) >= 0))) {
+        record_hit(hits, counter, address, flow.word);
+    }
+}
+
+enum A64Kind {
+    A64_UNMAPPED, A64_DEFER, A64_ARITHMETIC, A64_NOP, A64_BRANCH, A64_CONDITIONAL, A64_CALL,
+};
+
+struct A64Flow {
+    uint32_t word;
+    uint32_t kind;
+    uint64_t target;
+};
+
+__device__ A64Flow a64_flow(const Env &env, int64_t address) {
+    uint8_t bytes[4];
+    if (!read_bytes(&env, address, 4, bytes)) {
+        return {};
+    }
+    uint32_t word = little_endian_word(bytes);
+    A64Kind kind = A64_DEFER;
+    int32_t displacement = 0;
+    // Match the A64 immediate fields and B.cond condition handling in isa/aarch64.
+    if ((word & 0x7c000000) == 0x14000000) {
+        kind = word & 0x80000000 ? A64_CALL : A64_BRANCH;
+        displacement = sign_extend(word & 0x03ffffff, 26) * 4;
+    } else if ((word & 0xff000000) == 0x54000000 || (word & 0x7e000000) == 0x34000000) {
+        kind = word >> 24 == 0x54 && (word & 14) == 14 ? A64_BRANCH : A64_CONDITIONAL;
+        displacement = sign_extend((word >> 5) & 0x7ffff, 19) * 4;
+    } else if ((word & 0x7e000000) == 0x36000000) {
+        kind = A64_CONDITIONAL;
+        displacement = sign_extend((word >> 5) & 0x3fff, 14) * 4;
+    } else if (word == 0xd503201f) {
+        kind = A64_NOP;
+    } else if ((word & 0x1f800000) == 0x11000000) {
+        kind = A64_ARITHMETIC;  // ADD/SUB immediate, with or without flags.
+    }
+    return {word, kind, (uint64_t)address + displacement};
+}
+
+__global__ void decode_a64_kernel(const Env env, int64_t start, int count, A64Flow *out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        out[i] = a64_flow(env, start + (int64_t)i * 4);
+    }
+}
+
+__global__ void scan_a64_flow_kernel(
+    const Env env, int64_t start, int count,
+    const uint64_t *entries, int nentries, uint64_t *hits, int *counter
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t offset = (int64_t)i * 4 + (-(uint64_t)start & 3);
+    if (offset >= count) {
+        return;
+    }
+    int64_t address = start + offset;
+    A64Flow flow = a64_flow(env, address);
+    if ((flow.kind >= A64_BRANCH && find_entry(entries, nentries, flow.target) >= 0) ||
+        (flow.kind == A64_CONDITIONAL && find_entry(entries, nentries, address + 4) >= 0)) {
+        record_hit(hits, counter, address, flow.word);
     }
 }
 
@@ -2052,15 +2199,17 @@ extern "C" int codezip_scan_references(
     int64_t start,
     int count,
     int pointer_size,
-    bool riscv_flow,
+    int flow_isa,  // 0: pointers, 1: RISC-V, 2: Thumb, 3: AArch64.
     uint64_t **hits,
     int *out_count
 ) {
     Handle *handle = (Handle *)opaque;
     int parcels = count / 2 + ((count & 1) && !(start & 1));
-    int64_t capacity = riscv_flow ? parcels : (int64_t)count * (pointer_size == 8 ? 2 : 1);
+    int words = count / 4 + ((unsigned)(count & 3) > (-(uint64_t)start & 3));
+    int64_t capacity = flow_isa == 3 ? words :
+                       flow_isa ? parcels : (int64_t)count * (pointer_size == 8 ? 2 : 1);
     if (handle == nullptr || count < 0 || handle->nentries <= 0 || (pointer_size != 4 && pointer_size != 8) ||
-        hits == nullptr || out_count == nullptr || capacity > INT32_MAX) {
+        hits == nullptr || out_count == nullptr || capacity > INT32_MAX || flow_isa < 0 || flow_isa > 3) {
         return (int)cudaErrorInvalidValue;
     }
     if (capacity == 0) {
@@ -2084,11 +2233,19 @@ extern "C" int codezip_scan_references(
     if (error == cudaSuccess) {
         int blocks = 0;
         int threads = 0;
-        if (riscv_flow) {
+        if (flow_isa == 1) {
             launch_1d(parcels, &blocks, &threads);
             uint64_t mask = pointer_size == 4 ? UINT32_MAX : UINT64_MAX;
             scan_riscv_flow_kernel<<<blocks, threads>>>(
                 env, start, count, handle->entries, handle->nentries, mask, d_hits, d_counter);
+        } else if (flow_isa == 2) {
+            launch_1d(parcels, &blocks, &threads);
+            scan_thumb_flow_kernel<<<blocks, threads>>>(
+                env, start, count, handle->entries, handle->nentries, d_hits, d_counter);
+        } else if (flow_isa == 3) {
+            launch_1d(words, &blocks, &threads);
+            scan_a64_flow_kernel<<<blocks, threads>>>(
+                env, start, count, handle->entries, handle->nentries, d_hits, d_counter);
         } else {
             launch_1d(count, &blocks, &threads);
             scan_pointers_kernel<<<blocks, threads>>>(
@@ -2114,5 +2271,49 @@ extern "C" int codezip_scan_references(
     }
 
     *hits = handle->reference_hits;
+    return (int)error;
+}
+
+extern "C" int codezip_decode_thumb(
+    void *opaque, int64_t start, int parcels, ThumbFlow *out
+) {
+    Handle *handle = (Handle *)opaque;
+    if (handle == nullptr || start & 1 || parcels <= 0 || out == nullptr) {
+        return (int)cudaErrorInvalidValue;
+    }
+    size_t bytes = (size_t)parcels * sizeof(ThumbFlow);
+    cudaError_t error = reserve_scan_buffer(handle, bytes);
+    if (error != cudaSuccess) {
+        return (int)error;
+    }
+    int blocks, threads;
+    launch_1d(parcels, &blocks, &threads);
+    auto *device = reinterpret_cast<ThumbFlow *>(handle->scan_scratch);
+    decode_thumb_kernel<<<blocks, threads>>>(make_env(handle), start, parcels, device);
+    error = cudaGetLastError();
+    if (error == cudaSuccess) {
+        error = cudaMemcpy(out, device, bytes, cudaMemcpyDeviceToHost);
+    }
+    return (int)error;
+}
+
+extern "C" int codezip_decode_a64(void *opaque, int64_t start, int count, A64Flow *out) {
+    Handle *handle = (Handle *)opaque;
+    if (handle == nullptr || start & 3 || count <= 0 || out == nullptr) {
+        return (int)cudaErrorInvalidValue;
+    }
+    size_t bytes = (size_t)count * sizeof(A64Flow);
+    cudaError_t error = reserve_scan_buffer(handle, bytes);
+    if (error != cudaSuccess) {
+        return (int)error;
+    }
+    int blocks, threads;
+    launch_1d(count, &blocks, &threads);
+    auto *device = reinterpret_cast<A64Flow *>(handle->scan_scratch);
+    decode_a64_kernel<<<blocks, threads>>>(make_env(handle), start, count, device);
+    error = cudaGetLastError();
+    if (error == cudaSuccess) {
+        error = cudaMemcpy(out, device, bytes, cudaMemcpyDeviceToHost);
+    }
     return (int)error;
 }

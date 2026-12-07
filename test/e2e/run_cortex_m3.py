@@ -14,9 +14,11 @@ from elftools.elf.elffile import ELFFile
 
 from grep_corpus import _subjects, _testdata_files, extract
 from run_e2e import (
-    PCRE2_COMMIT, Layout, Target, X86_LAYOUT, _checkout, _fail, _ghidra_export, _git_head,
+    PCRE2_COMMIT, Binary, Layout, Target, X86_LAYOUT, _checkout, _fail, _ghidra_export, _git_head,
     _layout, _parse_export, _prepare_dirs, _run, _verify_codezipped, _write_json, PROJECT_ROOT,
 )
+from ir import Address, InstructionType
+from isa.cortex_m3 import CortexM3ISA
 
 
 _HERE = Path(__file__).resolve().parent
@@ -125,6 +127,25 @@ def _compare(expected: bytes, actual: bytes, description: str) -> None:
               f"expected {len(expected)} bytes, got {len(actual)})")
 
 
+def _verify_outline(firmware: Path, output: Path) -> None:
+    with firmware.open("rb") as stream:
+        symbols = ELFFile(stream).get_section_by_name(".symtab")
+        sites = [
+            (symbols.get_symbol_by_name(f"cortex_outline_{name}")[0]["st_value"] & ~1) + 2
+            for name in "abc"
+        ]
+    binary = Binary(output)
+    isa = CortexM3ISA()
+    targets = set()
+    for address in sites:
+        call = isa.decode_flows(binary, address)
+        if call.type is not InstructionType.CALL or call.flows_to[1] != Address.absolute(address + 4):
+            _fail(f"expected a Thumb outline call with its continuation at {address:#x}")
+        targets.add(call.flows_to[0].value)
+    if len(targets) != 1:
+        _fail("the Cortex-M3 outline calls did not share a body")
+
+
 def _host_comparable(data: bytes, cases: int) -> tuple[tuple[int, ...], ...]:
     """Normalize resource limits for comparisons across different pointer widths."""
     # PCRE2_ERROR_DFA_WSSIZE, MATCHLIMIT, DEPTHLIMIT, and HEAPLIMIT can differ
@@ -195,11 +216,12 @@ def main() -> int:
     freed, ranges, modified = _verify_codezipped(firmware, output, receipt)
     if not freed:
         _fail("the Cortex-M3 workload reclaimed no space")
+    _verify_outline(firmware, output)
     _compare(original, _emulate(output), "compacted firmware output from original firmware")
     _write_json(layout.results / "summary.json", {
         "cases": len(cases), "commit": PCRE2_COMMIT, "emulator": f"Unicorn {unicorn.__version__}",
         "functions": functions, "freed_bytes": freed, "freed_ranges": ranges,
-        "modified_ranges": modified, "result_words": len(original) // 4,
+        "modified_ranges": modified, "result_words": len(original) // 4, "outline_sites": 3,
     })
     print(f"PASS: {len(cases)} pcre2 cases, {freed} bytes reclaimed in {ranges} ranges")
     return 0

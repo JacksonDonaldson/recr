@@ -1,0 +1,41 @@
+# AArch64
+
+The backend decodes little-endian A64 instructions for LP64 images. The
+[assembled instruction inventory](../../test/isa/aarch64_cases.py) and
+[state and relocation corpus](../../test/isa/test_aarch64.py) check canonical
+register effects, control flow, invalid operand combinations, and every
+proper byte prefix. The corpus covers integer and floating-point arithmetic,
+Advanced SIMD register views, structure and lane transfers, addressing modes,
+pair loads and stores, exclusives, atomics, branches, and system instructions.
+Scalable vector and matrix instruction sets are excluded.
+
+Pointer scans check every mapped byte for both 32-bit and 64-bit little-endian
+values. The direct-flow scanner considers 4-byte aligned instruction starts.
+The address scan recovers ADR and literal references, page addresses from ADRP
+with ADD/SUB or unsigned-offset loads and stores, and constants from
+MOVZ/MOVN with optional MOVK. It associates page and wide-move parts
+conservatively across the scanned range and can recognize a consecutive
+consumer across a mapping boundary.
+
+Direct branches, ADR, ADRP, and literal loads keep their width when relocated.
+The encoder checks alignment, displacement, and the original absolute target.
+Landing pads, pointer authentication, and exclusive instructions require
+their original execution context.
+
+Outlining uses a four-byte BL and a four-byte RET. It moves a subset of
+nontrapping integer instructions after proving that the old X30 value is
+dead along every continuation. Functions that form interior addresses, use
+PC-relative or context-dependent instructions, or have incoming interior
+references are excluded. ELF outlining also excludes images with GNU branch
+protection and source or placement ranges covered by runtime unwind records.
+
+CUDA scans pointers and direct-flow candidates and supplies batched flow
+decoding. It classifies direct branches and common integer instructions.
+Capstone validates control-flow candidates and decodes other forms. The
+shared CUDA outline matcher handles A64 instruction encodings. Ordinary runs
+fall back to scalar implementations when CUDA is unavailable.
+
+Run `make -C test e2e-aarch64` for the pcre2 workloads and a QEMU fixture
+that executes a shared outlined body from three call sites. Run
+`make -C test e2e-recr ARCH=aarch64 CUDA=1` for the hook and patch replay
+workload with required CUDA.
