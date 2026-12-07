@@ -8,6 +8,8 @@ additional references according to the work.
 - For pipeline design or module responsibilities, consult `plan.txt`.
 - For IR or ISA work, read the normative contract in `ir.md`. Update
   `ir.py` and `ir.md` together when the contract changes.
+- For ISA implementation and coverage audits, follow the
+  [ISA implementation guide](isa/README.md).
 - For Ghidra XML work, read `parsers/ghidra_xml.py` and the parser conventions below.
 
 ## Workflow
@@ -15,12 +17,6 @@ additional references according to the work.
 Before implementation, inspect the affected code and tests and write a brief
 plan. Proceed when the requirements are clear. Ask before editing if a choice
 would change the requested behavior, scope, or compatibility guarantees.
-
-When asked whether an ISA's tests match the x86-64 baseline, audit the coverage
-and close concrete test gaps in the same turn unless the user explicitly asks
-for an assessment only. Add the missing tests, run the affected suites and the
-ISA's documented end-to-end target, and report any remaining gaps or execution
-blockers.
 
 Before committing, verify the staged change set, not just the working tree.
 Untracked conftest files, fixtures, or tests are not part of the commit; run the
@@ -57,65 +53,6 @@ stub, or accepted baseline changes.
   `isa.is_outlinable(instruction)`.
 
 When in doubt, be conservative: reject an optimization rather than risk changing behavior.
-
-## Decoder implementation checklist
-
-### Every ISA
-
-- Ship every new ISA with test coverage comparable to x86-64 in breadth and
-  depth. Use `test/isa/test_intel_manual.py`, `test/isa/test_malformed.py`,
-  and the x86-64 state and relocation tests as the baseline. Include a
-  corpus spanning the supported instruction forms, exact expected state
-  effects across the corpus, control-flow checks, systematic rejection of
-  malformed and truncated encodings, and relocation checks against an
-  independent assembler where available. Judge parity by the instruction
-  forms and behaviors exercised, regardless of how pytest groups the cases.
-- Maintain an explicit inventory of supported instruction forms and operand
-  variants. Check corpus coverage against the inventory and document any
-  exclusions.
-- Ship a runnable end-to-end workload for every new ISA. Use the x86-64 and
-  RV64 pcre2 checks as the baseline. Build and run a substantial workload on
-  the target hardware or a suitable emulator before and after rewriting,
-  compare its observable results, and verify the freed and modified ranges
-  against the receipt. Expose the check as a documented test target.
-- Canonicalize registers at the parser/IR boundary according to `ir.md`.
-  Keep a corpus-wide state-effect golden and hand-check representative cases.
-  Derive expectations from independent tools or hand-computed cases.
-- Test invalid operand combinations across encoding families and truncation at
-  every byte boundary. Account for any shorter encoding that is itself a valid
-  instruction.
-- Verify relocation preserves instruction length and absolute targets, and
-  rejects displacements outside the encoding range. Check applicable
-  relocation forms at their encoding boundaries against an independent
-  assembler where available.
-- Validate external fixtures before declaring an upstream bug. Record the tool,
-  version, exact bytes, and evidence in `other_peoples_bugs.md`, and keep the
-  test strict `xfail` until the external cause is fixed.
-- Never let missing NASM, make, or other tooling skip silently. Fixture build
-  and execution failures are test failures.
-- Add the failure-path test in the same change as the feature. A decoder change
-  without malformed-input coverage is incomplete.
-
-### x86-64
-
-- Check partial registers, SIMD/AVX, x87, mask registers, memory operands,
-  segments, and control flow. Keep subregisters such as `AL`, `AH`, and
-  `XMM0_Qa` out of independent machine state.
-- Reject lone prefixes, invalid ModRM combinations, and every proper prefix
-  in the valid-instruction corpus except standalone `FWAIT`.
-- Include RIP-relative loads and stores in relocation tests.
-
-### SLEIGH backends
-
-- Treat spec-format data as untrusted. Enumerate every constant kind and
-  selector; unknown values must raise `SlaError`, not return `None`. Silent
-  `None` returns hide missing P-code writes and varnode locations.
-- Context is constructor-local. After applying context changes, store the
-  updated value on the resolved constructor and use it for nested operand
-  resolution, varnode lookup, and state recovery. Never reuse the root context
-  for nested constructors.
-- A constructor with an unresolved required subtable operand is not a valid
-  decode. Reject it instead of accepting a prefix-sized partial instruction.
 
 ## Layout
 

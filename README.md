@@ -41,6 +41,7 @@ writes the modified binary.
 | `ir.md` | Normative IR and ISA contract |
 | `uplifter.py` | Function → IR conversion and cross-reference recovery |
 | `isa/isa.py` | ISA superclass and encoding contract |
+| [`isa/README.md`](isa/README.md) | ISA implementation guide |
 | `isa/sleigher/` | Direct parser/interpreter for compiled SLEIGH `.sla` files |
 | `isa/x86_64/`, `isa/riscv/` | x86-64, RV32, and RV64 backends with pinned SLEIGH specs |
 | `isa/cortex_m3/` | ARMv7-M Thumb-2 backend |

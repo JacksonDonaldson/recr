@@ -1,0 +1,142 @@
+# ISA implementation guide
+
+Read the rewriting constraints in [AGENTS.md](../AGENTS.md) and the normative
+[IR and ISA contract](../ir.md). Add new backends to `ISA_REGISTRY` in
+`isa/__init__.py` so the CLI can select them.
+
+## Decoder implementation
+
+### Every ISA
+
+- Ship every new ISA with test coverage comparable to x86-64 in breadth and
+  depth. Use `test/isa/test_intel_manual.py`, `test/isa/test_malformed.py`,
+  and the x86-64 state and relocation tests as the baseline. Include a
+  corpus spanning the supported instruction forms, exact expected state
+  effects across the corpus, control-flow checks, systematic rejection of
+  malformed and truncated encodings, and relocation checks against an
+  independent assembler where available. Judge parity by the instruction
+  forms and behaviors exercised, regardless of how pytest groups the cases.
+- Maintain an explicit inventory of supported instruction forms and operand
+  variants. Check corpus coverage against the inventory and document any
+  exclusions.
+- Canonicalize registers at the parser/IR boundary according to `ir.md`.
+  Keep a corpus-wide state-effect golden and hand-check representative cases.
+  Derive expectations from independent tools or hand-computed cases.
+- Test invalid operand combinations across encoding families and truncation at
+  every byte boundary. Account for any shorter encoding that is itself a valid
+  instruction.
+- Verify relocation preserves instruction length and absolute targets, and
+  rejects displacements outside the encoding range. Check applicable
+  relocation forms at their encoding boundaries against an independent
+  assembler where available.
+- Validate external fixtures before declaring an upstream bug. Record the tool,
+  version, exact bytes, and evidence in `other_peoples_bugs.md`, and keep the
+  test strict `xfail` until the external cause is fixed.
+- Never let missing NASM, make, or other tooling skip silently. Fixture build
+  and execution failures are test failures.
+- Add the failure-path test in the same change as the feature. A decoder change
+  without malformed-input coverage is incomplete.
+
+### x86-64
+
+- Check partial registers, SIMD/AVX, x87, mask registers, memory operands,
+  segments, and control flow. Keep subregisters such as `AL`, `AH`, and
+  `XMM0_Qa` out of independent machine state.
+- Reject lone prefixes, invalid ModRM combinations, and every proper prefix
+  in the valid-instruction corpus except standalone `FWAIT`.
+- Include RIP-relative loads and stores in relocation tests.
+
+### SLEIGH backends
+
+- Treat spec-format data as untrusted. Enumerate every constant kind and
+  selector. Raise `SlaError` for unknown values. Silent `None` returns hide
+  missing P-code writes and varnode locations.
+- Context is constructor-local. After applying context changes, store the
+  updated value on the resolved constructor and use it for nested operand
+  resolution, varnode lookup, and state recovery. Never reuse the root context
+  for nested constructors.
+- Reject a constructor with an unresolved required subtable operand to prevent
+  a prefix-sized partial decode.
+
+## Cross-reference recovery
+
+Every new ISA backend must recover references through the regular
+`codezip` pipeline so function removal and outlining account for live targets.
+
+- Scan mapped ranges for encoded pointers and direct branches and calls. Honor
+  the ISA's instruction alignment, supported pointer encodings, and address
+  normalization rules. Include references to instruction addresses inside
+  functions where the ISA and binary format support them.
+- Implement `iter_address_references` for common address constructions emitted
+  by the supported toolchains. Cover both single-instruction forms such as
+  x86-64 RIP-relative `LEA` and multi-instruction forms such as RISC-V
+  `AUIPC` or `LUI` followed by `ADDI`, and AArch64 `ADRP` followed by
+  `ADD`. Document the supported forms and their limits.
+- Test the recovered source and target addresses, including applicable mapping
+  boundaries. Through the CLI, show that a function referenced only by an
+  address construction remains live and that the optimizer still reclaims an
+  unreferenced function.
+
+## CUDA coverage
+
+Every new ISA backend must support CUDA-accelerated pointer and direct
+control-flow scans and exercise the shared CUDA outline matcher with its
+instruction encodings.
+
+- Batch flow-only decoding on CUDA through `decode_range` and
+  `decode_control_flow_range`. Match scalar results for instruction addresses,
+  lengths, types, flow targets, and undecodable bytes where applicable.
+- On ISAs where an outline call pushes a return address, batch the safety
+  checks for the overwritten stack slot across candidate sites on CUDA. Match
+  the scalar `can_outline_region` verdicts for both accepted and rejected sites.
+- Use the scalar implementation as the reference. CUDA may identify candidates
+  for CPU validation. Address-construction analysis may run on the CPU.
+  Preserve CPU fallback for ordinary runs when CUDA is unavailable or work
+  cannot be completed on the device.
+- Run tests on a CUDA device that verify the GPU path executes and compare
+  flow-only decode results, recovered references, outline matches, and all
+  GPU site-safety verdicts with their CPU equivalents. Include malformed
+  encodings, mapping boundaries, and CPU fallback. Use the
+  [CUDA test suite](../test/gpu/test_gpu_decode.py) as the baseline.
+
+## Function outlining
+
+Every new ISA backend must implement function outlining through the
+[shared outliner](../optimizers/outliner.py). Set `supports_outlining = True`
+once the backend implements the following behavior.
+
+- Emit a direct call placeholder of type `OUTLINE_RESULT_CALL` with
+  `make_call_instruction` and a matching return with `make_return_instruction`.
+  Report their encoded sizes through `call_instruction_length` and
+  `ret_instruction_length` for profitability checks. Preserve the call's
+  length and validate displacement and alignment when `set_instruction_target`
+  patches it. The optional `outline_call_target_bounds` and
+  `outline_call_target_intervals` hooks can narrow the placement search.
+- Use `is_outlinable` to admit only safe straight-line instructions and
+  `can_reorder_across` to mark architecture-specific barriers. Check the
+  call's effects on the reordered window and its control-flow paths in
+  `can_outline_region`. Prove that any register or stack slot the call
+  overwrites is dead where it is overwritten or that its value is preserved.
+- Use `add_extra_stack_space` to preserve effective addresses if the call
+  changes the stack pointer. It can return the instruction directly when the
+  stack pointer is unaffected. Reject an adjustment that changes instruction
+  length or semantics.
+- Test a profitable rewrite that emits calls to a shared body and returns to
+  each continuation. Test rejection of unsafe instruction sequences, live
+  call-clobbered state, and placements that cannot be encoded. Use the
+  [x86-64 tests](../test/optimizers/test_outliner.py) and
+  [RV32/RV64 tests](../test/optimizers/test_riscv_outliner.py) as examples.
+
+## End-to-end checks and coverage audits
+
+- Ship a runnable end-to-end workload for every new ISA. Use the x86-64 and
+  RV64 pcre2 checks as the baseline. Build and run a substantial workload on
+  the target hardware or a suitable emulator before and after rewriting,
+  compare its observable results, and verify the freed and modified ranges
+  against the receipt. Include a case that successfully outlines code.
+  Expose the check as a documented test target.
+- When asked whether an ISA's tests match the x86-64 baseline, audit the
+  coverage and close concrete test gaps in the same turn unless the user
+  explicitly asks for an assessment only. Add the missing tests, run the
+  affected suites and the ISA's documented end-to-end target, and report any
+  remaining gaps or execution blockers.
