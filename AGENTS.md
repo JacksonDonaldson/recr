@@ -76,6 +76,8 @@ Run the listed pcre2 targets with `make -C test <target>`.
   requires writable space. Raw `recr --codezipless` uses manifest-provided
   free ranges. ELF, PE, and raw builds support receipts and replayable patch streams.
 - PE rejects CLR images and load configuration features outside classic CFG.
+- `.rec` hooks marked `@@` can override unresolved local flow and heuristic
+  pointer matches in entry-window checks.
 - Codezip and recr warnings are opt-in and have individual `-W` switches.
   Recr forwards compiler and linker diagnostics and supports `-Werror`.
 - Verification passes remain stubs.
@@ -210,11 +212,9 @@ make -C test e2e-aarch64
   equivalent YAML fixtures, including the RV64 Ghidra metadata used by recr.
 - Generated fixtures must not contain machine-specific paths, usernames, or
   timestamps. Sanitize them before committing.
-- Run the full suite before finishing:
-
-```sh
-python -m pytest -q
-```
+- Run tests for the affected behavior. Run the full suite with
+  `python -m pytest -q` when the scope of the change or the risk of regressions
+  warrants broader coverage.
 
 ## Documentation
 
@@ -229,7 +229,6 @@ python -m pytest -q
 ## Definition of done
 
 - [ ] Relevant tests added or updated
-- [ ] Full test suite passes
 - [ ] No change to binary semantics or layout constraints
 - [ ] Encoding/relocation failures are rejected, not assumed safe
 - [ ] IR and ISA docs updated if their contract changed

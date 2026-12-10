@@ -194,6 +194,45 @@ def test_cold_cache_leaves_saved_compaction_and_tables_untouched(firmware, tmp_p
 
 
 @pytest.mark.parametrize("firmware", ["riscv64"], indirect=True)
+def test_recr_forces_riscv_hook_with_unresolved_local_flow(
+    firmware: Firmware, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    transform = firmware.layout["functions"]["transform"]
+    entry = transform["start_address"]
+    text = firmware.layout["regions"][-1]
+    offset = text["file_offset"] + entry - text["start_address"]
+    # Return through a1 so the decoder sees an indirect branch. The jump is
+    # beyond the four bytes moved to the trampoline.
+    code = bytes.fromhex("0d05 0100 8685 8285")  # c.addi a0,3; c.nop; c.mv a1,ra; c.jr a1
+    assert len(code) == transform["length"]
+    data = bytearray(firmware.binary.read_bytes())
+    data[offset:offset + len(code)] = code
+    firmware.binary.write_bytes(data)
+    assert firmware.run(firmware.binary, tmp_path / "original") == 14
+
+    source, output, receipt = (tmp_path / name for name in ("hook.rec", "output", "receipt"))
+    output.write_bytes(b"existing image")
+    receipt.write_bytes(b"existing receipt")
+    args = [
+        str(firmware.manifest), str(source), "--cc", shlex.join(firmware.compiler),
+        "-o", str(output), "-r", str(receipt),
+    ]
+    hook = HOOK.read_text()
+    source.write_text(hook)
+    assert main(args) == 1
+    diagnostic = capsys.readouterr().err
+    assert f"has unresolved local control flow from {entry + 6:#x}" in diagnostic
+    assert "@@transform" in diagnostic and "risky" in diagnostic
+    assert output.read_bytes() == b"existing image"
+    assert receipt.read_bytes() == b"existing receipt"
+
+    source.write_text(hook.replace("@transform", "@@transform"))
+    assert main(args) == 0
+    assert firmware.run(output, tmp_path / "hooked") == 24
+    assert output.read_bytes()[offset + 4:offset + len(code)] == code[4:]
+
+
+@pytest.mark.parametrize("firmware", ["riscv64"], indirect=True)
 def test_recr_places_riscv_hook_and_trampoline_in_reach(firmware: Firmware, tmp_path: Path) -> None:
     far = 0x900000
     data = bytes.fromhex("13000000") * 7 + bytes.fromhex("67800000")
@@ -293,7 +332,7 @@ def test_recr_reports_invalid_hooks_before_compiling(
             "tiny": dict(start_address=0x400006, length=1, declaration="void tiny(void);"),
         },
     }))
-    source.write_text("void @absent(void) {}\nint @untyped(void) { return 0; }\nvoid @tiny(void) {}\n")
+    source.write_text("void @absent(void) {}\nint @untyped(void) { return 0; }\nvoid @@tiny(void) {}\n")
     output.write_bytes(b"previous output")
     receipt.write_bytes(b"previous receipt")
 
@@ -1070,6 +1109,13 @@ def test_recr_rejects_unsafe_ghidra_reference(
     else:
         assert "hook 'transform' has a reference into its entry window" in diagnostic
         assert f"at {transform + 2:#x}" in diagnostic
+        source = tmp_path / "forced.rec"
+        source.write_text(HOOK.read_text().replace("@transform", "@@transform"))
+        assert main([
+            str(firmware.manifest), str(export), str(source), "--cc", shlex.join(firmware.compiler),
+            "-o", str(output), "-r", str(receipt),
+        ]) == 1
+        assert capsys.readouterr().err == diagnostic
     assert output.read_bytes() == b"previous output"
     assert receipt.read_bytes() == b"previous receipt"
 

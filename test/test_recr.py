@@ -394,10 +394,17 @@ def test_split_section_promotes_a_short_branch_to_a_distant_fragment():
 
 
 def test_hook_syntax_preserves_comments_and_literals():
-    source = '/* @comment */ char s[] = "@literal";\n// @line\nint @target(void) {}\n'
-    rewritten, names = rewrite_hooks(source)
-    assert rewritten == source.replace("@target", "__recr_hook_target")
-    assert names == ("target",)
+    ignored = '/* @comment @@comment */ char s[] = "@literal @@literal";\n// @@line\n'
+    source = ignored + (
+        'int @target(void);\nint @@target(void) { return 0; }\nint @other(void) { return 0; }\n'
+    )
+    rewritten, names, forced = rewrite_hooks(source)
+    assert rewritten == ignored + (
+        'int __recr_hook_target(void);\nint __recr_hook_target(void) { return 0; }\n'
+        'int __recr_hook_other(void) { return 0; }\n'
+    )
+    assert names == ("target", "other")
+    assert forced == {"target"}
 
 
 @pytest.mark.parametrize("metadata", [
@@ -463,7 +470,7 @@ def test_recr_rejects_incompatible_prototypes(
 def test_rec_still_requires_declarations_for_other_imports(tmp_path: Path) -> None:
     source = tmp_path / "missing.rec"
     source.write_text("int @target(void) { return target() + other(); }", encoding="utf-8")
-    rewritten, names = rewrite_hooks(source.read_text(encoding="utf-8"))
+    rewritten, names, _ = rewrite_hooks(source.read_text(encoding="utf-8"))
 
     with pytest.raises(ValueError, match="implicit declaration of function ['‘]other['’]") as exc:
         compile_rec(source, rewritten, names, {"target": "extern int target(void);"}, [], "gcc", tmp_path, X86_64)

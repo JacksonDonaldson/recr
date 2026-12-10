@@ -106,9 +106,13 @@ def _select_hook_function(
     raise ValueError(f"hook {name!r} must match exactly one original function, found {len(functions)}. {detail}")
 
 
+def _force_hook_hint(name: str) -> str:
+    return f"Use @@{name} to override this check. This is risky if a jump or pointer needs the overwritten bytes."
+
+
 def _hook(
     name: str, function: Function, binary: Binary, uplifter: Uplifter, exports: Exports,
-    switch_case_ranges: list[tuple[int, int]],
+    switch_case_ranges: list[tuple[int, int]], *, force: bool,
 ) -> Hook:
     entry = function.start_address
     label = f"hook {function.name!r} at {entry:#x}"
@@ -127,9 +131,12 @@ def _hook(
     start = entry + len(pad)
     end = start
     stolen = []
-    if function.has_unk_local_reference():
+    if not force and function.has_unk_local_reference():
         source = next(ref.from_.value for ref in function.outgoing_references if ref.to.kind is AddressKind.UNK_LOCAL)
-        raise ValueError(f"{label} has unresolved local control flow from {source:#x}. The entry window cannot be verified")
+        raise ValueError(
+            f"{label} has unresolved local control flow from {source:#x}. "
+            f"The entry window cannot be verified. {_force_hook_hint(name)}"
+        )
     for instruction in function.basic_blocks[0].instructions:
         if instruction.address < start:
             continue
@@ -175,7 +182,7 @@ def _hook(
         for instruction in block.instructions:
             if instruction.type not in (InstructionType.CALL, InstructionType.BRANCH):
                 continue
-            if not instruction.flows_to:
+            if not instruction.flows_to or instruction.flows_to[0].kind is not AddressKind.ABSOLUTE:
                 continue
             destination = instruction.flows_to[0].value
             if start < destination < end or (
@@ -421,7 +428,7 @@ def _build(
         source = args.rec.read_text(encoding="utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError(f"cannot read hook source {args.rec} as UTF-8. Invalid bytes at offset {exc.start:#x}") from exc
-    rewritten, names = rewrite_hooks(source)
+    rewritten, names, forced = rewrite_hooks(source)
     selected: dict[str, Function] = {}
     hook_errors: dict[str, str] = {}
     ignored_entries: dict[str, int] = {}
@@ -468,7 +475,7 @@ def _build(
     aliases: dict[int, list[str]] = {}
     for name, function in selected.items():
         try:
-            hook = _hook(name, function, image, uplifter, exports, parsed.switch_case_ranges)
+            hook = _hook(name, function, image, uplifter, exports, parsed.switch_case_ranges, force=name in forced)
         except ValueError as exc:
             hook_errors[name] = str(exc)
             continue
@@ -499,19 +506,18 @@ def _build(
             image.executable_file_ranges() if isinstance(image, (ELF, PE)) and scan_interior
             else [(start, start + size) for start, size in image.mapped_ranges()]
         )
-        if (isinstance(image, PE) or target.machine == "EM_386") and targets:
+        pointer_targets = frozenset(address for address, hook in interior.items() if hook.name not in forced)
+        if (isinstance(image, PE) or target.machine in ("EM_386", "EM_ARM")) and pointer_targets:
             for start, size in image.mapped_ranges():
-                for source, destination in isa.iter_pointer_references(image, start, start + size, targets):
+                for source, destination in isa.iter_pointer_references(image, start, start + size, pointer_targets):
                     hook = interior[destination]
                     if not hook.start <= source < hook.resume:
-                        raise ValueError(f"hook {hook.name!r} has a pointer from {source:#x} into its entry window at {destination:#x}")
+                        raise ValueError(
+                            f"hook {hook.name!r} has a possible pointer from {source:#x} into its entry window "
+                            f"at {destination:#x}. {_force_hook_hint(hook.name)}"
+                        )
         for start, end in ranges if targets else ():
-            pointers = (
-                isa.iter_pointer_references(image, start, end, targets)
-                if target.machine == "EM_ARM" else ()
-            )
             references = chain(
-                pointers,
                 isa.iter_address_references(image, start, end, targets),
                 isa.iter_control_flow_references(image, start, end, targets),
             )
@@ -543,7 +549,8 @@ def _build(
     for name in names:
         hook = extension.symbols.get(HOOK_PREFIX + name)
         if hook is None or not extension.sections[hook.section].flags & 4 or target.machine == "EM_ARM" and not hook.thumb:
-            errors.append(f"{args.rec} must define a function body for hook {name!r} using @{name}")
+            marker = "@@" if name in forced else "@"
+            errors.append(f"{args.rec} must define a function body for hook {name!r} using {marker}{name}")
 
     imports = {}
     for name in sorted(extension.imports()):

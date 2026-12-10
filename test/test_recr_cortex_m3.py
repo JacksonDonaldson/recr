@@ -259,20 +259,29 @@ end _start
     assert bool(ranges.get("modified")) is not unwind
 
 
-def test_thumb_pointer_into_hook_window_preserves_existing_outputs(firmware, tmp_path, capsys):
-    _, _, raw, manifest, records, vector = firmware
+def test_thumb_pointer_scan_can_be_overridden_for_a_hook(firmware, tmp_path, capsys):
+    elf, _, raw, manifest, records, vector = firmware
     data = bytearray(raw.read_bytes())
     target = records["transform"]["start_address"] + 2
     data[vector - _BASE:vector - _BASE + 4] = (target | 1).to_bytes(4, "little")
     raw.write_bytes(data)
     source, output, receipt = (tmp_path / name for name in ("hook.rec", "output", "receipt"))
-    source.write_text("int @transform(int value) { return value + 1; }")
+    hook = "int @transform(int value) { return transform(value) + 1; }"
+    source.write_text(hook)
     output.write_bytes(b"existing output")
     receipt.write_bytes(b"existing receipt")
-    assert main([str(manifest), str(source), "-o", str(output), "-r", str(receipt)]) == 1
-    assert f"into its entry window at {target:#x}" in capsys.readouterr().err
+    args = [str(manifest), str(source), "-o", str(output), "-r", str(receipt)]
+    assert main(args) == 1
+    diagnostic = capsys.readouterr().err
+    assert f"into its entry window at {target:#x}" in diagnostic
+    assert "@@transform" in diagnostic and "risky" in diagnostic
     assert output.read_bytes() == b"existing output"
     assert receipt.read_bytes() == b"existing receipt"
+
+    # The fixture never reads the vector, so this pointer-shaped word can be ignored.
+    source.write_text(hook.replace("@transform", "@@transform"))
+    assert main(args) == 0
+    assert _run(_wrap(elf, output, tmp_path / "hooked")) == 17
 
 
 def test_thumb_it_in_hook_window_is_rejected(firmware, tmp_path, capsys):

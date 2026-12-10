@@ -116,6 +116,11 @@ presumed thunk. Calling the hook name
 normally from the extension invokes the selected original through a trampoline.
 C definitions in the extension take precedence over other imported names.
 
+Use `@@AppVprintf` to force that hook past unresolved local control flow or a
+possible pointer found by scanning the image. Verify that the overwritten
+entry bytes are safe to replace first. The patched program can misbehave if a
+jump or pointer needs those bytes.
+
 ```sh
 recr ./a.out ./functions.xml ./hooks.rec -o ./a.out.recr -- -Iinclude -Llib -lexample
 ```

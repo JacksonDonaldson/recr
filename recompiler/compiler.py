@@ -16,7 +16,7 @@ from recompiler.target import Target
 HOOK_PREFIX = "__recr_hook_"
 _C_TOKENS = re.compile(
     r'/\*.*?\*/|//[^\n]*|"(?:\\[\s\S]|[^"\\])*"|'
-    r"'(?:\\[\s\S]|[^'\\])*'|@(?P<hook>[A-Za-z_][A-Za-z_0-9]*)",
+    r"'(?:\\[\s\S]|[^'\\])*'|@(?P<force>@)?(?P<hook>[A-Za-z_][A-Za-z_0-9]*)",
     re.DOTALL,
 )
 _DIAGNOSTIC = re.compile(
@@ -48,17 +48,21 @@ class CompilerError(ValueError):
         _report_output(self.result)
 
 
-def rewrite_hooks(source: str) -> tuple[str, tuple[str, ...]]:
+def rewrite_hooks(source: str) -> tuple[str, tuple[str, ...], frozenset[str]]:
     hooks: dict[str, None] = {}
+    forced: set[str] = set()
 
     def replace(match: re.Match[str]) -> str:
         name = match["hook"]
         if name is None:
             return match[0]
         hooks[name] = None
+        if match["force"]:
+            forced.add(name)
         return HOOK_PREFIX + name
 
-    return _C_TOKENS.sub(replace, source), tuple(hooks)
+    rewritten = _C_TOKENS.sub(replace, source)
+    return rewritten, tuple(hooks), frozenset(forced)
 
 
 def _shadowed(stderr: str, header: Path, names: set[str], protected: set[str]) -> set[str]:
