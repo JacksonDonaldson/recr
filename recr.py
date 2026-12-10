@@ -46,7 +46,7 @@ from recompiler.target import Target
 from uplifter import FunctionExtentError, Uplifter
 
 
-__version__ = "5"
+__version__ = "6"
 
 IGNORING_THUNK_FUNCTION = "ignoring-thunk-function"
 RECR_WARNINGS = {
