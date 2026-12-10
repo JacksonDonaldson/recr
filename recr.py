@@ -24,6 +24,9 @@ from binary.pe import PE
 import cache
 import codezip
 import gpu
+from diagnostics import (
+    CODEZIP_WARNINGS, INVALID_FUNCTION_EXTENT, Diagnostics, Warning, WarningError, warning_help,
+)
 from input_parser import ParseError, ParseResult, parse_re_file
 from ir import Address, AddressKind, FreeSpace, Function, Instruction, InstructionType
 from isa.aarch64.encoding import data_immediate as a64_data_immediate
@@ -33,7 +36,7 @@ from isa.riscv.encoding import UPPER, relative_immediate
 from optimizers.outliner import FunctionRewrite
 from parsers.yaml import EXTENSIONS as YAML_EXTENSIONS
 from recompiler import compaction_cache, pe as pe_link
-from recompiler.compiler import HOOK_PREFIX, compile_rec, rewrite_hooks
+from recompiler.compiler import CompilerError, HOOK_PREFIX, compile_rec, rewrite_hooks
 from recompiler.exports import Exports, read_exports
 from recompiler.patchstream import build_patch_output, select_patch_ranges
 from recompiler.placement import Fragment, Object, Space, place, validate_relocations
@@ -45,31 +48,12 @@ from uplifter import FunctionExtentError, Uplifter
 __version__ = "5"
 
 IGNORING_THUNK_FUNCTION = "ignoring-thunk-function"
-INVALID_FUNCTION_EXTENT = "invalid-function-extent"
-
-
-class WarningError(Exception):
-    """A recr warning promoted to a build error."""
-
-
-@dataclass(frozen=True)
-class WarningOptions:
-    all_warnings: bool
-    warnings_as_errors: bool
-    disabled: frozenset[str]
-
-    def emit(
-        self, message: str, option: str | None = None, *, enabled_by_default: bool = True,
-    ) -> None:
-        if not (enabled_by_default or self.all_warnings):
-            return
-        if option is not None:
-            if option in self.disabled:
-                return
-            message = f"{message} [-W{option}]"
-        if self.warnings_as_errors:
-            raise WarningError(f"error: {message}")
-        print(f"recr: warning: {message}", file=sys.stderr)
+RECR_WARNINGS = {
+    **CODEZIP_WARNINGS,
+    FUNCTION_OUTSIDE_EXECUTABLE_RANGE: "a raw function falls outside executable regions",
+    SKIP_SHORT_FUNCTIONS: "a raw function is shorter than the target instruction alignment",
+    IGNORING_THUNK_FUNCTION: "a short hook candidate is ignored as a presumed thunk",
+}
 
 
 @dataclass(frozen=True)
@@ -100,14 +84,14 @@ class TrampolineWindow:
 
 
 def _select_hook_function(
-    name: str, functions: list[Function], warnings: WarningOptions,
+    name: str, functions: list[Function], diagnostics: Diagnostics,
 ) -> tuple[Function, Function | None]:
     if len(functions) == 1:
         return functions[0], None
     if len(functions) == 2:
         shorter, longer = sorted(functions, key=lambda function: function.length)
         if shorter.length < 8 and shorter.length < longer.length and shorter.start_address != longer.start_address:
-            warnings.emit(
+            diagnostics.warn(
                 f"ignoring presumed thunk {shorter.name!r} at {shorter.start_address:#x} "
                 f"({shorter.length} bytes) for hook {name!r}. Choosing "
                 f"{longer.name!r} at {longer.start_address:#x} ({longer.length} bytes)",
@@ -359,14 +343,14 @@ def _trampoline_at(hook: Hook, address: int, isa: ISA, target: Target) -> Fragme
 
 def _compact(
     options: argparse.Namespace, parsed: ParseResult, raw: RawInput | None,
-    protected: frozenset[int], warnings: WarningOptions, hooks: list[Hook],
+    protected: frozenset[int], diagnostics: Diagnostics, hooks: list[Hook],
     *, cuda: bool = False,
 ) -> tuple[compaction_cache.Receipt, list[FunctionRewrite]]:
     def warn_extent(start: int, covered_end: int, message: str) -> None:
         for hook in hooks:
             if hook.start < covered_end and start < hook.resume:
                 raise ValueError(f"{message}. The rejected extent overlaps hook {hook.name!r}")
-        warnings.emit(message, INVALID_FUNCTION_EXTENT)
+        diagnostics.warn(message, INVALID_FUNCTION_EXTENT)
 
     path = compaction_cache.entry_path(raw, protected) if raw is not None and cache.PERSISTENT and not options.verbose else None
     if raw is not None and path is not None:
@@ -375,8 +359,8 @@ def _compact(
             if cuda and (error := gpu.build_error()) is not None:
                 raise gpu.BackendError(f"--cuda requires CUDA. {error}")
             for event in cached.warnings:
-                if isinstance(event, str):
-                    warnings.emit(event)
+                if isinstance(event, Warning):
+                    diagnostics.warn(*event)
                 else:
                     warn_extent(*event)
             cached.apply(raw.binary)
@@ -384,9 +368,9 @@ def _compact(
 
     events: list[compaction_cache.WarningEvent] = []
 
-    def warn(message: str) -> None:
-        warnings.emit(message)
-        events.append(message)
+    def warn(message: str, option: str) -> None:
+        diagnostics.warn(message, option)
+        events.append(Warning(message, option))
 
     def warn_invalid_extent(function: Function, error: FunctionExtentError) -> None:
         event = function.start_address, error.covered_end, str(error)
@@ -398,7 +382,8 @@ def _compact(
     with gpu.require_cuda(cuda):
         if codezip.run_pipeline(
             options, protected_entries=protected, binary=raw.binary if raw is not None else None,
-            parsed=parsed, warn=warn, warn_invalid_extent=warn_invalid_extent, outline_rewrites=rewrites,
+            parsed=parsed, diagnostics=diagnostics, warn=warn, warn_invalid_extent=warn_invalid_extent,
+            outline_rewrites=rewrites,
             in_memory_receipt=receipt,
         ):
             raise ValueError(f"codezip could not prepare {options.binary} using {options.re_file}. See the compaction errors above")
@@ -411,7 +396,7 @@ def _compact(
 
 def _build(
     args: argparse.Namespace, flags: list[str], directory: Path, raw: RawInput | None,
-    warnings: WarningOptions,
+    diagnostics: Diagnostics,
 ) -> None:
     if raw is None:
         parsed = parse_re_file(str(args.re_file))
@@ -443,8 +428,8 @@ def _build(
     declarations = dict(exports.declarations)
     for name in names:
         try:
-            function, ignored = _select_hook_function(name, exports.functions.get(name, []), warnings)
-        except (ValueError, WarningError) as exc:
+            function, ignored = _select_hook_function(name, exports.functions.get(name, []), diagnostics)
+        except ValueError as exc:
             hook_errors[name] = str(exc)
             continue
         key = name, function.start_address
@@ -587,8 +572,8 @@ def _build(
         free = raw.freed
         rewrites = []
         compaction_modified = []
-        for message in parsed.warnings:
-            warnings.emit(message)
+        for warning in parsed.warnings:
+            diagnostics.warn(*warning)
         protected_functions = [f for f in parsed.functions if f.start_address in protected]
         for start, length in free:
             end = start + length
@@ -608,7 +593,7 @@ def _build(
             str(args.binary), str(args.re_file), *output_args, *(["-v"] if args.verbose else []),
             "--isa", target.isa,
         ])
-        receipt, rewrites = _compact(options, parsed, raw, protected, warnings, hooks, cuda=args.cuda)
+        receipt, rewrites = _compact(options, parsed, raw, protected, diagnostics, hooks, cuda=args.cuda)
         free = [(item["address"], item["length"]) for item in receipt["freed"]]
         compaction_modified = receipt.get("modified", [])
         if raw is None:
@@ -742,29 +727,10 @@ def main(argv: list[str] | None = None) -> int:
     if "--" in argv:
         index = argv.index("--")
         argv, flags = argv[:index], argv[index + 1:]
-    suppress_range_warning = f"-Wno-{FUNCTION_OUTSIDE_EXECUTABLE_RANGE}"
-    suppress_short_warning = f"-Wno-{SKIP_SHORT_FUNCTIONS}"
-    suppress_thunk_warning = f"-Wno-{IGNORING_THUNK_FUNCTION}"
-    suppress_extent_warning = f"-Wno-{INVALID_FUNCTION_EXTENT}"
-    suppressible_warnings = {
-        suppress_range_warning: FUNCTION_OUTSIDE_EXECUTABLE_RANGE,
-        suppress_short_warning: SKIP_SHORT_FUNCTIONS,
-        suppress_thunk_warning: IGNORING_THUNK_FUNCTION,
-        suppress_extent_warning: INVALID_FUNCTION_EXTENT,
-    }
     parser = argparse.ArgumentParser(
         prog="recr", description="Place compiled .rec hooks into free space in a binary.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=(
-            "Warnings --\n"
-            "  -Wall                                   enable all recr warnings\n"
-            "  -Werror                                 treat warnings as errors\n"
-            f"  {suppress_range_warning}  suppress warnings for raw functions outside executable regions\n"
-            f"  {suppress_short_warning:<38}  suppress warnings for raw functions shorter than the target alignment\n"
-            f"  {suppress_thunk_warning:<38}  suppress warnings when a short hook candidate is ignored\n"
-            f"  {suppress_extent_warning:<38}  suppress warnings for inconsistent function extents\n"
-            "\nPass additional GCC flags, objects, and static archives after --."
-        ),
+        epilog=warning_help(RECR_WARNINGS) + "\n\nPass additional GCC flags, objects, and static archives after --.",
     )
     parser.add_argument("input", type=Path, metavar="INPUT", help="ELF or PE image, or raw-image YAML manifest")
     parser.add_argument("re_file", type=Path, nargs="?", metavar="EXPORT", help="Ghidra XML function export")
@@ -783,12 +749,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--codezipless", action="store_true", help="skip compaction and use the raw manifest's 'freed' ranges")
     parser.add_argument("-v", "--verbose", action="store_true")
     args, interspersed = parser.parse_known_intermixed_args(argv)
-    warnings = WarningOptions(
-        all_warnings="-Wall" in interspersed,
-        warnings_as_errors="-Werror" in interspersed,
-        disabled=frozenset(suppressible_warnings[flag] for flag in interspersed if flag in suppressible_warnings),
-    )
-    compiler_flags = [flag for flag in interspersed if flag not in suppressible_warnings] + flags
+    diagnostics = Diagnostics(parser.prog)
+    compiler_flags = diagnostics.configure(interspersed, RECR_WARNINGS, forward_groups=True) + flags
+    if diagnostics.warnings_as_errors:
+        compiler_flags.append("-Wl,--fatal-warnings")
     try:
         if args.codezipless and args.cuda:
             raise ValueError("--codezipless cannot be combined with --cuda")
@@ -811,7 +775,7 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"the separate function export must be Ghidra XML. Received {args.re_file}")
         if args.input.suffix.lower() in YAML_EXTENSIONS:
             try:
-                raw = read_raw_input(args.input, args.re_file, warn=warnings.emit, codezipless=args.codezipless)
+                raw = read_raw_input(args.input, args.re_file, warn=diagnostics.warn, codezipless=args.codezipless)
             except (OSError, ValueError) as exc:
                 raise ValueError(f"cannot use raw manifest {args.input}. {exc}") from exc
             args.re_file = args.re_file or args.input
@@ -831,9 +795,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.patchstream is not None and args.patchstream.resolve() in inputs | {output, receipt}:
             raise ValueError(f"recr patch stream must use a separate path from the inputs, output, and receipt. {args.patchstream} aliases one of them")
         with TemporaryDirectory(prefix="recr-") as directory:
-            _build(args, compiler_flags, Path(directory), raw, warnings)
+            _build(args, compiler_flags, Path(directory), raw, diagnostics)
+    except CompilerError as exc:
+        diagnostics.error(exc.summary)
+        exc.report_output()
+        return 1
     except (ValueError, OSError, ParseError, ELFError, ET.ParseError, WarningError, gpu.BackendError) as exc:
-        print(f"recr: {exc}", file=sys.stderr)
+        diagnostics.error(str(exc))
         return 1
     return 0
 

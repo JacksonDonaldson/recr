@@ -20,7 +20,7 @@ codezip = "codezip:main"
 recr = "recr:main"
 
 [tool.setuptools]
-py-modules = ["cache", "codezip", "input_parser", "ir", "recr", "uplifter"]
+py-modules = ["cache", "codezip", "diagnostics", "input_parser", "ir", "recr", "uplifter"]
 include-package-data = false
 
 [tool.setuptools.dynamic]

@@ -259,7 +259,7 @@ def test_raw_i386_rejects_ghidra_real_mode(elf32, raw_x86, tmp_path: Path, capsy
     assert binary.read_bytes() == original
 
 
-def test_wrong_elf_isa_keeps_existing_output_and_receipt(elf32, tmp_path: Path, caplog) -> None:
+def test_wrong_elf_isa_keeps_existing_output_and_receipt(elf32, tmp_path: Path, capsys) -> None:
     binary, export, _ = elf32
     output, receipt = tmp_path / "optimized", tmp_path / "codezip.yaml"
     output.write_bytes(b"previous output")
@@ -267,12 +267,12 @@ def test_wrong_elf_isa_keeps_existing_output_and_receipt(elf32, tmp_path: Path, 
     assert codezip.main([
         str(binary), str(export), "--isa", "x86_64", "-o", str(output), "-r", str(receipt),
     ]) == 1
-    assert "expected an ELF and function export for x86" in caplog.text
+    assert "expected an ELF and function export for x86" in capsys.readouterr().err
     assert output.read_bytes() == b"previous output"
     assert receipt.read_bytes() == b"previous receipt"
 
 
-def test_i386_absolute_plt_and_pie_rejection(tmp_path: Path, caplog) -> None:
+def test_i386_absolute_plt_and_pie_rejection(tmp_path: Path, capsys) -> None:
     from recompiler.x86 import plt_addresses
 
     library, source = tmp_path / "library.S", tmp_path / "startup.S"
@@ -298,5 +298,5 @@ def test_i386_absolute_plt_and_pie_rejection(tmp_path: Path, caplog) -> None:
     for path in output, receipt:
         path.write_bytes(b"previous")
     assert codezip.main([str(pie), str(export), "-o", str(output), "-r", str(receipt)]) == 1
-    assert "position-independent x86-32 ELF is unsupported" in caplog.text
+    assert "position-independent x86-32 ELF is unsupported" in capsys.readouterr().err
     assert output.read_bytes() == receipt.read_bytes() == b"previous"

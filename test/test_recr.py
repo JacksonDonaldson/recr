@@ -468,3 +468,47 @@ def test_rec_still_requires_declarations_for_other_imports(tmp_path: Path) -> No
     with pytest.raises(ValueError, match="implicit declaration of function ['‘]other['’]") as exc:
         compile_rec(source, rewritten, names, {"target": "extern int target(void);"}, [], "gcc", tmp_path, X86_64)
     assert str(exc.value).count("implicit declaration of function ") == 1
+
+
+def test_compiler_warnings_are_visible_and_can_fail_the_build(input_image, tmp_path, capsys):
+    binary, export = input_image
+    source, output, receipt = tmp_path / "warning.rec", tmp_path / "output", tmp_path / "receipt"
+    source.write_text("int @min_int(int a, int b) { int unused; return a < b ? a : b; }\n")
+    args = [str(binary), str(export), str(source), "--cc", "gcc", "-o", str(output), "-r", str(receipt)]
+
+    assert main([*args, "--", "-Wunused-variable"]) == 0
+    warning = capsys.readouterr().err
+    assert re.search(rf"{re.escape(str(source))}:1:\d+: warning: .*\[-Wunused-variable\]", warning)
+    previous_output, previous_receipt = output.read_bytes(), receipt.read_bytes()
+
+    assert main([*args, "-Werror", "--", "-Wunused-variable"]) == 1
+    error = capsys.readouterr().err
+    assert "recr: error: GCC failed to compile or link" in error
+    assert re.search(rf"{re.escape(str(source))}:1:\d+: error: .*\[-Werror=unused-variable\]", error)
+    assert output.read_bytes() == previous_output
+    assert receipt.read_bytes() == previous_receipt
+
+    assert main([*args, "-Werror", "--", "-Wunused-variable", "-Wno-unused-variable"]) == 0
+    assert "unused-variable" not in capsys.readouterr().err
+
+
+def test_linker_warnings_are_visible_and_can_fail_the_build(input_image, tmp_path, capsys):
+    binary, export = input_image
+    source, output, receipt = tmp_path / "warning.rec", tmp_path / "output", tmp_path / "receipt"
+    source.write_text("int common_symbol;\nint @min_int(int a, int b) { return a < b ? a : b; }\n")
+    other, obj = tmp_path / "other.c", tmp_path / "other.o"
+    other.write_text("int common_symbol;\n")
+    subprocess.run(["gcc", "-fcommon", "-c", other, "-o", obj], check=True)
+    args = [str(binary), str(export), str(source), "--cc", "gcc", "-o", str(output), "-r", str(receipt)]
+    flags = ["--", "-fuse-ld=bfd", "-fcommon", "-Wl,--warn-common", str(obj)]
+
+    assert main([*args, *flags]) == 0
+    assert "warning: multiple common" in capsys.readouterr().err
+    previous_output, previous_receipt = output.read_bytes(), receipt.read_bytes()
+
+    assert main([*args, "-Werror", *flags]) == 1
+    diagnostics = capsys.readouterr().err
+    assert "recr: error: GCC failed to compile or link" in diagnostics
+    assert "warning: multiple common" in diagnostics
+    assert output.read_bytes() == previous_output
+    assert receipt.read_bytes() == previous_receipt

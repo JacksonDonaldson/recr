@@ -13,6 +13,7 @@ import sys
 from typing import TYPE_CHECKING
 
 import cache
+from diagnostics import Warning
 from optimizers.outliner import FunctionRewrite
 
 if TYPE_CHECKING:
@@ -21,7 +22,7 @@ if TYPE_CHECKING:
 
 
 Receipt = dict[str, list[dict[str, int]]]
-WarningEvent = str | tuple[int, int, str]
+WarningEvent = Warning | tuple[int, int, str]
 _SOURCE_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -50,7 +51,7 @@ def entry_path(raw: RawInput, protected: frozenset[int]) -> Path | None:
         digest.update(version("capstone").encode())
 
     # Editable and installed builds both include these sources and decoder tables.
-    sources = [_SOURCE_ROOT / name for name in ("codezip.py", "ir.py", "recr.py", "uplifter.py")]
+    sources = [_SOURCE_ROOT / name for name in ("codezip.py", "diagnostics.py", "ir.py", "recr.py", "uplifter.py")]
     for package in ("binary", "gpu", "isa", "optimizers", "recompiler"):
         sources.extend(
             path for path in (_SOURCE_ROOT / package).rglob("*")
@@ -89,7 +90,7 @@ def load(path: Path) -> Compaction | None:
     return Compaction(
         entry["receipt"],
         [tuple(patch) for patch in entry["patches"]],
-        [event if isinstance(event, str) else tuple(event) for event in entry["warnings"]],
+        [Warning(*event) if len(event) == 2 else tuple(event) for event in entry["warnings"]],
         [
             FunctionRewrite(
                 item["start"], item["live_end"], item["original_end"],

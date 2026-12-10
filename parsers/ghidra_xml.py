@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
 
+from diagnostics import Warning
 from ir import Function
 from parsers.base import UNKNOWN_FILE_OFFSET, ParseError, ParseResult
 
@@ -55,7 +56,7 @@ def parse_with_program(filename: str) -> tuple[ParseResult, ET.Element]:
             f"(expected <PROGRAM>, found <{root.tag}>)"
         )
 
-    warnings: list[str] = []
+    warnings: list[Warning] = []
     functions: list[Function] = []
     switch_case_ranges: list[tuple[int, int]] = []
     artificial_ranges = _find_artificial_ranges(root)
@@ -69,7 +70,10 @@ def parse_with_program(filename: str) -> tuple[ParseResult, ET.Element]:
     for element in elements:
         name = element.get("NAME", "")
         if element in thumb_aliases:
-            warnings.append(f"skipping Thumb-tagged duplicate {name!r} at {element.get('ENTRY_POINT')}")
+            warnings.append(Warning(
+                f"skipping Thumb-tagged duplicate {name!r} at {element.get('ENTRY_POINT')}",
+                "ghidra-thumb-duplicate",
+            ))
             continue
         if is_switch_case(name):
             try:
@@ -186,61 +190,65 @@ def _find_artificial_ranges(root: ET.Element) -> list[tuple[int, int]]:
 
 def _parse_function(
     element: ET.Element,
-    warnings: list[str],
+    warnings: list[Warning],
     artificial_ranges: list[tuple[int, int]],
 ) -> Function | None:
     name = element.get("NAME") or ""
     entry_point = element.get("ENTRY_POINT")
 
     if not entry_point:
-        warnings.append(f"skipping function {name or '<unnamed>'}: missing ENTRY_POINT")
+        warnings.append(Warning(
+            f"skipping function {name or '<unnamed>'}: missing ENTRY_POINT", "ghidra-invalid-entry-point",
+        ))
         return None
 
     try:
         start_address = _parse_hex(entry_point)
     except ValueError:
-        warnings.append(
-            f"skipping function {name or '<unnamed>'}: "
-            f"invalid ENTRY_POINT {entry_point!r}"
-        )
+        warnings.append(Warning(
+            f"skipping function {name or '<unnamed>'}: invalid ENTRY_POINT {entry_point!r}",
+            "ghidra-invalid-entry-point",
+        ))
         return None
 
     if not name:
         name = f"sub_{start_address:x}"
 
     if any(start <= start_address < end for start, end in artificial_ranges):
-        warnings.append(
-            f"skipping function {name}: address is in an artificial memory block"
-        )
+        warnings.append(Warning(
+            f"skipping function {name}: address is in an artificial memory block", "ghidra-external-function",
+        ))
         return None
 
     # Older or stripped exports may not mark the external block as artificial.
     if not artificial_ranges and name.startswith("<EXTERNAL>::"):
-        warnings.append(f"skipping external function {name}")
+        warnings.append(Warning(f"skipping external function {name}", "ghidra-external-function"))
         return None
 
     try:
         ranges = _address_ranges(element)
     except ValueError as exc:
-        warnings.append(f"skipping function {name}: {exc}")
+        warnings.append(Warning(f"skipping function {name}: {exc}", "ghidra-invalid-address-range"))
         return None
 
     if len(ranges) > 1:
-        warnings.append(
+        warnings.append(Warning(
             f"skipping function {name}: {len(ranges)} non-contiguous "
-            "address ranges are not supported"
-        )
+            "address ranges are not supported", "ghidra-noncontiguous-function",
+        ))
         return None
 
     range_start, range_end = ranges[0]
     if range_start != start_address:
-        warnings.append(
+        warnings.append(Warning(
             f"function {name}: ADDRESS_RANGE starts at {range_start:#x} but "
-            f"ENTRY_POINT is {start_address:#x}; using ENTRY_POINT"
-        )
+            f"ENTRY_POINT is {start_address:#x}; using ENTRY_POINT", "ghidra-entry-point-mismatch",
+        ))
 
     if range_end < start_address:
-        warnings.append(f"skipping function {name}: address range precedes entry point")
+        warnings.append(Warning(
+            f"skipping function {name}: address range precedes entry point", "ghidra-invalid-address-range",
+        ))
         return None
 
     return Function(

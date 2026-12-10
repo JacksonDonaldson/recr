@@ -76,6 +76,8 @@ Run the listed pcre2 targets with `make -C test <target>`.
   requires writable space. Raw `recr --codezipless` uses manifest-provided
   free ranges. ELF, PE, and raw builds support receipts and replayable patch streams.
 - PE rejects CLR images and load configuration features outside classic CFG.
+- Codezip and recr warnings are opt-in and have individual `-W` switches.
+  Recr forwards compiler and linker diagnostics and supports `-Werror`.
 - Verification passes remain stubs.
 
 ## Setup and checks

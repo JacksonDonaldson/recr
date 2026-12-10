@@ -98,8 +98,8 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:  # noqa: BLE001 - the harness reports all errors
             failures.append((function.name, exc))
 
-    for warning in parsed.warnings:
-        print(f"warning: {warning}", file=sys.stderr)
+    for message, option in parsed.warnings:
+        print(f"{GHIDRA_XML}: warning: {message} [-W{option}]", file=sys.stderr)
 
     uplifted = len(parsed.functions) - len(failures)
     print(

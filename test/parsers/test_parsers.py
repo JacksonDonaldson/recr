@@ -204,7 +204,7 @@ def test_ghidra_function_metadata() -> None:
 
 def test_ghidra_parser_reports_skipped_entries() -> None:
     result = parse_re_file(str(FIXTURES / "sample_ghidra.xml"))
-    warnings = "\n".join(result.warnings)
+    warnings = "\n".join(warning.message for warning in result.warnings)
 
     assert "skipping function" in warnings
     assert "artificial memory block" in warnings
@@ -416,6 +416,6 @@ def test_cortex_export_skips_only_single_byte_duplicates_of_even_thumb_entries(t
     assert result.isa == "cortex_m3"
     assert [f.start_address for f in result.functions] == [0x08045F69, 0x08046001, 0x08046000]
     assert result.warnings == [
-        "skipping function memcpy: 2 non-contiguous address ranges are not supported",
-        "skipping Thumb-tagged duplicate 'memcpy' at 08045f65",
+        ("skipping function memcpy: 2 non-contiguous address ranges are not supported", "ghidra-noncontiguous-function"),
+        ("skipping Thumb-tagged duplicate 'memcpy' at 08045f65", "ghidra-thumb-duplicate"),
     ]

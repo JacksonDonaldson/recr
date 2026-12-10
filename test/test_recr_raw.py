@@ -360,7 +360,7 @@ def test_recr_reports_import_and_relocation_errors_before_compaction(
 
 @pytest.mark.parametrize("failure", ["unreachable", "overrun", "fallthrough", "decode"])
 def test_recr_classifies_uplift_failures(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture,
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch, failure: str,
 ) -> None:
     monkeypatch.setattr(cache, "CACHE_ROOT", tmp_path / "cache")
@@ -413,14 +413,17 @@ def test_recr_classifies_uplift_failures(
     assert main(args) == (1 if failure == "decode" else 0)
     stderr = capsys.readouterr().err
     if failure == "decode":
-        assert reason in caplog.text
-        assert "failed to uplift bad" in caplog.text
-        assert f"[{base + bad:#x}, {base + bad + length:#x}) using x86_64" in caplog.text
-        assert "Available bytes are 0f" in caplog.text
+        assert reason in stderr
+        assert "failed to uplift bad" in stderr
+        assert f"[{base + bad:#x}, {base + bad + length:#x}) using x86_64" in stderr
+        assert "Available bytes are 0f" in stderr
         assert not output.exists()
         assert not receipt.exists()
         return
 
+    assert reason not in stderr
+    assert main([*args, "-Winvalid-function-extent"]) == 0
+    stderr = capsys.readouterr().err
     assert reason in stderr
     assert "recr: warning: cannot uplift function bad:" in stderr
     assert "[-Winvalid-function-extent]" in stderr
@@ -434,12 +437,12 @@ def test_recr_classifies_uplift_failures(
         pytest.fail("expected to reuse compaction and replay its extent warnings")
 
     monkeypatch.setattr(codezip, "run_pipeline", unexpected_compaction)
-    assert main([*args, "-Werror"]) == 1
+    assert main([*args, "-Winvalid-function-extent", "-Werror"]) == 1
     assert "recr: error: cannot uplift function bad:" in capsys.readouterr().err
     assert output.read_bytes() == rewritten
     assert receipt.read_bytes() == previous_receipt
 
-    assert main([*args, "-Werror", "-Wno-invalid-function-extent"]) == 0
+    assert main([*args, "-Werror", "-Winvalid-function-extent", "-Wno-invalid-function-extent"]) == 0
     assert reason not in capsys.readouterr().err
     assert output.read_bytes() == rewritten
     assert receipt.read_bytes() == previous_receipt
@@ -629,7 +632,7 @@ def test_recr_checks_fixed_riscv_hi20_before_compaction(
 
 @pytest.mark.parametrize("with_ghidra_export", [False, True], ids=["yaml-functions", "ghidra-functions"])
 @pytest.mark.parametrize(("warning_flags", "warns"), [
-    ([], True),
+    ([], False),
     (["-Wall", "-Werror=unused-variable"], True),
     (["-Wall", "-Werror", "-Wno-function-outside-executable-range", "-Wno-skip-short-functions"], False),
     (["-Wno-skip-short-functions", "-Wno-function-outside-executable-range", "-Werror", "-Wall"], False),
@@ -905,9 +908,11 @@ def test_recr_imports_strings_and_runtime_only_data(
     output, receipt = tmp_path / "output", tmp_path / "receipt.yaml"
     assert main([
         str(firmware.manifest), str(export), str(hook), "--cc", shlex.join(firmware.compiler),
-        "-o", str(output), "-r", str(receipt),
+        "-o", str(output), "-r", str(receipt), "-Wfunction-outside-executable-range",
     ]) == 0
-    assert "skipping raw function 'runtime_function'" in capsys.readouterr().err
+    warning = capsys.readouterr().err
+    assert "recr: warning: skipping raw function 'runtime_function'" in warning
+    assert "[-Wfunction-outside-executable-range]" in warning
     assert firmware.run(output, tmp_path / "hooked") == 65
     assert firmware.binary.read_bytes() == original
     assert len(output.read_bytes()) == len(original)
@@ -918,9 +923,10 @@ def test_recr_imports_strings_and_runtime_only_data(
 
 
 @pytest.mark.parametrize(("flags", "level", "typed"), [
-    pytest.param([], "warning", True, id="default"),
-    pytest.param([], "warning", False, id="untyped"),
-    pytest.param(["-Werror"], "error", True, id="fatal"),
+    pytest.param([], None, True, id="default"),
+    pytest.param(["-Wignoring-thunk-function"], "warning", True, id="enabled"),
+    pytest.param(["-Wignoring-thunk-function"], "warning", False, id="untyped"),
+    pytest.param(["-Wall", "-Werror"], "error", True, id="fatal"),
     pytest.param(["-Wall", "-Werror", "-Wno-ignoring-thunk-function"], None, True, id="suppressed"),
 ])
 def test_recr_hooks_the_longer_duplicate(
@@ -961,7 +967,8 @@ def test_recr_hooks_the_longer_duplicate(
     if level is not None:
         assert f"recr: {level}: ignoring presumed thunk {qualified!r} at {shorter['start_address']:#x}" in stderr
         assert f"Choosing {qualified!r} at {longer['start_address']:#x}" in stderr
-        assert "[-Wignoring-thunk-function]" in stderr
+        option = "-Werror=ignoring-thunk-function" if level == "error" else "-Wignoring-thunk-function"
+        assert f"[{option}]" in stderr
     else:
         assert "[-Wignoring-thunk-function]" not in stderr
     if not typed:
@@ -1028,7 +1035,7 @@ def test_recr_rejects_a_hook_whose_extent_falls_through(
 
     diagnostic = capsys.readouterr().err
     end = transform["start_address"] + transform["length"]
-    assert "recr: cannot uplift function transform" in diagnostic
+    assert "recr: error: cannot uplift function transform" in diagnostic
     assert f"falls through to {end:#x} outside the declared extent" in diagnostic
     assert output.read_bytes() == b"previous output"
     assert receipt.read_bytes() == b"previous receipt"
@@ -1137,7 +1144,7 @@ def test_recr_treats_raw_function_warning_as_error(
         **metadata,
     }), encoding="utf-8")
     output.write_bytes(b"previous output")
-    assert main([str(manifest), str(HOOK), "-Werror", suppression, "-o", str(output), "-r", str(receipt)]) == 1
+    assert main([str(manifest), str(HOOK), "-Wall", "-Werror", suppression, "-o", str(output), "-r", str(receipt)]) == 1
     assert diagnostic in capsys.readouterr().err
     assert output.read_bytes() == b"previous output"
     assert not receipt.exists()
@@ -1165,9 +1172,21 @@ def test_recr_treats_ghidra_warning_as_error(
     xml.write(export)
     manifest = {key: value for key, value in firmware.layout.items() if key not in {"functions", "symbols"}}
     firmware.manifest.write_text(yaml.safe_dump(manifest), encoding="utf-8")
-    assert main([
+    output, receipt = tmp_path / "output", tmp_path / "receipt.yaml"
+    args = [
         str(firmware.manifest), str(export), str(HOOK), "--cc", shlex.join(firmware.compiler),
-        "-Wno-function-outside-executable-range", "-Werror",
-    ]) == 1
-    assert "error: skipping function missing_range: no ADDRESS_RANGE" in capsys.readouterr().err
-    assert not firmware.binary.with_suffix(".bin.recr").exists()
+        "-o", str(output), "-r", str(receipt), "-Werror",
+    ]
+    assert main(args) == 0
+    assert "missing_range" not in capsys.readouterr().err
+    previous_output, previous_receipt = output.read_bytes(), receipt.read_bytes()
+
+    assert main([*args, "-Wghidra-invalid-address-range"]) == 1
+    error = capsys.readouterr().err
+    assert "recr: error: skipping function missing_range: no ADDRESS_RANGE" in error
+    assert "[-Werror=ghidra-invalid-address-range]" in error
+    assert output.read_bytes() == previous_output
+    assert receipt.read_bytes() == previous_receipt
+
+    assert main([*args, "-Wghidra-invalid-address-range", "-Wno-ghidra-invalid-address-range"]) == 0
+    assert "missing_range" not in capsys.readouterr().err

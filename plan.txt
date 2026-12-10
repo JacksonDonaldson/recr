@@ -97,7 +97,7 @@ input_parser.py:
     class ParseResult:
         string isa
         list[Function] functions
-        list[string] warnings
+        list[Warning] warnings (message and option name)
 
     function parse_re_file(string filename):
 

@@ -275,13 +275,13 @@ def test_rejects_other_aarch64_abis(tmp_path, language):
         parse_re_file(str(xml))
 
 
-def test_codezip_rejects_mismatched_elf_and_preserves_outputs(firmware, tmp_path, caplog):
+def test_codezip_rejects_mismatched_elf_and_preserves_outputs(firmware, tmp_path, capsys):
     elf, xml, *_ = firmware
     output, receipt = tmp_path / "output", tmp_path / "receipt"
     output.write_bytes(b"previous binary")
     receipt.write_bytes(b"previous receipt")
     assert codezip.main([str(elf), str(xml), "--isa", "x86_64", "-o", str(output), "-r", str(receipt)]) == 1
-    assert "expected an ELF and function export for aarch64" in caplog.text
+    assert "expected an ELF and function export for aarch64" in capsys.readouterr().err
     assert output.read_bytes() == b"previous binary"
     assert receipt.read_bytes() == b"previous receipt"
 

@@ -5,7 +5,6 @@ from __future__ import annotations
 from bisect import bisect_left
 from collections.abc import Callable
 from dataclasses import dataclass
-import logging
 from pathlib import Path
 
 from binary.raw import RawBinary, Region
@@ -20,7 +19,6 @@ from recompiler.target import raw_target
 
 FUNCTION_OUTSIDE_EXECUTABLE_RANGE = "function-outside-executable-range"
 SKIP_SHORT_FUNCTIONS = "skip-short-functions"
-LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -149,22 +147,19 @@ def _freed_ranges(
     return ranges
 
 
-def _log_warning(message: str, option: str) -> None:
-    LOGGER.warning("%s [-W%s]", message, option)
-
-
 def _check_functions(
-    binary: RawBinary, functions: list[Function], alignment: int, warn: Callable[[str, str], None],
+    binary: RawBinary, functions: list[Function], alignment: int, warn: Callable[[str, str], None] | None,
 ) -> list[Function]:
     accepted = []
     for function in functions:
         start = function.start_address
         if function.length < alignment:
-            warn(
-                f"skipping raw function {function.name!r} at {start:#x}: "
-                f"length {function.length} is below the target alignment of {alignment} bytes",
-                SKIP_SHORT_FUNCTIONS,
-            )
+            if warn is not None:
+                warn(
+                    f"skipping raw function {function.name!r} at {start:#x}: "
+                    f"length {function.length} is below the target alignment of {alignment} bytes",
+                    SKIP_SHORT_FUNCTIONS,
+                )
             continue
         end = start + function.length
         try:
@@ -172,10 +167,11 @@ def _check_functions(
         except ValueError:
             region = None
         if region is None or end > region.end_address or not region.flags & 1:
-            warn(
-                f"skipping raw function {function.name!r} at {start:#x}: must fit in one executable region",
-                FUNCTION_OUTSIDE_EXECUTABLE_RANGE,
-            )
+            if warn is not None:
+                warn(
+                    f"skipping raw function {function.name!r} at {start:#x}: must fit in one executable region",
+                    FUNCTION_OUTSIDE_EXECUTABLE_RANGE,
+                )
             continue
         if start % alignment or function.length % alignment:
             raise ValueError(
@@ -203,7 +199,7 @@ def _check_functions(
 
 
 def read_raw_input(
-    manifest: Path, xml: Path | None = None, *, warn: Callable[[str, str], None] = _log_warning,
+    manifest: Path, xml: Path | None = None, *, warn: Callable[[str, str], None] | None = None,
     codezipless: bool = False,
 ) -> RawInput:
     document = {"functions": {}, **load_document(manifest)}

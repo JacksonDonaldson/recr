@@ -111,8 +111,8 @@ Prefix a function definition with `@` to hook the
 original function. Use the final component of a qualified Ghidra name, such as
 `@AppVprintf` for `main_app::AppVprintf`. A hook name usually identifies one
 function. When exactly two entries match and the shorter is under 8 bytes,
-recr selects the longer entry and warns about the presumed thunk. Use
-`-Wno-ignoring-thunk-function` to silence that warning. Calling the hook name
+recr selects the longer entry. Use `-Wignoring-thunk-function` to report the
+presumed thunk. Calling the hook name
 normally from the extension invokes the selected original through a trampoline.
 C definitions in the extension take precedence over other imported names.
 
@@ -140,9 +140,17 @@ and Cortex-M3 and 8 bytes on RV64, x86-64, and AArch64. Records cover contiguous
 bytes within a file-backed mapping. A single all-`0xff` address word terminates
 the stream.
 
-GCC accepts extra compiler flags, object files, and static libraries after
-`--`. Before `--`, `-Wall` enables all recr warnings and `-Werror` makes
-enabled warnings fatal. Recr also passes both flags to GCC. Calls can use
+Codezip and recr report diagnostics in GCC style. Their warnings are off by
+default. Use `-WNAME` to enable a warning, `-Wno-NAME` to disable it, and
+`-Wall` to enable the warning group. Individual settings override the group.
+`-Werror` makes enabled warnings fatal. See each command's `--help` for the
+warning names and promotion options.
+
+Recr displays compiler and linker diagnostics with their original source
+locations and warning names when available. Recr also passes the group flags
+such as `-Wall` and `-Werror` to the compiler. A recr-level `-Werror` also
+makes linker warnings fatal. Pass compiler-only flags, object files, and
+static libraries after `--`. Calls can use
 shared-library functions through their existing PLT entries. Recr uses Ghidra's
 scalar, pointer, and array types for implicit declarations. Ghidra `string`
 data is declared as a C `char[]`.
@@ -257,12 +265,10 @@ Use `functions` to identify hooks and give codezip the extents it can analyze
 for reclaimable space. Give every hooked function its original C prototype in
 `declaration` when the manifest supplies the function records. Recr skips
 functions whose full extent falls outside a single file-backed executable
-region and warns by default. Use
-`-Wno-function-outside-executable-range` to suppress this warning, including
-with `-Wall` or `-Werror`. Recr also skips functions shorter than the target's
-instruction alignment and warns by default. Use `-Wno-skip-short-functions`
-to suppress that warning. The file offset of each retained function is
-derived from the mapping. If you pass a Ghidra XML export,
+region. Enable `-Wfunction-outside-executable-range` to report these skips.
+Recr also skips functions shorter than the target's instruction alignment.
+Enable `-Wskip-short-functions` to report these skips. Recr derives the file
+offset of each retained function from the mapping. If you pass a Ghidra XML export,
 it supplies the ISA, functions, and C types, so omit `isa` and `functions`
 from the manifest. `symbols` binds additional names to fixed virtual addresses.
 An optional `declaration` supplies the C declaration implicitly visible in

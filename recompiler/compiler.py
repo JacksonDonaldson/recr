@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
 
 from recompiler.target import Target
 
@@ -25,6 +26,26 @@ _CONFLICT = re.compile(
     r"(?:conflicting types for|(?:static|non-static) declaration of|)"
     r"\s*['‘]([A-Za-z_]\w*)['’](?: redeclared as different kind of symbol)?"
 )
+
+
+def _report_output(result: subprocess.CompletedProcess[str]) -> None:
+    if result.stdout:
+        sys.stdout.write(result.stdout)
+    if result.stderr:
+        sys.stderr.write(result.stderr)
+
+
+class CompilerError(ValueError):
+    """A failed compiler invocation with its original diagnostics."""
+
+    def __init__(self, summary: str, result: subprocess.CompletedProcess[str]) -> None:
+        self.summary = summary
+        self.result = result
+        detail = result.stderr.strip() or result.stdout.strip()
+        super().__init__(f"{summary}\n{detail}" if detail else summary)
+
+    def report_output(self) -> None:
+        _report_output(self.result)
 
 
 def rewrite_hooks(source: str) -> tuple[str, tuple[str, ...]]:
@@ -157,18 +178,19 @@ def compile_rec(
         except FileNotFoundError as exc:
             raise ValueError(f"{'Clang' if target.guard_cf else 'GCC'} executable {driver[0]!r} was not found for {target.isa}. Check PATH or --cc") from exc
         if result.returncode == 0:
+            _report_output(result)
             if link_command is not None:
                 result = subprocess.run(link_command, capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
                 if result.returncode:
-                    detail = result.stderr.strip() or result.stdout.strip()
-                    raise ValueError(f"GNU COFF link failed for {source} (exit status {result.returncode}).\n{detail}")
+                    raise CompilerError(f"GNU COFF link failed for {source} (exit status {result.returncode}).", result)
+                _report_output(result)
             return obj
         overridden = _shadowed(result.stderr, header, set(imported), protected)
         if not overridden:
-            detail = result.stderr.strip() or result.stdout.strip() or "The compiler produced no diagnostics."
-            raise ValueError(
+            raise CompilerError(
                 f"{'Clang' if target.guard_cf else 'GCC'} failed to compile or link {source} for {target.isa} "
-                f"using {shlex.join(driver)} (exit status {result.returncode}).\n{detail}"
+                f"using {shlex.join(driver)} (exit status {result.returncode}).",
+                result,
             )
         for name in overridden:
             del imported[name]

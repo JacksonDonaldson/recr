@@ -25,6 +25,9 @@ from elftools.elf.elffile import ELFFile
 from binary.binary import Binary
 from binary.elf import ELF
 from binary.pe import PE
+from diagnostics import (
+    CODEZIP_WARNINGS, INVALID_FUNCTION_EXTENT, OUTLINING_UNSUPPORTED, Diagnostics, WarningError, warning_help,
+)
 from gpu import BackendError, fail_on_fallback, prepare as prepare_cuda
 from input_parser import ParseError, parse_re_file
 from ir import Address, FreeSpace, Function
@@ -70,6 +73,8 @@ def _dwarf_unwind_ranges(elf: ELFFile) -> list[tuple[int, int]] | None:
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="codezip",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=warning_help(CODEZIP_WARNINGS),
         description=(
             "Modify a compiled binary to maximize unused space without "
             "changing its behaviour or layout."
@@ -165,13 +170,16 @@ def _render_receipt(
 def run_pipeline(
     args: argparse.Namespace, *, protected_entries: frozenset[int] = frozenset(),
     binary: Binary | None = None, parsed: ParseResult | None = None,
-    warn: Callable[[str], None] | None = None,
+    diagnostics: Diagnostics | None = None,
+    warn: Callable[[str, str], None] | None = None,
     warn_invalid_extent: Callable[[Function, FunctionExtentError], None] | None = None,
     outline_rewrites: list[outliner.FunctionRewrite] | None = None,
     in_memory_receipt: dict[str, list[dict[str, int]]] | None = None,
     report_space: bool = False,
 ) -> int:
     """Compact an image and write outputs, or fill a caller's in-memory receipt."""
+    diagnostics = diagnostics or Diagnostics("codezip")
+    warn = warn or diagnostics.warn
     _configure_logging(args.verbose)
 
     LOGGER.info("loading function export %s", args.re_file)
@@ -179,15 +187,15 @@ def run_pipeline(
         try:
             parsed = parse_re_file(str(args.re_file))
         except ParseError as exc:
-            LOGGER.error("%s", exc)
+            diagnostics.error("%s", exc)
             return 1
         except NotImplementedError as exc:
             detail = str(exc) or "parser is not implemented"
-            LOGGER.error("cannot parse %s: %s", args.re_file, detail)
+            diagnostics.error("cannot parse %s: %s", args.re_file, detail)
             return 1
 
     for warning in parsed.warnings:
-        (warn or LOGGER.warning)(warning)
+        warn(*warning)
 
     isa_name = args.isa or parsed.isa
     LOGGER.info(
@@ -199,7 +207,7 @@ def run_pipeline(
         try:
             binary = Binary(args.binary)
         except (OSError, ValueError) as exc:
-            LOGGER.error("cannot open binary %s: %s", args.binary, exc)
+            diagnostics.error("cannot open binary %s: %s", args.binary, exc)
             return 1
 
     scan_interior = isinstance(binary, PE) or isinstance(binary, ELF) and binary.position_independent
@@ -233,7 +241,7 @@ def run_pipeline(
                 if metadata.protects(f.start_address, f.start_address + f.length)
             }
         except ValueError as exc:
-            LOGGER.error("cannot use %s %s. %s", type(binary).__name__, args.binary, exc)
+            diagnostics.error("cannot use %s %s. %s", type(binary).__name__, args.binary, exc)
             return 1
 
     fixed_target = None
@@ -269,13 +277,13 @@ def run_pipeline(
                 if current.start_address < previous.start_address + previous.length:
                     raise ValueError(f"function {current.name!r} overlaps {previous.name!r}")
         except (ELFError, OSError, ValueError) as exc:
-            LOGGER.error("cannot use %s ELF %s. %s", fixed_target.isa, args.binary, exc)
+            diagnostics.error("cannot use %s ELF %s. %s", fixed_target.isa, args.binary, exc)
             return 1
 
     if isa_name == X86_32.isa and any(
         start < 0 or start + length > 1 << 32 for start, length in binary.mapped_ranges()
     ):
-        LOGGER.error("x86-32 mappings must fit in the 32-bit address space")
+        diagnostics.error("x86-32 mappings must fit in the 32-bit address space")
         return 1
 
     if parsed.functions and isa_name in ISA_REGISTRY and ISA_REGISTRY[isa_name].supports_outlining:
@@ -283,7 +291,7 @@ def run_pipeline(
     try:
         uplifter = Uplifter(isa_name, binary)
     except (OSError, ValueError) as exc:
-        LOGGER.error("cannot initialize ISA %r for %s (export %s). %s", isa_name, args.binary, args.re_file, exc)
+        diagnostics.error("cannot initialize ISA %r for %s (export %s). %s", isa_name, args.binary, args.re_file, exc)
         return 1
 
     uplifter.isa.prepare_disassembly(binary, parsed.functions)
@@ -304,21 +312,21 @@ def run_pipeline(
                 fallthrough_targets.add(exc.target)
             elif warn_invalid_extent is None:
                 failures += 1
-                LOGGER.error("failed to uplift %s at %#x in %s. %s", function.name, function.start_address, args.binary, exc)
+                diagnostics.error("failed to uplift %s at %#x in %s. %s", function.name, function.start_address, args.binary, exc)
                 continue
             if warn_invalid_extent is None:
-                LOGGER.warning("%s. Skipping this extent in %s", exc, args.binary)
+                warn(f"{exc}. Skipping this extent in {args.binary}", INVALID_FUNCTION_EXTENT)
             else:
                 warn_invalid_extent(function, exc)
             rejected_ranges.append((function.start_address, exc.covered_end))
         except (ValueError, NotImplementedError) as exc:
             failures += 1
-            LOGGER.error("failed to uplift %s at %#x in %s. %s", function.name, function.start_address, args.binary, exc)
+            diagnostics.error("failed to uplift %s at %#x in %s. %s", function.name, function.start_address, args.binary, exc)
         except Exception as exc:  # noqa: BLE001 - report every function
             if isinstance(exc, BackendError):
                 fail_on_fallback(exc)
             failures += 1
-            LOGGER.error("failed to uplift %s at %#x in %s. %s: %s", function.name, function.start_address, args.binary, type(exc).__name__, exc)
+            diagnostics.error("failed to uplift %s at %#x in %s. %s: %s", function.name, function.start_address, args.binary, type(exc).__name__, exc)
 
     uplifted = len(parsed.functions) - failures - len(rejected_ranges)
     LOGGER.info(
@@ -333,7 +341,7 @@ def run_pipeline(
             function.pretty_print()
 
     if failures:
-        LOGGER.error("failed to uplift %d function(s)", failures)
+        diagnostics.error("failed to uplift %d function(s)", failures)
         return 1
 
     LOGGER.info("recovering cross-references")
@@ -342,7 +350,7 @@ def run_pipeline(
     except (ValueError, BackendError) as exc:
         if isinstance(exc, BackendError):
             fail_on_fallback(exc)
-        LOGGER.error("failed to recover cross-references in %s using %s. %s", args.binary, isa_name, exc)
+        diagnostics.error("failed to recover cross-references in %s using %s. %s", args.binary, isa_name, exc)
         return 1
     if scan_interior or uplifter.isa.track_interior_references:
         protected_entries |= {
@@ -367,7 +375,7 @@ def run_pipeline(
     except (ValueError, BackendError) as exc:
         if isinstance(exc, BackendError):
             fail_on_fallback(exc)
-        LOGGER.error("failed to recover references from preserved code ranges in %s. %s", args.binary, exc)
+        diagnostics.error("failed to recover references from preserved code ranges in %s. %s", args.binary, exc)
         return 1
 
     xref_count = sum(
@@ -403,14 +411,17 @@ def run_pipeline(
         for space in free_space:
             (unwind_space if overlaps_unwind(space.start.value, space.size) else outline_space).append(space)
 
+    def warn_outlining(message: str) -> None:
+        warn(message, OUTLINING_UNSUPPORTED)
+
     if args.report_outline_matches:
         LOGGER.info("searching for profitable outline matches")
         try:
             outline_result = None if not outline_image else outliner.extract_instruction_regions(
-                binary, uplifter, uplifter.isa, protected_entries=outline_entries, warn=warn,
+                binary, uplifter, uplifter.isa, protected_entries=outline_entries, warn=warn_outlining,
             )
         except (ValueError, NotImplementedError) as exc:
-            LOGGER.error("cannot report outline matches in %s using %s. %s", args.binary, isa_name, exc)
+            diagnostics.error("cannot report outline matches in %s using %s. %s", args.binary, isa_name, exc)
             return 1
         if outline_result is None:
             print("outlining is not supported by this ISA")
@@ -429,10 +440,10 @@ def run_pipeline(
     LOGGER.info("outlining repeated instruction regions")
     try:
         outline_result = None if not outline_image else outliner.run_optimizer(
-            binary, uplifter, uplifter.isa, outline_space, protected_entries=outline_entries, warn=warn,
+            binary, uplifter, uplifter.isa, outline_space, protected_entries=outline_entries, warn=warn_outlining,
         )
     except (ValueError, NotImplementedError) as exc:
-        LOGGER.error("outlining failed for %s using %s. %s", args.binary, isa_name, exc)
+        diagnostics.error("outlining failed for %s using %s. %s", args.binary, isa_name, exc)
         return 1
 
     if outline_result is not None:
@@ -451,7 +462,7 @@ def run_pipeline(
         try:
             binary.write(space.start.value, b"\xff" * space.size)
         except ValueError as exc:
-            LOGGER.error("cannot fill %d freed bytes at %#x in %s. %s", space.size, space.start.value, args.binary, exc)
+            diagnostics.error("cannot fill %d freed bytes at %#x in %s. %s", space.size, space.start.value, args.binary, exc)
             return 1
 
     modified_ranges = outline_result.modified_ranges if outline_result is not None else []
@@ -471,7 +482,7 @@ def run_pipeline(
     try:
         binary.write_to_disk(output)
     except OSError as exc:
-        LOGGER.error("cannot write modified binary to %s. %s", output, exc)
+        diagnostics.error("cannot write modified binary to %s. %s", output, exc)
         return 1
 
     if args.receipt is not None:
@@ -479,7 +490,7 @@ def run_pipeline(
         try:
             args.receipt.write_text(_render_receipt(free_space, modified_ranges), encoding="utf-8")
         except OSError as exc:
-            LOGGER.error("modified binary written to %s, but cannot write receipt to %s. %s", output, args.receipt, exc)
+            diagnostics.error("modified binary written to %s, but cannot write receipt to %s. %s", output, args.receipt, exc)
             return 1
 
     if report_space:
@@ -501,8 +512,16 @@ def run_pipeline(
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
-    args = parser.parse_args(argv)
-    return run_pipeline(args, report_space=True)
+    args, flags = parser.parse_known_args(argv)
+    diagnostics = Diagnostics(parser.prog)
+    remaining = diagnostics.configure(flags, CODEZIP_WARNINGS)
+    if remaining:
+        parser.error("unrecognized arguments: " + " ".join(remaining))
+    try:
+        return run_pipeline(args, diagnostics=diagnostics, report_space=True)
+    except (WarningError, ValueError, OSError, ELFError, BackendError) as exc:
+        diagnostics.error(str(exc))
+        return 1
 
 
 if __name__ == "__main__":

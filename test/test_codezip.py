@@ -334,16 +334,16 @@ def test_non_verbose_mode_does_not_pretty_print(
 
 
 def test_missing_export_is_reported_as_an_error(
-    caplog, sample_elf: Path, tmp_path: Path
+    capsys, sample_elf: Path, tmp_path: Path
 ) -> None:
     result = main([str(sample_elf), str(tmp_path / "missing.xml")])
 
     assert result == 1
-    assert "does not exist" in caplog.text
+    assert capsys.readouterr().err.startswith("codezip: error: input export does not exist:")
 
 
 def test_pipeline_skips_a_fallthrough_extent_and_preserves_its_successor(
-    caplog, tmp_path: Path,
+    capsys, tmp_path: Path,
 ) -> None:
     source, binary, export, output, receipt = (
         tmp_path / name for name in ("input.s", "input", "input.xml", "output", "receipt.yaml")
@@ -382,12 +382,26 @@ def test_pipeline_skips_a_fallthrough_extent_and_preserves_its_successor(
       </FUNCTIONS>
     </PROGRAM>""")
 
-    assert main([str(binary), str(export), "-o", str(output), "--receipt", str(receipt)]) == 0
+    args = [str(binary), str(export), "-o", str(output), "--receipt", str(receipt)]
+    assert main([*args, "-v", "-Werror"]) == 0
+    assert "falls through" not in capsys.readouterr().err
+    previous_output, previous_receipt = output.read_bytes(), receipt.read_bytes()
 
-    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
-    assert len(warnings) == 1
-    assert "cannot uplift function fragment" in warnings[0]
-    assert "instruction at 0x401001 falls through to 0x401002" in warnings[0]
+    assert main([*args, "-Wno-invalid-function-extent", "-Werror", "-Wall"]) == 0
+    assert "falls through" not in capsys.readouterr().err
+
+    assert main([*args, "-Wno-invalid-function-extent", "-Winvalid-function-extent"]) == 0
+    warning = capsys.readouterr().err.splitlines()[0]
+    assert warning.startswith("codezip: warning: cannot uplift function fragment")
+    assert "instruction at 0x401001 falls through to 0x401002" in warning
+    assert warning.endswith("[-Winvalid-function-extent]")
+
+    assert main([*args, "-Werror=invalid-function-extent"]) == 1
+    error = capsys.readouterr().err.strip()
+    assert error.startswith("codezip: error: cannot uplift function fragment")
+    assert error.endswith("[-Werror=invalid-function-extent]")
+    assert output.read_bytes() == previous_output
+    assert receipt.read_bytes() == previous_receipt
     assert Binary(output).read(0x401001, 6) == bytes.fromhex("90 c3 ff ff c3 ff")
     assert yaml.safe_load(receipt.read_text()) == {
         "freed": [{"address": 0x401003, "length": 2}, {"address": 0x401006, "length": 1}],
@@ -433,11 +447,11 @@ def test_pipeline_preserves_switch_cases_and_overlapping_functions(tmp_path: Pat
     assert yaml.safe_load(receipt.read_text()) == {"freed": [{"address": 0x401006, "length": 1}]}
 
 
-def test_receipt_write_error_reports_published_binary(caplog, sample_elf: Path, tmp_path: Path) -> None:
+def test_receipt_write_error_reports_published_binary(capsys, sample_elf: Path, tmp_path: Path) -> None:
     output = tmp_path / "out.elf"
     receipt = tmp_path / "missing" / "receipt.yaml"
 
     assert main([str(sample_elf), str(GHIDRA_XML), "-o", str(output), "--receipt", str(receipt)]) == 1
-    assert f"modified binary written to {output}, but cannot write receipt to {receipt}" in caplog.text
+    assert f"codezip: error: modified binary written to {output}, but cannot write receipt to {receipt}" in capsys.readouterr().err
     assert output.is_file()
     assert not receipt.exists()

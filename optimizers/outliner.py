@@ -270,7 +270,8 @@ def extract_instruction_regions(
 ) -> ExtractionResult | None:
     """Find profitable matches and regenerate the functions they touch."""
     if not isa.supports_outlining:
-        (warn or LOGGER.warning)(f"ISA {isa.name or '<unknown>'} does not support function outlining")
+        if warn is not None:
+            warn(f"ISA {isa.name or '<unknown>'} does not support function outlining")
         return None
 
     cache: dict[int, bytes | None] = {}
