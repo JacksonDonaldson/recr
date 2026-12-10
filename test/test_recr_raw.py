@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from hashlib import sha256
+import json
 from pathlib import Path
 import shlex
 import subprocess
@@ -490,7 +491,7 @@ def test_recr_classifies_uplift_failures(
 
 @pytest.mark.parametrize("uses_tail", [False, True], ids=["unused-tail", "used-tail"])
 def test_recr_reuses_raw_compaction_across_hook_edits(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, uses_tail: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], uses_tail: bool,
 ) -> None:
     monkeypatch.setattr(cache, "CACHE_ROOT", tmp_path / "cache")
     image, manifest, hook = (tmp_path / name for name in ("image.bin", "image.yaml", "hook.re.c"))
@@ -513,7 +514,7 @@ def test_recr_reuses_raw_compaction_across_hook_edits(
     image.write_bytes(data)
     layout = {
         "binary": image.name, "isa": "x86_64", "functions": functions,
-        "regions": [dict(start_address=base, file_offset=0, length=len(data), permissions="rx")],
+        "regions": [dict(start_address=base, file_offset=0, length=len(data), permissions="rwx")],
     }
     manifest.write_text(yaml.safe_dump(layout))
     hook.write_text("int @transform(void) { return 17; }\n")
@@ -528,11 +529,17 @@ def test_recr_reuses_raw_compaction_across_hook_edits(
 
     monkeypatch.setattr(codezip, "run_pipeline", count_compaction)
     assert main(args) == 0
+    full_summary = json.loads(capsys.readouterr().err.splitlines()[-1])
     assert compactions == 1
     initial_output, initial_receipt = output.read_bytes(), receipt.read_bytes()
     assert initial_output[0x20] == 0xe8  # An outlined call in the cached patch set.
     patch = tmp_path / "stream"
     assert main([*args, "-p", str(patch)]) == 0
+    patch_summary = json.loads(capsys.readouterr().err.splitlines()[-1])
+    assert set(full_summary) == {"rwx"}
+    full_space = full_summary["rwx"]
+    # The patch stream omits the trampoline's 5-byte mov and 5-byte jump.
+    assert patch_summary == {"rwx": {"freed": full_space["freed"], "used": full_space["used"] - 10}}
     assert compactions == 1
     replay = _apply_patchstream(read_raw_input(manifest).binary, patch.read_bytes(), "Q")
     assert output.read_bytes() == replay
@@ -574,7 +581,9 @@ def test_recr_reuses_raw_compaction_across_hook_edits(
     assert output.read_bytes()[-1] == 0x42
 
 
-def test_recr_invalidates_raw_compaction_when_switch_case_is_added(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_recr_invalidates_raw_compaction_when_switch_case_is_added(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     monkeypatch.setattr(cache, "CACHE_ROOT", tmp_path / "cache")
     image, manifest, xml, rec, output, receipt = (
         tmp_path / name for name in ("image.bin", "image.yaml", "image.xml", "empty.rec", "output", "receipt.yaml")
@@ -598,6 +607,7 @@ def test_recr_invalidates_raw_compaction_when_switch_case_is_added(tmp_path: Pat
 
     assert main(args) == 0
     assert output.read_bytes() == bytes.fromhex("c3 cc ff ff")
+    assert json.loads(capsys.readouterr().err.splitlines()[-1]) == {"rx": {"freed": 2, "used": 0}}
 
     case = ET.SubElement(functions, "FUNCTION", NAME="switchD_ram:400000::caseD_f", ENTRY_POINT="ram:400003")
     ET.SubElement(case, "ADDRESS_RANGE", START="ram:400003", END="ram:400003")
@@ -606,6 +616,7 @@ def test_recr_invalidates_raw_compaction_when_switch_case_is_added(tmp_path: Pat
     assert main(args) == 0
     assert output.read_bytes() == contents
     assert yaml.safe_load(receipt.read_text()) == {"freed": []}
+    assert json.loads(capsys.readouterr().err.splitlines()[-1]) == {}
 
 
 def test_recr_checks_fixed_riscv_hi20_before_compaction(
@@ -766,7 +777,9 @@ def test_codezipless_uses_manifest_space(
         **firmware.layout,
         "freed": [
             {"address": start, "length": 4, "permissions": "rw"},
-            {"address": start + 4, "length": length - 4, "permissions": "rx"},
+            {"address": start + 4, "length": length - 20, "permissions": "rx"},
+            {"address": start + length - 16, "length": 8, "permissions": "none"},
+            {"address": start + length - 8, "length": 8, "permissions": "rx"},
         ],
     }
     export = None
@@ -784,23 +797,26 @@ def test_codezipless_uses_manifest_space(
     raw = read_raw_input(firmware.manifest, export, codezipless=True)
     assert raw.freed == [
         PermissionRange(start, start + 4, 6),
-        PermissionRange(start + 4, start + length, 5),
+        PermissionRange(start + 4, start + length - 16, 5),
+        PermissionRange(start + length - 16, start + length - 8, 0),
+        PermissionRange(start + length - 8, start + length, 5),
     ]
     before = firmware.binary.read_bytes()
     assert main(args) == 0
-    summary = capsys.readouterr().err.splitlines()[-1]
+    summary = json.loads(capsys.readouterr().err.splitlines()[-1])
     assert firmware.run(output, tmp_path / "hooked") == 24
     after = output.read_bytes()
     record = yaml.safe_load(receipt.read_text())
     assert record["freed"]
-    remaining = sum(item["length"] for item in record["freed"])
-    assert summary == (
-        f"recr had {length:,} bytes available from the raw manifest, used {length - remaining:,} bytes "
-        f"for the extension and trampolines, and left {remaining:,} bytes unused for placement."
-    )
+    remaining_rx = sum(item["length"] for item in record["freed"] if item["permissions"] == "rx")
+    assert summary == {
+        "none": {"freed": 8, "used": 0},
+        "rw": {"freed": 4, "used": 4},
+        "rx": {"freed": length - 12, "used": length - 12 - remaining_rx},
+    }
     for item in record["freed"]:
         address, size = item["address"], item["length"]
-        assert item["permissions"] == "rx"
+        assert item["permissions"] in ("none", "rx")
         assert start + 4 <= address < address + size <= start + length
         offset = raw.binary.virtual_to_file(address)
         assert after[offset:offset + size] == before[offset:offset + size]
@@ -816,6 +832,7 @@ def test_codezipless_uses_manifest_space(
     assert replay == after
 
     assert main([*args, "-p", str(patch)]) == 0
+    assert json.loads(capsys.readouterr().err.splitlines()[-1]) == summary
     assert _apply_patchstream(raw.binary, patch.read_bytes(), "I" if firmware.isa == "x86" else "Q") == output.read_bytes() == after
     assert yaml.safe_load(receipt.read_text())["freed"] == []
     assert firmware.binary.read_bytes() == before

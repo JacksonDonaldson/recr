@@ -104,8 +104,11 @@ class Section:
 
 @dataclass
 class Fragment:
+    """Bytes to write, with the destination range's permissions for placed data."""
+
     address: int
     data: bytearray
+    permissions: int = 0
 
 
 @dataclass
@@ -301,14 +304,14 @@ class Space:
             return lower
         return min(upper, max(lower, (near + (align - 1) // 2) // align * align))
 
-    def take(self, index: int, start: int, size: int) -> int:
+    def take(self, index: int, start: int, size: int) -> PermissionRange:
         region = self.ranges.pop(index)
         end = start + size
         if region.start < start:
             self.ranges.append(PermissionRange(region.start, start, region.flags))
         if end < region.end:
             self.ranges.append(PermissionRange(end, region.end, region.flags))
-        return start
+        return PermissionRange(start, end, region.flags)
 
     def spans(
         self, size: int, align: int, flags: int, bounds: tuple[int, int] | None,
@@ -348,7 +351,7 @@ class Space:
     def allocate(
         self, size: int, align: int, flags: int, *, bounds: tuple[int, int] | None = None,
         near: int | None = None,
-    ) -> int | None:
+    ) -> PermissionRange | None:
         candidate = next(self.candidates(size, align, flags, bounds=bounds, near=near), None)
         if candidate is not None:
             return self.take(*candidate, size)
@@ -497,9 +500,9 @@ def _split(
                 f"{space.describe_capacity(align, section.permissions, bridge_bounds)}"
             )
 
-        space.take(index, start, total)
+        region = space.take(index, start, total)
         bridge_bounds = jump.destinations(start + total - glue_size) if glue_size else None
-        fragment = Fragment(start, bytearray(total))
+        fragment = Fragment(start, bytearray(total), permissions=region.flags)
         section.fragments.append(fragment)
         members, remaining = remaining[:count], remaining[count:]
         groups.append((fragment, members))
@@ -578,9 +581,9 @@ def place(
         alignment = section.alignment
         if section.flags & 4:
             alignment = max(alignment, 16 if target.guard_cf else 4 if target.machine == "EM_ARM" else target.alignment)
-        address = space.allocate(len(section.data), alignment, section.permissions, bounds=bounds, near=near)
-        if address is not None:
-            section.fragments.append(Fragment(address, bytearray(section.data)))
+        region = space.allocate(len(section.data), alignment, section.permissions, bounds=bounds, near=near)
+        if region is not None:
+            section.fragments.append(Fragment(region.start, bytearray(section.data), permissions=region.flags))
         elif target.pe_image_base is not None or target.machine in ("EM_ARM", "EM_AARCH64", "EM_386"):
             raise ValueError(
                 f"insufficient cleared space for {section.name} ({len(section.data)} contiguous bytes). "

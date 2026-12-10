@@ -7,6 +7,7 @@ import argparse
 from contextlib import ExitStack
 from dataclasses import dataclass
 from itertools import chain
+import json
 import os
 from pathlib import Path
 import shutil
@@ -21,7 +22,7 @@ import yaml
 from binary.binary import Binary
 from binary.elf import ELF
 from binary.pe import PE
-from binary.permissions import PermissionRange, parse_permissions
+from binary.permissions import PermissionRange, format_permissions, parse_permissions
 import cache
 import codezip
 import gpu
@@ -266,7 +267,7 @@ def _trampoline(hook: Hook, space: Space, isa: ISA, target: Target) -> Fragment:
             if failure is None:
                 failure = exc
             continue
-        space.take(index, address, window.size)
+        fragment.permissions = space.take(index, address, window.size).flags
         return fragment
     if failure is None and (window.bounds != window.return_bounds or window.alignment != target.alignment):
         # A candidate that meets only the return constraints can explain
@@ -281,7 +282,7 @@ def _trampoline(hook: Hook, space: Space, isa: ISA, target: Target) -> Fragment:
             except ValueError as exc:
                 failure = exc
             else:
-                space.take(index, address, window.size)
+                fragment.permissions = space.take(index, address, window.size).flags
                 return fragment
     if failure is not None:
         raise ValueError(f"no encodable trampoline placement for hook {hook.name!r}. {failure}") from failure
@@ -613,7 +614,6 @@ def _build(
         if raw is None:
             image = Binary(compacted)
     space = Space(free)
-    available_bytes = sum(region.size for region in space.ranges)
     trampolines = []
     trampoline_errors: list[str] = []
     for hook in hooks:
@@ -725,13 +725,13 @@ def _build(
         except OSError as exc:
             raise ValueError(f"patched image written to {args.output}, but cannot write receipt to {args.receipt}. {exc}") from exc
 
-    used_bytes = sum(len(fragment.data) for fragment in chain(output_trampolines, placed))
-    source = "the raw manifest" if raw is not None and raw.freed is not None else "compaction"
-    print(
-        f"recr had {available_bytes:,} bytes available from {source}, used {used_bytes:,} bytes "
-        f"for the extension and trampolines, and left {available_bytes - used_bytes:,} bytes unused for placement.",
-        file=sys.stderr,
-    )
+    totals: dict[str, dict[str, int]] = {}
+    for region in free:
+        counts = totals.setdefault(format_permissions(region.flags), {"freed": 0, "used": 0})
+        counts["freed"] += region.size
+    for fragment in chain(output_trampolines, placed):
+        totals[format_permissions(fragment.permissions)]["used"] += len(fragment.data)
+    print(json.dumps(totals, sort_keys=True, separators=(",", ":")), file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -192,9 +192,9 @@ def metadata_fragments(
         if candidate is None:
             permissions = "read-only" if readonly else "readable"
             raise ValueError(f"insufficient {permissions} cleared space for PE {label} ({len(data)} contiguous bytes)")
-        address = space.take(*candidate, len(data))
-        tables.append(Fragment(address, bytearray(data)))
-        return address - base
+        region = space.take(*candidate, len(data))
+        tables.append(Fragment(region.start, bytearray(data), permissions=region.flags))
+        return region.start - base
 
     def directory(index: int, data: bytes | bytearray, label: str) -> None:
         rva = store(data, label)

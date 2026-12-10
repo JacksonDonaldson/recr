@@ -259,8 +259,10 @@ def test_cfg_reference_checks_and_rebuild(tmp_path, cfg_bytes) -> None:
     assert not imports
 
     imports.add(0x3018)
-    space = Space(image.permissions_for([(base + 0x1130, base + 0x1180)]))
+    cleared, = image.permissions_for([(base + 0x1130, base + 0x1180)])
+    space = Space([cleared])
     tables, patches = metadata_fragments(image, extension, space, [], targets, imports)
+    assert {table.permissions for table in tables} == {cleared.flags}
     for fragment in (*tables, *patches):
         image.write(fragment.address, fragment.data)
     output = tmp_path / "hooked.exe"

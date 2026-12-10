@@ -127,6 +127,15 @@ jump or pointer needs those bytes.
 recr ./a.out ./functions.xml ./hooks.rec -o ./a.out.recr -- -Iinclude -Llib -lexample
 ```
 
+On success, the final line on stderr is a JSON object keyed by permissions.
+`freed` counts bytes available before placement and `used` counts bytes placed
+in those ranges in the output image. Permissions with no available space are
+omitted.
+
+```json
+{"rw":{"freed":64,"used":4},"rx":{"freed":1024,"used":180}}
+```
+
 Use `recr --cold-cache` for a fresh build with saved compaction, SLEIGH, and
 CUDA caches bypassed. Any rebuilt CUDA library stays in a temporary directory.
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import re
 from struct import Struct
@@ -131,16 +132,18 @@ def test_recr_writes_elf_and_patchstream_together(input_image, tmp_path, capsys)
     patch = tmp_path / "hooked.patch"
     before = binary.read_bytes()
     assert main([*args, "-o", str(output), "-r", str(receipt), "--patchstream", str(patch)]) == 0
-    patch_summary = capsys.readouterr().err.splitlines()[-1]
+    patch_summary = json.loads(capsys.readouterr().err.splitlines()[-1])
     assert _apply_patchstream(Binary(binary), patch.read_bytes(), "Q") == output.read_bytes()
     full_output, full_receipt = tmp_path / "full", tmp_path / "full.yaml"
     assert main([*args, "-o", str(full_output), "-r", str(full_receipt)]) == 0
-    full_summary = capsys.readouterr().err.splitlines()[-1]
+    full_summary = json.loads(capsys.readouterr().err.splitlines()[-1])
     full, minimal, original = Binary(full_output), Binary(output), Binary(binary)
     freed = yaml.safe_load(full_receipt.read_text())["freed"]
     assert freed
-    remaining = sum(region["length"] for region in freed)
-    assert full_summary.endswith(f"and left {remaining:,} bytes unused for placement.")
+    for permissions, totals in full_summary.items():
+        remaining = sum(region["length"] for region in freed if region["permissions"] == permissions)
+        assert totals["freed"] - totals["used"] == remaining
+    assert set(full_summary) >= {region["permissions"] for region in freed}
     assert patch_summary == full_summary  # The hook calls its original through the trampoline.
     for region in freed:
         start, length = region["address"], region["length"]
@@ -382,10 +385,11 @@ def test_split_section_promotes_a_short_branch_to_a_distant_fragment():
     # are just smaller than the section. A final fragment has no stitch jump.
     code += b"\x90\x90\xc3"
     section = Section(".text.example", code, 6, 1)
-    ranges = [PermissionRange(address, address + 12, 5) for address in (0x10000, 0x20000)]
+    ranges = [PermissionRange(0x10000, 0x1000c, 5), PermissionRange(0x20000, 0x2000c, 7)]
     isa = X86_64ISA()
     fragments = place(Object({1: section}, {}), Space(ranges), {}, isa)
     assert len(fragments) == 2
+    assert {fragment.address: fragment.permissions for fragment in fragments} == {0x10000: 5, 0x20000: 7}
     first = fragments[0]
     branch = isa.disassemble(_Image(bytes(first.data)), 2)
     assert branch.length == 6
