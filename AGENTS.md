@@ -79,8 +79,8 @@ Run the listed pcre2 targets with `make -C test <target>`.
   when placing sections and trampolines. ELF, PE, and raw receipts record
   freed-range permissions, and all three formats support replayable patch streams.
 - PE rejects CLR images and load configuration features outside classic CFG.
-- `.rec` hooks marked `@@` can override unresolved local flow and heuristic
-  pointer matches in entry-window checks.
+- `.rec` hooks marked `@@` can override fallthrough past the declared function
+  extent, unresolved local flow, and heuristic pointer matches.
 - Codezip and recr warnings are opt-in and have individual `-W` switches.
   Recr forwards compiler and linker diagnostics and supports `-Werror`.
 - Verification passes remain stubs.

@@ -324,17 +324,22 @@ def test_recr_reports_invalid_hooks_before_compiling(
 ) -> None:
     image, manifest, source = (tmp_path / name for name in ("image.bin", "image.yaml", "hooks.rec"))
     output, receipt = tmp_path / "output", tmp_path / "receipt"
-    image.write_bytes(bytes.fromhex("b8 00 00 00 00 c3 c3"))
+    data = bytes.fromhex("b8 00 00 00 00 c3 c3 b8 00 00 00 00")
+    image.write_bytes(data)
     manifest.write_text(yaml.safe_dump({
         "binary": image.name,
         "isa": "x86_64",
-        "regions": [dict(start_address=0x400000, file_offset=0, length=7)],
+        "regions": [dict(start_address=0x400000, file_offset=0, length=len(data))],
         "functions": {
             "untyped": dict(start_address=0x400000, length=6),
             "tiny": dict(start_address=0x400006, length=1, declaration="void tiny(void);"),
+            "truncated": dict(start_address=0x400007, length=4, declaration="int truncated(void);"),
         },
     }))
-    source.write_text("void @absent(void) {}\nint @untyped(void) { return 0; }\nvoid @@tiny(void) {}\n")
+    source.write_text(
+        "void @absent(void) {}\nint @untyped(void) { return 0; }\n"
+        "void @@tiny(void) {}\nint @@truncated(void) { return 0; }\n"
+    )
     output.write_bytes(b"previous output")
     receipt.write_bytes(b"previous receipt")
 
@@ -347,6 +352,7 @@ def test_recr_reports_invalid_hooks_before_compiling(
     assert "hook 'absent' must match exactly one original function" in diagnostics
     assert "raw manifest has no declaration for hook 'untyped'" in diagnostics
     assert "hook 'tiny' at 0x400006 has no 5-byte entry window" in diagnostics
+    assert "cannot uplift function truncated: instruction at 0x400007 extends past the function end" in diagnostics
     assert output.read_bytes() == b"previous output"
     assert receipt.read_bytes() == b"previous receipt"
 
@@ -1187,27 +1193,49 @@ def test_recr_requires_a_manifest_hook_prototype(
     assert receipt.read_bytes() == b"previous receipt"
 
 
-def test_recr_rejects_a_hook_whose_extent_falls_through(
-    firmware: Firmware, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+@pytest.mark.parametrize("codezipless", [False, True], ids=["compaction", "codezipless"])
+def test_recr_requires_force_for_a_hook_whose_extent_falls_through(
+    firmware: Firmware, tmp_path: Path, capsys: pytest.CaptureFixture[str], codezipless: bool,
 ) -> None:
-    transform = firmware.layout["functions"]["transform"]
-    transform["length"] -= 2 if firmware.isa == "riscv64" else 1  # Omit the return.
+    functions = firmware.layout["functions"]
+    transform = functions["transform"]
+    return_size = 2 if firmware.isa == "riscv64" else 1
+    transform["length"] -= return_size
+    end = transform["start_address"] + transform["length"]
+    functions["transform_return"] = dict(start_address=end, length=return_size)
+    if codezipless:
+        spare = functions["spare"]
+        firmware.layout["freed"] = [dict(address=spare["start_address"], length=spare["length"], permissions="rwx")]
     firmware.manifest.write_text(yaml.safe_dump(firmware.layout))
-    output, receipt = tmp_path / "output", tmp_path / "receipt"
+    source, output, receipt = (tmp_path / name for name in ("hook.rec", "output", "receipt"))
+    source.write_text(HOOK.read_text())
     output.write_bytes(b"previous output")
     receipt.write_bytes(b"previous receipt")
 
-    assert main([
-        str(firmware.manifest), str(HOOK), "--cc", shlex.join(firmware.compiler),
-        "-o", str(output), "-r", str(receipt), "-Wno-invalid-function-extent",
-    ]) == 1
+    args = [
+        str(firmware.manifest), str(source), "--cc", shlex.join(firmware.compiler),
+        "-o", str(output), "-r", str(receipt), *(["--codezipless"] if codezipless else []),
+    ]
+    assert main([*args, "-Wno-invalid-function-extent"]) == 1
 
     diagnostic = capsys.readouterr().err
-    end = transform["start_address"] + transform["length"]
     assert "recr: error: cannot uplift function transform" in diagnostic
     assert f"falls through to {end:#x} outside the declared extent" in diagnostic
+    assert "Use @@transform to override this check" in diagnostic
     assert output.read_bytes() == b"previous output"
     assert receipt.read_bytes() == b"previous receipt"
+
+    source.write_text(HOOK.read_text().replace("@transform", "@@transform"))
+    assert main([*args, "-Werror=invalid-function-extent"]) == 0
+    assert firmware.run(output, tmp_path / "hooked") == 24
+
+    if codezipless:
+        previous = output.read_bytes(), receipt.read_bytes()
+        firmware.layout["freed"].append(dict(address=end, length=return_size, permissions="rx"))
+        firmware.manifest.write_text(yaml.safe_dump(firmware.layout))
+        assert main(args) == 1
+        assert "overlaps protected function 'transform_return'" in capsys.readouterr().err
+        assert (output.read_bytes(), receipt.read_bytes()) == previous
 
 
 @pytest.mark.parametrize("malformed", [False, True], ids=["inside-entry-window", "malformed-address"])

@@ -45,7 +45,7 @@ from recompiler.patchstream import build_patch_output, select_patch_ranges
 from recompiler.placement import Fragment, Object, Space, place, validate_relocations
 from recompiler.raw import FUNCTION_OUTSIDE_EXECUTABLE_RANGE, SKIP_SHORT_FUNCTIONS, RawInput, read_raw_input
 from recompiler.target import Target
-from uplifter import FunctionExtentError, Uplifter
+from uplifter import FunctionExtentError, FunctionFallthroughError, Uplifter
 
 
 __version__ = "7"
@@ -126,7 +126,10 @@ def _hook(
         for segment in exports.segments
     ):
         raise ValueError(f"{label} is not in file-backed executable memory. Its extent ends at {limit:#x} (exclusive)")
-    uplifter.uplift_function(function, require_terminator=True)
+    try:
+        uplifter.uplift_function(function, require_terminator=not force)
+    except FunctionFallthroughError as exc:
+        raise ValueError(f"{exc}. {_force_hook_hint(name)}") from exc
     target = exports.target
     pad = target.landing_pad
     if pad and binary.read(entry, min(function.length, len(pad))) != pad:
@@ -613,6 +616,21 @@ def _build(
     protected = frozenset((*imports.values(), *(f.start_address for name in names for f in exports.functions[name])))
     if raw is not None:
         protected |= raw.protected_entries
+    fallthroughs = {
+        function.start_address: continuation
+        for name, function in selected.items()
+        if name in forced and (
+            continuation := isa.fallthrough_target(function.basic_blocks[-1].instructions[-1])
+        ) is not None
+    }
+    if fallthroughs:
+        protected |= {
+            function.start_address for function in parsed.functions
+            if any(
+                function.start_address <= address < function.start_address + function.length
+                for address in fallthroughs.values()
+            )
+        }
     free = list(raw.freed or ()) if raw is not None else []
     original_bytes = image.image_bytes() if args.patchstream else None
     rewrites = []
@@ -622,6 +640,8 @@ def _build(
             diagnostics.warn(*warning)
     preserved = _freed_overlaps(free, parsed.functions, protected, imports) if free else frozenset()
     if not args.codezipless:
+        # Keep accepted fallthrough extents out of compaction's strict uplift.
+        preserved = preserved.union(fallthroughs)
         _check_trampoline_space(hooks, parsed, image, protected | preserved, isa, target, free)
         compacted = directory / "compacted"
         receipt_path = directory / "codezip.yaml"
