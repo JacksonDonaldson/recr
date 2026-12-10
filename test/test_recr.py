@@ -13,13 +13,13 @@ import pytest
 import yaml
 
 from binary.binary import Binary
+from binary.permissions import PermissionRange
 from binary.raw import RawBinary, Region
 from ir import Address
 from isa.x86_64 import X86_64ISA
 from optimizers.outliner import FunctionRewrite
 from recr import __version__, main
 from recompiler.compiler import compile_rec, rewrite_hooks
-from recompiler.exports import Exports, Segment
 from recompiler.patchstream import build_patch_output, select_patch_ranges
 from recompiler.placement import Object, Section, Space, _Image, place
 from recompiler.target import X86_64
@@ -382,10 +382,9 @@ def test_split_section_promotes_a_short_branch_to_a_distant_fragment():
     # are just smaller than the section. A final fragment has no stitch jump.
     code += b"\x90\x90\xc3"
     section = Section(".text.example", code, 6, 1)
-    segments = [Segment(address, 12, 12, 5) for address in (0x10000, 0x20000)]
-    exports = Exports({}, {}, {}, segments, [], set())
+    ranges = [PermissionRange(address, address + 12, 5) for address in (0x10000, 0x20000)]
     isa = X86_64ISA()
-    fragments = place(Object({1: section}, {}), Space([(s.start, s.size) for s in segments], exports), {}, isa)
+    fragments = place(Object({1: section}, {}), Space(ranges), {}, isa)
     assert len(fragments) == 2
     first = fragments[0]
     branch = isa.disassemble(_Image(bytes(first.data)), 2)

@@ -18,10 +18,10 @@ from optimizers.outliner import FunctionRewrite
 
 if TYPE_CHECKING:
     from binary.raw import RawBinary
+    from codezip import Receipt
     from recompiler.raw import RawInput
 
 
-Receipt = dict[str, list[dict[str, int]]]
 WarningEvent = Warning | tuple[int, int, str]
 _SOURCE_ROOT = Path(__file__).resolve().parent.parent
 

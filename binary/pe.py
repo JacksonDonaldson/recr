@@ -11,6 +11,7 @@ import shutil
 from struct import Struct, pack, unpack_from
 
 from binary.binary import Binary, LoaderMetadata
+from binary.permissions import PermissionRange
 from parsers.base import ParseResult
 
 
@@ -460,6 +461,9 @@ class PE(Binary):
 
     def mapped_segments(self) -> list[tuple[int, int, int, int]]:
         return [(s.address, s.offset, s.file_size, s.size) for s in self._file_order]
+
+    def file_backed_permissions(self) -> list[PermissionRange]:
+        return [PermissionRange(s.address, s.address + s.file_size, s.flags) for s in self.sections if s.file_size]
 
     def image_bytes(self) -> bytes:
         return bytes(self._data)

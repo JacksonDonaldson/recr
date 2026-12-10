@@ -21,6 +21,7 @@ import yaml
 from binary.binary import Binary
 from binary.elf import ELF
 from binary.pe import PE
+from binary.permissions import PermissionRange, parse_permissions
 import cache
 import codezip
 import gpu
@@ -292,19 +293,19 @@ def _trampoline(hook: Hook, space: Space, isa: ISA, target: Target) -> Fragment:
 
 
 def _check_trampoline_space(
-    hooks: list[Hook], parsed: ParseResult, exports: Exports, protected: frozenset[int], isa: ISA,
+    hooks: list[Hook], parsed: ParseResult, image: Binary, protected: frozenset[int], isa: ISA, target: Target,
 ) -> None:
     if not hooks:
         return
     # Function removal and outlining only free bytes from unprotected
     # function extents. Xrefs and decode checks can shrink this upper bound.
-    possible = Space([
-        (function.start_address, function.length)
+    possible = Space(image.permissions_for(
+        (function.start_address, function.start_address + function.length)
         for function in parsed.functions if function.start_address not in protected
-    ], exports)
+    ))
     errors = []
     for hook in hooks:
-        window = _trampoline_window(hook, isa, exports.target)
+        window = _trampoline_window(hook, isa, target)
         if next(possible.spans(window.size, window.alignment, 5, window.bounds, residue=window.residue), None) is not None:
             continue
         lower, upper = window.bounds
@@ -352,7 +353,7 @@ def _compact(
     options: argparse.Namespace, parsed: ParseResult, raw: RawInput | None,
     protected: frozenset[int], diagnostics: Diagnostics, hooks: list[Hook],
     *, cuda: bool = False,
-) -> tuple[compaction_cache.Receipt, list[FunctionRewrite]]:
+) -> tuple[codezip.Receipt, list[FunctionRewrite]]:
     def warn_extent(start: int, covered_end: int, message: str) -> None:
         for hook in hooks:
             if hook.start < covered_end and start < hook.resume:
@@ -385,7 +386,7 @@ def _compact(
         events.append(event)
 
     rewrites: list[FunctionRewrite] = []
-    receipt: compaction_cache.Receipt | None = {} if raw is not None else None
+    receipt: codezip.Receipt | None = {} if raw is not None else None
     with gpu.require_cuda(cuda):
         if codezip.run_pipeline(
             options, protected_entries=protected, binary=raw.binary if raw is not None else None,
@@ -582,8 +583,8 @@ def _build(
         for warning in parsed.warnings:
             diagnostics.warn(*warning)
         protected_functions = [f for f in parsed.functions if f.start_address in protected]
-        for start, length in free:
-            end = start + length
+        for region in free:
+            start, end = region.start, region.end
             for function in protected_functions:
                 entry = function.start_address
                 if entry < end and start < entry + function.length:
@@ -592,7 +593,7 @@ def _build(
                 if start <= address < end:
                     raise ValueError(f"freed range [{start:#x}, {end:#x}) overlaps import {name!r} at {address:#x}")
     else:
-        _check_trampoline_space(hooks, parsed, exports, protected, isa)
+        _check_trampoline_space(hooks, parsed, image, protected, isa, target)
         compacted = directory / "compacted"
         receipt_path = directory / "codezip.yaml"
         output_args = [] if raw is not None else ["-o", str(compacted), "--receipt", str(receipt_path)]
@@ -601,12 +602,18 @@ def _build(
             "--isa", target.isa,
         ])
         receipt, rewrites = _compact(options, parsed, raw, protected, diagnostics, hooks, cuda=args.cuda)
-        free = [(item["address"], item["length"]) for item in receipt["freed"]]
+        free = [
+            PermissionRange(
+                item["address"], item["address"] + item["length"],
+                parse_permissions(item.get("permissions"), f"freed range at {item['address']:#x}"),
+            )
+            for item in receipt["freed"]
+        ]
         compaction_modified = receipt.get("modified", [])
         if raw is None:
             image = Binary(compacted)
-    space = Space(free, exports)
-    available_bytes = sum(region.end - region.start for region in space.ranges)
+    space = Space(free)
+    available_bytes = sum(region.size for region in space.ranges)
     trampolines = []
     trampoline_errors: list[str] = []
     for hook in hooks:
@@ -698,7 +705,7 @@ def _build(
         raise ValueError(f"cannot write recr output to {destination}. {exc}") from exc
     if args.receipt is not None:
         if patch_output is None:
-            freed = [FreeSpace(Address.absolute(s.start), s.end - s.start) for s in space.ranges]
+            freed = space.ranges
             modified = [
                 FreeSpace(Address.absolute(entry["address"]), entry["length"])
                 for entry in compaction_modified
@@ -753,7 +760,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--cold-cache", action="store_true", help="build from scratch without reading or writing saved build caches")
     parser.add_argument("--cuda", action="store_true", help="require a usable CUDA backend and a CUDA scan during fresh compaction")
-    parser.add_argument("--codezipless", action="store_true", help="skip compaction and use the raw manifest's 'freed' ranges")
+    parser.add_argument(
+        "--codezipless", action="store_true",
+        help="skip compaction and use the raw manifest's 'freed' ranges with explicit permissions",
+    )
     parser.add_argument("-v", "--verbose", action="store_true")
     args, interspersed = parser.parse_known_intermixed_args(argv)
     diagnostics = Diagnostics(parser.prog)

@@ -14,6 +14,7 @@ from elftools.elf.elffile import ELFFile
 import pytest
 import yaml
 
+from binary.permissions import PermissionRange
 import cache
 import codezip
 import gpu
@@ -21,7 +22,7 @@ from gpu import backend as cuda_backend
 import recr
 from recr import main
 from recompiler import riscv
-from recompiler.placement import Object, Relocation, Section, Space, Symbol
+from recompiler.placement import Object, Relocation, Section, Symbol
 from recompiler.raw import read_raw_input
 from test.test_recr import _apply_patchstream
 from test.test_recr_riscv import RISCV64_CC, _qemu_command
@@ -718,6 +719,8 @@ def test_recr_hooks_static_raw_image(
     after = output.read_bytes()
     assert len(after) == len(before)
     patched = yaml.safe_load(receipt.read_text(encoding="utf-8"))
+    assert patched["freed"]
+    assert all(item["permissions"] == "rwx" for item in patched["freed"])
     described = set()
     for item in patched["freed"] + patched["modified"]:
         start, length = item["address"], item["length"]
@@ -759,7 +762,13 @@ def test_codezipless_uses_manifest_space(
     monkeypatch.setattr(recr.compaction_cache, "entry_path", unexpected_compaction)
     spare = firmware.layout["functions"].pop("spare")
     start, length = spare["start_address"], spare["length"]
-    layout = {**firmware.layout, "freed": [{"address": start, "length": length}]}
+    layout = {
+        **firmware.layout,
+        "freed": [
+            {"address": start, "length": 4, "permissions": "rw"},
+            {"address": start + 4, "length": length - 4, "permissions": "rx"},
+        ],
+    }
     export = None
     if with_ghidra_export:
         export = tmp_path / "functions.xml"
@@ -772,7 +781,11 @@ def test_codezipless_uses_manifest_space(
         str(firmware.manifest), *([str(export)] if export else []), str(HOOK), "--codezipless",
         "--cc", shlex.join(firmware.compiler), "-o", str(output), "-r", str(receipt),
     ]
-    raw = read_raw_input(firmware.manifest, export)
+    raw = read_raw_input(firmware.manifest, export, codezipless=True)
+    assert raw.freed == [
+        PermissionRange(start, start + 4, 6),
+        PermissionRange(start + 4, start + length, 5),
+    ]
     before = firmware.binary.read_bytes()
     assert main(args) == 0
     summary = capsys.readouterr().err.splitlines()[-1]
@@ -787,9 +800,12 @@ def test_codezipless_uses_manifest_space(
     )
     for item in record["freed"]:
         address, size = item["address"], item["length"]
-        assert start <= address < address + size <= start + length
+        assert item["permissions"] == "rx"
+        assert start + 4 <= address < address + size <= start + length
         offset = raw.binary.virtual_to_file(address)
         assert after[offset:offset + size] == before[offset:offset + size]
+    data_offset = raw.binary.virtual_to_file(start)
+    assert after[data_offset:data_offset + 4] == b"\x02\x00\x00\x00"
     replay = bytearray(before)
     hook = firmware.layout["functions"]["transform"]["start_address"]
     for item in record["modified"]:
@@ -814,6 +830,11 @@ def test_codezipless_uses_manifest_space(
     ("outside", "must fit in one file-backed region"),
     ("entry", "overlaps a declared entry point or symbol"),
     ("hook", "overlaps protected function 'transform'"),
+    ("missing-permissions", "permissions must be"),
+    ("invalid-permissions", "permissions must be"),
+    ("overstated", "exceed the backing region's rx permissions"),
+    ("no-write", "needs rw permissions"),
+    ("no-execute", "needs rx permissions"),
 ])
 def test_codezipless_rejects_unusable_space(
     firmware: Firmware, tmp_path: Path, capsys: pytest.CaptureFixture[str], case: str, diagnostic: str,
@@ -823,14 +844,22 @@ def test_codezipless_rejects_unusable_space(
     hook = firmware.layout["functions"]["transform"]["start_address"]
     ranges = {
         "empty": [],
-        "zero": [(start, 0)],
-        "overlap": [(start, length), (start + 1, 1)],
-        "outside": [(start, length + 1)],
-        "entry": [(firmware.layout["entry_points"][0], 1)],
-        "hook": [(hook + 1, 1)],
+        "zero": [(start, 0, "rwx")],
+        "overlap": [(start, length, "rwx"), (start + 1, 1, "rx")],
+        "outside": [(start, length + 1, "rwx")],
+        "entry": [(firmware.layout["entry_points"][0], 1, "rx")],
+        "hook": [(hook + 1, 1, "rx")],
+        "missing-permissions": [(start, length, None)],
+        "invalid-permissions": [(start, length, "rxw")],
+        "overstated": [(hook + 1, 1, "rwx")],
+        "no-write": [(start, length, "rx")],
+        "no-execute": [(start, length, "rw")],
     }
     if case != "missing":
-        firmware.layout["freed"] = [{"address": address, "length": size} for address, size in ranges[case]]
+        firmware.layout["freed"] = [
+            {"address": address, "length": size, **({"permissions": flags} if flags is not None else {})}
+            for address, size, flags in ranges[case]
+        ]
         firmware.manifest.write_text(yaml.safe_dump(firmware.layout))
     output, receipt, patch = (tmp_path / name for name in ("output", "receipt", "patch"))
     for path in (output, receipt, patch):
@@ -933,7 +962,7 @@ def test_recr_imports_strings_and_runtime_only_data(
     assert raw.exports.declarations["runtime_counter"] == "extern int runtime_counter;"
     assert "past_runtime_region" not in raw.exports.addresses
     assert (runtime_start, runtime_size) not in raw.binary.mapped_ranges()
-    assert not Space([(runtime_start, runtime_size)], raw.exports).ranges
+    assert not raw.binary.permissions_for([(runtime_start, runtime_end)])
     original = firmware.binary.read_bytes()
     with pytest.raises(ValueError, match="not mapped"):
         raw.binary.write(runtime_start, b"\xff" * runtime_size)

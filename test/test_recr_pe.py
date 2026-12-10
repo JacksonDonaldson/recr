@@ -5,8 +5,8 @@ from struct import pack
 
 import pytest
 
+from binary.permissions import PermissionRange
 from isa.x86_64 import X86_64ISA
-from recompiler.exports import Exports, Segment
 from recompiler.placement import Object, Space, place, validate_relocations
 from recompiler.target import X86_64
 
@@ -41,8 +41,8 @@ def test_coff_relocation_fields(tmp_path, kind, addend, expected) -> None:
     imports = {"imported": BASE + 0x4000}
     assert validate_relocations(extension, imports, PE_TARGET) == []
     address = BASE + 0x1000
-    exports = Exports({}, {}, {}, [Segment(address, 8, 8, 6)], [], set(), PE_TARGET)
-    fragment, = place(extension, Space([(address, 8)], exports), imports, X86_64ISA(), PE_TARGET)
+    space = Space([PermissionRange(address, address + 8, 6)])
+    fragment, = place(extension, space, imports, X86_64ISA(), PE_TARGET)
     assert fragment.address == address
     width = 8 if kind == 1 else 4
     assert fragment.data[:width] == expected.to_bytes(width, "little")

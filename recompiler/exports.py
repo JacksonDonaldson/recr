@@ -54,7 +54,6 @@ class Exports:
     addresses: dict[str, set[int]]
     declarations: dict[str, str]
     segments: list[Segment]
-    relro: list[tuple[int, int]]
     references: set[int]
     target: Target = X86_64
     function_declarations: dict[tuple[str, int], str] = field(default_factory=dict)
@@ -182,19 +181,16 @@ def read_exports(binary: Path, xml: Path, functions: list[Function], *, bias: in
         else:
             imports = {}
         segments = []
-        relro = []
         for segment in elf.iter_segments():
             start = segment["p_vaddr"]
             if segment["p_type"] == "PT_LOAD":
                 segments.append(Segment(start, segment["p_filesz"], segment["p_memsz"], segment["p_flags"]))
-            if segment["p_type"] == "PT_GNU_RELRO":
-                relro.append((start, start + segment["p_memsz"]))
-    return read_ghidra_exports(xml, functions, segments, target, imports=imports, relro=relro, bias=bias)
+    return read_ghidra_exports(xml, functions, segments, target, imports=imports, bias=bias)
 
 
 def read_ghidra_exports(
     xml: Path, functions: list[Function], segments: list[Segment], target: Target,
-    *, imports: dict[str, set[int]] | None = None, relro: list[tuple[int, int]] | None = None,
+    *, imports: dict[str, set[int]] | None = None,
     program: ET.Element | None = None,
     bias: int = 0, dll_imports: dict[str, set[int]] | None = None,
 ) -> Exports:
@@ -316,7 +312,7 @@ def read_ghidra_exports(
                 source = node.get("ADDRESS", "<unknown>")
                 raise ValueError(f"invalid TO_ADDRESS {to_address!r} for the MEMORY_REFERENCE at {source!r} in {xml}") from exc
     return Exports(
-        by_name, addresses, declarations, segments, relro or [], reference_addresses, target,
+        by_name, addresses, declarations, segments, reference_addresses, target,
         function_declarations=function_declarations,
         unsupported_hook_conventions=unsupported_hook_conventions,
     )

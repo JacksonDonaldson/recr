@@ -8,6 +8,7 @@ import pytest
 
 from binary.binary import Binary, UnsupportedBinaryFormat
 from binary.elf import ELF, ELFError
+from binary.permissions import PermissionRange
 from input_parser import parse_re_file
 
 GHIDRA_XML = Path(__file__).parents[1] / "fixtures" / "sample_ghidra.xml"
@@ -93,6 +94,14 @@ def test_image_revision_changes_only_on_write(sample_elf: Path) -> None:
     assert binary.image_revision() == before + 1
     assert binary.image_bytes()[binary.virtual_to_file(0x401000)] == 0x90
 
+
+def test_file_backed_permissions_split_relro_and_exclude_bss(sample_elf: Path) -> None:
+    binary = Binary(sample_elf)
+
+    assert binary.permissions_for([(0x403FFF, 0x404048)]) == [
+        PermissionRange(0x403FFF, 0x404000, 4),
+        PermissionRange(0x404000, 0x404044, 6),
+    ]
 
 
 def test_read_zero_fills_bss(sample_elf: Path) -> None:

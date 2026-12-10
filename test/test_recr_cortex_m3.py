@@ -10,11 +10,11 @@ import pytest
 import yaml
 
 from binary.binary import Binary
+from binary.permissions import PermissionRange
 import codezip
 from ir import InstructionType
 from isa import create_isa
 from recr import Hook, _trampoline_at, _trampoline_window, main
-from recompiler.exports import Exports, Segment
 from recompiler.placement import Object, Space, place, validate_relocations
 from recompiler.raw import read_raw_input
 from recompiler.target import CORTEX_M3
@@ -161,7 +161,7 @@ def test_hook_calls_original_and_thumb_function_pointer(firmware, tmp_path, mode
     if mode == "codezipless":
         document = yaml.safe_load(manifest.read_text())
         spare = records["spare"]
-        document["freed"] = [{"address": spare["start_address"], "length": spare["length"]}]
+        document["freed"] = [{"address": spare["start_address"], "length": spare["length"], "permissions": "rx"}]
         manifest.write_text(yaml.safe_dump(document))
         options.append("--codezipless")
     assert _run(elf) == 16
@@ -363,8 +363,7 @@ remote:
     object_ = Object.read(obj, CORTEX_M3)
     imports = {"remote": destination}
     assert validate_relocations(object_, imports, CORTEX_M3) == []
-    exports = Exports({}, {}, {}, [Segment(_BASE, len(expected), len(expected), 5)], [], set(), CORTEX_M3)
-    space = Space([(_BASE, len(expected))], exports)
+    space = Space([PermissionRange(_BASE, _BASE + len(expected), 5)])
     fragments = place(
         object_, space, imports, create_isa("cortex_m3"), CORTEX_M3, thumb_imports=frozenset(imports),
     )

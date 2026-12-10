@@ -12,13 +12,14 @@ import pytest
 import yaml
 
 from binary.binary import Binary
+from binary.permissions import PermissionRange
 import codezip
 from input_parser import ParseError, parse_re_file
 from ir import InstructionType
 from isa import create_isa
 from recr import main
 from recompiler.aarch64 import plt_addresses
-from recompiler.exports import Exports, Segment, read_exports
+from recompiler.exports import read_exports
 from recompiler.placement import Object, Space, place, validate_relocations
 from recompiler.raw import read_raw_input
 from recompiler.target import AARCH64
@@ -189,7 +190,7 @@ def test_hook_relocates_literal_load_and_calls_original(tmp_path, mode):
     if mode == "codezipless":
         document = yaml.safe_load(manifest.read_text())
         spare = records["spare"]
-        document["freed"] = [{"address": spare["start_address"], "length": spare["length"]}]
+        document["freed"] = [{"address": spare["start_address"], "length": spare["length"], "permissions": "rx"}]
         manifest.write_text(yaml.safe_dump(document))
         options.append("--codezipless")
     elf_input = mode in ("elf", "pie")
@@ -243,7 +244,7 @@ def test_literal_load_trampoline_reach(firmware, tmp_path, capsys, extra_distanc
     raw_data = raw.read_bytes()
     raw.write_bytes(raw_data + b"\0" * 64)
     document["regions"].append({"start_address": trampoline, "file_offset": len(raw_data), "length": 64})
-    document["freed"] = [{"address": trampoline, "length": 64}]
+    document["freed"] = [{"address": trampoline, "length": 64, "permissions": "rx"}]
     manifest.write_text(yaml.safe_dump(document))
     source, output, receipt = (tmp_path / name for name in ("hook.rec", "output", "receipt"))
     source.write_text("int @transform(int value) { return transform(value) + 1; }")
@@ -336,9 +337,9 @@ _start:
     assert not validate_relocations(extension, imports, AARCH64)
     errors = validate_relocations(extension, imports, replace(AARCH64, position_independent=True))
     assert len(errors) == 1 and "R_AARCH64_ABS64" in errors[0] and "load-time relocation" in errors[0]
-    exports = Exports({}, {}, {}, [Segment(source, len(expected), len(expected), 5)], [], set(), AARCH64)
+    free = [PermissionRange(source, source + len(expected), 5)]
     def place_at(address):
-        return place(extension, Space([(source, len(expected))], exports), {"remote": address}, create_isa("aarch64"), AARCH64)
+        return place(extension, Space(free), {"remote": address}, create_isa("aarch64"), AARCH64)
 
     assert b"".join(fragment.data for fragment in place_at(destination)) == expected
     extension = Object.read(obj, AARCH64)

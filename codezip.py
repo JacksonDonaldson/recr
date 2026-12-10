@@ -17,6 +17,7 @@ import logging
 from pathlib import Path
 import struct
 import sys
+from typing import TypedDict
 
 from elftools.common.exceptions import DWARFError, ELFError
 from elftools.dwarf.callframe import FDE
@@ -25,6 +26,7 @@ from elftools.elf.elffile import ELFFile
 from binary.binary import Binary
 from binary.elf import ELF
 from binary.pe import PE
+from binary.permissions import PermissionRange, format_permissions
 from diagnostics import (
     CODEZIP_WARNINGS, INVALID_FUNCTION_EXTENT, OUTLINING_UNSUPPORTED, Diagnostics, WarningError, warning_help,
 )
@@ -134,29 +136,43 @@ def _configure_logging(verbose: bool) -> None:
     LOGGER.setLevel(level)
 
 
-def _receipt_data(
-    free_space: list[FreeSpace],
-    modified_ranges: list[FreeSpace] | None = None,
-) -> dict[str, list[dict[str, int]]]:
-    def entries(spaces: list[FreeSpace]) -> list[dict[str, int]]:
-        return [
-            {"address": space.start.value, "length": space.size}
-            for space in sorted(spaces, key=lambda item: item.start.value)
-        ]
+class _RangePermissions(TypedDict, total=False):
+    permissions: str
 
-    receipt = {"freed": entries(free_space)}
+
+class ReceiptRange(_RangePermissions):
+    address: int
+    length: int
+
+
+Receipt = dict[str, list[ReceiptRange]]
+
+
+def _receipt_data(
+    freed: list[PermissionRange],
+    modified_ranges: list[FreeSpace] | None = None,
+) -> Receipt:
+    receipt: Receipt = {
+        "freed": [
+            {"address": region.start, "length": region.size, "permissions": format_permissions(region.flags)}
+            for region in sorted(freed, key=lambda item: item.start)
+        ],
+    }
     if modified_ranges:
-        receipt["modified"] = entries(modified_ranges)
+        receipt["modified"] = [
+            {"address": space.start.value, "length": space.size}
+            for space in sorted(modified_ranges, key=lambda item: item.start.value)
+        ]
     return receipt
 
 
 def _render_receipt(
-    free_space: list[FreeSpace],
+    freed: list[PermissionRange],
     modified_ranges: list[FreeSpace] | None = None,
 ) -> str:
     """Render freed and rewritten ranges as a YAML document."""
     lines: list[str] = []
-    for label, ranges in _receipt_data(free_space, modified_ranges).items():
+    for label, ranges in _receipt_data(freed, modified_ranges).items():
         if not ranges:
             lines.append(f"{label}: []")
             continue
@@ -164,6 +180,8 @@ def _render_receipt(
         for region in ranges:
             lines.append(f"  - address: {region['address']:#x}")
             lines.append(f"    length: {region['length']:#x}")
+            if "permissions" in region:
+                lines.append(f"    permissions: {region['permissions']}")
     return "\n".join(lines) + "\n"
 
 
@@ -174,7 +192,7 @@ def run_pipeline(
     warn: Callable[[str, str], None] | None = None,
     warn_invalid_extent: Callable[[Function, FunctionExtentError], None] | None = None,
     outline_rewrites: list[outliner.FunctionRewrite] | None = None,
-    in_memory_receipt: dict[str, list[dict[str, int]]] | None = None,
+    in_memory_receipt: Receipt | None = None,
     report_space: bool = False,
 ) -> int:
     """Compact an image and write outputs, or fill a caller's in-memory receipt."""
@@ -468,10 +486,14 @@ def run_pipeline(
     modified_ranges = outline_result.modified_ranges if outline_result is not None else []
     if isinstance(binary, PE) and free_space and binary.update_checksum():
         modified_ranges.append(FreeSpace(Address.absolute(binary.checksum_address), 4))
+    freed = []
+    if in_memory_receipt is not None or args.receipt is not None:
+        freed = binary.permissions_for(
+            (space.start.value, space.start.value + space.size) for space in free_space
+        )
     if in_memory_receipt is not None:
-        receipt = _receipt_data(free_space, modified_ranges)
         in_memory_receipt.clear()
-        in_memory_receipt.update(receipt)
+        in_memory_receipt.update(_receipt_data(freed, modified_ranges))
         return 0
 
     output = args.output
@@ -488,7 +510,7 @@ def run_pipeline(
     if args.receipt is not None:
         LOGGER.info("writing receipt to %s", args.receipt)
         try:
-            args.receipt.write_text(_render_receipt(free_space, modified_ranges), encoding="utf-8")
+            args.receipt.write_text(_render_receipt(freed, modified_ranges), encoding="utf-8")
         except OSError as exc:
             diagnostics.error("modified binary written to %s, but cannot write receipt to %s. %s", output, args.receipt, exc)
             return 1

@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from binary.permissions import PermissionRange, format_permissions, parse_permissions
 from binary.raw import RawBinary, Region
 from input_parser import parse_re_file
 from ir import Function
@@ -28,7 +29,7 @@ class RawInput:
     exports: Exports
     protected_entries: frozenset[int]
     symbols: dict[str, int]
-    freed: list[tuple[int, int]] | None = None
+    freed: list[PermissionRange] | None = None
 
 
 def _integer(value: object, label: str, minimum: int = 0) -> int:
@@ -53,7 +54,7 @@ def _regions(records: object, address_limit: int) -> tuple[list[Region], list[Se
         permissions = record.get("permissions", "rx")
         if permissions not in ("r", "rw", "rx", "rwx"):
             raise ValueError(f"{label} permissions must be r, rw, rx, or rwx. Received {permissions!r}")
-        flags = 4 | (2 if "w" in permissions else 0) | (1 if "x" in permissions else 0)
+        flags = parse_permissions(permissions, label)
         file_size = 0
         if "file_offset" in record:
             offset = _integer(record["file_offset"], f"{label} file_offset")
@@ -119,9 +120,9 @@ def _entry_points(binary: RawBinary, records: object, *, thumb: bool = False) ->
 
 def _freed_ranges(
     binary: RawBinary, records: object, protected_points: list[int],
-) -> list[tuple[int, int]]:
+) -> list[PermissionRange]:
     if not isinstance(records, list):
-        raise ValueError("--codezipless requires a 'freed' list of address and length mappings")
+        raise ValueError("--codezipless requires a 'freed' list of address, length, and permissions mappings")
     ranges = []
     for index, record in enumerate(records, 1):
         label = f"freed range {index}"
@@ -129,6 +130,7 @@ def _freed_ranges(
             raise ValueError(f"{label} must be a mapping")
         start = _integer(record.get("address"), f"{label} address")
         length = _integer(record.get("length"), f"{label} length", 1)
+        flags = parse_permissions(record.get("permissions"), label)
         try:
             region = binary.region_at(start)
         except ValueError:
@@ -136,14 +138,19 @@ def _freed_ranges(
         end = start + length
         if region is None or end > region.end_address:
             raise ValueError(f"{label} [{start:#x}, {end:#x}) must fit in one file-backed region")
+        if flags & ~region.flags:
+            raise ValueError(
+                f"{label} [{start:#x}, {end:#x}) declares {format_permissions(flags)} permissions "
+                f"that exceed the backing region's {format_permissions(region.flags)} permissions"
+            )
         point = bisect_left(protected_points, start)
         if point < len(protected_points) and protected_points[point] < end:
             raise ValueError(f"{label} overlaps a declared entry point or symbol at {protected_points[point]:#x}")
-        ranges.append((start, length))
-    ranges.sort()
-    for (start, length), (next_start, _) in zip(ranges, ranges[1:]):
-        if next_start < start + length:
-            raise ValueError(f"freed ranges overlap at {next_start:#x}")
+        ranges.append(PermissionRange(start, end, flags))
+    ranges.sort(key=lambda region: region.start)
+    for left, right in zip(ranges, ranges[1:]):
+        if right.start < left.end:
+            raise ValueError(f"freed ranges overlap at {right.start:#x}")
     return ranges
 
 
@@ -238,7 +245,7 @@ def read_raw_input(
             (f.name, f.start_address): declarations[f.name] for f in parsed.functions if f.name in declarations
         }
         exports = Exports(
-            functions, addresses, declarations, segments, [], set(), target,
+            functions, addresses, declarations, segments, set(), target,
             function_declarations=function_declarations,
         )
     else:

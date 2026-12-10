@@ -11,6 +11,7 @@ import subprocess
 import yaml
 
 from binary.binary import Binary
+from binary.permissions import PermissionRange
 from codezip import _render_receipt, build_arg_parser, main, run_pipeline
 from ir import Address, FreeSpace
 
@@ -196,14 +197,19 @@ def test_receipt_records_freed_and_modified_ranges(
         "freed:\n"
         "  - address: 0x4010a0\n"
         "    length: 0x5\n"
+        "    permissions: rx\n"
         "  - address: 0x401b9c\n"
         "    length: 0x26\n"
+        "    permissions: rx\n"
         "  - address: 0x401bdf\n"
         "    length: 0x8\n"
+        "    permissions: rx\n"
         "  - address: 0x401c04\n"
         "    length: 0x8\n"
+        "    permissions: rx\n"
         "  - address: 0x401c29\n"
         "    length: 0x8\n"
+        "    permissions: rx\n"
         "modified:\n"
         "  - address: 0x401b8e\n"
         "    length: 0xe\n"
@@ -245,7 +251,7 @@ def test_in_memory_pipeline_captures_receipt_and_rewrites_without_writes(sample_
     receipt = {}
     assert run_pipeline(options, binary=image, in_memory_receipt=receipt) == 0
     assert receipt == {
-        "freed": [{"address": address, "length": length} for address, length in FREE_RANGES],
+        "freed": [{"address": address, "length": length, "permissions": "rx"} for address, length in FREE_RANGES],
         "modified": [{"address": address, "length": length} for address, length in MODIFIED_RANGES],
     }
     assert not output.exists() and not receipt_path.exists()
@@ -259,7 +265,7 @@ def test_receipt_with_no_free_space() -> None:
 
 
 def test_receipt_records_modified_ranges() -> None:
-    free_space = [FreeSpace(Address.absolute(0x2000), 0x10)]
+    free_space = [PermissionRange(0x2000, 0x2010, 5)]
     modified = [
         FreeSpace(Address.absolute(0x1000), 0x20),
         FreeSpace(Address.absolute(0x3000), 0x8),
@@ -269,6 +275,7 @@ def test_receipt_records_modified_ranges() -> None:
         "freed:\n"
         "  - address: 0x2000\n"
         "    length: 0x10\n"
+        "    permissions: rx\n"
         "modified:\n"
         "  - address: 0x1000\n"
         "    length: 0x20\n"
@@ -290,16 +297,18 @@ def test_receipt_with_only_modified_ranges() -> None:
 
 def test_receipt_sorts_ranges_by_address() -> None:
     free_space = [
-        FreeSpace(Address.absolute(0x2000), 0x20),
-        FreeSpace(Address.absolute(0x1000), 0x10),
+        PermissionRange(0x2000, 0x2020, 6),
+        PermissionRange(0x1000, 0x1010, 4),
     ]
 
     assert _render_receipt(free_space) == (
         "freed:\n"
         "  - address: 0x1000\n"
         "    length: 0x10\n"
+        "    permissions: r\n"
         "  - address: 0x2000\n"
         "    length: 0x20\n"
+        "    permissions: rw\n"
     )
 
 
@@ -404,7 +413,10 @@ def test_pipeline_skips_a_fallthrough_extent_and_preserves_its_successor(
     assert receipt.read_bytes() == previous_receipt
     assert Binary(output).read(0x401001, 6) == bytes.fromhex("90 c3 ff ff c3 ff")
     assert yaml.safe_load(receipt.read_text()) == {
-        "freed": [{"address": 0x401003, "length": 2}, {"address": 0x401006, "length": 1}],
+        "freed": [
+            {"address": 0x401003, "length": 2, "permissions": "rx"},
+            {"address": 0x401006, "length": 1, "permissions": "rx"},
+        ],
     }
 
 
@@ -444,7 +456,7 @@ def test_pipeline_preserves_switch_cases_and_overlapping_functions(tmp_path: Pat
     assert main([str(binary), str(export), "-o", str(output), "--receipt", str(receipt)]) == 0
 
     assert Binary(output).read(0x401001, 6) == bytes.fromhex("c3 90 c3 90 c3 ff")
-    assert yaml.safe_load(receipt.read_text()) == {"freed": [{"address": 0x401006, "length": 1}]}
+    assert yaml.safe_load(receipt.read_text()) == {"freed": [{"address": 0x401006, "length": 1, "permissions": "rx"}]}
 
 
 def test_receipt_write_error_reports_published_binary(capsys, sample_elf: Path, tmp_path: Path) -> None:

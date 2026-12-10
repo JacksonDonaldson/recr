@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
+
+from binary.permissions import PermissionRange
 
 ELF_MAGIC = b"\x7fELF"
 PE_MAGIC = b"MZ"
@@ -74,6 +77,22 @@ class Binary(ABC):
         order.  Bulk scanners use them to map addresses to file bytes.
         """
         raise NotImplementedError
+
+    @abstractmethod
+    def file_backed_permissions(self) -> list[PermissionRange]:
+        """Return file-backed address ranges with their runtime permissions."""
+        raise NotImplementedError
+
+    def permissions_for(self, extents: Iterable[tuple[int, int]]) -> list[PermissionRange]:
+        """Intersect (start, end) extents with permission and backing boundaries."""
+        mappings = self.file_backed_permissions()
+        ranges = []
+        for start, end in extents:
+            for mapping in mappings:
+                lower, upper = max(start, mapping.start), min(end, mapping.end)
+                if lower < upper:
+                    ranges.append(PermissionRange(lower, upper, mapping.flags))
+        return ranges
 
     @abstractmethod
     def image_bytes(self) -> bytes:

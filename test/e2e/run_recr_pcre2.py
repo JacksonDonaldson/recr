@@ -621,7 +621,7 @@ def _check_raw(layout: Layout, binary: Path, compiler: list[str], extension: lis
         "entry_points": [symbols["cortex_entry"][0]],
         "functions": functions,
         "symbols": {PERIOD: dict(address=symbols[PERIOD][0], declaration=f"extern unsigned int {PERIOD};")},
-        "freed": [dict(address=symbols[name][0] & ~1, length=symbols[name][1]) for name in SPARES],
+        "freed": [dict(address=symbols[name][0] & ~1, length=symbols[name][1], permissions="rx") for name in SPARES],
     }))
     for mode, options in (("raw", ["--cuda"] if cuda else []), ("codezipless", ["--codezipless"])):
         output = layout.results / f"pcre2test.{mode}.bin"

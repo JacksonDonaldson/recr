@@ -15,6 +15,7 @@ from elftools.elf.elffile import ELFFile
 from elftools.elf.sections import SymbolTableSection
 
 from binary.binary import Binary, LoaderMetadata
+from binary.permissions import PermissionRange
 from parsers.base import ParseResult
 
 
@@ -28,7 +29,7 @@ class _LoadSegment:
     file_offset: int
     file_size: int
     memory_size: int
-    executable: bool
+    flags: int
 
     def contains(self, address: int) -> bool:
         return self.virtual_address <= address < (
@@ -42,7 +43,7 @@ class ELF(Binary):
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self._data = bytearray(self.path.read_bytes())
-        self._segments = self._parse_segments()
+        self._segments, self._relro = self._parse_segments()
         self._last_segment: _LoadSegment | None = None
         self._revision = 0
 
@@ -50,7 +51,8 @@ class ELF(Binary):
     def open(cls, path: str | Path) -> "ELF":
         return cls(path)
 
-    def _parse_segments(self) -> list[_LoadSegment]:
+    def _parse_segments(self) -> tuple[list[_LoadSegment], list[tuple[int, int]]]:
+        relro = []
         try:
             with io.BytesIO(self._data) as stream:
                 elf = ELFFile(stream)
@@ -59,6 +61,9 @@ class ELF(Binary):
                 segments: list[_LoadSegment] = []
 
                 for segment in elf.iter_segments():
+                    if segment["p_type"] == "PT_GNU_RELRO":
+                        start = segment["p_vaddr"]
+                        relro.append((start, start + segment["p_memsz"]))
                     if segment["p_type"] != "PT_LOAD":
                         continue
 
@@ -85,7 +90,7 @@ class ELF(Binary):
                                 file_offset=file_offset,
                                 file_size=file_size,
                                 memory_size=memory_size,
-                                executable=bool(segment["p_flags"] & 1),
+                                flags=segment["p_flags"],
                             )
                         )
         except ELFError:
@@ -96,7 +101,7 @@ class ELF(Binary):
         if not segments:
             raise ELFError(f"ELF {self.path} has no loadable segments")
 
-        return segments
+        return segments, relro
 
     def export_bias(self, image_base: int | None) -> int:
         """Return the amount Ghidra added to the ELF's linked addresses."""
@@ -107,7 +112,7 @@ class ELF(Binary):
     def executable_file_ranges(self) -> list[tuple[int, int]]:
         return [
             (segment.virtual_address, segment.virtual_address + segment.file_size)
-            for segment in self._segments if segment.executable
+            for segment in self._segments if segment.flags & 1
         ]
 
     def normalize_export(self, parsed: ParseResult) -> ParseResult:
@@ -234,6 +239,21 @@ class ELF(Binary):
             )
             for segment in self._segments
         ]
+
+    def file_backed_permissions(self) -> list[PermissionRange]:
+        ranges = []
+        for segment in self._segments:
+            start = segment.virtual_address
+            end = start + segment.file_size
+            cuts = sorted({start, end} | {
+                boundary for interval in self._relro for boundary in interval if start < boundary < end
+            })
+            for lower, upper in zip(cuts, cuts[1:]):
+                flags = segment.flags & 7
+                if any(lower < hi and lo < upper for lo, hi in self._relro):
+                    flags &= ~2
+                ranges.append(PermissionRange(lower, upper, flags))
+        return ranges
 
     def image_bytes(self) -> bytes:
         return bytes(self._data)

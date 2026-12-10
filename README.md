@@ -89,12 +89,14 @@ The temporary `--report-outline-matches` option prints every profitable
 basic-block match and exits with status 1 without writing an output binary.
 
 Pass `--receipt PATH` to also write a YAML receipt of the freed ranges and the
-live code ranges rewritten by outlining:
+live code ranges rewritten by outlining. Freed ranges record their runtime
+permissions, including ELF RELRO restrictions.
 
 ```yaml
 freed:
   - address: 0x4010a0
     length: 0x5
+    permissions: rx
 modified:
   - address: 0x401156
     length: 0x9
@@ -284,12 +286,13 @@ and ABI, for example `riscv: {march: rv64gc, abi: lp64d}` with `isa: riscv64`.
 
 Use `--codezipless` when the raw image already has unused space reserved for
 the extension. Add a top-level `freed` list to the manifest using the same
-virtual addresses and byte lengths as a codezip receipt.
+virtual addresses, byte lengths, and permissions as a codezip receipt.
 
 ```yaml
 freed:
   - address: 0x410000
     length: 0x100
+    permissions: rx
 ```
 
 ```sh
@@ -297,10 +300,14 @@ recr --codezipless ./firmware.yaml ./hooks.rec -o ./firmware.patched.bin
 ```
 
 Each range must fit in one file-backed region, and the ranges must be
-disjoint. Placement uses the region's permissions. Supply ranges that
-are safe to overwrite. Recr skips compaction and preserves bytes in the
-unused portions of those ranges. Hook metadata can still come from a
-separate Ghidra XML export. The `--cuda` option requires compaction and
+disjoint. Set `permissions` to the available access flags in `rwx` order
+or to `none` for a range that cannot be used. These flags must be supported
+by the backing region and can restrict placement within it. Recr requires
+`rx` for code and trampolines, `rw` for writable data, and `r` for
+read-only data. Supply ranges that are safe to overwrite. Recr skips
+compaction and preserves bytes in the unused portions of those ranges.
+Hook metadata can still come from a separate Ghidra XML export.
+The `--cuda` option requires compaction and
 is incompatible with `--codezipless`.
 
 ### Cortex-M3 firmware

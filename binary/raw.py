@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 
 from binary.binary import Binary
+from binary.permissions import PermissionRange
 
 
 @dataclass(frozen=True)
@@ -76,6 +77,9 @@ class RawBinary(Binary):
 
     def mapped_segments(self) -> list[tuple[int, int, int, int]]:
         return [(r.start_address, r.file_offset, r.length, r.length) for r in self._file_order]
+
+    def file_backed_permissions(self) -> list[PermissionRange]:
+        return [PermissionRange(r.start_address, r.end_address, r.flags) for r in self.regions]
 
     def image_bytes(self) -> bytes:
         return bytes(self._data)

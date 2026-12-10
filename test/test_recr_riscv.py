@@ -14,10 +14,10 @@ import pytest
 import yaml
 
 from binary.binary import Binary
+from binary.permissions import PermissionRange
 from ir import Address
 from isa import create_isa
 from recr import Hook, _trampoline, main
-from recompiler.exports import Exports, Segment
 from recompiler.placement import Object, Section, Space, Symbol, _Image, place
 from recompiler.target import raw_target
 from test.test_recr import _apply_patchstream
@@ -39,8 +39,8 @@ def test_trampoline_placement_checks_reach_from_the_return_instruction(offset):
     instruction.address = original
     hook = Hook("transform", original, (instruction,), b"")
     slot = original + offset
-    segments = [Segment(address, 8, 8, 5) for address in (0x10000, slot)]
-    space = Space([(s.start, s.size) for s in segments], Exports({}, {}, {}, segments, [], set(), target))
+    ranges = [PermissionRange(address, address + 8, 5) for address in (0x10000, slot)]
+    space = Space(ranges)
 
     if offset == 0x100002:
         before = space.ranges.copy()
@@ -64,8 +64,7 @@ def test_trampoline_finds_an_interior_auipc_placement(size: int) -> None:
     instruction = isa.disassemble(_Image(bytes.fromhex("97 97 2e 00")), 0)
     instruction.address = original
     hook = Hook("transform", original, (instruction,), b"")
-    segment = Segment(0xb0003a50, size, size, 5)
-    space = Space([(segment.start, segment.size)], Exports({}, {}, {}, [segment], [], set(), target))
+    space = Space([PermissionRange(0xb0003a50, 0xb0003a50 + size, 5)])
 
     if size == 0x8fc:
         before = space.ranges.copy()
@@ -88,8 +87,7 @@ def test_rv32_trampoline_can_wrap_the_auipc_displacement() -> None:
     instruction = isa.disassemble(_Image(bytes.fromhex("97 f7 ff 7f")), 0)
     instruction.address = original
     hook = Hook("transform", original, (instruction,), b"")
-    segment = Segment(slot, 8, 8, 5)
-    space = Space([(slot, 8)], Exports({}, {}, {}, [segment], [], set(), target))
+    space = Space([PermissionRange(slot, slot + 8, 5)])
 
     trampoline = _trampoline(hook, space, isa, target)
 
@@ -104,8 +102,8 @@ def test_split_riscv_hook_uses_reachable_first_and_continuation_fragments():
     original = 0x400000
     section = Section(".text.hook", b"\x01\x00" * 12 + bytes.fromhex("67800000"), 6, 2)
     symbol = Symbol("hook", 1, 0)
-    segments = [Segment(address, size, size, 5) for address, size in ((0x20000, 28), (0x300100, 16), (0x300200, 16))]
-    space = Space([(s.start, s.size) for s in segments], Exports({}, {}, {}, segments, [], set(), target))
+    ranges = [PermissionRange(address, address + size, 5) for address, size in ((0x20000, 28), (0x300100, 16), (0x300200, 16))]
+    space = Space(ranges)
     placed = place(Object({1: section}, {}), space, {}, isa, target, hook_entries={symbol: original})
 
     first, second = placed
@@ -122,8 +120,8 @@ def test_riscv_entry_jump_range_applies_to_the_symbol_inside_its_section():
     symbol = Symbol("hook", 1, 4)
     last_target = original + 0xffffe
     slot = last_target - symbol.offset
-    segments = [Segment(address, 8, 8, 5) for address in (0x10000, slot)]
-    space = Space([(s.start, s.size) for s in segments], Exports({}, {}, {}, segments, [], set(), target))
+    ranges = [PermissionRange(address, address + 8, 5) for address in (0x10000, slot)]
+    space = Space(ranges)
     placed, = place(Object({1: section}, {}), space, {}, isa, target, hook_entries={symbol: original})
 
     assert placed.address == slot

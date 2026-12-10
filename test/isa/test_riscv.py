@@ -718,7 +718,7 @@ def test_riscv_pipeline_keeps_materialized_addresses(tmp_path, backend):
     output, receipt = tmp_path / "output.elf", tmp_path / "receipt.yaml"
     assert main([str(path), str(export), "-o", str(output), "--receipt", str(receipt)]) == 0
     unused = entries["unused"]
-    assert receipt.read_text() == f"freed:\n  - address: {unused:#x}\n    length: 0x2\n"
+    assert receipt.read_text() == f"freed:\n  - address: {unused:#x}\n    length: 0x2\n    permissions: rx\n"
     patched = bytearray(path.read_bytes())
     offset = image.virtual_to_file(unused)
     patched[offset:offset + 2] = b"\xff\xff"

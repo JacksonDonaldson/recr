@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -11,12 +11,12 @@ from elftools.elf.elffile import ELFFile
 from elftools.elf.enums import ENUM_RELOC_TYPE_i386, ENUM_RELOC_TYPE_x64
 from elftools.elf.relocation import RelocationSection
 
+from binary.permissions import PermissionRange, format_permissions
 from ir import Address, Instruction, InstructionType, JumpRange
 from isa.isa import ISA
 from isa.riscv.encoding import UPPER, relative_immediate
 from isa.x86_64 import X86ISA
 from recompiler import aarch64, arm, coff, riscv
-from recompiler.exports import Exports
 from recompiler.target import X86_64, Target
 
 
@@ -287,34 +287,9 @@ def _symbol(entry, target: Target) -> Symbol:
     return Symbol(entry.name, entry["st_shndx"], value & ~1 if thumb else value, thumb, section_symbol)
 
 
-@dataclass(frozen=True)
-class Range:
-    start: int
-    end: int
-    flags: int
-
-
 class Space:
-    def __init__(self, freed: list[tuple[int, int]], exports: Exports):
-        self.ranges = []
-        for start, size in freed:
-            for segment in exports.segments:
-                lower = max(start, segment.start)
-                upper = min(start + size, segment.start + segment.size)
-                if lower >= upper:
-                    continue
-                cuts = {lower, upper}
-                for a, b in exports.relro:
-                    if lower < a < upper:
-                        cuts.add(a)
-                    if lower < b < upper:
-                        cuts.add(b)
-                limits = sorted(cuts)
-                for a, b in zip(limits, limits[1:]):
-                    flags = segment.flags
-                    if any(a < end and b > begin for begin, end in exports.relro):
-                        flags &= ~2
-                    self.ranges.append(Range(a, b, flags))
+    def __init__(self, freed: Iterable[PermissionRange]):
+        self.ranges = list(freed)
 
     @staticmethod
     def aligned(address: int, align: int) -> int:
@@ -330,9 +305,9 @@ class Space:
         region = self.ranges.pop(index)
         end = start + size
         if region.start < start:
-            self.ranges.append(Range(region.start, start, region.flags))
+            self.ranges.append(PermissionRange(region.start, start, region.flags))
         if end < region.end:
-            self.ranges.append(Range(end, region.end, region.flags))
+            self.ranges.append(PermissionRange(end, region.end, region.flags))
         return start
 
     def spans(
@@ -380,7 +355,7 @@ class Space:
         return None
 
     def describe_capacity(self, align: int, flags: int, bounds: tuple[int, int] | None = None) -> str:
-        permissions = "".join(letter for bit, letter in ((4, "r"), (2, "w"), (1, "x")) if flags & bit)
+        permissions = format_permissions(flags)
         usable = [self.ranges[index].end - first for index, first, _ in self.spans(1, align, flags, bounds)]
         reach = f" with a start address in [{bounds[0]:#x}, {bounds[1]:#x}]" if bounds is not None else ""
         return (

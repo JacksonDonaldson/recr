@@ -237,7 +237,6 @@ def test_pe_rejects_malformed_cfg(tmp_path, cfg_bytes, offset, format_, value, m
 
 
 def test_cfg_reference_checks_and_rebuild(tmp_path, cfg_bytes) -> None:
-    from recompiler.exports import Exports, Segment
     from recompiler.pe import cfg_references, metadata_fragments
     from recompiler.placement import Fragment, Object, Section, Space, Symbol
 
@@ -260,9 +259,7 @@ def test_cfg_reference_checks_and_rebuild(tmp_path, cfg_bytes) -> None:
     assert not imports
 
     imports.add(0x3018)
-    region = Segment(base + 0x1130, 0x50, 0x50, 5)
-    exports = Exports({}, {}, {}, [region], [], set())
-    space = Space([(region.start, region.size)], exports)
+    space = Space(image.permissions_for([(base + 0x1130, base + 0x1180)]))
     tables, patches = metadata_fragments(image, extension, space, [], targets, imports)
     for fragment in (*tables, *patches):
         image.write(fragment.address, fragment.data)
