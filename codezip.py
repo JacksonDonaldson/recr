@@ -187,6 +187,7 @@ def _render_receipt(
 
 def run_pipeline(
     args: argparse.Namespace, *, protected_entries: frozenset[int] = frozenset(),
+    preserved_entries: frozenset[int] = frozenset(),
     binary: Binary | None = None, parsed: ParseResult | None = None,
     diagnostics: Diagnostics | None = None,
     warn: Callable[[str, str], None] | None = None,
@@ -312,11 +313,20 @@ def run_pipeline(
         diagnostics.error("cannot initialize ISA %r for %s (export %s). %s", isa_name, args.binary, args.re_file, exc)
         return 1
 
-    uplifter.isa.prepare_disassembly(binary, parsed.functions)
+    functions = []
+    preserved_ranges = []
+    for function in parsed.functions:
+        start = function.start_address
+        if start in preserved_entries:
+            preserved_ranges.append((start, start + function.length))
+        else:
+            functions.append(function)
+    uplifter.isa.prepare_disassembly(binary, functions)
     failures = 0
     rejected_ranges: list[tuple[int, int]] = []
-    fallthrough_targets: set[int] = set()
-    for function in parsed.functions:
+    # The skipped extents have no verified terminator.
+    fallthrough_targets = {end for _, end in preserved_ranges}
+    for function in functions:
         LOGGER.debug(
             "uplifting %s @ %#x (%#x bytes)",
             function.name,
@@ -346,13 +356,13 @@ def run_pipeline(
             failures += 1
             diagnostics.error("failed to uplift %s at %#x in %s. %s: %s", function.name, function.start_address, args.binary, type(exc).__name__, exc)
 
-    uplifted = len(parsed.functions) - failures - len(rejected_ranges)
+    uplifted = len(functions) - failures - len(rejected_ranges)
     LOGGER.info(
-        "uplifted %d/%d function(s)", uplifted, len(parsed.functions)
+        "uplifted %d/%d function(s)", uplifted, len(functions)
     )
 
     if args.verbose:
-        for function in parsed.functions:
+        for function in functions:
             if not function.basic_blocks:
                 continue
             print()
@@ -375,15 +385,15 @@ def run_pipeline(
             function.start_address for function in uplifter.function_map.values()
             if any(ref.to.value != function.start_address for ref in function.incoming_references)
         }
-    preserved_ranges = rejected_ranges
+    preserved_ranges.extend(rejected_ranges)
     if parsed.switch_case_ranges:
         mapped_ranges = binary.mapped_ranges()
-        preserved_ranges = rejected_ranges + [
+        preserved_ranges.extend(
             (max(start, base), min(end, base + size))
             for start, end in parsed.switch_case_ranges
             for base, size in mapped_ranges
             if start < base + size and base < end
-        ]
+        )
         # A switch case can continue into the bytes after its declared body.
         fallthrough_targets.update(end for _, end in parsed.switch_case_ranges)
     try:

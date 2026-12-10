@@ -26,7 +26,7 @@ WarningEvent = Warning | tuple[int, int, str]
 _SOURCE_ROOT = Path(__file__).resolve().parent.parent
 
 
-def entry_path(raw: RawInput, protected: frozenset[int]) -> Path | None:
+def entry_path(raw: RawInput, protected: frozenset[int], preserved: frozenset[int]) -> Path | None:
     uid = os.getuid()
     directory = cache.CACHE_ROOT.with_name(f"codezip-recr-{uid}")
     try:
@@ -40,7 +40,7 @@ def entry_path(raw: RawInput, protected: frozenset[int]) -> Path | None:
     binary = raw.binary
     digest = sha256(binary.image_bytes())
     metadata = (
-        sys.implementation.cache_tag, raw.parsed.isa, sorted(protected), raw.parsed.warnings,
+        sys.implementation.cache_tag, raw.parsed.isa, sorted(protected), sorted(preserved), raw.parsed.warnings,
         [(f.name, f.start_address, f.file_offset, f.length) for f in raw.parsed.functions],
         raw.parsed.switch_case_ranges,
         [(r.start_address, r.file_offset, r.length, r.flags) for r in binary.regions],

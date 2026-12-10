@@ -293,9 +293,9 @@ and ABI, for example `riscv: {march: rv64gc, abi: lp64d}` with `isa: riscv64`.
 
 #### Using existing free space
 
-Use `--codezipless` when the raw image already has unused space reserved for
-the extension. Add a top-level `freed` list to the manifest using the same
-virtual addresses, byte lengths, and permissions as a codezip receipt.
+Add a top-level `freed` list to the raw manifest to supply existing unused
+space for the extension. Use the same virtual addresses, byte lengths, and
+permissions as a codezip receipt.
 
 ```yaml
 freed:
@@ -305,6 +305,7 @@ freed:
 ```
 
 ```sh
+recr ./firmware.yaml ./hooks.rec -o ./firmware.patched.bin
 recr --codezipless ./firmware.yaml ./hooks.rec -o ./firmware.patched.bin
 ```
 
@@ -313,11 +314,14 @@ disjoint. Set `permissions` to the available access flags in `rwx` order
 or to `none` for a range that cannot be used. These flags must be supported
 by the backing region and can restrict placement within it. Recr requires
 `rx` for code and trampolines, `rw` for writable data, and `r` for
-read-only data. Supply ranges that are safe to overwrite. Recr skips
-compaction and preserves bytes in the unused portions of those ranges.
-Hook metadata can still come from a separate Ghidra XML export.
-The `--cuda` option requires compaction and
-is incompatible with `--codezipless`.
+read-only data. Supply ranges that are safe to overwrite. Normal builds
+combine the declared ranges with space reclaimed by codezip. Codezip skips
+removal and outlining for every function whose extent overlaps a declared
+range. Recr can use the declared bytes within those extents and preserves
+any unused bytes in the declared ranges. Use `--codezipless` to skip
+compaction and place the extension using only the declared ranges. Hook
+metadata can come from a separate Ghidra XML export in either mode. The
+`--cuda` option requires compaction and is incompatible with `--codezipless`.
 
 ### Cortex-M3 firmware
 

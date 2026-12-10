@@ -122,7 +122,7 @@ def _freed_ranges(
     binary: RawBinary, records: object, protected_points: list[int],
 ) -> list[PermissionRange]:
     if not isinstance(records, list):
-        raise ValueError("--codezipless requires a 'freed' list of address, length, and permissions mappings")
+        raise ValueError("'freed' must be a list of address, length, and permissions mappings")
     ranges = []
     for index, record in enumerate(records, 1):
         label = f"freed range {index}"
@@ -235,7 +235,9 @@ def read_raw_input(
     entries = _entry_points(binary, document.get("entry_points", []), thumb=target.machine == "EM_ARM")
     declared_references = entries | set(symbols.values())
     points = sorted(declared_references)
-    freed = _freed_ranges(binary, document.get("freed"), points) if codezipless else None
+    if codezipless and "freed" not in document:
+        raise ValueError("--codezipless requires a 'freed' list of address, length, and permissions mappings")
+    freed = _freed_ranges(binary, document["freed"], points) if "freed" in document else None
     protected = set()
     if xml is None:
         functions = {f.name: [f] for f in parsed.functions}

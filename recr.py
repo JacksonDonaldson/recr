@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right
 from contextlib import ExitStack
 from dataclasses import dataclass
 from itertools import chain
@@ -293,17 +294,48 @@ def _trampoline(hook: Hook, space: Space, isa: ISA, target: Target) -> Fragment:
     )
 
 
+def _freed_overlaps(
+    free: list[PermissionRange], functions: list[Function], protected: frozenset[int], imports: dict[str, int],
+) -> frozenset[int]:
+    """Validate declared space and find function entries whose extents must be preserved."""
+    def overlap(start: int, end: int) -> PermissionRange | None:
+        index = bisect_right(free, start, key=lambda region: region.end)
+        if index < len(free) and free[index].start < end:
+            return free[index]
+        return None
+
+    overlapping_entries = set()
+    for function in functions:
+        entry = function.start_address
+        region = overlap(entry, entry + function.length)
+        if region is None:
+            continue
+        if entry in protected:
+            raise ValueError(
+                f"freed range [{region.start:#x}, {region.end:#x}) overlaps "
+                f"protected function {function.name!r} at {entry:#x}"
+            )
+        overlapping_entries.add(entry)
+    for name, address in imports.items():
+        region = overlap(address, address + 1)
+        if region is not None:
+            raise ValueError(f"freed range [{region.start:#x}, {region.end:#x}) overlaps import {name!r} at {address:#x}")
+    return frozenset(overlapping_entries)
+
+
 def _check_trampoline_space(
     hooks: list[Hook], parsed: ParseResult, image: Binary, protected: frozenset[int], isa: ISA, target: Target,
+    declared_free: list[PermissionRange],
 ) -> None:
     if not hooks:
         return
     # Function removal and outlining only free bytes from unprotected
     # function extents. Xrefs and decode checks can shrink this upper bound.
-    possible = Space(image.permissions_for(
+    reclaimable = image.permissions_for(
         (function.start_address, function.start_address + function.length)
         for function in parsed.functions if function.start_address not in protected
-    ))
+    )
+    possible = Space(chain(declared_free, reclaimable))
     errors = []
     for hook in hooks:
         window = _trampoline_window(hook, isa, target)
@@ -312,7 +344,8 @@ def _check_trampoline_space(
         lower, upper = window.bounds
         errors.append(
             f"no possible trampoline placement for hook {hook.name!r} before compaction. "
-            f"Needs {window.size} contiguous file-backed executable bytes in an unprotected function, "
+            f"Needs {window.size} contiguous file-backed executable bytes in an unprotected function "
+            f"or a manifest freed range, "
             f"starting in [{lower:#x}, {upper:#x}] at an address congruent to "
             f"{window.residue:#x} modulo {window.alignment:#x}"
         )
@@ -353,7 +386,7 @@ def _trampoline_at(hook: Hook, address: int, isa: ISA, target: Target) -> Fragme
 def _compact(
     options: argparse.Namespace, parsed: ParseResult, raw: RawInput | None,
     protected: frozenset[int], diagnostics: Diagnostics, hooks: list[Hook],
-    *, cuda: bool = False,
+    *, preserved: frozenset[int], cuda: bool = False,
 ) -> tuple[codezip.Receipt, list[FunctionRewrite]]:
     def warn_extent(start: int, covered_end: int, message: str) -> None:
         for hook in hooks:
@@ -361,7 +394,10 @@ def _compact(
                 raise ValueError(f"{message}. The rejected extent overlaps hook {hook.name!r}")
         diagnostics.warn(message, INVALID_FUNCTION_EXTENT)
 
-    path = compaction_cache.entry_path(raw, protected) if raw is not None and cache.PERSISTENT and not options.verbose else None
+    path = (
+        compaction_cache.entry_path(raw, protected, preserved)
+        if raw is not None and cache.PERSISTENT and not options.verbose else None
+    )
     if raw is not None and path is not None:
         cached = compaction_cache.load(path)
         if cached is not None:
@@ -390,7 +426,8 @@ def _compact(
     receipt: codezip.Receipt | None = {} if raw is not None else None
     with gpu.require_cuda(cuda):
         if codezip.run_pipeline(
-            options, protected_entries=protected, binary=raw.binary if raw is not None else None,
+            options, protected_entries=protected, preserved_entries=preserved,
+            binary=raw.binary if raw is not None else None,
             parsed=parsed, diagnostics=diagnostics, warn=warn, warn_invalid_extent=warn_invalid_extent,
             outline_rewrites=rewrites,
             in_memory_receipt=receipt,
@@ -576,25 +613,16 @@ def _build(
     protected = frozenset((*imports.values(), *(f.start_address for name in names for f in exports.functions[name])))
     if raw is not None:
         protected |= raw.protected_entries
+    free = list(raw.freed or ()) if raw is not None else []
     original_bytes = image.image_bytes() if args.patchstream else None
-    if raw is not None and raw.freed is not None:
-        free = raw.freed
-        rewrites = []
-        compaction_modified = []
+    rewrites = []
+    compaction_modified = []
+    if args.codezipless:
         for warning in parsed.warnings:
             diagnostics.warn(*warning)
-        protected_functions = [f for f in parsed.functions if f.start_address in protected]
-        for region in free:
-            start, end = region.start, region.end
-            for function in protected_functions:
-                entry = function.start_address
-                if entry < end and start < entry + function.length:
-                    raise ValueError(f"freed range [{start:#x}, {end:#x}) overlaps protected function {function.name!r} at {entry:#x}")
-            for name, address in imports.items():
-                if start <= address < end:
-                    raise ValueError(f"freed range [{start:#x}, {end:#x}) overlaps import {name!r} at {address:#x}")
-    else:
-        _check_trampoline_space(hooks, parsed, image, protected, isa, target)
+    preserved = _freed_overlaps(free, parsed.functions, protected, imports) if free else frozenset()
+    if not args.codezipless:
+        _check_trampoline_space(hooks, parsed, image, protected | preserved, isa, target, free)
         compacted = directory / "compacted"
         receipt_path = directory / "codezip.yaml"
         output_args = [] if raw is not None else ["-o", str(compacted), "--receipt", str(receipt_path)]
@@ -602,14 +630,16 @@ def _build(
             str(args.binary), str(args.re_file), *output_args, *(["-v"] if args.verbose else []),
             "--isa", target.isa,
         ])
-        receipt, rewrites = _compact(options, parsed, raw, protected, diagnostics, hooks, cuda=args.cuda)
-        free = [
+        receipt, rewrites = _compact(
+            options, parsed, raw, protected, diagnostics, hooks, preserved=preserved, cuda=args.cuda,
+        )
+        free.extend(
             PermissionRange(
                 item["address"], item["address"] + item["length"],
                 parse_permissions(item.get("permissions"), f"freed range at {item['address']:#x}"),
             )
             for item in receipt["freed"]
-        ]
+        )
         compaction_modified = receipt.get("modified", [])
         if raw is None:
             image = Binary(compacted)
@@ -762,7 +792,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cuda", action="store_true", help="require a usable CUDA backend and a CUDA scan during fresh compaction")
     parser.add_argument(
         "--codezipless", action="store_true",
-        help="skip compaction and use the raw manifest's 'freed' ranges with explicit permissions",
+        help="skip compaction and use only the raw manifest's 'freed' ranges",
     )
     parser.add_argument("-v", "--verbose", action="store_true")
     args, interspersed = parser.parse_known_intermixed_args(argv)

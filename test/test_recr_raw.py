@@ -762,22 +762,24 @@ def test_recr_patchstream_hooks_raw_image(firmware: Firmware, tmp_path: Path) ->
 
 
 @pytest.mark.parametrize("with_ghidra_export", [False, True], ids=["manifest", "ghidra"])
-def test_codezipless_uses_manifest_space(
+@pytest.mark.parametrize("codezipless", [False, True], ids=["compaction", "codezipless"])
+def test_recr_uses_manifest_space(
     firmware: Firmware, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_ghidra_export: bool,
-    capsys: pytest.CaptureFixture[str],
+    codezipless: bool, capsys: pytest.CaptureFixture[str],
 ) -> None:
     def unexpected_compaction(*args, **kwargs):
         pytest.fail("codezipless should skip compaction and its cache")
 
-    monkeypatch.setattr(codezip, "run_pipeline", unexpected_compaction)
-    monkeypatch.setattr(recr.compaction_cache, "entry_path", unexpected_compaction)
-    spare = firmware.layout["functions"].pop("spare")
+    if codezipless:
+        monkeypatch.setattr(codezip, "run_pipeline", unexpected_compaction)
+        monkeypatch.setattr(recr.compaction_cache, "entry_path", unexpected_compaction)
+    spare = firmware.layout["functions"]["spare"]
     start, length = spare["start_address"], spare["length"]
     layout = {
         **firmware.layout,
         "freed": [
-            {"address": start, "length": 4, "permissions": "rw"},
-            {"address": start + 4, "length": length - 20, "permissions": "rx"},
+            {"address": start + 4, "length": 4, "permissions": "rw"},
+            {"address": start + 8, "length": length - 24, "permissions": "rx"},
             {"address": start + length - 16, "length": 8, "permissions": "none"},
             {"address": start + length - 8, "length": 8, "permissions": "rx"},
         ],
@@ -791,13 +793,14 @@ def test_codezipless_uses_manifest_space(
     firmware.manifest.write_text(yaml.safe_dump(layout))
     output, receipt, patch = (tmp_path / name for name in ("output", "receipt", "patch"))
     args = [
-        str(firmware.manifest), *([str(export)] if export else []), str(HOOK), "--codezipless",
+        str(firmware.manifest), *([str(export)] if export else []), str(HOOK),
+        *(["--codezipless"] if codezipless else []),
         "--cc", shlex.join(firmware.compiler), "-o", str(output), "-r", str(receipt),
     ]
-    raw = read_raw_input(firmware.manifest, export, codezipless=True)
+    raw = read_raw_input(firmware.manifest, export, codezipless=codezipless)
     assert raw.freed == [
-        PermissionRange(start, start + 4, 6),
-        PermissionRange(start + 4, start + length - 16, 5),
+        PermissionRange(start + 4, start + 8, 6),
+        PermissionRange(start + 8, start + length - 16, 5),
         PermissionRange(start + length - 16, start + length - 8, 0),
         PermissionRange(start + length - 8, start + length, 5),
     ]
@@ -812,21 +815,22 @@ def test_codezipless_uses_manifest_space(
     assert summary == {
         "none": {"freed": 8, "used": 0},
         "rw": {"freed": 4, "used": 4},
-        "rx": {"freed": length - 12, "used": length - 12 - remaining_rx},
+        "rx": {"freed": length - 16, "used": length - 16 - remaining_rx},
     }
     for item in record["freed"]:
         address, size = item["address"], item["length"]
         assert item["permissions"] in ("none", "rx")
-        assert start + 4 <= address < address + size <= start + length
+        assert start + 8 <= address < address + size <= start + length
         offset = raw.binary.virtual_to_file(address)
         assert after[offset:offset + size] == before[offset:offset + size]
-    data_offset = raw.binary.virtual_to_file(start)
+    data_offset = raw.binary.virtual_to_file(start + 4)
+    assert after[data_offset - 4:data_offset] == before[data_offset - 4:data_offset]
     assert after[data_offset:data_offset + 4] == b"\x02\x00\x00\x00"
     replay = bytearray(before)
     hook = firmware.layout["functions"]["transform"]["start_address"]
     for item in record["modified"]:
         address, size = item["address"], item["length"]
-        assert address == hook or start <= address < address + size <= start + length
+        assert address == hook or start + 4 <= address < address + size <= start + length
         offset = raw.binary.virtual_to_file(address)
         replay[offset:offset + size] = after[offset:offset + size]
     assert replay == after
@@ -836,6 +840,82 @@ def test_codezipless_uses_manifest_space(
     assert _apply_patchstream(raw.binary, patch.read_bytes(), "I" if firmware.isa == "x86" else "Q") == output.read_bytes() == after
     assert yaml.safe_load(receipt.read_text())["freed"] == []
     assert firmware.binary.read_bytes() == before
+
+
+def test_recr_combines_manifest_and_compacted_space(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(cache, "CACHE_ROOT", tmp_path / "cache")
+    image, manifest, rec, output, receipt = (tmp_path / name for name in ("raw", "raw.yaml", "hooks.rec", "output", "receipt"))
+    base = 0x400000
+    data = bytearray(b"\xcc" * 0x210)
+    data[:6] = bytes.fromhex("b807000000 c3")
+    data[0x100:0x180] = b"\x90" * 0x7f + b"\xc3"
+    repeated = bytes.fromhex("8b07 0306 0fafc0 8902 31c9 c3")
+    functions = {
+        "transform": dict(start_address=base, length=6, declaration="int transform(void);"),
+        "spare": dict(start_address=base + 0x100, length=0x80),
+    }
+    for index in range(3):
+        start = 0x20 + 0x20 * index
+        data[start:start + len(repeated)] = repeated
+        functions[f"retained_{index}"] = dict(start_address=base + start, length=len(repeated))
+        data[0x200 + 4 * index:0x204 + 4 * index] = (base + start).to_bytes(4, "little")
+    image.write_bytes(data)
+    layout = {
+        "binary": image.name, "isa": "x86_64", "functions": functions,
+        "regions": [
+            dict(start_address=base, file_offset=0, length=0x200, permissions="rx"),
+            dict(start_address=base + 0x200, file_offset=0x200, length=0x10, permissions="rw"),
+        ],
+    }
+    manifest.write_text(yaml.safe_dump(layout))
+    rec.write_text("int @transform(void) { return 17; }\n")
+    args = [str(manifest), str(rec), "-o", str(output), "-r", str(receipt), "-fcf-protection=none"]
+    assert main(args) == 0
+    assert output.read_bytes()[0x20] == 0xe8
+    capsys.readouterr()
+
+    layout["freed"] = [
+        dict(address=base + 0x22, length=1, permissions="none"),
+        dict(address=base + 0xff, length=1, permissions="none"),
+        dict(address=base + 0x20c, length=4, permissions="rw"),
+    ]
+    manifest.write_text(yaml.safe_dump(layout))
+    rec.write_text("volatile int result = 17; int @transform(void) { return result; }\n")
+    assert main(args) == 0
+    summary = json.loads(capsys.readouterr().err.splitlines()[-1])
+    assert summary["none"] == {"freed": 2, "used": 0}
+    assert summary["rw"] == {"freed": 4, "used": 4}
+    assert summary["rx"]["freed"] >= 0x80
+    assert summary["rx"]["used"] > 0
+    after = output.read_bytes()
+    assert after[0x20:0x20 + len(repeated)] == repeated
+    assert after[0x20c:] == (17).to_bytes(4, "little")
+    receipt_data = yaml.safe_load(receipt.read_text())
+    assert {"address": base + 0x22, "length": 1, "permissions": "none"} in receipt_data["freed"]
+    assert all(not base + 0x20 <= item["address"] < base + 0x20 + len(repeated) for item in receipt_data["modified"])
+    assert image.read_bytes() == data
+
+
+def test_recr_excludes_function_extents_containing_declared_free_bytes(tmp_path: Path) -> None:
+    image, manifest, rec, output = (tmp_path / name for name in ("raw", "raw.yaml", "empty.rec", "output"))
+    base = 0x400000
+    # The jump in the oversized extent targets the second instruction of callee.
+    data = bytes.fromhex("90 c3 e9 fa ff ff ff cc 0f")
+    image.write_bytes(data)
+    manifest.write_text(yaml.safe_dump({
+        "binary": image.name, "isa": "x86_64",
+        "regions": [dict(start_address=base, file_offset=0, length=len(data))],
+        "functions": {
+            "callee": dict(start_address=base, length=2),
+            "oversized": dict(start_address=base + 2, length=7),
+        },
+        "freed": [dict(address=base + 7, length=2, permissions="rx")],
+    }))
+    rec.write_text("")
+    assert main([str(manifest), str(rec), "-o", str(output), "-Winvalid-function-extent", "-Werror"]) == 0
+    assert output.read_bytes() == data
 
 
 @pytest.mark.parametrize("firmware", ["x86_64"], indirect=True)
@@ -853,7 +933,7 @@ def test_codezipless_uses_manifest_space(
     ("no-write", "needs rw permissions"),
     ("no-execute", "needs rx permissions"),
 ])
-def test_codezipless_rejects_unusable_space(
+def test_recr_rejects_unusable_manifest_space(
     firmware: Firmware, tmp_path: Path, capsys: pytest.CaptureFixture[str], case: str, diagnostic: str,
 ) -> None:
     spare = firmware.layout["functions"]["spare"]
@@ -881,11 +961,15 @@ def test_codezipless_rejects_unusable_space(
     output, receipt, patch = (tmp_path / name for name in ("output", "receipt", "patch"))
     for path in (output, receipt, patch):
         path.write_bytes(b"previous")
-    assert main([
-        str(firmware.manifest), str(HOOK), "--codezipless", "-o", str(output), "-r", str(receipt), "-p", str(patch),
-    ]) == 1
-    assert diagnostic in capsys.readouterr().err
-    assert all(path.read_bytes() == b"previous" for path in (output, receipt, patch))
+    modes = [["--codezipless"]]
+    if case not in {"missing", "empty", "no-write", "no-execute"}:
+        modes.append([])
+    for options in modes:
+        assert main([
+            str(firmware.manifest), str(HOOK), *options, "-o", str(output), "-r", str(receipt), "-p", str(patch),
+        ]) == 1
+        assert diagnostic in capsys.readouterr().err
+        assert all(path.read_bytes() == b"previous" for path in (output, receipt, patch))
 
 
 def _write_ghidra_export(firmware: Firmware, output: Path, *, transform_name: str = "transform") -> None:

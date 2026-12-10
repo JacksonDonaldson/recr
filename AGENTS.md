@@ -72,10 +72,12 @@ Run the listed pcre2 targets with `make -C test <target>`.
 
 - x86-64, RISC-V, and AArch64 support dynamic ELF executables, PIE, and shared
   objects. Extension fixups requiring new loader relocations are rejected.
-- Raw writes and placement use file-backed regions. Raw `recr --codezipless`
-  requires explicit permissions on each manifest free range. Recr uses range
-  permissions when placing sections and trampolines. ELF, PE, and raw receipts
-  record freed-range permissions, and all three formats support replayable patch streams.
+- Raw writes and placement use file-backed regions. Raw manifests can declare
+  free ranges with explicit permissions. Normal builds combine them with
+  reclaimed space and protect overlapping functions from compaction.
+  `--codezipless` uses only the declared ranges. Recr uses range permissions
+  when placing sections and trampolines. ELF, PE, and raw receipts record
+  freed-range permissions, and all three formats support replayable patch streams.
 - PE rejects CLR images and load configuration features outside classic CFG.
 - `.rec` hooks marked `@@` can override unresolved local flow and heuristic
   pointer matches in entry-window checks.

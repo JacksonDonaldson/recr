@@ -36,6 +36,7 @@ Overall project structure:
 recr.py and recompiler/:
     - compile .rec C extensions against typed Ghidra symbols or declarations in a raw-image manifest
     - invoke codezip with the original functions needed by the extension protected
+    - combine declared raw-image free ranges with compaction output, preserving overlapping function extents
     - map linked sections into cleared ranges and install function hooks
     - retain callable originals using relocated entry instructions and a return jump
 
