@@ -105,6 +105,48 @@ def test_second_parse_reuses_the_cached_state(
     assert _persisted_state(second) == _persisted_state(first)
 
 
+def test_repeated_loads_share_tables_but_keep_decoder_state_separate(
+    cache_root: Path, synthetic, spec_path: Path,
+) -> None:
+    sla.SlaSpec(spec_path)
+    first = sla.SlaSpec(spec_path)
+    second = sla.SlaSpec(spec_path)
+
+    assert first.root_subtable is second.root_subtable
+    assert first._canonical_registers is not second._canonical_registers
+    assert first._resolve_cached is not second._resolve_cached
+    assert first._state_effects_cache is not second._state_effects_cache
+    assert synthetic == [spec_path]
+
+
+def test_replaced_cache_entry_is_reloaded(cache_root: Path, synthetic, spec_path: Path) -> None:
+    sla.SlaSpec(spec_path)
+    warm = sla.SlaSpec(spec_path)
+    entry = _entry(spec_path.read_bytes())
+    cache.replace(entry, lambda pending: pending.write_bytes(b"invalid replacement"))
+
+    fresh = sla.SlaSpec(spec_path)
+
+    assert fresh.root_subtable is not warm.root_subtable
+    assert synthetic == [spec_path, spec_path]
+    assert _persisted_state(fresh) == _persisted_state(warm)
+
+
+def test_cold_parse_bypasses_warm_cache(cache_root: Path, synthetic, spec_path: Path, monkeypatch) -> None:
+    sla.SlaSpec(spec_path)
+    warm = sla.SlaSpec(spec_path)
+    entry = _entry(spec_path.read_bytes())
+    before = entry.stat(), entry.read_bytes()
+
+    monkeypatch.setattr(cache, "PERSISTENT", False)
+    cold = sla.SlaSpec(spec_path)
+
+    assert cold.root_subtable is not warm.root_subtable
+    assert synthetic == [spec_path, spec_path]
+    assert entry.stat().st_mtime_ns == before[0].st_mtime_ns
+    assert entry.read_bytes() == before[1]
+
+
 def test_cached_state_decodes_identically(cache_root: Path) -> None:
     fresh = sla.SlaSpec(DEFAULT_SPEC_PATH)
     cached = sla.SlaSpec(DEFAULT_SPEC_PATH)

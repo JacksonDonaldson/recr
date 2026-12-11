@@ -85,6 +85,8 @@ Run the listed pcre2 targets with `make -C test <target>`.
   extent, unresolved local flow, and heuristic pointer matches.
 - Codezip and recr warnings are opt-in and have individual `-W` switches.
   Recr forwards compiler and linker diagnostics and supports `-Werror`.
+- Parsed SLEIGH tables are reused within a process and cached on disk across
+  runs. `--cold-cache` starts a fresh process and bypasses the saved caches.
 - Verification passes remain stubs.
 
 ## Setup and checks
@@ -98,8 +100,9 @@ CUDA acceleration is optional for the CLI. The GPU tests require `nvcc`
 and access to a CUDA device. The backend loads the shared library built from
 `gpu/kernels.cu` using `ctypes`. Both the kernel build and
 the parsed SLEIGH specification are cached under the system temporary
-directory (`codezip-cuda/`); delete that directory to force a rebuild or a
-fresh parse.
+directory (`codezip-cuda/`). Remove that directory to force a rebuild or a
+fresh parse. Tests of the raw compaction cache use a separate temporary
+directory and share the parsed SLEIGH tables.
 
 The x86-32 hook tests use GCC with `-m32` and GNU binutils with ELF32 support.
 The pcre2 targets build with Zig and run with `qemu-i386-static` or `qemu-i386`.

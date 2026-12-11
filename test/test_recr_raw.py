@@ -16,13 +16,12 @@ import pytest
 import yaml
 
 from binary.permissions import PermissionRange
-import cache
 import codezip
 import gpu
 from gpu import backend as cuda_backend
 import recr
 from recr import main
-from recompiler import riscv
+from recompiler import compaction_cache, riscv
 from recompiler.placement import Object, Relocation, Section, Symbol
 from recompiler.raw import read_raw_input
 from test.test_recr import _apply_patchstream
@@ -32,6 +31,10 @@ from test.test_recr_x86 import run_x86
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 HOOK = FIXTURES / "recr_raw.rec"
+
+
+def _isolate_compaction_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(compaction_cache, "_directory", lambda uid: tmp_path / f"codezip-recr-{uid}")
 
 
 @dataclass
@@ -113,7 +116,7 @@ def test_built_static_raw_fixture_runs(firmware: Firmware, tmp_path: Path) -> No
 def test_required_cuda_checks_availability_even_with_saved_compaction(
     firmware: Firmware, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,
 ) -> None:
-    monkeypatch.setattr(cache, "CACHE_ROOT", tmp_path / "cache")
+    _isolate_compaction_cache(tmp_path, monkeypatch)
     monkeypatch.setattr(codezip, "prepare_cuda", lambda: None)
 
     def unavailable():
@@ -146,7 +149,7 @@ def test_required_cuda_checks_availability_even_with_saved_compaction(
 def test_required_cuda_reports_failed_scan_instead_of_resuming_on_cpu(
     firmware: Firmware, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,
 ) -> None:
-    monkeypatch.setattr(cache, "CACHE_ROOT", tmp_path / "cache")
+    _isolate_compaction_cache(tmp_path, monkeypatch)
     monkeypatch.setattr(codezip, "prepare_cuda", lambda: None)
     monkeypatch.setattr(cuda_backend, "library", object)
 
@@ -259,7 +262,7 @@ def test_recr_places_riscv_hook_and_trampoline_in_reach(firmware: Firmware, tmp_
 def test_recr_reports_each_failed_trampoline(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, early: bool,
 ) -> None:
-    monkeypatch.setattr(cache, "CACHE_ROOT", tmp_path / "cache")
+    _isolate_compaction_cache(tmp_path, monkeypatch)
     image, manifest, source = (tmp_path / name for name in ("image.bin", "image.yaml", "hooks.rec"))
     output, receipt, stream = (tmp_path / name for name in ("output", "receipt", "patchstream"))
     base = 0x400000
@@ -410,7 +413,7 @@ def test_recr_classifies_uplift_failures(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch, failure: str,
 ) -> None:
-    monkeypatch.setattr(cache, "CACHE_ROOT", tmp_path / "cache")
+    _isolate_compaction_cache(tmp_path, monkeypatch)
     image = tmp_path / "original.bin"
     manifest = tmp_path / "original.yaml"
     hook = tmp_path / "change.re.c"
@@ -499,7 +502,7 @@ def test_recr_classifies_uplift_failures(
 def test_recr_reuses_raw_compaction_across_hook_edits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], uses_tail: bool,
 ) -> None:
-    monkeypatch.setattr(cache, "CACHE_ROOT", tmp_path / "cache")
+    _isolate_compaction_cache(tmp_path, monkeypatch)
     image, manifest, hook = (tmp_path / name for name in ("image.bin", "image.yaml", "hook.re.c"))
     output, receipt = tmp_path / "output", tmp_path / "receipt.yaml"
     base = 0x400000
@@ -590,7 +593,7 @@ def test_recr_reuses_raw_compaction_across_hook_edits(
 def test_recr_invalidates_raw_compaction_when_switch_case_is_added(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr(cache, "CACHE_ROOT", tmp_path / "cache")
+    _isolate_compaction_cache(tmp_path, monkeypatch)
     image, manifest, xml, rec, output, receipt = (
         tmp_path / name for name in ("image.bin", "image.yaml", "image.xml", "empty.rec", "output", "receipt.yaml")
     )
@@ -628,7 +631,7 @@ def test_recr_invalidates_raw_compaction_when_switch_case_is_added(
 def test_recr_checks_fixed_riscv_hi20_before_compaction(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr(cache, "CACHE_ROOT", tmp_path / "cache")
+    _isolate_compaction_cache(tmp_path, monkeypatch)
     image, manifest, hook = (tmp_path / name for name in ("image.bin", "image.yaml", "hook.re.c"))
     output, receipt = tmp_path / "output", tmp_path / "receipt.yaml"
     base = 0x400000
@@ -851,7 +854,7 @@ def test_recr_uses_manifest_space(
 def test_recr_combines_manifest_and_compacted_space(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr(cache, "CACHE_ROOT", tmp_path / "cache")
+    _isolate_compaction_cache(tmp_path, monkeypatch)
     image, manifest, rec, output, receipt = (tmp_path / name for name in ("raw", "raw.yaml", "hooks.rec", "output", "receipt"))
     base = 0x400000
     data = bytearray(b"\xcc" * 0x210)

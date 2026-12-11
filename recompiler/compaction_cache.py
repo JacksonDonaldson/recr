@@ -26,9 +26,13 @@ WarningEvent = Warning | tuple[int, int, str]
 _SOURCE_ROOT = Path(__file__).resolve().parent.parent
 
 
+def _directory(uid: int) -> Path:
+    return cache.CACHE_ROOT.with_name(f"codezip-recr-{uid}")
+
+
 def entry_path(raw: RawInput, protected: frozenset[int], preserved: frozenset[int]) -> Path | None:
     uid = os.getuid()
-    directory = cache.CACHE_ROOT.with_name(f"codezip-recr-{uid}")
+    directory = _directory(uid)
     try:
         directory.mkdir(mode=0o700, exist_ok=True)
         info = directory.lstat()

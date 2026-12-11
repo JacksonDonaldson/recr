@@ -12,6 +12,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from functools import cached_property, lru_cache
 import hashlib
+import os
 from pathlib import Path
 import pickle
 import re
@@ -579,15 +580,19 @@ def _cache_key(data: bytes) -> str:
     return digest.hexdigest()
 
 
-def _load_cached_state(path: Path) -> dict[str, Any] | None:
-    """Return a cached parse state, or ``None`` if it cannot be used.
+def _cache_file_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
-    A damaged or stale entry is not an error: the caller parses the
-    specification again and rewrites the entry.
-    """
+
+@lru_cache(maxsize=4)
+def _read_cached_state(
+    path: Path, identity: tuple[int, int, int, int, int], source: str,
+) -> dict[str, Any] | None:
     try:
         with path.open("rb") as stream:
             payload = pickle.load(stream)
+            if _cache_file_identity(os.fstat(stream.fileno())) != identity:
+                return None
     except (
         OSError,
         EOFError,
@@ -601,10 +606,20 @@ def _load_cached_state(path: Path) -> dict[str, Any] | None:
         return None
     if payload.get("version") != _CACHE_VERSION:
         return None
-    if payload.get("source") != _source_digest():
+    if payload.get("source") != source:
         return None
     state = payload.get("state")
     return state if isinstance(state, dict) else None
+
+
+def _load_cached_state(path: Path) -> dict[str, Any] | None:
+    """Reuse the parsed tables while the on-disk cache entry is current."""
+    path = path.absolute()
+    try:
+        identity = _cache_file_identity(path.stat())
+    except OSError:
+        return None
+    return _read_cached_state(path, identity, _source_digest())
 
 
 def _store_cached_state(path: Path, state: dict[str, Any]) -> None:
@@ -1328,6 +1343,8 @@ class SlaSpec:
                     # An unwritable cache must not make parsing fail.
                     pass
         else:
+            # Loaded parse tables are shared. Their constructor and pattern
+            # memoization is derived solely from the tables and match context.
             self.__dict__.update(cached)
         self._build_register_canonicalization()
         self._resolve_cached = lru_cache(maxsize=self._DECODE_CACHE_LIMIT)(
@@ -1500,6 +1517,7 @@ class SlaSpec:
                 )
 
     def _build_register_canonicalization(self) -> None:
+        self._canonical_registers = {}
         for varnode in self.varnodes.values():
             parent_name = self._register_parent(varnode.name)
             parent = self._varnodes_by_name.get(parent_name) if parent_name else None
