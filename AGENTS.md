@@ -64,7 +64,7 @@ Run the listed pcre2 targets with `make -C test <target>`.
 | --- | --- | --- | --- |
 | x86-32 non-PIE ELF and raw | Function removal and outlining, optional CUDA. Outlining excludes functions with MOV to SS. | System V i386, checked entry trampolines, and contiguous extension sections. Dynamic ELF calls use existing absolute PLT stubs. | `e2e-x86`, `e2e-recr ARCH=x86` |
 | x86-64 ELF and raw | Function removal and outlining, optional CUDA | Fixed-width entry jumps and trampolines. Dynamic ELF calls use existing PLT entries. | `e2e`, `e2e-recr` |
-| Little-endian RV32 ELF and raw | Function removal and outlining, optional CUDA | Fixed-width jumps must reach their targets. Raw manifests declare the ISA and ABI. | `e2e-riscv32`, `e2e-recr` |
+| Little-endian RV32 ELF and raw | Function removal and outlining, optional CUDA | Fixed-width jumps must reach their targets. Compressed entry windows may span a conditional branch and its fallthrough. Raw manifests declare the ISA and ABI. | `e2e-riscv32`, `e2e-recr` |
 | Little-endian RV64 ELF and raw | Same as RV32 | Same hook and placement limits as RV32. | `e2e-riscv`, `e2e-recr` |
 | Cortex-M3 soft-float ELF and raw | Function removal and LR-safe Thumb outlining, optional CUDA | Thumb B.W hooks require contiguous extension sections. Entry windows containing IT blocks or control transfers are rejected. | `e2e-cortex-m3`, `e2e-recr` |
 | Little-endian AArch64 LP64 ELF and raw | Function removal and X30-safe A64 outlining, optional CUDA | A64 B hooks require contiguous extension sections. GNU branch protection properties and context-dependent entry instructions are rejected. | `e2e-aarch64`, `e2e-recr ARCH=aarch64` |

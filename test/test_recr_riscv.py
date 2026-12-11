@@ -138,6 +138,95 @@ def _qemu_command(binary: Path, bits: int) -> list[str | Path]:
     return [*shlex.split(qemu), *sysroot, binary]
 
 
+@pytest.mark.parametrize("adjust_size", [2, 4], ids=["compressed", "mixed-width"])
+def test_recr_hooks_a_halfword_aligned_riscv_branch_entry(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], adjust_size: int,
+) -> None:
+    assembly = tmp_path / "entry.S"
+    adjust = "c.addi sp, -16" if adjust_size == 2 else ".insn i 0x13, 0, sp, sp, -16"
+    assembly.write_text(f"""
+        .text
+        .global _start, transform, spare
+    _start:
+        c.li a0, 0
+        jal ra, transform
+        c.mv s0, a0
+        c.li a0, 7
+        jal ra, transform
+        c.add a0, s0
+        li a7, 93
+        ecall
+        .balign 4
+        c.nop
+    transform:
+        c.beqz a0, .Ltaken
+        {adjust}
+        c.addi a0, 3
+        c.addi sp, 16
+        ret
+    .Ltaken:
+        c.li a0, 2
+        ret
+        .size transform, .-transform
+        .balign 4
+    spare:
+        .zero 128
+    """)
+    binary = tmp_path / "original"
+    subprocess.run([
+        *RISCV64_CC, "-march=rv64ic", "-mabi=lp64", "-nostdlib", "-static", "-no-pie",
+        "-Wl,--no-relax,-Ttext=0x400000", assembly, "-o", binary,
+    ], check=True, capture_output=True)
+
+    with binary.open("rb") as stream:
+        elf = ELFFile(stream)
+        symbols = elf.get_section_by_name(".symtab")
+        transform, = symbols.get_symbol_by_name("transform")
+        spare, = symbols.get_symbol_by_name("spare")
+        entry, length = transform["st_value"], transform["st_size"]
+        slot = spare["st_value"]
+        section = elf.get_section_by_name(".text")
+        text = dict(start_address=section["sh_addr"], file_offset=section["sh_offset"],
+                    length=section["sh_size"], permissions="rx")
+    assert entry % 4 == 2
+    window_size = 2 + adjust_size
+    resume = entry + window_size
+    layout = {
+        "binary": binary.name, "isa": "riscv64", "riscv": {"march": "rv64ic", "abi": "lp64"},
+        "regions": [text], "freed": [{"address": slot, "length": 128, "permissions": "rx"}],
+        "entry_points": [resume],
+        "functions": {"transform": dict(start_address=entry, length=length, declaration="int transform(int value);")},
+    }
+    manifest, source, output, receipt = (tmp_path / name for name in ("raw.yaml", "hook.rec", "hooked", "receipt"))
+    manifest.write_text(yaml.safe_dump(layout))
+    source.write_text("int @transform(int value) { return transform(value) + 10; }\n")
+    args = [str(manifest), str(source), "--codezipless", "--cc", shlex.join(RISCV64_CC),
+            "-o", str(output), "-r", str(receipt)]
+
+    assert subprocess.run(_qemu_command(binary, 64)).returncode == 12
+    assert main(args) == 0
+    assert subprocess.run(_qemu_command(output, 64)).returncode == 32
+
+    original, rewritten = Binary(binary), Binary(output)
+    isa = create_isa("riscv64")
+    branch = isa.disassemble(original, entry)
+    assert len(output.read_bytes()) == len(binary.read_bytes())
+    assert rewritten.read(entry, 1) == b"\x6f"  # jal zero, hook, directly at the halfword-aligned entry
+    if adjust_size == 4:
+        assert rewritten.read(entry + 4, 2) == b"\x01\x00"  # c.nop over the last parcel of the moved addi
+    assert rewritten.read(resume, length - window_size) == original.read(resume, length - window_size)
+    assert isa.disassemble(rewritten, slot).flows_to == [branch.flows_to[0], Address.absolute(slot + 2)]
+    assert rewritten.read(slot + 2, adjust_size) == original.read(entry + 2, adjust_size)
+    assert isa.disassemble(rewritten, slot + window_size).flows_to == [Address.absolute(resume)]
+
+    previous = output.read_bytes(), receipt.read_bytes()
+    layout["entry_points"] = [entry + 2]
+    manifest.write_text(yaml.safe_dump(layout))
+    assert main(args) == 1
+    assert f"has a reference into its entry window [{entry:#x}, {resume:#x}) at {entry + 2:#x}" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+
 def _run_riscv(binary: Path) -> str:
     result = subprocess.run(_qemu_command(binary, 64), check=True, text=True, capture_output=True)
     return result.stdout

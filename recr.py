@@ -143,7 +143,10 @@ def _hook(
             f"{label} has unresolved local control flow from {source:#x}. "
             f"The entry window cannot be verified. {_force_hook_hint(name)}"
         )
-    for instruction in function.basic_blocks[0].instructions:
+    # A compressed conditional branch can end the first block before there
+    # is room for a JAL. Continue along its fallthrough to cover whole instructions.
+    blocks = function.basic_blocks if target.compressed else function.basic_blocks[:1]
+    for instruction in chain.from_iterable(block.instructions for block in blocks):
         if instruction.address < start:
             continue
         if instruction.type is InstructionType.RET:
@@ -162,6 +165,8 @@ def _hook(
         stolen.append(instruction)
         end += instruction.length
         if end - start >= target.jump_size:
+            break
+        if target.compressed and uplifter.isa.fallthrough_target(instruction) != end:
             break
     if end - start < target.jump_size:
         raise ValueError(f"{label} has no {target.jump_size}-byte entry window. Only {end - start} usable bytes from {start:#x}")
