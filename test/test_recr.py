@@ -8,6 +8,7 @@ import re
 from struct import Struct
 import subprocess
 import xml.etree.ElementTree as ET
+from zlib import crc32
 
 from elftools.elf.elffile import ELFFile
 import pytest
@@ -107,11 +108,21 @@ def test_hook_uses_original_functions_and_shadows_exports(input_image, tmp_path,
     assert any(item["address"] == target + 4 for item in yaml.safe_load(receipt.read_text())["modified"])
 
 
-def _apply_patchstream(image: Binary, data: bytes, word_format: str) -> bytes:
+def _apply_patchstream(image: Binary, data: bytes, word_format: str, *, verify: bool = True) -> bytes:
     header = Struct(f"<{word_format}{word_format}")
     word_size = header.size // 2
     end_marker = b"\xff" * word_size
     offset = 0
+    checked_ranges = []
+    if verify:
+        check = Struct(f"<{word_format}{word_format}I")
+        while data[offset:offset + word_size] != end_marker:
+            address, length, expected = check.unpack_from(data, offset)
+            assert length > 0 and crc32(image.read(address, length)) == expected, f"CRC32 mismatch at {address:#x}"
+            checked_ranges.append((address, length))
+            offset += check.size
+        offset += word_size
+    changed_ranges = []
     while data[offset:offset + word_size] != end_marker:
         address, length = header.unpack_from(data, offset)
         offset += header.size
@@ -119,21 +130,34 @@ def _apply_patchstream(image: Binary, data: bytes, word_format: str) -> bytes:
         assert 0 < length == len(replacement)
         assert all(old != new for old, new in zip(image.read(address, length), replacement))
         image.write(address, replacement)
+        changed_ranges.append((address, length))
         offset += length
     assert data[offset:] == end_marker
+    if verify:
+        assert checked_ranges == changed_ranges
     return image.image_bytes()
 
 
-def test_recr_writes_elf_and_patchstream_together(input_image, tmp_path, capsys):
+@pytest.mark.parametrize("options", [
+    pytest.param(("--patchstream",), id="checked"),
+    pytest.param(("--yolopatchstream",), id="unchecked"),
+    pytest.param(("--patchstream", "--yolopatchstream"), id="both"),
+])
+def test_recr_writes_elf_and_patchstream_together(input_image, tmp_path, capsys, options):
     binary, export = input_image
     args = [str(binary), str(export), str(FIXTURES / "sample.rec")]
     output = tmp_path / "hooked"
     receipt = tmp_path / "receipt.yaml"
-    patch = tmp_path / "hooked.patch"
+    patches = {option: tmp_path / option.removeprefix("--") for option in options}
+    patch_args = [arg for option, patch in patches.items() for arg in (option, str(patch))]
     before = binary.read_bytes()
-    assert main([*args, "-o", str(output), "-r", str(receipt), "--patchstream", str(patch)]) == 0
+    assert main([*args, "-o", str(output), "-r", str(receipt), *patch_args]) == 0
     patch_summary = json.loads(capsys.readouterr().err.splitlines()[-1])
-    assert _apply_patchstream(Binary(binary), patch.read_bytes(), "Q") == output.read_bytes()
+    for option, patch in patches.items():
+        replayed = _apply_patchstream(Binary(binary), patch.read_bytes(), "Q", verify=option == "--patchstream")
+        assert replayed == output.read_bytes()
+    if len(patches) == 2:
+        assert patches["--patchstream"].read_bytes().endswith(patches["--yolopatchstream"].read_bytes())
     full_output, full_receipt = tmp_path / "full", tmp_path / "full.yaml"
     assert main([*args, "-o", str(full_output), "-r", str(full_receipt)]) == 0
     full_summary = json.loads(capsys.readouterr().err.splitlines()[-1])
@@ -162,7 +186,8 @@ def test_recr_writes_elf_and_patchstream_together(input_image, tmp_path, capsys)
 
 
 @pytest.mark.parametrize("destination", ["input", "output", "receipt"])
-def test_recr_rejects_patchstream_path_aliases(input_image, tmp_path, capsys, destination):
+@pytest.mark.parametrize("option", ["-p", "--yolopatchstream"])
+def test_recr_rejects_patchstream_path_aliases(input_image, tmp_path, capsys, destination, option):
     binary, export = input_image
     output, receipt = tmp_path / "hooked", tmp_path / "receipt.yaml"
     output.write_bytes(b"existing image")
@@ -171,12 +196,28 @@ def test_recr_rejects_patchstream_path_aliases(input_image, tmp_path, capsys, de
     before = binary.read_bytes()
     assert main([
         str(binary), str(export), str(FIXTURES / "sample.rec"),
-        "-o", str(output), "-r", str(receipt), "-p", str(patch),
+        "-o", str(output), "-r", str(receipt), option, str(patch),
     ]) == 1
     assert "patch stream must use a separate path" in capsys.readouterr().err
     assert binary.read_bytes() == before
     assert output.read_bytes() == b"existing image"
     assert receipt.read_bytes() == b"existing receipt"
+
+
+def test_recr_rejects_patchstreams_aliasing_each_other(input_image, tmp_path: Path, capsys) -> None:
+    binary, export = input_image
+    output, receipt = tmp_path / "hooked", tmp_path / "receipt.yaml"
+    checked, unchecked = tmp_path / "checked", tmp_path / "unchecked"
+    unchecked.symlink_to(checked)
+    for path in (output, receipt, checked):
+        path.write_bytes(b"existing contents")
+    assert main([
+        str(binary), str(export), str(FIXTURES / "sample.rec"),
+        "-o", str(output), "-r", str(receipt), "-p", str(checked), "--yolopatchstream", str(unchecked),
+    ]) == 1
+    assert "patch stream must use a separate path" in capsys.readouterr().err
+    assert unchecked.is_symlink()
+    assert all(path.read_bytes() == b"existing contents" for path in (output, receipt, checked))
 
 
 def test_patchstream_reserves_the_all_ones_address(tmp_path: Path) -> None:
@@ -186,19 +227,48 @@ def test_patchstream_reserves_the_all_ones_address(tmp_path: Path) -> None:
     image = RawBinary(path, [Region(0xFFFFFFFE, 0, len(before), 6)])
     ranges = [(0xFFFFFFFE, 0x100000000)]
     unchanged = build_patch_output(before, image, 4, ranges)
-    assert unchanged.stream == bytes.fromhex("ffffffff")
+    assert unchanged.stream == bytes.fromhex("ffffffff ffffffff")
     assert unchanged.image == before
     assert unchanged.changed_ranges == []
+    assert build_patch_output(before, image, 4, ranges, include_checksums=False).stream == bytes.fromhex("ffffffff")
 
     image.write(0xFFFFFFFE, b"\x01\xff")
     patched = build_patch_output(before, image, 4, ranges)
-    assert patched.stream == bytes.fromhex("feffffff 02000000 01ff ffffffff")
+    diffs = bytes.fromhex("feffffff 02000000 01ff ffffffff")
+    assert patched.stream == bytes.fromhex("feffffff 02000000 ff12d941 ffffffff") + diffs
     assert patched.image == b"\x01\xff"
     assert patched.changed_ranges == [(0xFFFFFFFE, 2)]
+    unchecked = build_patch_output(before, image, 4, ranges, include_checksums=False)
+    assert unchecked.stream == diffs
+    assert unchecked.image == patched.image
+    assert unchecked.changed_ranges == patched.changed_ranges
 
     image.write(0xFFFFFFFE, b"\x00")
     with pytest.raises(ValueError, match="patch stream terminator"):
         build_patch_output(before, image, 4, ranges)
+
+
+def test_patchstream_checks_all_original_ranges_before_replay(tmp_path: Path) -> None:
+    path = tmp_path / "image.bin"
+    start = 0x100000000
+    before = b"123456789\x00x"
+    path.write_bytes(before)
+    region = Region(start, 0, len(before), 6)
+    image = RawBinary(path, [region])
+    after = bytes(10) + b"y"
+    image.write(start, after)
+    patched = build_patch_output(before, image, 8, [(start, region.end_address)])
+    check = Struct("<QQI")
+    assert patched.stream.startswith(
+        check.pack(start, 9, 0xCBF43926) + check.pack(start + 10, 1, 0x8CDC1683) + b"\xff" * 8
+    )
+    assert _apply_patchstream(RawBinary(path, [region]), patched.stream, "Q") == after
+
+    wrong_base = RawBinary(path, [region])
+    wrong_base.write(start + 10, b"z")
+    with pytest.raises(AssertionError, match="CRC32 mismatch at 0x10000000a"):
+        _apply_patchstream(wrong_base, patched.stream, "Q")
+    assert wrong_base.image_bytes() == before[:-1] + b"z"
 
 
 def test_patchstream_follows_shared_blocks_in_reclaimed_tails() -> None:

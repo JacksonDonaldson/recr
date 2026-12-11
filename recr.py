@@ -632,7 +632,7 @@ def _build(
             )
         }
     free = list(raw.freed or ()) if raw is not None else []
-    original_bytes = image.image_bytes() if args.patchstream else None
+    original_bytes = image.image_bytes() if args.patchstream or args.yolopatchstream else None
     rewrites = []
     compaction_modified = []
     if args.codezipless:
@@ -727,10 +727,13 @@ def _build(
              for fragment in (*output_trampolines, *placed, *patches) if fragment.data),
             rewrites,
         )
-        patch_output = build_patch_output(original_bytes, image, isa.pointer_size, ranges)
+        include_checksums = args.patchstream is not None
+        patch_output = build_patch_output(original_bytes, image, isa.pointer_size, ranges,
+                                          include_checksums=include_checksums)
         if isinstance(image, PE) and image.update_checksum(patch_output.image):
             ranges.add((image.checksum_address, image.checksum_address + 4))
-            patch_output = build_patch_output(original_bytes, image, isa.pointer_size, ranges)
+            patch_output = build_patch_output(original_bytes, image, isa.pointer_size, ranges,
+                                              include_checksums=include_checksums)
 
     destination = args.output
     try:
@@ -744,11 +747,14 @@ def _build(
                 shutil.copymode(args.binary, pending)
             outputs = [(pending, args.output)]
             if patch_output is not None:
-                destination = args.patchstream
-                patch_dir = stack.enter_context(TemporaryDirectory(prefix=".recr-", dir=destination.parent))
-                pending_patch = Path(patch_dir) / "patchstream"
-                pending_patch.write_bytes(patch_output.stream)
-                outputs.append((pending_patch, destination))
+                for patch_file, checked in ((args.patchstream, True), (args.yolopatchstream, False)):
+                    if patch_file is None:
+                        continue
+                    destination = patch_file
+                    patch_dir = stack.enter_context(TemporaryDirectory(prefix=".recr-", dir=destination.parent))
+                    pending_patch = Path(patch_dir) / "patchstream"
+                    pending_patch.write_bytes(patch_output.stream if checked else patch_output.diffs)
+                    outputs.append((pending_patch, destination))
             for pending, destination in outputs:
                 os.replace(pending, destination)
     except OSError as exc:
@@ -802,7 +808,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-o", "--output", type=Path)
     parser.add_argument(
         "-p", "--patchstream", type=Path, metavar="FILE",
-        help="write minimal virtual-address patches to FILE and apply those same changes to the output binary",
+        help="write virtual-address patches with CRC32 checks to FILE and apply the same changes to the output binary",
+    )
+    parser.add_argument(
+        "--yolopatchstream", type=Path, metavar="FILE",
+        help="write virtual-address patches without CRC32 checks to FILE and apply the same changes to the output binary",
     )
     parser.add_argument("-r", "--receipt", type=Path)
     parser.add_argument("--isa")
@@ -859,8 +869,17 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"recr output must use a separate path from the inputs. {args.output} resolves to an input file")
         if receipt in inputs | {output}:
             raise ValueError(f"recr receipt must use a separate path from input and output files. {args.receipt} aliases one of them")
-        if args.patchstream is not None and args.patchstream.resolve() in inputs | {output, receipt}:
-            raise ValueError(f"recr patch stream must use a separate path from the inputs, output, and receipt. {args.patchstream} aliases one of them")
+        destinations = inputs | {output, receipt}
+        for patch_file in (args.patchstream, args.yolopatchstream):
+            if patch_file is None:
+                continue
+            resolved = patch_file.resolve()
+            if resolved in destinations:
+                raise ValueError(
+                    "recr patch stream must use a separate path from the inputs, output, receipt, and other patch stream. "
+                    f"{patch_file} aliases one of them"
+                )
+            destinations.add(resolved)
         with TemporaryDirectory(prefix="recr-") as directory:
             _build(args, compiler_flags, Path(directory), raw, diagnostics)
     except CompilerError as exc:

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from struct import Struct, pack_into, unpack_from
+from zlib import crc32
 
 from elftools.elf.elffile import ELFFile
 import yaml
@@ -447,10 +448,21 @@ def _replay(binary: Path, patched: Path, stream: Path, receipt: Path, bits: int)
     image = Binary(binary)
     data = stream.read_bytes()
     word = bits // 8
-    header = Struct("<II" if bits == 32 else "<QQ")
+    word_format = "I" if bits == 32 else "Q"
+    header = Struct(f"<{word_format}{word_format}")
+    check = Struct(f"<{word_format}{word_format}I")
     offset = 0
-    ranges = []
     marker = b"\xff" * word
+    checked_ranges = []
+    while data[offset:offset + word] != marker:
+        address, length, expected = check.unpack_from(data, offset)
+        if not length or crc32(image.read(address, length)) != expected:
+            _fail(f"CRC32 mismatch at {address:#x} in {stream}")
+        checked_ranges.append((address, length))
+        offset += check.size
+    offset += word
+
+    ranges = []
     while data[offset:offset + word] != marker:
         address, length = header.unpack_from(data, offset)
         offset += header.size
@@ -462,6 +474,8 @@ def _replay(binary: Path, patched: Path, stream: Path, receipt: Path, bits: int)
         image.write(address, replacement)
         ranges.append((address, length))
         offset += length
+    if checked_ranges != ranges:
+        _fail(f"CRC32 records and diff records in {stream} cover different ranges")
     if data[offset:] != marker or _read_receipt(receipt) != ([], ranges):
         _fail(f"{stream} and {receipt} disagree")
     if image.image_bytes() != patched.read_bytes():

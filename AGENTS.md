@@ -77,7 +77,9 @@ Run the listed pcre2 targets with `make -C test <target>`.
   reclaimed space and protect overlapping functions from compaction.
   `--codezipless` uses only the declared ranges. Recr uses range permissions
   when placing sections and trampolines. ELF, PE, and raw receipts record
-  freed-range permissions, and all three formats support replayable patch streams.
+  freed-range permissions, and all three formats support replayable patch streams
+  with CRC32 checks by default. `--yolopatchstream` writes the original diff-only
+  format and can be used alongside `--patchstream`.
 - PE rejects CLR images and load configuration features outside classic CFG.
 - `.rec` hooks marked `@@` can override fallthrough past the declared function
   extent, unresolved local flow, and heuristic pointer matches.

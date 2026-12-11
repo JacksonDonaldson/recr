@@ -6,6 +6,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from itertools import groupby
 from typing import TYPE_CHECKING
+from zlib import crc32
 
 from binary.binary import Binary
 
@@ -54,13 +55,19 @@ def _mapped_spans(
 
 @dataclass(frozen=True)
 class PatchOutput:
-    stream: bytes
+    checksums: bytes
+    diffs: bytes
     image: bytearray
     changed_ranges: list[tuple[int, int]]
+
+    @property
+    def stream(self) -> bytes:
+        return self.checksums + self.diffs
 
 
 def build_patch_output(
     original: bytes, image: Binary, word_size: int, ranges: Iterable[tuple[int, int]],
+    *, include_checksums: bool = True,
 ) -> PatchOutput:
     modified = image.image_bytes()
     if len(modified) != len(original):
@@ -68,7 +75,8 @@ def build_patch_output(
 
     terminator = b"\xff" * word_size
     max_word = int.from_bytes(terminator, "little")
-    stream = bytearray()
+    checksums = bytearray()
+    diffs = bytearray()
     patched_image = bytearray(original)
     changed_ranges = []
     for address, file_offset, size in _mapped_spans(image, ranges):
@@ -86,14 +94,20 @@ def build_patch_output(
                     raise ValueError(f"cannot encode patch at {start:#x}. This address is the patch stream terminator")
                 if length > max_word or start + length - 1 > max_word:
                     raise ValueError(f"cannot encode {length} patch bytes at {start:#x} with {word_size}-byte words")
-                replacement = after[offset:offset + length]
-                stream.extend(start.to_bytes(word_size, "little"))
-                stream.extend(length.to_bytes(word_size, "little"))
-                stream.extend(replacement)
+                run_end = offset + length
+                header = start.to_bytes(word_size, "little") + length.to_bytes(word_size, "little")
+                if include_checksums:
+                    checksums.extend(header)
+                    checksums.extend(crc32(before[offset:run_end]).to_bytes(4, "little"))
+                replacement = after[offset:run_end]
+                diffs.extend(header)
+                diffs.extend(replacement)
                 patch_offset = file_offset + offset
                 patched_image[patch_offset:patch_offset + length] = replacement
                 changed_ranges.append((start, length))
             offset += length
 
-    stream.extend(terminator)
-    return PatchOutput(bytes(stream), patched_image, changed_ranges)
+    if include_checksums:
+        checksums.extend(terminator)
+    diffs.extend(terminator)
+    return PatchOutput(bytes(checksums), bytes(diffs), patched_image, changed_ranges)

@@ -145,16 +145,24 @@ batches and instruction forms handled by the CPU remain eligible. Reusing a
 saved raw-image compaction checks CUDA availability and skips compaction.
 Combine `--cuda` with `--cold-cache` to require a fresh CUDA scan.
 
-Use `-p FILE` or `--patchstream FILE` to also save a binary patch stream for
-an ELF, PE, or raw image. The stream contains the extension and the rewrites it
-needs to use reclaimed space. With `-p`, the output binary is byte-for-byte
-identical to the original with the stream applied. If you also request a
-receipt, `modified` lists the stream's changed ranges and `freed` is empty.
-Each record contains a virtual address, a byte count, and that many replacement
-bytes. The address and count are unsigned little-endian words, 4 bytes on x86-32, RV32,
-and Cortex-M3 and 8 bytes on RV64, x86-64, and AArch64. Records cover contiguous changed
-bytes within a file-backed mapping. A single all-`0xff` address word terminates
-the stream.
+Use `-p FILE` or `--patchstream FILE` to also save a binary patch stream for an
+ELF, PE, or raw image. The stream contains the extension and the rewrites it
+needs to use reclaimed space. Use `--yolopatchstream FILE` to write only the diff
+section in the original format. Supply both options with separate paths to
+save both formats in one run. The output binary is byte-for-byte identical to
+the original with either stream applied. If you also request a receipt,
+`modified` lists the stream's changed ranges and `freed` is empty.
+
+With `--patchstream`, a checksum section precedes the diff section. Each
+checksum record contains a virtual address, a byte count, and a four-byte
+little-endian CRC32 of the original bytes at that address. Each diff record
+contains the same virtual address and byte count followed by the replacement
+bytes. Before applying the diffs, verify that both sections cover the same
+ranges and that every CRC32 matches the input image.
+Addresses and counts are unsigned little-endian words, 4 bytes on x86-32, RV32,
+and Cortex-M3 and 8 bytes on RV64, x86-64, and AArch64. Records cover contiguous
+changed bytes within a file-backed mapping. An all-`0xff` address word terminates
+each section.
 
 Codezip and recr report diagnostics in GCC style. Their warnings are off by
 default. Use `-WNAME` to enable a warning, `-Wno-NAME` to disable it, and
