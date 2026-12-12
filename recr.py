@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from bisect import bisect_right
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from itertools import chain
@@ -32,8 +33,10 @@ from diagnostics import (
 )
 from input_parser import ParseError, ParseResult, parse_re_file
 from ir import Address, AddressKind, FreeSpace, Function, Instruction, InstructionType
-from isa.aarch64.encoding import data_immediate as a64_data_immediate
-from isa.cortex_m3.encoding import it_mask, pc_data_displacement_range, pc_data_offset
+from isa.aarch64.encoding import branch_immediate as a64_branch_immediate, data_immediate as a64_data_immediate
+from isa.cortex_m3.encoding import (
+    branch_encoding as thumb_branch_encoding, it_mask, pc_data_displacement_range, pc_data_offset,
+)
 from isa.isa import ISA
 from isa.riscv.encoding import UPPER, relative_immediate
 from optimizers.outliner import FunctionRewrite
@@ -44,18 +47,20 @@ from recompiler.exports import Exports, read_exports
 from recompiler.patchstream import build_patch_output, select_patch_ranges
 from recompiler.placement import Fragment, Object, Space, place, validate_relocations
 from recompiler.raw import FUNCTION_OUTSIDE_EXECUTABLE_RANGE, SKIP_SHORT_FUNCTIONS, RawInput, read_raw_input
-from recompiler.target import Target
+from recompiler.target import Target, X86_MACHINES
 from uplifter import FunctionExtentError, FunctionFallthroughError, Uplifter
 
 
 __version__ = "7"
 
 IGNORING_THUNK_FUNCTION = "ignoring-thunk-function"
+UNDEFINED_TYPE = "undefined-type"
 RECR_WARNINGS = {
     **CODEZIP_WARNINGS,
     FUNCTION_OUTSIDE_EXECUTABLE_RANGE: "a raw function falls outside executable regions",
     SKIP_SHORT_FUNCTIONS: "a raw function is shorter than the target instruction alignment",
     IGNORING_THUNK_FUNCTION: "a short hook candidate is ignored as a presumed thunk",
+    UNDEFINED_TYPE: "a Ghidra undefined type is treated as an unsigned integer (enabled by default)",
 }
 
 
@@ -86,6 +91,14 @@ class TrampolineWindow:
     residue: int
 
 
+class HookError(ValueError):
+    """A hook validation failure with a stable reason for diagnostics."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
 def _select_hook_function(
     name: str, functions: list[Function], diagnostics: Diagnostics,
 ) -> tuple[Function, Function | None]:
@@ -106,11 +119,54 @@ def _select_hook_function(
         detail = f"Candidates are {candidates}. Give the intended function a unique final name in the export"
     else:
         detail = "Check the final component of the function name in the export and its executable mapping"
-    raise ValueError(f"hook {name!r} must match exactly one original function, found {len(functions)}. {detail}")
+    raise HookError(
+        "ambiguous-name" if functions else "unmatched-name",
+        f"hook {name!r} must match exactly one original function, found {len(functions)}. {detail}",
+    )
+
+
+def _hook_declaration(name: str, function: Function, exports: Exports, *, manifest: bool) -> str:
+    key = name, function.start_address
+    convention = exports.unsupported_hook_conventions.get(key)
+    if convention is not None:
+        raise HookError(
+            "unsupported-calling-convention",
+            f"hook {function.name!r} at {function.start_address:#x} has unsupported i386 calling "
+            f"convention {convention!r}. Hooks require the System V i386 ABI.",
+        )
+    declaration = exports.function_declarations.get(key)
+    if declaration is not None:
+        return declaration
+    if manifest:
+        raise HookError(
+            "missing-prototype",
+            f"raw manifest has no declaration for hook {name!r}. "
+            "Add a C function prototype to its 'declaration' field.",
+        )
+    signature = exports.unsupported_hook_prototypes.get(key)
+    if signature is not None:
+        raise HookError(
+            "unsupported-prototype",
+            f"Ghidra XML export has no usable prototype for {function.name!r} at {function.start_address:#x}. "
+            f"Recr cannot translate the exported signature {signature!r} into a hook declaration.",
+        )
+    raise HookError(
+        "missing-prototype",
+        f"Ghidra XML export has no usable prototype for {function.name!r} at {function.start_address:#x}. "
+        "Use 'Commit Params/Return' in Ghidra's Decompiler and export the XML again.",
+    )
 
 
 def _force_hook_hint(name: str) -> str:
     return f"Use @@{name} to override this check. This is risky if a jump or pointer needs the overwritten bytes."
+
+
+def _warn_type_assumptions(
+    label: str, assumptions: frozenset[tuple[str, str]], diagnostics: Diagnostics,
+) -> None:
+    if assumptions:
+        substitutions = ", ".join(f"{original} as {replacement}" for original, replacement in sorted(assumptions))
+        diagnostics.warn(f"{label} treats Ghidra {substitutions}. Verify the original ABI.", UNDEFINED_TYPE)
 
 
 def _hook(
@@ -125,11 +181,16 @@ def _hook(
         and limit <= segment.start + segment.size
         for segment in exports.segments
     ):
-        raise ValueError(f"{label} is not in file-backed executable memory. Its extent ends at {limit:#x} (exclusive)")
+        raise HookError(
+            "non-executable-extent",
+            f"{label} is not in file-backed executable memory. Its extent ends at {limit:#x} (exclusive)",
+        )
     try:
         uplifter.uplift_function(function, require_terminator=not force)
     except FunctionFallthroughError as exc:
-        raise ValueError(f"{exc}. {_force_hook_hint(name)}") from exc
+        raise HookError("extent-fallthrough", f"{exc}. {_force_hook_hint(name)}") from exc
+    except ValueError as exc:
+        raise HookError("invalid-extent" if isinstance(exc, FunctionExtentError) else "uplift", str(exc)) from exc
     target = exports.target
     pad = target.landing_pad
     if pad and binary.read(entry, min(function.length, len(pad))) != pad:
@@ -137,31 +198,57 @@ def _hook(
     start = entry + len(pad)
     end = start
     stolen = []
+    first_block = function.basic_blocks[0].instructions
     if not force and function.has_unk_local_reference():
-        source = next(ref.from_.value for ref in function.outgoing_references if ref.to.kind is AddressKind.UNK_LOCAL)
-        raise ValueError(
-            f"{label} has unresolved local control flow from {source:#x}. "
-            f"The entry window cannot be verified. {_force_hook_hint(name)}"
+        unresolved = {
+            ref.from_.value for ref in function.outgoing_references if ref.to.kind is AddressKind.UNK_LOCAL
+        }
+        tail = first_block[-1]
+        import_thunk = (
+            isinstance(binary, PE) and unresolved == {start} and tail.address == start
+            and tail.address + tail.length == limit and pe_link.import_tail_jump(binary, tail)
         )
+<<<<<<< Updated upstream
     # A compressed conditional branch can end the first block before there
     # is room for a JAL. Continue along its fallthrough to cover whole instructions.
     blocks = function.basic_blocks if target.compressed else function.basic_blocks[:1]
     for instruction in chain.from_iterable(block.instructions for block in blocks):
+=======
+        if not import_thunk:
+            raise HookError(
+                "unresolved-local-flow",
+                f"{label} has unresolved local control flow from {min(unresolved):#x}. "
+                f"The entry window cannot be verified. {_force_hook_hint(name)}"
+            )
+    for instruction in first_block:
+>>>>>>> Stashed changes
         if instruction.address < start:
             continue
-        if instruction.type is InstructionType.RET:
-            break
+        if instruction.type is InstructionType.RET and target.machine in X86_MACHINES:
+            data = instruction.original_data
+            if data not in (b"\xc3", b"\xf3\xc3") and not (len(data) == 3 and data[0] == 0xc2):
+                break
+        branch = instruction.type is InstructionType.BRANCH
+        direct = branch and instruction.flows_to and instruction.flows_to[0].kind is AddressKind.ABSOLUTE
         if target.machine == "EM_ARM" and (
-            instruction.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT, InstructionType.BRANCH)
+            instruction.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT)
+            or (branch and not direct)
             or instruction.context_dependent
             or it_mask(int.from_bytes(instruction.original_data, "little"), instruction.length)
         ):
-            raise ValueError(f"{label} cannot move Thumb control flow or an IT block at {instruction.address:#x}")
+            raise HookError(
+                "entry-control-flow",
+                f"{label} cannot move Thumb control flow or an IT block at {instruction.address:#x}",
+            )
         if target.machine == "EM_AARCH64" and (
-            instruction.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT, InstructionType.BRANCH)
+            instruction.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT)
+            or (branch and not direct)
             or instruction.context_dependent
         ):
-            raise ValueError(f"{label} cannot move AArch64 control flow or a context-dependent instruction at {instruction.address:#x}")
+            raise HookError(
+                "entry-control-flow",
+                f"{label} cannot move AArch64 control flow or a context-dependent instruction at {instruction.address:#x}",
+            )
         stolen.append(instruction)
         end += instruction.length
         if end - start >= target.jump_size:
@@ -169,26 +256,39 @@ def _hook(
         if target.compressed and uplifter.isa.fallthrough_target(instruction) != end:
             break
     if end - start < target.jump_size:
-        raise ValueError(f"{label} has no {target.jump_size}-byte entry window. Only {end - start} usable bytes from {start:#x}")
+        raise HookError(
+            "short-entry-window",
+            f"{label} has no {target.jump_size}-byte entry window. Only {end - start} usable bytes from {start:#x}",
+        )
     reference = min((address for address in exports.references if start < address < end), default=None)
     window = f"[{start:#x}, {end:#x})"
     if isinstance(binary, (ELF, PE)):
         loader = binary.patch_metadata if isinstance(binary, PE) else binary.loader_metadata
         if any(lo < end and start < hi for lo, hi in loader.ranges):
-            raise ValueError(f"{label} overlaps {type(binary).__name__} loader bytes in its entry window {window}")
+            raise HookError(
+                "loader-overlap", f"{label} overlaps {type(binary).__name__} loader bytes in its entry window {window}",
+            )
         reference = min((address for address in loader.targets if start < address < end), default=reference)
     case_address = min((
         max(entry, case_start) for case_start, case_end in switch_case_ranges
         if case_start < end and entry < case_end
     ), default=None)
     if case_address is not None:
-        raise ValueError(f"{label} overlaps a Ghidra switch case at {case_address:#x} in its entry span [{entry:#x}, {end:#x})")
+        raise HookError(
+            "switch-case-overlap",
+            f"{label} overlaps a Ghidra switch case at {case_address:#x} in its entry span [{entry:#x}, {end:#x})",
+        )
     if reference is not None:
-        raise ValueError(f"hook {function.name!r} has a reference into its entry window {window} at {reference:#x}")
+        raise HookError(
+            "entry-reference", f"hook {function.name!r} has a reference into its entry window {window} at {reference:#x}",
+        )
     for symbol, address_set in exports.addresses.items():
         address = min((candidate for candidate in address_set if start < candidate < end), default=None)
         if address is not None:
-            raise ValueError(f"hook {function.name!r} has a symbol inside its entry window {window}. {symbol!r} points to {address:#x}")
+            raise HookError(
+                "entry-symbol",
+                f"hook {function.name!r} has a symbol inside its entry window {window}. {symbol!r} points to {address:#x}",
+            )
     for block in function.basic_blocks:
         for instruction in block.instructions:
             if instruction.type not in (InstructionType.CALL, InstructionType.BRANCH):
@@ -199,15 +299,64 @@ def _hook(
             if start < destination < end or (
                 instruction.type is InstructionType.BRANCH and entry <= destination <= start
             ):
-                raise ValueError(
+                raise HookError(
+                    "entry-local-control-flow",
                     f"{label} has control flow into its entry window {window} "
                     f"from instruction {instruction.address:#x} to {destination:#x}"
                 )
     try:
         unwind = pe_link.trampoline_unwind(binary, entry, stolen) if isinstance(binary, PE) else b""
     except ValueError as exc:
-        raise ValueError(f"{label}. {exc}") from exc
+        raise HookError("unwind", f"{label}. {exc}") from exc
     return Hook(name, start, tuple(stolen), pad, unwind)
+
+
+def _hook_reference_errors(
+    image: Binary, isa: ISA, target: Target, interior: Mapping[int, Sequence[Hook]],
+    selected: dict[str, Function], forced: frozenset[str],
+) -> Iterator[tuple[str, HookError]]:
+    scan_interior = target.position_independent or isinstance(image, PE) or target.machine == "EM_386"
+    if not interior or not (target.machine == "EM_ARM" or scan_interior):
+        return
+    pointer_targets = frozenset(
+        address for address, hooks in interior.items() if any(hook.name not in forced for hook in hooks)
+    )
+    if (isinstance(image, PE) or target.machine in ("EM_386", "EM_ARM")) and pointer_targets:
+        for start, size in image.mapped_ranges():
+            for source, destination in isa.iter_pointer_references(image, start, start + size, pointer_targets):
+                for hook in interior[destination]:
+                    if hook.name not in forced and not hook.start <= source < hook.resume:
+                        yield hook.name, HookError(
+                            "possible-entry-pointer",
+                            f"hook {hook.name!r} has a possible pointer from {source:#x} into its entry window "
+                            f"at {destination:#x}. {_force_hook_hint(hook.name)}",
+                        )
+    instruction_starts = {
+        name: {instruction.address for block in function.basic_blocks for instruction in block.instructions}
+        for name, function in selected.items()
+    } if scan_interior else {}
+    ranges = (
+        image.executable_file_ranges() if isinstance(image, (ELF, PE)) and scan_interior
+        else [(start, start + size) for start, size in image.mapped_ranges()]
+    )
+    targets = frozenset(interior)
+    for start, end in ranges:
+        references = chain(
+            isa.iter_address_references(image, start, end, targets),
+            isa.iter_control_flow_references(image, start, end, targets),
+        )
+        for source, destination in references:
+            for hook in interior[destination]:
+                if scan_interior:
+                    function = selected[hook.name]
+                    entry = function.start_address
+                    if entry <= source < entry + function.length and source not in instruction_starts[hook.name]:
+                        continue
+                if not hook.start <= source < hook.resume:
+                    yield hook.name, HookError(
+                        "scanned-entry-reference",
+                        f"hook {hook.name!r} has a reference from {source:#x} into its entry window at {destination:#x}",
+                    )
 
 
 def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow:
@@ -234,22 +383,30 @@ def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow
                 upper = min(upper, base + limit)
     elif target.machine == "EM_ARM":
         for instruction in hook.instructions:
+            word = int.from_bytes(instruction.original_data, "little")
+            bias = instruction.address - hook.start + 4
+            if instruction.type is InstructionType.BRANCH:
+                branch = thumb_branch_encoding(word, instruction.length)
+                if branch is not None:
+                    destination = instruction.flows_to[0].value
+                    lo, hi = branch.displacement_range.sources(destination)
+                    lower = max(lower, lo - bias)
+                    upper = min(upper, hi - bias)
+                continue
             if instruction.type is not InstructionType.PC_RELATIVE:
                 continue
-            word = int.from_bytes(instruction.original_data, "little")
             offset = pc_data_offset(word, instruction.length)
             if offset is None:
                 continue
             destination = ((instruction.address + 4) & ~3) + offset
             lo, hi = pc_data_displacement_range(word, instruction.length)
-            bias = instruction.address - hook.start + 4
             # The PC used for literal loads and ADR is word-aligned.
             lower = max(lower, ((destination - hi + 3) & ~3) - bias)
             upper = min(upper, ((destination - lo) & ~3) + 3 - bias)
     elif target.machine == "EM_AARCH64":
         for instruction in hook.instructions:
             word = int.from_bytes(instruction.original_data, "little")
-            immediate = a64_data_immediate(word)
+            immediate = a64_branch_immediate(word) or a64_data_immediate(word)
             if immediate is None:
                 continue
             destination = immediate.target(word, instruction.address)
@@ -294,8 +451,11 @@ def _trampoline(hook: Hook, space: Space, isa: ISA, target: Target) -> Fragment:
                 fragment.permissions = space.take(index, address, window.size).flags
                 return fragment
     if failure is not None:
-        raise ValueError(f"no encodable trampoline placement for hook {hook.name!r}. {failure}") from failure
-    raise ValueError(
+        raise HookError(
+            "unencodable-trampoline", f"no encodable trampoline placement for hook {hook.name!r}. {failure}",
+        ) from failure
+    raise HookError(
+        "insufficient-trampoline-space",
         f"insufficient cleared executable space for {hook.name!r} trampoline ({window.size} contiguous bytes) "
         f"within jump range of its return to {hook.resume:#x}. "
         f"The trampoline {space.describe_capacity(target.alignment, 5, window.return_bounds)}"
@@ -344,21 +504,27 @@ def _check_trampoline_space(
         for function in parsed.functions if function.start_address not in protected
     )
     possible = Space(chain(declared_free, reclaimable))
-    errors = []
-    for hook in hooks:
-        window = _trampoline_window(hook, isa, target)
-        if next(possible.spans(window.size, window.alignment, 5, window.bounds, residue=window.residue), None) is not None:
-            continue
-        lower, upper = window.bounds
-        errors.append(
-            f"no possible trampoline placement for hook {hook.name!r} before compaction. "
-            f"Needs {window.size} contiguous file-backed executable bytes in an unprotected function "
-            f"or a manifest freed range, "
-            f"starting in [{lower:#x}, {upper:#x}] at an address congruent to "
-            f"{window.residue:#x} modulo {window.alignment:#x}"
-        )
+    errors = [
+        str(error) for hook in hooks
+        if (error := _trampoline_space_error(hook, possible, isa, target)) is not None
+    ]
     if errors:
         raise ValueError("\n  ".join(errors))
+
+
+def _trampoline_space_error(hook: Hook, possible: Space, isa: ISA, target: Target) -> HookError | None:
+    window = _trampoline_window(hook, isa, target)
+    if next(possible.spans(window.size, window.alignment, 5, window.bounds, residue=window.residue), None) is not None:
+        return None
+    lower, upper = window.bounds
+    return HookError(
+        "no-possible-trampoline-space",
+        f"no possible trampoline placement for hook {hook.name!r} before compaction. "
+        f"Needs {window.size} contiguous file-backed executable bytes in an unprotected function "
+        f"or a manifest freed range, "
+        f"starting in [{lower:#x}, {upper:#x}] at an address congruent to "
+        f"{window.residue:#x} modulo {window.alignment:#x}",
+    )
 
 
 
@@ -483,33 +649,17 @@ def _build(
     for name in names:
         try:
             function, ignored = _select_hook_function(name, exports.functions.get(name, []), diagnostics)
+            declarations[name] = _hook_declaration(
+                name, function, exports, manifest=args.re_file.suffix.lower() in YAML_EXTENSIONS,
+            )
+            _warn_type_assumptions(
+                f"hook {function.name!r} at {function.start_address:#x}",
+                exports.hook_type_assumptions.get((name, function.start_address), frozenset()),
+                diagnostics,
+            )
         except ValueError as exc:
             hook_errors[name] = str(exc)
             continue
-        key = name, function.start_address
-        convention = exports.unsupported_hook_conventions.get(key)
-        if convention is not None:
-            hook_errors[name] = (
-                f"hook {function.name!r} at {function.start_address:#x} has unsupported i386 calling "
-                f"convention {convention!r}. Hooks require the System V i386 ABI."
-            )
-            continue
-        declaration = exports.function_declarations.get(key)
-        if declaration is None:
-            if args.re_file.suffix.lower() in YAML_EXTENSIONS:
-                hook_errors[name] = (
-                    f"raw manifest has no declaration for hook {name!r}. "
-                    "Add a C function prototype to its 'declaration' field."
-                )
-            else:
-                hook_errors[name] = (
-                    f"Ghidra XML export has no usable prototype for {function.name!r} at {function.start_address:#x}. "
-                    "Ghidra does not always include function prototypes in exports. "
-                    "When editing the function in Ghidra, select 'Commit all return/parameter details' "
-                    "and export the XML again."
-                )
-            continue
-        declarations[name] = declaration
         selected[name] = function
         if ignored is not None:
             ignored_entries[name] = ignored.start_address
@@ -535,48 +685,14 @@ def _build(
     if errors:
         raise ValueError("\n  ".join(errors))
 
-    scan_interior = target.position_independent or isinstance(image, PE) or target.machine == "EM_386"
-    if (target.machine == "EM_ARM" or scan_interior) and hooks:
-        alignment = target.alignment
-        interior = {
-            address: hook for hook in hooks
-            for address in range(hook.start + alignment, hook.resume, alignment)
-        }
-        targets = frozenset(interior)
-        instruction_starts = {}
-        if scan_interior:
-            instruction_starts = {
-                name: {instruction.address for block in function.basic_blocks for instruction in block.instructions}
-                for name, function in selected.items()
-            }
-        ranges = (
-            image.executable_file_ranges() if isinstance(image, (ELF, PE)) and scan_interior
-            else [(start, start + size) for start, size in image.mapped_ranges()]
-        )
-        pointer_targets = frozenset(address for address, hook in interior.items() if hook.name not in forced)
-        if (isinstance(image, PE) or target.machine in ("EM_386", "EM_ARM")) and pointer_targets:
-            for start, size in image.mapped_ranges():
-                for source, destination in isa.iter_pointer_references(image, start, start + size, pointer_targets):
-                    hook = interior[destination]
-                    if not hook.start <= source < hook.resume:
-                        raise ValueError(
-                            f"hook {hook.name!r} has a possible pointer from {source:#x} into its entry window "
-                            f"at {destination:#x}. {_force_hook_hint(hook.name)}"
-                        )
-        for start, end in ranges if targets else ():
-            references = chain(
-                isa.iter_address_references(image, start, end, targets),
-                isa.iter_control_flow_references(image, start, end, targets),
-            )
-            for source, destination in references:
-                hook = interior[destination]
-                if scan_interior:
-                    function = selected[hook.name]
-                    entry = function.start_address
-                    if entry <= source < entry + function.length and source not in instruction_starts[hook.name]:
-                        continue
-                if not hook.start <= source < hook.resume:
-                    raise ValueError(f"hook {hook.name!r} has a reference from {source:#x} into its entry window at {destination:#x}")
+    alignment = target.alignment
+    interior = {
+        address: (hook,) for hook in hooks
+        for address in range(hook.start + alignment, hook.resume, alignment)
+    }
+    reference_error = next(_hook_reference_errors(image, isa, target, interior, selected, forced), None)
+    if reference_error is not None:
+        raise reference_error[1]
 
     compiler = args.cc or (
         os.environ.get("RECR_CFG_CC", "clang --target=x86_64-w64-windows-gnu") if target.guard_cf else target.compiler
@@ -585,8 +701,10 @@ def _build(
         guard = image.guard_cf
         if guard.dispatch:
             exports.addresses["__guard_dispatch_icall_fptr"] = {guard.dispatch}
+    shadowed_imports: set[str] = set()
     compiled = compile_rec(
         args.rec.resolve(), rewritten, names, declarations, flags, compiler, directory, target,
+        shadowed_imports=shadowed_imports,
     )
     try:
         extension = Object.read(compiled, target)
@@ -605,6 +723,10 @@ def _build(
             if target.guard_cf and name == "__guard_dispatch_icall_fptr" and name not in exports.addresses:
                 raise ValueError("the CFG image has no dispatch slot for extension indirect calls")
             imports[name] = exports.address(name, ignored_entry=ignored_entries.get(name))
+            if name not in selected and name not in shadowed_imports:
+                _warn_type_assumptions(
+                    f"import {name!r}", exports.import_type_assumptions.get(name, frozenset()), diagnostics,
+                )
         except ValueError as exc:
             section, relocation = next(
                 (section, relocation)
@@ -831,7 +953,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("-v", "--verbose", action="store_true")
     args, interspersed = parser.parse_known_intermixed_args(argv)
-    diagnostics = Diagnostics(parser.prog)
+    diagnostics = Diagnostics(parser.prog, overrides={UNDEFINED_TYPE: True})
     compiler_flags = diagnostics.configure(interspersed, RECR_WARNINGS, forward_groups=True) + flags
     if diagnostics.warnings_as_errors:
         compiler_flags.append("-Wl,--fatal-warnings")

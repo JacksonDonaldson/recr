@@ -82,7 +82,7 @@ class Diagnostics:
 
 def warning_help(options: dict[str, str]) -> str:
     return (
-        "Tool warnings (off by default)\n"
+        "Tool warnings (off by default unless marked)\n"
         "  -Wall / -Wno-all        enable / disable the warning group\n"
         "  -Werror / -Wno-error    promote / demote enabled warnings\n"
         "  -WNAME / -Wno-NAME      enable / disable an individual warning\n"

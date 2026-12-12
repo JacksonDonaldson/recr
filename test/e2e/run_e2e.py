@@ -40,6 +40,7 @@ from isa.aarch64 import AArch64ISA  # noqa: E402
 BUILD_ROOT = TEST_DIR / "build" / "e2e"
 GHIDRA_SCRIPT_DIR = TEST_DIR / "ghidra_scripts"
 GHIDRA_EXPORT_SCRIPT = GHIDRA_SCRIPT_DIR / "ExportGhidraXml.java"
+GHIDRA_PROTOTYPE_SCRIPT = GHIDRA_SCRIPT_DIR / "ExportGhidraPrototypes.java"
 
 PCRE2_REPO = "https://github.com/PCRE2Project/pcre2.git"
 PCRE2_TAG = "pcre2-10.49"
@@ -581,28 +582,31 @@ def _clear_ghidra_project(layout: Layout, project_name: str) -> None:
 
 
 def _ghidra_export(
-    layout: Layout, target: Target, name: str, *, processor: str | None = None,
+    layout: Layout, target: Target, name: str, *, processor: str | None = None, commit_prototypes: bool = False,
 ) -> Path:
     binary = _real_binary(layout, target, name)
-    output = layout.results / f"{name}.xml"
-    binary_digest = _sha256(binary)
-    script_digest = _sha256(GHIDRA_EXPORT_SCRIPT)
+    key = f"{name}.prototypes" if commit_prototypes else name
+    script = GHIDRA_PROTOTYPE_SCRIPT if commit_prototypes else GHIDRA_EXPORT_SCRIPT
+    output = layout.results / f"{key}.xml"
+    expected = {
+        "binary_sha256": _sha256(binary),
+        "script_sha256": _sha256(GHIDRA_EXPORT_SCRIPT),
+        "processor": processor,
+    }
+    if commit_prototypes:
+        expected["prototype_script_sha256"] = _sha256(script)
     exports = _read_json(layout.export_manifest)
-    record = exports.get(name)
-    if (
-        output.is_file()
-        and isinstance(record, dict)
-        and record.get("binary_sha256") == binary_digest
-        and record.get("script_sha256") == script_digest
-        and record.get("processor") == processor
-    ):
+    if output.is_file() and exports.get(key) == expected:
         print(f"reusing Ghidra export {output}")
         return output
 
-    project_name = f"codezip_e2e_{target.name}_{name}"
+    project_name = f"codezip_e2e_{target.name}_{key}"
     _clear_ghidra_project(layout, project_name)
+    # Headless Ghidra can report an error in a postscript with a zero exit status.
+    if output.exists():
+        output.unlink()
 
-    print(f"exporting {name} functions with Ghidra")
+    print(f"exporting {key} functions with Ghidra")
     _run(
         [
             str(_ghidra_headless()),
@@ -614,25 +618,21 @@ def _ghidra_export(
             "-scriptPath",
             str(GHIDRA_SCRIPT_DIR),
             "-postScript",
-            "ExportGhidraXml.java",
+            script.name,
             str(output),
             "-analysisTimeoutPerFile",
             "900",
             "-deleteProject",
         ],
         cwd=layout.root,
-        log_name=f"ghidra-{name}.log",
+        log_name=f"ghidra-{key}.log",
         logs=layout.logs,
     )
 
     if not output.is_file():
         _fail(f"Ghidra did not write {output}")
 
-    exports[name] = {
-        "binary_sha256": binary_digest,
-        "script_sha256": script_digest,
-        "processor": processor,
-    }
+    exports[key] = expected
     _write_json(layout.export_manifest, exports)
     return output
 

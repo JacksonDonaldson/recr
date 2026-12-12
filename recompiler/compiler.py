@@ -106,11 +106,23 @@ def _coff_link_flags(flags: list[str]) -> tuple[list[str], list[str]]:
     return compile_flags, link_flags
 
 
+def _optional_import(declaration: str) -> str:
+    # The import header includes symbols unrelated to the extension. A
+    # compiler without an optional float type can still compile those uses.
+    conditions = []
+    if re.search(r"\b_Float16\b", declaration):
+        conditions.append("defined(__FLT16_MANT_DIG__)")
+    if re.search(r"\b__float128\b", declaration):
+        conditions.append("(defined(__SIZEOF_FLOAT128__) || defined(__FLOAT128__))")
+    if conditions:
+        return f"#if {' && '.join(conditions)}\n{declaration}\n#endif"
+    return declaration
+
 
 def compile_rec(
     source: Path, rewritten: str, hooks: tuple[str, ...],
     declarations: dict[str, str], flags: list[str], compiler: str, directory: Path,
-    target: Target,
+    target: Target, *, shadowed_imports: set[str] | None = None,
 ) -> Path:
     header = directory / "imports.h"
     translation_unit = directory / "extension.c"
@@ -170,7 +182,7 @@ def compile_rec(
     while True:
         header.write_text(
             "#include <stddef.h>\n#include <stdint.h>\ntypedef __PTRDIFF_TYPE__ ssize_t;\n"
-            + "\n".join(imported.values()) + "\n"
+            + "\n".join(_optional_import(declaration) for declaration in imported.values()) + "\n"
             + '#pragma GCC diagnostic push\n#pragma GCC diagnostic error "-Wstrict-prototypes"\n'
             + hook_declarations + "\n#pragma GCC diagnostic pop\n",
             encoding="utf-8",
@@ -196,5 +208,7 @@ def compile_rec(
                 f"using {shlex.join(driver)} (exit status {result.returncode}).",
                 result,
             )
+        if shadowed_imports is not None:
+            shadowed_imports.update(overridden)
         for name in overridden:
             del imported[name]

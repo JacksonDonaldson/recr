@@ -72,6 +72,42 @@ Set `ZIG`, `RISCV32_CC`, `RISCV32_QEMU`, `RISCV64_CC`, `RISCV64_QEMU`,
 `RISCV64_SYSROOT`, or `CORTEX_M3_CC` to override tool locations.
 Artifacts and logs live under `test/build/e2e/recr-pcre2/<arch>/`.
 
+### Ghidra hook eligibility audit
+
+```sh
+make -C test e2e-hook-audit
+make -C test e2e-hook-audit ARCH=riscv32
+make -C test e2e-hook-audit REUSE_BUILDS=1
+```
+
+This opt-in target audits the pinned recr `pcre2test` builds for all six ELF
+architectures and the four Windows PE variants. After Ghidra auto-analysis,
+`ExportGhidraPrototypes.java` commits the decompiler's parameter and return
+types before exporting XML. It preserves imported and user-defined signatures
+and leaves thunks to inherit the signatures of their destinations. The Ghidra
+log lists commit counts and any decompilation or commit failures.
+The denominator includes every exported function record, including
+artificial externals, switch labels, and records the parser skips. The audit
+tests each function independently and counts its first rejection reason for
+each of `@` and `@@`. The `@@` count includes functions that also pass with
+`@`, and the report lists how many are eligible only with `@@`.
+The RV32 import selects Ghidra's standard RISC-V language, as in `e2e-riscv32`.
+
+An eligible entry has a usable exported declaration, passes recr's entry and
+reference checks, and has an encodable trampoline in the upper bound on
+reclaimable executable space. Actual placement also depends on compaction and
+the compiled extension's requirements. The audit reads the original binary and
+uses the recr build prerequisites through Ghidra export. It requires no target
+emulator. `REUSE_BUILDS=1` uses existing workload binaries from the pinned source
+checkouts and reuses Ghidra exports keyed by binary and export-script hashes.
+
+The audit reports absent prototypes and exported signatures that recr cannot
+translate as distinct rejection reasons. Counts and percentages are printed and saved in
+`test/build/e2e/recr-pcre2/hook-audit-summary.json`. Each audited architecture
+also gets `results/hook-audit.json` with per-function diagnostics and hashes
+of the inputs. The prototype-committed XML is cached as
+`results/<binary>.prototypes.xml`.
+
 ### Windows PE pcre2test
 
 ```sh

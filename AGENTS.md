@@ -66,9 +66,9 @@ Run the listed pcre2 targets with `make -C test <target>`.
 | x86-64 ELF and raw | Function removal and outlining, optional CUDA | Fixed-width entry jumps and trampolines. Dynamic ELF calls use existing PLT entries. | `e2e`, `e2e-recr` |
 | Little-endian RV32 ELF and raw | Function removal and outlining, optional CUDA | Fixed-width jumps must reach their targets. Compressed entry windows may span a conditional branch and its fallthrough. Raw manifests declare the ISA and ABI. | `e2e-riscv32`, `e2e-recr` |
 | Little-endian RV64 ELF and raw | Same as RV32 | Same hook and placement limits as RV32. | `e2e-riscv`, `e2e-recr` |
-| Cortex-M3 soft-float ELF and raw | Function removal and LR-safe Thumb outlining, optional CUDA | Thumb B.W hooks require contiguous extension sections. Entry windows containing IT blocks or control transfers are rejected. | `e2e-cortex-m3`, `e2e-recr` |
-| Little-endian AArch64 LP64 ELF and raw | Function removal and X30-safe A64 outlining, optional CUDA | A64 B hooks require contiguous extension sections. GNU branch protection properties and context-dependent entry instructions are rejected. | `e2e-aarch64`, `e2e-recr ARCH=aarch64` |
-| AMD64 PE32+ EXE and DLL | Function removal outside protected loader and unwind ranges | Unsigned native images, including classic CFG. COFF sections and replacement tables require contiguous cleared space. CFG extensions use Windows-targeted Clang. | `e2e-recr-pe`, `e2e-recr-pe-cfg` |
+| Cortex-M3 soft-float ELF and raw | Function removal and LR-safe Thumb outlining, optional CUDA | Thumb B.W hooks require contiguous extension sections. Direct branches and returns can be relocated. Calls, indirect branches, and IT blocks are rejected in entry windows. | `e2e-cortex-m3`, `e2e-recr` |
+| Little-endian AArch64 LP64 ELF and raw | Function removal and X30-safe A64 outlining, optional CUDA | A64 B hooks require contiguous extension sections. Direct branches and returns can be relocated. GNU branch protection properties and context-dependent entry instructions are rejected. | `e2e-aarch64`, `e2e-recr ARCH=aarch64` |
+| AMD64 PE32+ EXE and DLL | Function removal outside protected loader and unwind ranges | Unsigned native images, including classic CFG and leaf IAT thunks. COFF sections and replacement tables require contiguous cleared space. CFG extensions use Windows-targeted Clang. | `e2e-recr-pe`, `e2e-recr-pe-cfg` |
 
 - x86-64, RISC-V, and AArch64 support dynamic ELF executables, PIE, and shared
   objects. Extension fixups requiring new loader relocations are rejected.
@@ -83,7 +83,15 @@ Run the listed pcre2 targets with `make -C test <target>`.
 - PE rejects CLR images and load configuration features outside classic CFG.
 - `.rec` hooks marked `@@` can override fallthrough past the declared function
   extent, unresolved local flow, and heuristic pointer matches.
-- Codezip and recr warnings are opt-in and have individual `-W` switches.
+- Ghidra hook declarations resolve typedef chains, target-specific scalars,
+  Windows typedefs, Zig pointer spellings, pointers to arrays and opaque
+  types, and known Zig and C aggregates whose layouts match the export.
+- `e2e-hook-audit` reports `@` and `@@` eligibility and rejection reasons for
+  Ghidra's auto-analyzed recr pcre2test builds after committing decompiler
+  prototypes.
+- Codezip and recr warnings have individual `-W` switches. Recr enables
+  `-Wundefined-type` by default when a hook or import uses an unsigned integer
+  for a Ghidra undefined type. Other tool warnings are opt-in.
   Recr forwards compiler and linker diagnostics and supports `-Werror`.
 - Parsed SLEIGH tables are reused within a process and cached on disk across
   runs. `--cold-cache` starts a fresh process and bypasses the saved caches.

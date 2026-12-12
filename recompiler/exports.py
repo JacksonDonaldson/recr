@@ -15,29 +15,22 @@ from binary.pe import PE
 from ir import Function
 from parsers.ghidra_xml import _parse_hex, is_switch_case
 from recompiler import aarch64, riscv, x86
+from recompiler.ghidra_types import CType, GhidraTypes, IDENTIFIER
 from recompiler.target import X86_64, X86_MACHINES, Target, executable_target
 
 
-IDENTIFIER = re.compile(r"[A-Za-z_]\w*", re.ASCII)
-_SCALAR = re.compile(
-    r"(?:(?:const|volatile)\s+)*(?:void|_Bool|char|short|int|long|float|double|"
-    r"unsigned|signed|u?int(?:8|16|32|64)_t|size_t|ssize_t|u?intptr_t)"
-    r"(?:\s+(?:char|short|int|long|double))*"
-    r"(?:\s*\*\s*(?:const\s*)?)*"
-)
-_TYPE_NAMES = {
-    "bool": "_Bool", "byte": "unsigned char", "sbyte": "signed char",
-    "uchar": "unsigned char", "ushort": "unsigned short", "uint": "unsigned int",
-    "ulong": "unsigned long", "longlong": "long long",
-    "ulonglong": "unsigned long long", "word": "uint16_t", "dword": "uint32_t",
-    "qword": "uint64_t",
-}
 _I386_UNSUPPORTED_CONVENTIONS = {
     "MSABI", "__cdeclf", "__cdecl16far", "__cdecl16near", "__fastcall",
     "__pascal", "__regcall", "__register", "__regparm1", "__regparm2", "__regparm3",
     "__stdcall", "__stdcall16far", "__stdcall16near", "__thiscall", "__vectorcall",
     "abi-internal", "abi0", "processEntry", "syscall",
 }
+_RUNTIME_VALUE_RESULT = re.compile(
+    r"__(?:(?:add|sub|mul|div)[htx]f3|(?:mul|div)[hsdtx]c3|neg[htx]f2|powixf2|"
+    r"fix(?:uns)?[htx]fti|"
+    r"(?:ceil|cos|exp2?|fabs|floor|fmax|fmin|fmod|log(?:10|2)?|round|sin|sqrt|tan|trunc)x)"
+)
+_WIDE_ATOMIC = re.compile(r"__atomic_(?:compare_exchange|exchange|load|store|fetch_[a-z]+)_16")
 
 
 @dataclass(frozen=True)
@@ -58,6 +51,9 @@ class Exports:
     target: Target = X86_64
     function_declarations: dict[tuple[str, int], str] = field(default_factory=dict)
     unsupported_hook_conventions: dict[tuple[str, int], str] = field(default_factory=dict)
+    unsupported_hook_prototypes: dict[tuple[str, int], str] = field(default_factory=dict)
+    hook_type_assumptions: dict[tuple[str, int], frozenset[tuple[str, str]]] = field(default_factory=dict)
+    import_type_assumptions: dict[str, frozenset[tuple[str, str]]] = field(default_factory=dict)
 
     def address(self, name: str, *, ignored_entry: int | None = None) -> int:
         values = self.addresses.get(name, set())
@@ -71,22 +67,22 @@ class Exports:
         return next(iter(values))
 
 
-def _type(text: str, typedefs: dict[str, str]) -> str | None:
-    tokens = re.findall(r"[A-Za-z_]\w*|\*|[^\s]", text)
-    words = []
-    for word in tokens:
-        seen = set()
-        while word in typedefs and word not in seen:
-            seen.add(word)
-            word = typedefs[word]
-        words.append(_TYPE_NAMES.get(word, word))
-    value = " ".join(words)
-    return value if _SCALAR.fullmatch(value) else None
+def _formal_type(text: str, types: GhidraTypes, metadata: ET.Element | None) -> CType | None:
+    namespace = None
+    if metadata is not None and text.split() == metadata.get("DATATYPE", "").split():
+        namespace = metadata.get("DATATYPE_NAMESPACE")
+    return types.resolve(text, namespace)
+
+
+def _declare(name: str, datatype: CType) -> str:
+    forwards = "".join(f"{tag};\n" for tag in sorted(datatype.tags))
+    definitions = "".join(f"{definition}\n" for definition in sorted(datatype.definitions))
+    return f"{forwards}{definitions}extern {datatype.render(name)};"
 
 
 def _riscv_receiver(
     function: ET.Element, target: Target, structures: dict[str, set[str]],
-) -> str | None:
+) -> CType | None:
     receivers = function.findall("REGISTER_VAR[@NAME='this']")
     if target.machine != "EM_RISCV" or len(receivers) != 1 or receivers[0].get("REGISTER") != "a0":
         return None
@@ -97,62 +93,105 @@ def _riscv_receiver(
     return pointer[1]
 
 
+def _signature_match(name: str, text: str) -> re.Match[str] | None:
+    return re.search(rf"\b(?:[A-Za-z_]\w*::)*{re.escape(name)}\s*\((.*)\)\s*$", text)
+
+
+def _parameters(text: str) -> list[str]:
+    # Zig datatype names can contain nested parentheses and commas.
+    parameters = []
+    depth = start = 0
+    for index, char in enumerate(text):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth < 0:
+                return []
+        elif char == "," and depth == 0:
+            parameters.append(text[start:index].strip())
+            start = index + 1
+    return [*parameters, text[start:].strip()] if depth == 0 else []
+
+
 def _signature(
     name: str, function: ET.Element, definition: ET.Element | None,
-    typedefs: dict[str, str], *, for_hook: bool = False, receiver: str | None = None,
-) -> str | None:
-    text = function.findtext("TYPEINFO_CMT", "")
-    match = re.search(rf"\b(?:[A-Za-z_]\w*::)*{re.escape(name)}\s*\((.*)\)\s*$", text)
-    if "__thiscall" in text.partition("(")[0].split() and receiver is None:
+    types: GhidraTypes, *, for_hook: bool = False, receiver: str | None = None,
+) -> CType | None:
+    # These runtime interfaces use a 128-bit integer by value, even when
+    # Ghidra recovered only the pointer operands on a 32-bit target.
+    if types.target.bits == 32 and _WIDE_ATOMIC.fullmatch(name):
         return None
+    text = function.findtext("TYPEINFO_CMT", "")
+    match = _signature_match(name, text)
+    if match is not None and "__thiscall" in text[:match.start()].split() and receiver is None:
+        return None
+    fields = definition.findall("PARAMETER") if definition is not None else []
+    metadata = definition if definition is not None else function
+    result = metadata.find("RETURN_TYPE")
     if for_hook:
         if match is None:
             return None
         # RETURN_TYPE describes storage after ABI lowering. The comment holds the formal signature.
-        result_type = re.sub(r"\s+__(?:stdcall|cdecl|thiscall)\s*$", "", text[:match.start()])
+        conventions = "stdcall|cdecl|thiscall"
+        if types.target.pe_image_base is not None:
+            conventions += "|fastcall"
+        result_type = re.sub(rf"\s+__(?:{conventions})\s*$", "", text[:match.start()])
+        returned = _formal_type(result_type.strip(), types, result)
     else:
-        metadata = definition if definition is not None else function
-        result = metadata.find("RETURN_TYPE")
         if result is None:
             return None
-        result_type = result.get("DATATYPE", "")
-    returned = _type(result_type, typedefs)
+        if definition is None and (
+            function.find("REGISTER_VAR[@NAME='__return_storage_ptr__']") is not None
+            or function.find("STACK_FRAME/STACK_VAR[@NAME='__return_storage_ptr__']") is not None
+        ):
+            # Only the formal signature can distinguish an indirect ABI
+            # result from a function that returns a pointer.
+            return None
+        returned = types.resolve(result.get("DATATYPE", ""), result.get("DATATYPE_NAMESPACE"))
     if returned is None:
         return None
+    # Auto-analysis can omit the indirect result of a compiler runtime helper.
+    # A void prototype for a value-returning helper would shift its arguments.
+    if returned.render() == "void" and _RUNTIME_VALUE_RESULT.fullmatch(name):
+        return None
     arguments = []
-    if definition is not None:
-        for parameter in definition.findall("PARAMETER"):
-            argument = _type(parameter.get("DATATYPE", ""), typedefs)
+    if definition is not None and not for_hook:
+        for parameter in fields:
+            argument = types.resolve(parameter.get("DATATYPE", ""), parameter.get("DATATYPE_NAMESPACE"))
             if argument is None:
                 return None
             arguments.append(argument)
     else:
         if match is None:
             return None
-        parameters = [parameter.strip() for parameter in match[1].split(",")]
+        parameters = _parameters(match[1])
+        if not parameters:
+            return None
         if for_hook and (
             "" in parameters or ("void" in parameters and parameters != ["void"])
             or "..." in parameters[:-1] or (parameters == ["..."] and receiver is None)
         ):
             return None
-        for parameter in parameters:
+        for index, parameter in enumerate(parameters):
             if not parameter or parameter in ("void", "..."):
                 continue
-            argument = _type(parameter, typedefs)
+            field = fields[index] if len(fields) == len(parameters) - (parameters[-1] == "...") else None
+            argument = _formal_type(parameter, types, field)
             if argument is None:
-                argument = _type(re.sub(r"[A-Za-z_]\w*$", "", parameter).strip(), typedefs)
+                argument = _formal_type(re.sub(r"[A-Za-z_]\w*$", "", parameter).strip(), types, field)
             if argument is None:
                 return None
             arguments.append(argument)
     if re.search(r"\.\.\.\s*\)\s*$", text):
-        arguments.append("...")
-    if not for_hook and name == "printf" and arguments == ["char *", "..."]:
-        arguments[0] = "const char *"
+        arguments.append(CType("...{}"))
+    if not for_hook and name == "printf" and [argument.render() for argument in arguments] == ["char *", "..."]:
+        arguments[0] = CType("const char * {}")
     if receiver is not None:
         # Ghidra omits the automatic receiver from TYPEINFO_CMT.
-        arguments.insert(0, f"struct {receiver} *")
-        return f"struct {receiver};\nextern {returned} {name}({', '.join(arguments)});"
-    return f"extern {returned} {name}({', '.join(arguments) or 'void'});"
+        tag = f"struct {receiver}"
+        arguments.insert(0, CType(f"{tag} * {{}}", frozenset({tag})))
+    return returned.function(arguments)
 
 
 def read_exports(binary: Path, xml: Path, functions: list[Function], *, bias: int = 0,
@@ -197,7 +236,7 @@ def read_ghidra_exports(
     imports = imports or {}
     dll_imports = dll_imports or {}
     root = ET.parse(xml).getroot() if program is None else program
-    typedefs = {e.get("NAME", ""): e.get("DATATYPE", "") for e in root.findall("DATATYPES/TYPE_DEF")}
+    types = GhidraTypes(root, target)
     structures: dict[str, set[str]] = defaultdict(set)
     for structure in root.findall("DATATYPES/STRUCTURE"):
         structures[structure.get("NAME", "")].add(structure.get("NAMESPACE", "/"))
@@ -220,9 +259,17 @@ def read_ghidra_exports(
                 ) from exc
     by_name: dict[str, list[Function]] = defaultdict(list)
     addresses: dict[str, set[int]] = defaultdict(set)
-    prototypes: dict[str, set[str]] = defaultdict(set)
+    prototypes: dict[str, dict[str, frozenset[tuple[str, str]]]] = defaultdict(dict)
     function_declarations: dict[tuple[str, int], str] = {}
     unsupported_hook_conventions: dict[tuple[str, int], str] = {}
+    unsupported_hook_prototypes: dict[tuple[str, int], str] = {}
+    hook_type_assumptions = {}
+    import_type_assumptions = {}
+
+    def add_prototype(name: str, declaration: str, datatype: CType) -> None:
+        choices = prototypes[name]
+        choices[declaration] = choices.get(declaration, frozenset()) | datatype.assumptions
+
     for function in functions:
         name = function.name.rpartition("::")[2]
         if not IDENTIFIER.fullmatch(name):
@@ -232,22 +279,28 @@ def read_ghidra_exports(
         node = function_nodes.get(function.start_address)
         if node is None:
             raise ValueError(f"no typed entry for {function.name!r} at {function.start_address:#x} in {xml}")
-        signature_head = node.findtext("TYPEINFO_CMT", "").partition("(")[0]
-        head = signature_head.rsplit(None, 2)
+        signature = node.findtext("TYPEINFO_CMT", "").strip()
+        match = _signature_match(name, signature)
+        signature_head = signature[:match.start()] if match is not None else signature.partition("(")[0]
+        head = signature_head.rsplit(None, 1)
         key = name, function.start_address
-        if target.machine == "EM_386" and len(head) == 3 and head[1] in _I386_UNSUPPORTED_CONVENTIONS:
+        if target.machine == "EM_386" and len(head) == 2 and head[1] in _I386_UNSUPPORTED_CONVENTIONS:
             unsupported_hook_conventions[key] = head[1]
             continue
         thiscall = "__thiscall" in signature_head.split()
         receiver = _riscv_receiver(node, target, structures) if thiscall else None
         # Named datatypes can be shared by multiple entries and omit variadic details.
-        hook_declaration = _signature(name, node, None, typedefs, for_hook=True, receiver=receiver)
-        if hook_declaration:
-            function_declarations[key] = hook_declaration
         definition = definitions.get(function.name, definitions.get(name))
-        declaration = hook_declaration if thiscall else _signature(name, node, definition, typedefs)
+        hook_declaration = _signature(name, node, definition, types, for_hook=True, receiver=receiver)
+        if hook_declaration:
+            function_declarations[key] = _declare(name, hook_declaration)
+            if hook_declaration.assumptions:
+                hook_type_assumptions[key] = hook_declaration.assumptions
+        elif signature:
+            unsupported_hook_prototypes[key] = signature
+        declaration = hook_declaration if thiscall else _signature(name, node, definition, types) or hook_declaration
         if declaration:
-            prototypes[name].add(declaration)
+            add_prototype(name, _declare(name, declaration), declaration)
 
     for node in root.findall("FUNCTIONS/FUNCTION"):
         qualified = node.get("NAME", "")
@@ -256,14 +309,11 @@ def read_ghidra_exports(
         name = qualified.removeprefix("<EXTERNAL>::")
         if not IDENTIFIER.fullmatch(name) or name not in imports:
             continue
-        declaration = _signature(name, node, definitions.get(name), typedefs)
+        declaration = _signature(name, node, definitions.get(name), types)
         if declaration:
-            prototypes[name].add(declaration)
+            add_prototype(name, _declare(name, declaration), declaration)
 
-    data_types = {
-        node.get("ADDRESS"): node.get("DATATYPE", "")
-        for node in root.findall("DATA/DEFINED_DATA")
-    }
+    data_types = {node.get("ADDRESS"): node for node in root.findall("DATA/DEFINED_DATA")}
     for node in root.findall("SYMBOL_TABLE/SYMBOL"):
         name = node.get("NAME", "")
         raw_address = node.get("ADDRESS", "")
@@ -276,32 +326,38 @@ def read_ghidra_exports(
         if not any(s.start <= address < s.start + s.memory_size for s in segments):
             continue
         addresses[name].add(address)
-        datatype = data_types.get(raw_address)
-        if not datatype:
+        data = data_types.get(raw_address)
+        if data is None or not (datatype := data.get("DATATYPE")):
             continue
         if datatype == "string":
-            prototypes[name].add(f"extern char {name}[];")
+            add_prototype(name, f"extern char {name}[];", CType("char {}"))
             continue
         array = re.fullmatch(r"(.+?)\s*((?:\[\d+\])+)", datatype)
-        datatype = _type(array[1] if array else datatype, typedefs)
-        if datatype:
+        represented = types.resolve(array[1] if array else datatype, data.get("DATATYPE_NAMESPACE"))
+        if represented:
             suffix = array[2] if array else ""
-            prototypes[name].add(f"extern {datatype} {name}{suffix};")
+            add_prototype(name, _declare(name + suffix, represented), represented)
     for name, stubs in imports.items():
         addresses[name].update(stubs)
-    declarations = {
-        name: next(iter(values)) for name, values in prototypes.items()
-        if len(values) == 1 and len(addresses[name]) == 1
-    }
+    declarations = {}
+    for name, choices in prototypes.items():
+        if len(choices) == 1 and len(addresses[name]) == 1:
+            (declaration, assumptions), = choices.items()
+            declarations[name] = declaration
+            if assumptions:
+                import_type_assumptions[name] = assumptions
     for node in root.findall("FUNCTIONS/FUNCTION"):
         qualified = node.get("NAME", "")
         namespace, _, name = qualified.rpartition("::")
         if not namespace or not IDENTIFIER.fullmatch(name) or name not in dll_imports or name in declarations:
             continue
-        declaration = _signature(name, node, definitions.get(name), typedefs)
+        declaration = _signature(name, node, definitions.get(name), types)
         if declaration and not addresses[name] and len(dll_imports[name]) == 1:
-            addresses[f"__imp_{name}"].update(dll_imports[name])
-            declarations[name] = declaration.replace("extern ", "extern __attribute__((dllimport)) ", 1)
+            import_name = f"__imp_{name}"
+            addresses[import_name].update(dll_imports[name])
+            declarations[name] = _declare(name, declaration).replace("extern ", "extern __attribute__((dllimport)) ", 1)
+            if declaration.assumptions:
+                import_type_assumptions[import_name] = declaration.assumptions
     reference_addresses = set()
     for node in root.findall("MARKUP/MEMORY_REFERENCE"):
         to_address = node.get("TO_ADDRESS")
@@ -315,4 +371,7 @@ def read_ghidra_exports(
         by_name, addresses, declarations, segments, reference_addresses, target,
         function_declarations=function_declarations,
         unsupported_hook_conventions=unsupported_hook_conventions,
+        unsupported_hook_prototypes=unsupported_hook_prototypes,
+        hook_type_assumptions=hook_type_assumptions,
+        import_type_assumptions=import_type_assumptions,
     )

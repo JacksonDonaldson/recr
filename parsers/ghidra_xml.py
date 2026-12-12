@@ -43,8 +43,10 @@ def parse(filename: str) -> ParseResult:
     return result
 
 
-def parse_with_program(filename: str) -> tuple[ParseResult, ET.Element]:
-    """Parse functions and retain the program tree for typed export readers."""
+def parse_with_program(
+    filename: str, *, skipped_functions: dict[ET.Element, Warning] | None = None,
+) -> tuple[ParseResult, ET.Element]:
+    """Parse functions, retaining the program tree and optionally recording skipped nodes."""
     try:
         root = ET.parse(filename).getroot()
     except (ET.ParseError, OSError) as exc:
@@ -70,10 +72,13 @@ def parse_with_program(filename: str) -> tuple[ParseResult, ET.Element]:
     for element in elements:
         name = element.get("NAME", "")
         if element in thumb_aliases:
-            warnings.append(Warning(
+            warning = Warning(
                 f"skipping Thumb-tagged duplicate {name!r} at {element.get('ENTRY_POINT')}",
                 "ghidra-thumb-duplicate",
-            ))
+            )
+            warnings.append(warning)
+            if skipped_functions is not None:
+                skipped_functions[element] = warning
             continue
         if is_switch_case(name):
             try:
@@ -84,10 +89,16 @@ def parse_with_program(filename: str) -> tuple[ParseResult, ET.Element]:
             except ValueError as exc:
                 raise ParseError(f"cannot preserve Ghidra switch case {name!r} in {filename}. {exc}") from exc
             switch_case_ranges.extend((start, end + 1) for start, end in ranges)
+            if skipped_functions is not None:
+                skipped_functions[element] = Warning(
+                    f"{name!r} is a protected switch case label", "ghidra-switch-label",
+                )
             continue
         function = _parse_function(element, warnings, artificial_ranges)
         if function is not None:
             functions.append(function)
+        elif skipped_functions is not None:
+            skipped_functions[element] = warnings[-1]
 
     try:
         image_base = _parse_hex(value) if (value := root.get("IMAGE_BASE")) else None

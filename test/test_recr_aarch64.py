@@ -82,9 +82,9 @@ end spare
 """
 
 
-def _firmware(tmp_path, *, pie=False, extra=""):
+def _firmware(tmp_path, *, pie=False, extra="", program=_PROGRAM):
     flags = ("-shared", "-Wl,-e,_start") if pie else ("-static", "-no-pie")
-    elf = build(tmp_path, _PROGRAM + extra, "fixture.elf", *flags)
+    elf = build(tmp_path, program + extra, "fixture.elf", *flags)
     xml, manifest, raw = (tmp_path / name for name in ("functions.xml", "fixture.yaml", "fixture.bin"))
     root = ET.Element("PROGRAM")
     ET.SubElement(root, "PROCESSOR", LANGUAGE_PROVIDER="AARCH64:LE:64:v8A:default", ENDIAN="little")
@@ -287,7 +287,7 @@ def test_codezip_rejects_mismatched_elf_and_preserves_outputs(firmware, tmp_path
     assert receipt.read_bytes() == b"previous receipt"
 
 
-@pytest.mark.parametrize("word", ("5f2403d5", "3f2303d5", "01000014"))
+@pytest.mark.parametrize("word", ("5f2403d5", "3f2303d5", "01000094"))
 def test_rejects_bti_pac_and_control_flow_at_hook_entry(firmware, tmp_path, capsys, word):
     _, _, raw, manifest, records, _, base = firmware
     data = bytearray(raw.read_bytes())
@@ -302,6 +302,26 @@ def test_rejects_bti_pac_and_control_flow_at_hook_entry(firmware, tmp_path, caps
     assert "cannot move AArch64 control flow or a context-dependent instruction" in capsys.readouterr().err
     assert output.read_bytes() == b"previous binary"
     assert receipt.read_bytes() == b"previous receipt"
+
+
+@pytest.mark.parametrize(("body", "initial", "status"), [
+    ("b helper", 3, 9),
+    ("cbz w0, helper\n    add w0, w0, #1\n    ret", 0, 6),
+    ("ret", 3, 5),
+])
+def test_aarch64_hook_can_relocate_an_entry_branch_or_return(tmp_path, body, initial, status):
+    start = _PROGRAM.index("function transform\n")
+    end = _PROGRAM.index("end transform\n", start)
+    program = _PROGRAM[:start] + f"function transform\n    {body}\n" + _PROGRAM[end:]
+    program = program.replace("mov w0, #3", f"mov w0, #{initial}")
+    elf, xml, _, _, _, _, _ = _firmware(tmp_path, program=program)
+    source, output = tmp_path / "hook.rec", tmp_path / "patched"
+    source.write_text("int @transform(int value) { return transform(value) + 1; }")
+
+    assert main([str(elf), str(xml), str(source), "--cc", shlex.join(compiler()), "-o", str(output)]) == 0
+    assert run(elf) == status
+    assert run(output) == status + 1
+    assert output.stat().st_size == elf.stat().st_size
 
 
 def test_fixups_match_linker_and_validate_failures(tmp_path):

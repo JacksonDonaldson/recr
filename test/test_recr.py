@@ -510,8 +510,10 @@ def test_recr_requires_a_prototype_on_the_ghidra_function_entry(
 
     diagnostic = capsys.readouterr().err
     assert "Ghidra XML export has no usable prototype for 'min_int'" in diagnostic
-    assert "Ghidra does not always include function prototypes in exports" in diagnostic
-    assert "Commit all return/parameter details" in diagnostic
+    if metadata in ("empty-parameter-list", "unsupported-formal-return"):
+        assert "Recr cannot translate the exported signature" in diagnostic
+    else:
+        assert "Commit Params/Return" in diagnostic
     assert output.read_bytes() == b"previous output"
     assert receipt.read_bytes() == b"previous receipt"
 
@@ -538,6 +540,175 @@ def test_recr_rejects_incompatible_prototypes(
     assert re.search(rf"conflicting types for ['‘]{symbol}['’]", capsys.readouterr().err)
     assert output.read_bytes() == b"previous output"
     assert receipt.read_bytes() == b"previous receipt"
+
+
+def test_hook_passes_named_pointers_and_a_callback_to_the_original(tmp_path):
+    program, binary = tmp_path / "program.c", tmp_path / "input"
+    program.write_text("""
+        struct box { int value; };
+        static int twice(int value) { return value * 2; }
+        int transform(const struct box *box, int (*callback)(int)) {
+            return callback(box->value);
+        }
+        static void __attribute__((used)) spare(void) {
+            __asm__ volatile(".rept 128; nop; .endr");
+        }
+        int main(void) {
+            const struct box box = { 11 };
+            return transform(&box, twice);
+        }
+    """)
+    subprocess.run(["gcc", "-O0", "-fno-pie", "-no-pie", str(program), "-o", str(binary)], check=True)
+    export, source, output = (tmp_path / name for name in ("fixture.xml", "hook.rec", "patched"))
+    root = ET.Element("PROGRAM")
+    ET.SubElement(root, "PROCESSOR", LANGUAGE_PROVIDER="x86:LE:64:default")
+    types = ET.SubElement(root, "DATATYPES")
+    ET.SubElement(types, "STRUCTURE", NAME="box", NAMESPACE="/types")
+    ET.SubElement(types, "TYPE_DEF", NAME="BoxPtr", DATATYPE="const box *", DATATYPE_NAMESPACE="/types")
+    ET.SubElement(types, "TYPE_DEF", NAME="Alias", DATATYPE="BoxPtr")
+    ET.SubElement(types, "FUNCTION_DEF", NAME="Callback")
+    functions = ET.SubElement(root, "FUNCTIONS")
+    with binary.open("rb") as stream:
+        symbols = ELFFile(stream).get_section_by_name(".symtab")
+        for name in ("transform", "spare"):
+            symbol, = symbols.get_symbol_by_name(name)
+            entry, size = symbol["st_value"], symbol["st_size"]
+            function = ET.SubElement(functions, "FUNCTION", NAME=name, ENTRY_POINT=f"{entry:x}")
+            ET.SubElement(function, "ADDRESS_RANGE", START=f"{entry:x}", END=f"{entry + size - 1:x}")
+            if name == "transform":
+                ET.SubElement(function, "TYPEINFO_CMT").text = "int transform(Alias box, Callback *callback)"
+    ET.ElementTree(root).write(export)
+    source.write_text("""
+        int @transform(const struct box *box, struct Callback *callback) {
+            return transform(box, callback) + 1;
+        }
+    """)
+
+    assert main([str(binary), str(export), str(source), "-o", str(output)]) == 0
+    assert subprocess.run([binary]).returncode == 22
+    assert subprocess.run([output]).returncode == 23
+    assert output.stat().st_size == binary.stat().st_size
+
+
+@pytest.mark.parametrize("matching_layout", [True, False])
+def test_hook_uses_zig_pointers_and_a_c_aggregate(tmp_path, capsys, matching_layout):
+    program, binary = tmp_path / "program.c", tmp_path / "input"
+    program.write_text("""
+        struct result { int quot; int rem; };
+        struct result transform(const char **text, const unsigned short (*weights)[3]) {
+            return (struct result){(*text)[0] - '0', (*weights)[2]};
+        }
+        static void __attribute__((used)) spare(void) {
+            __asm__ volatile(".rept 128; nop; .endr");
+        }
+        int main(void) {
+            const char *text = "2";
+            const unsigned short weights[3] = {1, 3, 7};
+            struct result value = transform(&text, &weights);
+            return value.quot * 10 + value.rem;
+        }
+    """)
+    subprocess.run(["gcc", "-O0", "-fno-pie", "-no-pie", str(program), "-o", str(binary)], check=True)
+    export, source, output, receipt = (tmp_path / name for name in ("fixture.xml", "hook.rec", "patched", "receipt"))
+    root = ET.fromstring("""<PROGRAM>
+      <PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default" />
+      <DATATYPES>
+        <TYPE_DEF NAME="c_char" NAMESPACE="/DWARF" DATATYPE="char" DATATYPE_NAMESPACE="/" />
+        <TYPE_DEF NAME="c_ushort" NAMESPACE="/DWARF" DATATYPE="ushort" DATATYPE_NAMESPACE="/" />
+        <STRUCTURE NAME="c.div_t" NAMESPACE="/DWARF/c.zig" SIZE="0x8">
+          <MEMBER NAME="quot" DATATYPE="c_int" OFFSET="0x0" SIZE="0x4" />
+          <MEMBER NAME="rem" DATATYPE="c_int" OFFSET="0x4" SIZE="0x4" />
+        </STRUCTURE>
+      </DATATYPES>
+      <FUNCTIONS />
+    </PROGRAM>""")
+    if not matching_layout:
+        root.find("DATATYPES/STRUCTURE/MEMBER[@NAME='rem']").set("SIZE", "0x2")
+    functions = root.find("FUNCTIONS")
+    with binary.open("rb") as stream:
+        symbols = ELFFile(stream).get_section_by_name(".symtab")
+        for name in ("transform", "spare"):
+            symbol, = symbols.get_symbol_by_name(name)
+            entry, size = symbol["st_value"], symbol["st_size"]
+            function = ET.SubElement(functions, "FUNCTION", NAME=name, ENTRY_POINT=f"{entry:x}")
+            ET.SubElement(function, "ADDRESS_RANGE", START=f"{entry:x}", END=f"{entry + size - 1:x}")
+            if name == "transform":
+                ET.SubElement(function, "TYPEINFO_CMT").text = (
+                    "c.div_t transform(?*[*:0]const_c_char text, const c_ushort[3] * weights)"
+                )
+    ET.ElementTree(root).write(export)
+    source.write_text("""
+        struct recr_div_t @transform(const char **text, const unsigned short (*weights)[3]) {
+            struct recr_div_t value = transform(text, weights);
+            value.quot += 1;
+            return value;
+        }
+    """)
+    output.write_bytes(b"previous output")
+    receipt.write_bytes(b"previous receipt")
+
+    result = main([str(binary), str(export), str(source), "-o", str(output), "-r", str(receipt)])
+    if matching_layout:
+        assert result == 0
+        assert subprocess.run([binary]).returncode == 27
+        assert subprocess.run([output]).returncode == 37
+        assert output.stat().st_size == binary.stat().st_size
+    else:
+        assert result == 1
+        assert "Recr cannot translate the exported signature 'c.div_t transform" in capsys.readouterr().err
+        assert (output.read_bytes(), receipt.read_bytes()) == (b"previous output", b"previous receipt")
+
+
+@pytest.mark.parametrize(("flags", "source_type", "accepted", "warning"), [
+    ([], "uint32_t", True, "-Wundefined-type"),
+    (["-Wno-undefined-type"], "uint32_t", True, None),
+    (["-Werror=undefined-type"], "uint32_t", False, "-Werror=undefined-type"),
+    ([], "uint64_t", False, "-Wundefined-type"),
+])
+def test_recr_undefined_hook_type_warns_and_checks_prototype(
+    input_image, tmp_path, capsys, flags, source_type, accepted, warning,
+):
+    binary, export = input_image
+    xml = ET.parse(export)
+    xml.find("FUNCTIONS/FUNCTION[@NAME='min_int']/TYPEINFO_CMT").text = (
+        "undefined4 min_int(undefined4 a, undefined4 b)"
+    )
+    export, source, output, receipt = (tmp_path / name for name in ("types.xml", "hook.rec", "output", "receipt"))
+    xml.write(export)
+    source.write_text(f"{source_type} @min_int(uint32_t a, uint32_t b) {{ return min_int(a, b); }}")
+    output.write_bytes(b"previous output")
+    receipt.write_bytes(b"previous receipt")
+
+    assert main([str(binary), str(export), str(source), "-o", str(output), "-r", str(receipt), *flags]) == (0 if accepted else 1)
+    diagnostic = capsys.readouterr().err
+    if warning:
+        assert f"treats Ghidra undefined4 as uint32_t. Verify the original ABI. [{warning}]" in diagnostic
+    else:
+        assert "undefined-type" not in diagnostic
+    if accepted:
+        assert subprocess.check_output([output]) == subprocess.check_output([binary])
+    else:
+        if source_type == "uint64_t":
+            assert "conflicting types for '__recr_hook_min_int'" in diagnostic
+        assert (output.read_bytes(), receipt.read_bytes()) == (b"previous output", b"previous receipt")
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_recr_warns_only_for_imports_using_an_undefined_type(input_image, tmp_path, capsys, explicit):
+    binary, export = input_image
+    xml = ET.parse(export)
+    for name in ("add", "subtract"):
+        xml.find(f"DATATYPES/FUNCTION_DEF[@NAME='{name}']/PARAMETER").set("DATATYPE", "undefined4")
+    export, source, output = (tmp_path / name for name in ("types.xml", "hook.rec", "output"))
+    xml.write(export)
+    declaration = "extern int add(int, int);\n" if explicit else ""
+    source.write_text(declaration + "int @min_int(int a, int b) { return add(min_int(a, b), 0); }")
+
+    assert main([str(binary), str(export), str(source), "-o", str(output)]) == 0
+    diagnostic = capsys.readouterr().err
+    assert ("import 'add' treats Ghidra undefined4 as uint32_t" in diagnostic) == (not explicit)
+    assert "import 'subtract'" not in diagnostic
+    assert subprocess.check_output([output]) == subprocess.check_output([binary])
 
 
 def test_rec_still_requires_declarations_for_other_imports(tmp_path: Path) -> None:

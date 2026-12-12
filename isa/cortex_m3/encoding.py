@@ -19,6 +19,11 @@ class Branch:
     signed: bool = True
     complemented_j: bool = False
 
+    @property
+    def displacement_range(self) -> JumpRange:
+        limit = 1 << (self.width - int(self.signed))
+        return JumpRange(-limit if self.signed else 0, limit - 2)
+
     def displacement(self, word: int) -> int:
         if self.complemented_j and not word & (1 << 10):
             word ^= (1 << 29) | (1 << 27)
@@ -29,11 +34,12 @@ class Branch:
         return sign_extend(value, self.width) if self.signed else value
 
     def encode(self, word: int, displacement: int) -> bytes:
-        limit = 1 << (self.width - 1) if self.signed else 1 << self.width
-        lower = -limit if self.signed else 0
-        upper = limit - 2
-        if not lower <= displacement <= upper or displacement & 1:
-            raise ValueError(f"Thumb branch displacement {displacement:+#x} must be even and in [{lower:+#x}, {upper:+#x}]")
+        bounds = self.displacement_range
+        if not bounds.minimum <= displacement <= bounds.maximum or displacement & 1:
+            raise ValueError(
+                f"Thumb branch displacement {displacement:+#x} must be even and in "
+                f"[{bounds.minimum:+#x}, {bounds.maximum:+#x}]"
+            )
         for encoded, logical, size in self.fields:
             mask = (1 << size) - 1
             word = (word & ~(mask << encoded)) | (((displacement >> logical) & mask) << encoded)

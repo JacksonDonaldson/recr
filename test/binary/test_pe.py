@@ -10,6 +10,9 @@ from binary.binary import Binary
 from binary.pe import PE
 from ir import Function
 from parsers.base import ParseResult
+from recr import HookError, _hook, _trampoline_at
+from recompiler.exports import read_exports
+from uplifter import Uplifter
 
 
 BASE = 0x140000000
@@ -65,6 +68,45 @@ def write_image(tmp_path: Path, data: bytearray) -> Path:
     original = tmp_path / "input.exe"
     original.write_bytes(data)
     return original
+
+
+@pytest.mark.parametrize("import_slot", [True, False], ids=["iat", "ordinary-data"])
+def test_recr_only_relocates_pe_tail_jumps_through_import_slots(tmp_path, pe_bytes, import_slot):
+    pack_into("<II", pe_bytes, DIRECTORIES + 8, 0x20C0, 40)
+    pack_into("<IIIII", pe_bytes, 0x4C0, 0x2100, 0, 0, 0x20F0, 0x2110)
+    pe_bytes[0x4F0:0x4FB] = b"sample.dll\0"
+    pack_into("<Q", pe_bytes, 0x500, 0x2120)
+    pack_into("<Q", pe_bytes, 0x510, 0x2120)
+    pe_bytes[0x522:0x529] = b"target\0"
+    entry, slot = BASE + 0x1070, BASE + (0x2110 if import_slot else 0x2130)
+    pe_bytes[0x270:0x276] = b"\xff\x25" + (slot - entry - 6).to_bytes(4, "little", signed=True)
+    binary = write_image(tmp_path, pe_bytes)
+    image = PE(binary)
+    xml = tmp_path / "functions.xml"
+    xml.write_text(f"""
+        <PROGRAM><FUNCTIONS>
+          <FUNCTION NAME="target" ENTRY_POINT="{entry:x}">
+            <ADDRESS_RANGE START="{entry:x}" END="{entry + 5:x}"/>
+            <TYPEINFO_CMT>int target(void)</TYPEINFO_CMT>
+          </FUNCTION>
+        </FUNCTIONS></PROGRAM>
+    """)
+    function = Function("target", -1, entry, 6)
+    exports = read_exports(binary, xml, [function], pe=image)
+    uplifter = Uplifter("x86_64", image)
+    if not import_slot:
+        with pytest.raises(HookError, match="unresolved local control flow"):
+            _hook("target", function, image, uplifter, exports, [], force=False)
+        with pytest.raises(HookError, match="cannot move Windows control flow"):
+            _hook("target", function, image, uplifter, exports, [], force=True)
+        return
+
+    hook = _hook("target", function, image, uplifter, exports, [], force=False)
+    assert not hook.unwind
+    address = BASE + 0x1100
+    trampoline = _trampoline_at(hook, address, uplifter.isa, exports.target)
+    assert trampoline.data[:2] == b"\xff\x25"
+    assert address + 6 + int.from_bytes(trampoline.data[2:6], "little", signed=True) == slot
 
 
 def test_pe_mapping_read_write_and_overlay(tmp_path: Path, pe_bytes: bytearray) -> None:

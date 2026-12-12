@@ -175,9 +175,11 @@ locations and warning names when available. Recr also passes the group flags
 such as `-Wall` and `-Werror` to the compiler. A recr-level `-Werror` also
 makes linker warnings fatal. Pass compiler-only flags, object files, and
 static libraries after `--`. Calls can use
-shared-library functions through their existing PLT entries. Recr uses Ghidra's
-scalar, pointer, and array types for implicit declarations. Ghidra `string`
-data is declared as a C `char[]`.
+shared-library functions through their existing PLT entries. Recr resolves
+Ghidra typedef chains and uses forward declarations for pointers to named
+structures and unions. Callback pointers use an incomplete C `struct` tag
+named after the exported function datatype. Cast them to the callback's
+C type before calling them. Ghidra `string` data is declared as C `char[]`.
 On position-independent ELF inputs, extension references must remain valid at any
 load address. Recr rejects fixups that would require new ELF loader relocations,
 such as static pointer initializers that store addresses of functions or data
@@ -185,9 +187,27 @@ in the image.
 Each hook must match the original function's prototype. Recr uses the
 prototype on the selected Ghidra function entry to declare the original for
 calls from the extension. Ghidra does not always include function prototypes
-in exports. If the prototype is missing, edit the function in Ghidra, select
-**Commit all return/parameter details**, and export the XML again. Supply a C
+in exports. If the prototype is missing, select **Commit Params/Return** in
+Ghidra's Decompiler and export the XML again. Supply a C
 declaration for other imports with missing or unsupported type metadata.
+Recr treats Ghidra's 1-, 2-, 4-, and 8-byte undefined types as the
+corresponding fixed-width unsigned C integers. It warns when a selected hook
+or a referenced import uses this assumption. Verify the original ABI.
+Use `-Werror=undefined-type` to reject these assumptions or
+`-Wno-undefined-type` to silence the warning.
+
+Recr translates Zig pointer spellings into C declarators, preserving pointer
+depth and pointee `const`. Use `_Float16` for half precision with a compiler
+that supports it on the target. GCC on x86-32 requires `-msse2`. Quad precision
+uses `__float128` on x86 ELF and `long double` on AArch64 and RISC-V.
+
+On x86-32 and RV32, pointers to 128-bit integers use the opaque tags
+`struct recr_int128` and `struct recr_uint128`. For recognized aggregate
+layouts, the generated header provides `struct recr_f80_abi`,
+`struct recr_complex_f16`, `struct recr_complex_f32`,
+`struct recr_complex_f64`, `struct recr_complex_f128`,
+`struct recr_div_t`, `struct recr_imaxdiv_t`, and `struct recr_fmal_dd`
+as needed by the exported signatures.
 
 For RISC-V `__thiscall` functions, Ghidra must export `this` in `a0` as a
 pointer to a named structure. Declare that pointer as the first C parameter
@@ -222,6 +242,8 @@ and static archives after `--`. Typed Windows API functions already in the
 image's import address table can be called from the extension. Recr installs
 Windows unwind records for placed code and trampolines and adds 64-bit base
 relocations for linked absolute pointers in relocatable images.
+Leaf import thunks can be hooked when their entry jumps through an existing
+import address table slot.
 
 PE compaction reclaims unreferenced code outside existing Windows unwind and
 loader ranges. PE outlining is disabled. Recr needs contiguous reclaimed space
@@ -346,8 +368,9 @@ reachable and application-specific indirect entry points in raw manifests,
 and include the mapped region containing the interrupt vector table.
 Provide contiguous code extents that exclude embedded literal pools.
 Each extension section needs one contiguous range. Hook jumps use Thumb `B.W` within its
-encoding range. Entry windows containing an IT block or a control transfer
-are rejected.
+encoding range. Recr can relocate checked direct branches and ordinary
+returns from an entry window. Calls, indirect branches, and IT blocks
+remain ineligible.
 
 ### x86-32
 
@@ -364,7 +387,8 @@ unreferenced functions and outlines repeated instructions when the old X30
 value is dead. CUDA can accelerate reference scans and outline matching.
 Recr defaults to `aarch64-linux-gnu-gcc`,
 places each extension section in a contiguous range, and uses a single
-`B` instruction for each hook entry and trampoline return.
+`B` instruction for each hook entry and trampoline return. Direct branches
+and ordinary returns are eligible when they can be encoded at the trampoline.
 Recr rejects ELF branch protection properties and entry instructions that
 depend on their original execution context. The decoder supports Advanced
 SIMD. See the [AArch64 instruction inventory and rewriting limits](isa/aarch64/README.md).

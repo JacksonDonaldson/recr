@@ -311,6 +311,22 @@ def test_thumb_ldrd_hook_trampoline_bounds_match_the_encoder(tmp_path):
         _trampoline_at(hook, _BASE + 1024, isa, CORTEX_M3)
 
 
+def test_thumb_conditional_branch_trampoline_bounds_match_the_encoder(tmp_path):
+    isa = create_isa("cortex_m3")
+    image = Image(assemble(tmp_path, "nop\nbne.n .+16"), _BASE)
+    instructions = tuple(isa.disassemble(image, _BASE + offset) for offset in (0, 2))
+    hook = Hook("transform", _BASE, instructions, b"")
+    destination = instructions[-1].flows_to[0]
+    lower, upper = _trampoline_window(hook, isa, CORTEX_M3).bounds
+    assert (lower, upper) == (destination.value - 260, destination.value + 250)
+    for address in (lower, upper):
+        result = _trampoline_at(hook, address, isa, CORTEX_M3)
+        assert isa.decode_flows(Image(result.data, address), address + 2).flows_to[0] == destination
+    for address in (lower - 2, upper + 2):
+        with pytest.raises(ValueError, match="Thumb branch displacement"):
+            _trampoline_at(hook, address, isa, CORTEX_M3)
+
+
 def test_rejects_armv7em_elf(tmp_path, capsys):
     elf = build(tmp_path, _FIRMWARE, "cortex-m4")
     source = tmp_path / "hook.rec"

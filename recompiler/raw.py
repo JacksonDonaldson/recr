@@ -256,7 +256,10 @@ def read_raw_input(
         if name in exports.functions:
             raise ValueError(f"raw name {name!r} is declared as both a function and a symbol")
         exports.addresses[name] = {address}
-    exports.declarations.update(_declarations(symbol_records))
+    declarations = _declarations(symbol_records)
+    exports.declarations.update(declarations)
+    for name in declarations:
+        exports.import_type_assumptions.pop(name, None)
     exports.references.update(declared_references)
     for function in parsed.functions:
         start = function.start_address

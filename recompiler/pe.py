@@ -17,13 +17,28 @@ from recompiler import coff
 from recompiler.placement import Fragment, Object, Space
 
 
+def import_tail_jump(image: PE, instruction: Instruction) -> bool:
+    """Recognize a stack-neutral jump through a loader-managed IAT slot."""
+    raw = instruction.original_data
+    if instruction.type is not InstructionType.BRANCH or len(raw) != 6 or raw[:2] != b"\xff\x25":
+        return False
+    slot = instruction.address + 6 + int.from_bytes(raw[2:], "little", signed=True)
+    return any(slot in slots for slots in image.imports[0].values())
+
+
 def trampoline_unwind(image: PE, entry: int, instructions: Sequence[Instruction]) -> bytes:
     """Describe the prefix of the original prologue that runs in a trampoline."""
     base = image.image_base
     start = instructions[0].address
     end = instructions[-1].address + instructions[-1].length
+    runtime = [
+        (begin, finish, unwind) for begin, finish, unwind in image.runtime_functions
+        if base + begin < end and entry < base + finish
+    ]
     if any(item.type in (InstructionType.BRANCH, InstructionType.CALL, InstructionType.CALL_INDIRECT)
            for item in instructions):
+        if not runtime and len(instructions) == 1 and import_tail_jump(image, instructions[0]):
+            return b""
         raise ValueError("cannot move Windows control flow into a trampoline")
 
     def modifies_stack(after: int, frame: str = "") -> bool:
@@ -32,9 +47,7 @@ def trampoline_unwind(image: PE, entry: int, instructions: Sequence[Instruction]
             for state in item.modifies
         ) for item in instructions)
 
-    for begin, finish, unwind in image.runtime_functions:
-        if base + begin >= end or base + finish <= entry:
-            continue
+    for begin, finish, unwind in runtime:
         if base + begin != entry or end > base + finish:
             raise ValueError("entry window overlaps a different Windows runtime function")
         version_flags, prolog, count, frame = image.read(base + unwind, 4)

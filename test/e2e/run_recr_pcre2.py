@@ -88,6 +88,11 @@ def _runner(arch: str) -> str:
     return command
 
 
+def _pcre2test(layout: Layout, arch: str) -> Path:
+    suffix = ".dll" if arch in PE_DLLS else ".exe" if arch in PE_ARCHES else ""
+    return layout.source / f"pcre2test{suffix}"
+
+
 def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]:
     arm = arch == "cortex_m3"
     x86 = arch == "x86"
@@ -152,11 +157,10 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
     _run([
         *compiler, *target_flags, "-c", str(HERE / assembly), "-o", str(spare),
     ], cwd=layout.root, log_name="space.log", logs=layout.logs)
-    output = layout.source / "pcre2test"
+    output = _pcre2test(layout, arch)
     link = ["-no-pie"]
     if pe:
         if arch in PE_DLLS:
-            output = layout.source / "pcre2test.dll"
             # Export-all would publish the spare labels and prevent reclamation.
             exports = build / "pcre2test.def"
             exports.write_text("EXPORTS\nrecr_pcre2_main\npcre2_match_8\n")
@@ -164,7 +168,6 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
             _run([*compiler, str(HERE / "recr_pcre2_pe_loader.c"), "-o", str(layout.source / "loader.exe")],
                  cwd=layout.root, log_name="loader.log", logs=layout.logs)
         else:
-            output = layout.source / "pcre2test.exe"
             link = (["-Wl,--disable-dynamicbase,--disable-reloc-section"] if arch == "pe-x86_64"
                     else ["-Wl,--dynamicbase"])
         # Put spare code beyond the CRT's densely referenced address range.
