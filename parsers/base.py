@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from diagnostics import Warning
 from ir import Function
@@ -14,6 +14,34 @@ class ParseError(Exception):
     """Raised when an input file is not a valid supported export."""
 
 
+@dataclass(frozen=True)
+class SplitFunction:
+    """A Ghidra function retained for hook selection, with half-open body ranges."""
+
+    function: Function
+    ranges: tuple[tuple[int, int], ...]
+    thumb_entry_marker: bool = False
+
+    @property
+    def hook_ranges(self) -> tuple[tuple[int, int], ...]:
+        if self.thumb_entry_marker:
+            return ((self.ranges[0][0], self.ranges[1][1]), *self.ranges[2:])
+        return self.ranges
+
+    @property
+    def warning(self) -> Warning:
+        return Warning(
+            f"skipping function {self.function.name}: {len(self.ranges)} non-contiguous "
+            "address ranges are not supported", "ghidra-noncontiguous-function",
+        )
+
+    def rebased(self, bias: int) -> SplitFunction:
+        return replace(
+            self, function=replace(self.function, start_address=self.function.start_address - bias),
+            ranges=tuple((start - bias, end - bias) for start, end in self.ranges),
+        )
+
+
 @dataclass
 class ParseResult:
     """Function-level information recovered from an RE-tool export."""
@@ -23,3 +51,4 @@ class ParseResult:
     warnings: list[Warning] = field(default_factory=list)
     switch_case_ranges: list[tuple[int, int]] = field(default_factory=list)  # Half-open byte ranges.
     image_base: int | None = None
+    split_functions: list[SplitFunction] = field(default_factory=list)

@@ -7,7 +7,7 @@ import argparse
 from bisect import bisect_right
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import chain
 import json
 import os
@@ -43,7 +43,7 @@ from optimizers.outliner import FunctionRewrite
 from parsers.yaml import EXTENSIONS as YAML_EXTENSIONS
 from recompiler import compaction_cache, pe as pe_link
 from recompiler.compiler import CompilerError, HOOK_PREFIX, compile_rec, rewrite_hooks
-from recompiler.exports import Exports, read_exports
+from recompiler.exports import IDENTIFIER, Exports, read_exports
 from recompiler.patchstream import build_patch_output, select_patch_ranges
 from recompiler.placement import Fragment, Object, Space, place, validate_relocations
 from recompiler.raw import FUNCTION_OUTSIDE_EXECUTABLE_RANGE, SKIP_SHORT_FUNCTIONS, RawInput, read_raw_input
@@ -71,6 +71,8 @@ class Hook:
     instructions: tuple[Instruction, ...]
     landing_pad: bytes
     unwind: bytes = b""
+    body_ranges: tuple[tuple[int, int], ...] = ()
+    plt_slot: int | None = None
 
     @property
     def resume(self) -> int:
@@ -94,14 +96,24 @@ class TrampolineWindow:
 class HookError(ValueError):
     """A hook validation failure with a stable reason for diagnostics."""
 
-    def __init__(self, reason: str, message: str) -> None:
+    def __init__(self, reason: str, message: str, *, forceable: bool = False) -> None:
         super().__init__(message)
         self.reason = reason
+        self.forceable = forceable
 
 
 def _select_hook_function(
     name: str, functions: list[Function], diagnostics: Diagnostics,
+    *, at: int | None = None,
 ) -> tuple[Function, Function | None]:
+    if at is not None:
+        matches = [function for function in functions if function.start_address == at]
+        if len(matches) == 1:
+            return matches[0], None
+        raise HookError(
+            "ambiguous-name" if matches else "unmatched-name",
+            f"hook {name!r} must match exactly one original function at {at:#x}, found {len(matches)}",
+        )
     if len(functions) == 1:
         return functions[0], None
     if len(functions) == 2:
@@ -116,7 +128,7 @@ def _select_hook_function(
             return longer, shorter
     if functions:
         candidates = ", ".join(f"{f.name!r} at {f.start_address:#x} ({f.length} bytes)" for f in functions)
-        detail = f"Candidates are {candidates}. Give the intended function a unique final name in the export"
+        detail = f"Candidates are {candidates}. Use @@{name} and --hook-entry {name}=ADDRESS to select an entry"
     else:
         detail = "Check the final component of the function name in the export and its executable mapping"
     raise HookError(
@@ -161,6 +173,13 @@ def _force_hook_hint(name: str) -> str:
     return f"Use @@{name} to override this check. This is risky if a jump or pointer needs the overwritten bytes."
 
 
+def _split_hook_error(name: str) -> HookError:
+    return HookError(
+        "ghidra-noncontiguous-function",
+        f"hook {name!r} has a non-contiguous Ghidra body. Use @@{name} to request a hook within its first range",
+    )
+
+
 def _warn_type_assumptions(
     label: str, assumptions: frozenset[tuple[str, str]], diagnostics: Diagnostics,
 ) -> None:
@@ -172,30 +191,46 @@ def _warn_type_assumptions(
 def _hook(
     name: str, function: Function, binary: Binary, uplifter: Uplifter, exports: Exports,
     switch_case_ranges: list[tuple[int, int]], *, force: bool,
+    body_ranges: tuple[tuple[int, int], ...] = (),
 ) -> Hook:
     entry = function.start_address
     label = f"hook {function.name!r} at {entry:#x}"
     limit = entry + function.length
-    if not any(
-        segment.flags & 1 and segment.start <= entry
-        and limit <= segment.start + segment.size
-        for segment in exports.segments
-    ):
+    entry_limit = limit
+    if body_ranges:
+        if not force:
+            raise _split_hook_error(name)
+        if body_ranges[0][0] != entry or any(
+            hi > next_lo for (_, hi), (next_lo, _) in zip(body_ranges, body_ranges[1:])
+        ):
+            raise HookError("invalid-extent", f"{label} has overlapping ranges or does not begin at its first range")
+        entry_limit = body_ranges[0][1]
+    for lo, hi in body_ranges or ((entry, limit),):
+        if not any(segment.flags & 1 and segment.start <= lo < hi <= segment.start + segment.size
+                   for segment in exports.segments):
+            message = (
+                f"{label} has a range [{lo:#x}, {hi:#x}) outside file-backed executable memory"
+                if body_ranges else
+                f"{label} is not in file-backed executable memory. Its extent ends at {limit:#x} (exclusive)"
+            )
+            raise HookError("non-executable-extent", message)
+    target = exports.target
+    pad = target.landing_pad
+    if pad and binary.read(entry, min(entry_limit - entry, len(pad))) != pad:
+        pad = b""
+    start = entry + len(pad)
+    if body_ranges and entry_limit - start < target.jump_size:
         raise HookError(
-            "non-executable-extent",
-            f"{label} is not in file-backed executable memory. Its extent ends at {limit:#x} (exclusive)",
+            "short-entry-window",
+            f"{label} needs a {target.jump_size}-byte entry window within its first range "
+            f"[{entry:#x}, {entry_limit:#x})",
         )
     try:
-        uplifter.uplift_function(function, require_terminator=not force)
+        uplifter.uplift_function(function, require_terminator=not force, body_ranges=body_ranges)
     except FunctionFallthroughError as exc:
         raise HookError("extent-fallthrough", f"{exc}. {_force_hook_hint(name)}") from exc
     except ValueError as exc:
         raise HookError("invalid-extent" if isinstance(exc, FunctionExtentError) else "uplift", str(exc)) from exc
-    target = exports.target
-    pad = target.landing_pad
-    if pad and binary.read(entry, min(function.length, len(pad))) != pad:
-        pad = b""
-    start = entry + len(pad)
     end = start
     stolen = []
     first_block = function.basic_blocks[0].instructions
@@ -208,22 +243,21 @@ def _hook(
             isinstance(binary, PE) and unresolved == {start} and tail.address == start
             and tail.address + tail.length == limit and pe_link.import_tail_jump(binary, tail)
         )
-<<<<<<< Updated upstream
-    # A compressed conditional branch can end the first block before there
-    # is room for a JAL. Continue along its fallthrough to cover whole instructions.
-    blocks = function.basic_blocks if target.compressed else function.basic_blocks[:1]
-    for instruction in chain.from_iterable(block.instructions for block in blocks):
-=======
         if not import_thunk:
             raise HookError(
                 "unresolved-local-flow",
                 f"{label} has unresolved local control flow from {min(unresolved):#x}. "
                 f"The entry window cannot be verified. {_force_hook_hint(name)}"
             )
-    for instruction in first_block:
->>>>>>> Stashed changes
+    # A compressed conditional branch can end the first block before there
+    # is room for a JAL. Continue along its fallthrough to cover whole instructions.
+    across_fallthrough = target.compressed or (force and target.machine == "EM_ARM")
+    blocks = function.basic_blocks if across_fallthrough else function.basic_blocks[:1]
+    for instruction in chain.from_iterable(block.instructions for block in blocks):
         if instruction.address < start:
             continue
+        if instruction.address != end or end + instruction.length > entry_limit:
+            break
         if instruction.type is InstructionType.RET and target.machine in X86_MACHINES:
             data = instruction.original_data
             if data not in (b"\xc3", b"\xf3\xc3") and not (len(data) == 3 and data[0] == 0xc2):
@@ -253,7 +287,7 @@ def _hook(
         end += instruction.length
         if end - start >= target.jump_size:
             break
-        if target.compressed and uplifter.isa.fallthrough_target(instruction) != end:
+        if across_fallthrough and uplifter.isa.fallthrough_target(instruction) != end:
             break
     if end - start < target.jump_size:
         raise HookError(
@@ -262,8 +296,21 @@ def _hook(
         )
     reference = min((address for address in exports.references if start < address < end), default=None)
     window = f"[{start:#x}, {end:#x})"
+    plt_slot = None
+    plt = exports.plt_hooks.get((name, entry)) if force and isinstance(binary, ELF) else None
+    if plt is not None and len(stolen) == 1 and (start, end) == (plt.jump, plt.end):
+        instruction = stolen[0]
+        raw = instruction.original_data
+        if (instruction.type is InstructionType.BRANCH and raw[:2] == b"\xff\x25"
+                and end + int.from_bytes(raw[2:], "little", signed=True) == plt.slot):
+            plt_slot = plt.slot
     if isinstance(binary, (ELF, PE)):
-        loader = binary.patch_metadata if isinstance(binary, PE) else binary.loader_metadata
+        if isinstance(binary, PE):
+            loader = binary.patch_metadata
+        elif plt_slot is not None:
+            loader = binary.loader_fixup_metadata
+        else:
+            loader = binary.loader_metadata
         if any(lo < end and start < hi for lo, hi in loader.ranges):
             raise HookError(
                 "loader-overlap", f"{label} overlaps {type(binary).__name__} loader bytes in its entry window {window}",
@@ -308,18 +355,109 @@ def _hook(
         unwind = pe_link.trampoline_unwind(binary, entry, stolen) if isinstance(binary, PE) else b""
     except ValueError as exc:
         raise HookError("unwind", f"{label}. {exc}") from exc
-    return Hook(name, start, tuple(stolen), pad, unwind)
+    return Hook(name, start, tuple(stolen), pad, unwind, body_ranges, plt_slot)
+
+
+def _verified_instruction_interiors(
+    image: Binary, isa: ISA, parsed: ParseResult, exports: Exports, sources: set[int],
+) -> set[int]:
+    """Check whether scanner hits begin inside uniquely decoded x86 instructions."""
+    known = set(exports.references)
+    for addresses in exports.addresses.values():
+        known.update(addresses)
+    metadata = image.patch_metadata if isinstance(image, PE) else image.loader_metadata if isinstance(image, ELF) else None
+    if metadata is not None:
+        known.update(metadata.targets)
+    plt_interiors = set()
+    if isinstance(image, ELF) and exports.plt_hooks:
+        known.update(function.start_address for function in parsed.functions)
+        known.update(split.function.start_address for split in parsed.split_functions)
+        fixup_ranges = image.loader_fixup_metadata.ranges
+        plt_interiors = {
+            address for stub in exports.plt_hooks.values()
+            if not any(lo < stub.end and stub.jump < hi for lo, hi in fixup_ranges)
+            for address in range(stub.jump + 1, stub.end)
+            if not any(lo <= address < hi for lo, hi in parsed.switch_case_ranges)
+        }
+    sources = {
+        source for source in sources - known
+        if source in plt_interiors or metadata is None or not any(lo <= source < hi for lo, hi in metadata.ranges)
+    }
+    if not sources:
+        return set()
+
+    # Keep any address that could be an alternate entry into the same bytes,
+    # including targets originating outside the exported function ranges.
+    targets = frozenset(sources)
+    executable = (
+        image.executable_file_ranges() if isinstance(image, (ELF, PE))
+        else [(start, start + size) for start, size in image.mapped_ranges()]
+    )
+    for start, end in executable:
+        sources.difference_update(destination for _, destination in chain(
+            isa.iter_control_flow_references(image, start, end, targets),
+            isa.iter_address_references(image, start, end, targets),
+        ))
+    if sources:
+        targets = frozenset(sources)
+        for start, size in image.mapped_ranges():
+            sources.difference_update(
+                destination for _, destination in isa.iter_pointer_references(image, start, start + size, targets)
+            )
+
+    bodies = [
+        (function, ((function.start_address, function.start_address + function.length),), ())
+        for function in parsed.functions
+    ]
+    bodies.extend((split.function, split.ranges, split.ranges) for split in parsed.split_functions)
+    interior = sources & plt_interiors
+    sources -= interior
+    owners: dict[int, list[int]] = {source: [] for source in sources}
+    for index, (_, ranges, _) in enumerate(bodies):
+        for source in sources:
+            if any(lo <= source < hi for lo, hi in ranges):
+                owners[source].append(index)
+    uplifter = Uplifter(exports.target.isa, image)
+    checked: dict[int, list[Instruction]] = {}
+    for source, candidates in owners.items():
+        if len(candidates) != 1:
+            continue
+        index, = candidates
+        if index not in checked:
+            function, ranges, split_ranges = bodies[index]
+            decoded = replace(function, basic_blocks=[], incoming_references=[], outgoing_references=[])
+            checked[index] = []
+            try:
+                uplifter.uplift_function(decoded, require_terminator=True, body_ranges=split_ranges)
+            except (ValueError, NotImplementedError):
+                continue
+            if decoded.has_unk_local_reference():
+                continue
+            if split_ranges and any(
+                ref.to.kind is AddressKind.ABSOLUTE
+                and ranges[0][0] <= ref.to.value < ranges[-1][1]
+                and not any(lo <= ref.to.value < hi for lo, hi in ranges)
+                for ref in decoded.outgoing_references
+            ):
+                continue
+            checked[index] = [instruction for block in decoded.basic_blocks for instruction in block.instructions]
+        if any(insn.address < source < insn.address + insn.length for insn in checked[index]):
+            interior.add(source)
+    return interior
 
 
 def _hook_reference_errors(
     image: Binary, isa: ISA, target: Target, interior: Mapping[int, Sequence[Hook]],
     selected: dict[str, Function], forced: frozenset[str],
+    parsed: ParseResult, exports: Exports, *, audit: bool = False,
 ) -> Iterator[tuple[str, HookError]]:
     scan_interior = target.position_independent or isinstance(image, PE) or target.machine == "EM_386"
-    if not interior or not (target.machine == "EM_ARM" or scan_interior):
+    scan_extra = any(hook.body_ranges or hook.plt_slot is not None for hooks in interior.values() for hook in hooks)
+    if not interior or not (target.machine == "EM_ARM" or scan_interior or scan_extra):
         return
     pointer_targets = frozenset(
-        address for address, hooks in interior.items() if any(hook.name not in forced for hook in hooks)
+        address for address, hooks in interior.items()
+        if any(hook.name not in forced and hook.start < address for hook in hooks)
     )
     if (isinstance(image, PE) or target.machine in ("EM_386", "EM_ARM")) and pointer_targets:
         for start, size in image.mapped_ranges():
@@ -330,16 +468,19 @@ def _hook_reference_errors(
                             "possible-entry-pointer",
                             f"hook {hook.name!r} has a possible pointer from {source:#x} into its entry window "
                             f"at {destination:#x}. {_force_hook_hint(hook.name)}",
+                            forceable=True,
                         )
     instruction_starts = {
         name: {instruction.address for block in function.basic_blocks for instruction in block.instructions}
         for name, function in selected.items()
-    } if scan_interior else {}
+    } if scan_interior or scan_extra else {}
     ranges = (
-        image.executable_file_ranges() if isinstance(image, (ELF, PE)) and scan_interior
+        image.executable_file_ranges()
+        if isinstance(image, (ELF, PE)) and (scan_interior or scan_extra and target.machine != "EM_ARM")
         else [(start, start + size) for start, size in image.mapped_ranges()]
     )
     targets = frozenset(interior)
+    pending: list[tuple[str, int, str]] = []
     for start, end in ranges:
         references = chain(
             isa.iter_address_references(image, start, end, targets),
@@ -347,16 +488,45 @@ def _hook_reference_errors(
         )
         for source, destination in references:
             for hook in interior[destination]:
-                if scan_interior:
+                scan_hook = scan_interior or hook.body_ranges or hook.plt_slot is not None
+                if not (scan_hook or target.machine == "EM_ARM"):
+                    continue
+                if scan_hook:
                     function = selected[hook.name]
                     entry = function.start_address
-                    if entry <= source < entry + function.length and source not in instruction_starts[hook.name]:
+                    limit = entry + function.length
+                    in_body = any(lo <= source < hi for lo, hi in hook.body_ranges or ((entry, limit),))
+                    if in_body and source not in instruction_starts[hook.name]:
+                        continue
+                    # Calls to the entry are valid. An omitted fragment that
+                    # transfers back to it could unexpectedly re-enter the hook.
+                    if destination <= hook.start and (in_body or not entry <= source < limit):
                         continue
                 if not hook.start <= source < hook.resume:
-                    yield hook.name, HookError(
-                        "scanned-entry-reference",
-                        f"hook {hook.name!r} has a reference from {source:#x} into its entry window at {destination:#x}",
+                    message = (
+                        f"hook {hook.name!r} has a reference from {source:#x} into its entry window at {destination:#x}"
                     )
+                    if target.machine in X86_MACHINES and (audit or hook.name in forced):
+                        pending.append((hook.name, source, message))
+                    else:
+                        yield hook.name, HookError("scanned-entry-reference", message)
+    if pending:
+        interiors = _verified_instruction_interiors(image, isa, parsed, exports, {source for _, source, _ in pending})
+        for name, source, message in pending:
+            forceable = source in interiors
+            if audit or not forceable:
+                if forceable:
+                    message += f". The scan starts inside a decoded instruction. {_force_hook_hint(name)}"
+                yield name, HookError("scanned-entry-reference", message, forceable=forceable)
+
+
+def _hook_reference_targets(hooks: Sequence[Hook], target: Target) -> dict[int, list[Hook]]:
+    references: dict[int, list[Hook]] = {}
+    for hook in hooks:
+        start = hook.start - len(hook.landing_pad) if hook.body_ranges else hook.start + target.alignment
+        for address in range(start, hook.resume, target.alignment):
+            references.setdefault(address, []).append(hook)
+    return references
 
 
 def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow:
@@ -366,7 +536,12 @@ def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow
     lower, upper = return_bounds = lower - return_offset, upper - return_offset
     alignment = 16 if target.guard_cf else target.alignment
     unchanged_base = hook.start - len(hook.landing_pad)
-    if target.machine == "EM_RISCV":
+    if hook.plt_slot is not None:
+        # The relocated tail jump must still read the same GOT slot via disp32.
+        base = hook.plt_slot - return_offset
+        lower = max(lower, base - ((1 << 31) - 1))
+        upper = min(upper, base + (1 << 31))
+    elif target.machine == "EM_RISCV":
         for instruction in hook.instructions:
             word = int.from_bytes(instruction.original_data, "little")
             immediate = relative_immediate(word, instruction.length, target.bits)
@@ -494,6 +669,7 @@ def _freed_overlaps(
 def _check_trampoline_space(
     hooks: list[Hook], parsed: ParseResult, image: Binary, protected: frozenset[int], isa: ISA, target: Target,
     declared_free: list[PermissionRange],
+    *, preserved_ranges: Sequence[tuple[int, int]] = (),
 ) -> None:
     if not hooks:
         return
@@ -502,6 +678,8 @@ def _check_trampoline_space(
     reclaimable = image.permissions_for(
         (function.start_address, function.start_address + function.length)
         for function in parsed.functions if function.start_address not in protected
+        and not any(lo < function.start_address + function.length and function.start_address < hi
+                    for lo, hi in preserved_ranges)
     )
     possible = Space(chain(declared_free, reclaimable))
     errors = [
@@ -549,6 +727,11 @@ def _trampoline_at(hook: Hook, address: int, isa: ISA, target: Target) -> Fragme
             raise ValueError(f"cannot relocate {location}. {exc}") from exc
         if moved.length != instruction.length:
             raise ValueError(f"cannot relocate {location} in place. Its size changes from {instruction.length} to {moved.length} bytes")
+        if hook.plt_slot is not None and (
+            moved.original_data[:2] != b"\xff\x25"
+            or destination + moved.length + int.from_bytes(moved.original_data[2:], "little", signed=True) != hook.plt_slot
+        ):
+            raise ValueError(f"cannot relocate {location} without preserving its GOT slot")
         data.extend(moved.original_data)
     try:
         data.extend(target.jump(address + len(data), hook.resume))
@@ -560,7 +743,7 @@ def _trampoline_at(hook: Hook, address: int, isa: ISA, target: Target) -> Fragme
 def _compact(
     options: argparse.Namespace, parsed: ParseResult, raw: RawInput | None,
     protected: frozenset[int], diagnostics: Diagnostics, hooks: list[Hook],
-    *, preserved: frozenset[int], cuda: bool = False,
+    *, preserved: frozenset[int], preserved_ranges: Sequence[tuple[int, int]] = (), cuda: bool = False,
 ) -> tuple[codezip.Receipt, list[FunctionRewrite]]:
     def warn_extent(start: int, covered_end: int, message: str) -> None:
         for hook in hooks:
@@ -569,7 +752,7 @@ def _compact(
         diagnostics.warn(message, INVALID_FUNCTION_EXTENT)
 
     path = (
-        compaction_cache.entry_path(raw, protected, preserved)
+        compaction_cache.entry_path(raw, protected, preserved, preserved_ranges=preserved_ranges)
         if raw is not None and cache.PERSISTENT and not options.verbose else None
     )
     if raw is not None and path is not None:
@@ -601,6 +784,7 @@ def _compact(
     with gpu.require_cuda(cuda):
         if codezip.run_pipeline(
             options, protected_entries=protected, preserved_entries=preserved,
+            preserved_ranges=preserved_ranges,
             binary=raw.binary if raw is not None else None,
             parsed=parsed, diagnostics=diagnostics, warn=warn, warn_invalid_extent=warn_invalid_extent,
             outline_rewrites=rewrites,
@@ -629,6 +813,7 @@ def _build(
         parsed = image.normalize_export(parsed)
         exports = read_exports(
             args.binary, args.re_file, parsed.functions, bias=bias, pe=image if isinstance(image, PE) else None,
+            split_functions=parsed.split_functions,
         )
     else:
         parsed, exports, image = raw.parsed, raw.exports, raw.binary
@@ -642,13 +827,23 @@ def _build(
     except UnicodeDecodeError as exc:
         raise ValueError(f"cannot read hook source {args.rec} as UTF-8. Invalid bytes at offset {exc.start:#x}") from exc
     rewritten, names, forced = rewrite_hooks(source)
+    hook_entries = dict(args.hook_entry)
+    if len(hook_entries) != len(args.hook_entry):
+        raise ValueError("--hook-entry must specify each hook name only once")
+    if reserved := hook_entries.keys() - forced:
+        raise ValueError(f"--hook-entry requires @@ for each selected hook. Found {', '.join(sorted(reserved))}")
+    split_functions = {id(split.function): split for split in parsed.split_functions}
     selected: dict[str, Function] = {}
     hook_errors: dict[str, str] = {}
     ignored_entries: dict[str, int] = {}
     declarations = dict(exports.declarations)
     for name in names:
         try:
-            function, ignored = _select_hook_function(name, exports.functions.get(name, []), diagnostics)
+            function, ignored = _select_hook_function(
+                name, exports.functions.get(name, []), diagnostics, at=hook_entries.get(name),
+            )
+            if id(function) in split_functions and name not in forced:
+                raise _split_hook_error(name)
             declarations[name] = _hook_declaration(
                 name, function, exports, manifest=args.re_file.suffix.lower() in YAML_EXTENSIONS,
             )
@@ -671,8 +866,12 @@ def _build(
     hooks = []
     aliases: dict[int, list[str]] = {}
     for name, function in selected.items():
+        split = split_functions.get(id(function))
         try:
-            hook = _hook(name, function, image, uplifter, exports, parsed.switch_case_ranges, force=name in forced)
+            hook = _hook(
+                name, function, image, uplifter, exports, parsed.switch_case_ranges,
+                force=name in forced, body_ranges=split.hook_ranges if split is not None else (),
+            )
         except ValueError as exc:
             hook_errors[name] = str(exc)
             continue
@@ -685,12 +884,8 @@ def _build(
     if errors:
         raise ValueError("\n  ".join(errors))
 
-    alignment = target.alignment
-    interior = {
-        address: (hook,) for hook in hooks
-        for address in range(hook.start + alignment, hook.resume, alignment)
-    }
-    reference_error = next(_hook_reference_errors(image, isa, target, interior, selected, forced), None)
+    interior = _hook_reference_targets(hooks, target)
+    reference_error = next(_hook_reference_errors(image, isa, target, interior, selected, forced, parsed, exports), None)
     if reference_error is not None:
         raise reference_error[1]
 
@@ -722,7 +917,11 @@ def _build(
         try:
             if target.guard_cf and name == "__guard_dispatch_icall_fptr" and name not in exports.addresses:
                 raise ValueError("the CFG image has no dispatch slot for extension indirect calls")
-            imports[name] = exports.address(name, ignored_entry=ignored_entries.get(name))
+            function = selected.get(name)
+            imports[name] = (
+                function.start_address if function is not None and (name in hook_entries or id(function) in split_functions)
+                else exports.address(name, ignored_entry=ignored_entries.get(name))
+            )
             if name not in selected and name not in shadowed_imports:
                 _warn_type_assumptions(
                     f"import {name!r}", exports.import_type_assumptions.get(name, frozenset()), diagnostics,
@@ -743,6 +942,11 @@ def _build(
     protected = frozenset((*imports.values(), *(f.start_address for name in names for f in exports.functions[name])))
     if raw is not None:
         protected |= raw.protected_entries
+    splits = [split_functions[id(function)] for function in selected.values() if id(function) in split_functions]
+    split_spans = [(split.ranges[0][0], split.ranges[-1][1]) for split in splits]
+    if splits:
+        diagnostics_to_remove = {split.warning for split in splits}
+        parsed.warnings = [warning for warning in parsed.warnings if warning not in diagnostics_to_remove]
     fallthroughs = {
         function.start_address: continuation
         for name, function in selected.items()
@@ -765,11 +969,14 @@ def _build(
     if args.codezipless:
         for warning in parsed.warnings:
             diagnostics.warn(*warning)
-    preserved = _freed_overlaps(free, parsed.functions, protected, imports) if free else frozenset()
+    functions = [*parsed.functions, *(split.function for split in splits)]
+    preserved = _freed_overlaps(free, functions, protected, imports) if free else frozenset()
     if not args.codezipless:
         # Keep accepted fallthrough extents out of compaction's strict uplift.
         preserved = preserved.union(fallthroughs)
-        _check_trampoline_space(hooks, parsed, image, protected | preserved, isa, target, free)
+        _check_trampoline_space(
+            hooks, parsed, image, protected | preserved, isa, target, free, preserved_ranges=split_spans,
+        )
         compacted = directory / "compacted"
         receipt_path = directory / "codezip.yaml"
         output_args = [] if raw is not None else ["-o", str(compacted), "--receipt", str(receipt_path)]
@@ -778,7 +985,8 @@ def _build(
             "--isa", target.isa,
         ])
         receipt, rewrites = _compact(
-            options, parsed, raw, protected, diagnostics, hooks, preserved=preserved, cuda=args.cuda,
+            options, parsed, raw, protected, diagnostics, hooks,
+            preserved=preserved, preserved_ranges=split_spans, cuda=args.cuda,
         )
         free.extend(
             PermissionRange(
@@ -917,6 +1125,17 @@ def _build(
     print(json.dumps(totals, sort_keys=True, separators=(",", ":")), file=sys.stderr)
 
 
+def _hook_entry_argument(value: str) -> tuple[str, int]:
+    name, separator, address = value.partition("=")
+    try:
+        entry = int(address, 0)
+    except ValueError:
+        entry = -1
+    if not separator or not IDENTIFIER.fullmatch(name) or entry < 0:
+        raise argparse.ArgumentTypeError("expected NAME=ADDRESS, for example transform=0x401000")
+    return name, entry
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     original_argv = argv.copy()
@@ -943,6 +1162,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("-r", "--receipt", type=Path)
     parser.add_argument("--isa")
+    parser.add_argument(
+        "--hook-entry", action="append", default=[], type=_hook_entry_argument, metavar="NAME=ADDRESS",
+        help="select an exact exported entry for an @@ hook using its link-time address",
+    )
     parser.add_argument("--cc", default=os.environ.get("CC"), help="compiler command (Clang for CFG PE, GCC otherwise)")
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--cold-cache", action="store_true", help="build from scratch without reading or writing saved build caches")

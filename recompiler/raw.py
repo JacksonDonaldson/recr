@@ -251,9 +251,12 @@ def read_raw_input(
             function_declarations=function_declarations,
         )
     else:
-        exports = read_ghidra_exports(xml, parsed.functions, segments, target, program=program)
+        exports = read_ghidra_exports(
+            xml, parsed.functions, segments, target, program=program, split_functions=parsed.split_functions,
+        )
+    split_entries = {id(split.function) for split in parsed.split_functions}
     for name, address in symbols.items():
-        if name in exports.functions:
+        if any(id(function) not in split_entries for function in exports.functions.get(name, ())):
             raise ValueError(f"raw name {name!r} is declared as both a function and a symbol")
         exports.addresses[name] = {address}
     declarations = _declarations(symbol_records)

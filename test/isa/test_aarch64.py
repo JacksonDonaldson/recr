@@ -245,7 +245,8 @@ def test_state_corpus_relocation(isa: AArch64ISA, corpus: Image) -> None:
         instruction = isa.disassemble(corpus, source)
         opcode = assembly.split()[0]
         exclusive_transfer = opcode != "clrex" and "reservation" in (*depends.split(), *modifies.split())
-        if opcode in {"bti", "paciasp", "retaa", "braa", "mrs", "msr"} or exclusive_transfer:
+        user_read = opcode == "mrs" and assembly.endswith(("tpidr_el0", "fpcr", "fpsr"))
+        if (opcode in {"bti", "paciasp", "retaa", "braa", "mrs", "msr"} and not user_read) or exclusive_transfer:
             assert not isa.can_encode(instruction, address), assembly
             with pytest.raises(ValueError, match="execution context"):
                 isa.relocate_instruction(instruction, address)

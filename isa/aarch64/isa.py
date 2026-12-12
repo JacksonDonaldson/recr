@@ -242,6 +242,12 @@ def _uses_pauth(insn: CsInsn) -> bool:
 
 
 def _unsafe_context(insn: CsInsn) -> bool:
+    if insn.id == aarch64.AARCH64_INS_MRS:
+        sysreg = (int.from_bytes(insn.bytes, "little") >> 5) & 0xFFFF
+        # These application-level reads have no dependence on the instruction
+        # address. Their system or floating-point state still bars outlining.
+        if sysreg in (0xDE82, 0xDA20, 0xDA21):  # TPIDR_EL0, FPCR, FPSR
+            return False
     return (
         insn.id in _TRAPS | _EXCEPTION_RETURNS
         or insn.alias_id == aarch64.AARCH64_INS_ALIAS_BTI

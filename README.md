@@ -122,6 +122,20 @@ Use `@@AppVprintf` to override fallthrough past the declared function extent,
 unresolved local control flow, or a possible pointer found by scanning the
 image. Verify that the overwritten entry bytes are safe to replace first.
 The patched program can misbehave if a jump or pointer needs those bytes.
+If Ghidra exports a function in multiple ranges, use `@@` and leave enough
+room for the entry patch entirely within the first range. Recr preserves
+the other ranges and all intervening bytes during compaction.
+When several records share a hook name, use `@@` with
+`--hook-entry NAME=ADDRESS` to select the exact exported entry. Use the
+link-time address for ELF PIE and the preferred virtual address for PE.
+Calls to that name from the extension use the selected original's trampoline.
+For `@@` on x86, recr can discard a scanner match that starts inside a
+verified instruction and has no evidence of an alternate entry there.
+
+On x86-64 ELF, `@@` can hook calls through a verified import PLT entry.
+Give the import a usable prototype in the Ghidra export. Calling the import
+from its hook uses the original GOT slot through a trampoline, preserving
+lazy and eager binding. Calls that bypass the executable's PLT bypass the hook.
 
 ```sh
 recr ./a.out ./functions.xml ./hooks.rec -o ./a.out.recr -- -Iinclude -Llib -lexample
@@ -208,6 +222,8 @@ layouts, the generated header provides `struct recr_f80_abi`,
 `struct recr_complex_f64`, `struct recr_complex_f128`,
 `struct recr_div_t`, `struct recr_imaxdiv_t`, and `struct recr_fmal_dd`
 as needed by the exported signatures.
+MinGW formatting prototypes can also use `union recr_pformat_intarg`
+and `union recr_pformat_fpreg` for the known by-value union layouts.
 
 For RISC-V `__thiscall` functions, Ghidra must export `this` in `a0` as a
 pointer to a named structure. Declare that pointer as the first C parameter

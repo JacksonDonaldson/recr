@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
 
 from diagnostics import Warning
 from ir import Function
-from parsers.base import UNKNOWN_FILE_OFFSET, ParseError, ParseResult
+from parsers.base import UNKNOWN_FILE_OFFSET, ParseError, ParseResult, SplitFunction
 
 
 _SWITCH_CASE_NAME = re.compile(
@@ -60,6 +61,7 @@ def parse_with_program(
 
     warnings: list[Warning] = []
     functions: list[Function] = []
+    split_functions: list[SplitFunction] = []
     switch_case_ranges: list[tuple[int, int]] = []
     artificial_ranges = _find_artificial_ranges(root)
     try:
@@ -68,7 +70,7 @@ def parse_with_program(
         raise ParseError(f"cannot identify the ISA in Ghidra XML {filename}. {exc}") from exc
 
     elements = root.findall("./FUNCTIONS/FUNCTION")
-    thumb_aliases = _thumb_aliases(elements) if isa == "cortex_m3" else set()
+    thumb_aliases, thumb_markers = _thumb_aliases(elements) if isa == "cortex_m3" else (set(), set())
     for element in elements:
         name = element.get("NAME", "")
         if element in thumb_aliases:
@@ -95,7 +97,18 @@ def parse_with_program(
                 )
             continue
         function = _parse_function(element, warnings, artificial_ranges)
-        if function is not None:
+        if isinstance(function, SplitFunction):
+            start = function.function.start_address
+            # A one-byte odd entry inside the first Thumb halfword identifies
+            # the Thumb-tagged entry. Rejoin only that missing byte for hooks.
+            if (start % 2 == 0 and start + 1 in thumb_markers
+                    and function.ranges[0] == (start, start + 1)
+                    and function.ranges[1][0] == start + 2):
+                function = replace(function, thumb_entry_marker=True)
+            split_functions.append(function)
+            if skipped_functions is not None:
+                skipped_functions[element] = warnings[-1]
+        elif function is not None:
             functions.append(function)
         elif skipped_functions is not None:
             skipped_functions[element] = warnings[-1]
@@ -106,27 +119,35 @@ def parse_with_program(
         raise ParseError(f"invalid IMAGE_BASE {value!r} in {filename}") from exc
     result = ParseResult(
         isa=isa, functions=functions, warnings=warnings,
-        switch_case_ranges=switch_case_ranges, image_base=image_base,
+        switch_case_ranges=switch_case_ranges, image_base=image_base, split_functions=split_functions,
     )
     return result, root
 
 
-def _thumb_aliases(elements: list[ET.Element]) -> set[ET.Element]:
+def _thumb_aliases(elements: list[ET.Element]) -> tuple[set[ET.Element], set[int]]:
     """Recognize Ghidra's one-byte record for a duplicate Thumb-tagged symbol."""
     entries = set()
+    split_halfwords = set()
     candidates = []
     for element in elements:
         name = element.get("NAME")
         try:
             entry = _parse_hex(element.get("ENTRY_POINT", ""))
+            ranges = sorted(_address_ranges(element))
             if entry & 1:
-                if _address_ranges(element) == [(entry, entry)]:
+                if ranges == [(entry, entry)]:
                     candidates.append((name, entry, element))
             else:
                 entries.add((name, entry))
+                if len(ranges) > 1 and ranges[0] == (entry, entry) and ranges[1][0] == entry + 2:
+                    split_halfwords.add(entry + 1)
         except ValueError:
             continue
-    return {element for name, entry, element in candidates if name and (name, entry - 1) in entries}
+    return (
+        {element for name, entry, element in candidates
+         if entry in split_halfwords or name and (name, entry - 1) in entries},
+        {entry for _, entry, _ in candidates},
+    )
 
 
 def _detect_isa(root: ET.Element) -> str:
@@ -203,7 +224,7 @@ def _parse_function(
     element: ET.Element,
     warnings: list[Warning],
     artificial_ranges: list[tuple[int, int]],
-) -> Function | None:
+) -> Function | SplitFunction | None:
     name = element.get("NAME") or ""
     entry_point = element.get("ENTRY_POINT")
 
@@ -243,11 +264,12 @@ def _parse_function(
         return None
 
     if len(ranges) > 1:
-        warnings.append(Warning(
-            f"skipping function {name}: {len(ranges)} non-contiguous "
-            "address ranges are not supported", "ghidra-noncontiguous-function",
-        ))
-        return None
+        split = SplitFunction(
+            Function(name, UNKNOWN_FILE_OFFSET, start_address, max(end for _, end in ranges) + 1 - start_address),
+            tuple((start, end + 1) for start, end in sorted(ranges)),
+        )
+        warnings.append(split.warning)
+        return split
 
     range_start, range_end = ranges[0]
     if range_start != start_address:

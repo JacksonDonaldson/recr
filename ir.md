@@ -70,6 +70,10 @@ Types:
 
         a function owns its basic blocks, not its instructions
 
+        For split Ghidra hooks, length bounds the declared body ranges.
+        Only the declared ranges own instructions. These functions are
+        kept out of compaction, and gaps keep their original bytes.
+
         outlining may rewrite live code and leave an unused tail inside the
         declared extent.  The tail is reported as FreeSpace; length is not
         reduced.
@@ -255,7 +259,8 @@ ISA contract:
 
         AArch64 marks landing pads, pointer authentication, and exclusive
         accesses as context-dependent. These instructions cannot move into a
-        hook trampoline.
+        hook trampoline. Reads of TPIDR_EL0, FPCR, and FPSR can move within
+        the same execution level and retain their state dependencies.
 
         track_interior_references opts in to scanning for references to
         interior instruction addresses as well as entries. An interior

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
+from itertools import chain
 from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
@@ -13,6 +15,7 @@ from elftools.elf.elffile import ELFFile
 
 from binary.pe import PE
 from ir import Function
+from parsers.base import UNKNOWN_FILE_OFFSET, SplitFunction
 from parsers.ghidra_xml import _parse_hex, is_switch_case
 from recompiler import aarch64, riscv, x86
 from recompiler.ghidra_types import CType, GhidraTypes, IDENTIFIER
@@ -54,6 +57,7 @@ class Exports:
     unsupported_hook_prototypes: dict[tuple[str, int], str] = field(default_factory=dict)
     hook_type_assumptions: dict[tuple[str, int], frozenset[tuple[str, str]]] = field(default_factory=dict)
     import_type_assumptions: dict[str, frozenset[tuple[str, str]]] = field(default_factory=dict)
+    plt_hooks: dict[tuple[str, int], x86.PltHook] = field(default_factory=dict)
 
     def address(self, name: str, *, ignored_entry: int | None = None) -> int:
         values = self.addresses.get(name, set())
@@ -194,37 +198,46 @@ def _signature(
     return returned.function(arguments)
 
 
-def read_exports(binary: Path, xml: Path, functions: list[Function], *, bias: int = 0,
-                 pe: PE | None = None) -> Exports:
+def read_exports(
+    binary: Path, xml: Path, functions: list[Function], *, bias: int = 0,
+    pe: PE | None = None, split_functions: Sequence[SplitFunction] = (),
+) -> Exports:
     if pe is not None:
         target = replace(
             X86_64, position_independent=pe.position_independent, pe_image_base=pe.image_base,
             guard_cf=pe.guard_cf is not None,
         )
         segments = [Segment(s.address, s.file_size, s.size, s.flags) for s in pe.sections]
-        return read_ghidra_exports(xml, functions, segments, target, bias=bias, dll_imports=pe.imports[0])
+        return read_ghidra_exports(
+            xml, functions, segments, target, bias=bias, dll_imports=pe.imports[0], split_functions=split_functions,
+        )
     with binary.open("rb") as stream:
         try:
             elf = ELFFile(stream)
             target = executable_target(elf)
             if target.machine == "EM_AARCH64":
                 aarch64.require_rewritable(elf)
+            plt_hooks = {}
+            if target.machine in X86_MACHINES:
+                imports = x86.plt_addresses(elf)
+                plt_hooks = x86.plt_hooks(elf, imports)
+            elif target.machine == "EM_RISCV":
+                imports = riscv.plt_addresses(elf)
+            elif target.machine == "EM_AARCH64":
+                imports = aarch64.plt_addresses(elf)
+            else:
+                imports = {}
         except (ValueError, ELFError) as exc:
             raise ValueError(f"cannot use ELF input {binary}. {exc}") from exc
-        if target.machine in X86_MACHINES:
-            imports = x86.plt_addresses(elf)
-        elif target.machine == "EM_RISCV":
-            imports = riscv.plt_addresses(elf)
-        elif target.machine == "EM_AARCH64":
-            imports = aarch64.plt_addresses(elf)
-        else:
-            imports = {}
         segments = []
         for segment in elf.iter_segments():
             start = segment["p_vaddr"]
             if segment["p_type"] == "PT_LOAD":
                 segments.append(Segment(start, segment["p_filesz"], segment["p_memsz"], segment["p_flags"]))
-    return read_ghidra_exports(xml, functions, segments, target, imports=imports, bias=bias)
+    return read_ghidra_exports(
+        xml, functions, segments, target, imports=imports, bias=bias,
+        split_functions=split_functions, plt_hooks=plt_hooks,
+    )
 
 
 def read_ghidra_exports(
@@ -232,9 +245,12 @@ def read_ghidra_exports(
     *, imports: dict[str, set[int]] | None = None,
     program: ET.Element | None = None,
     bias: int = 0, dll_imports: dict[str, set[int]] | None = None,
+    split_functions: Sequence[SplitFunction] = (),
+    plt_hooks: dict[tuple[str, int], x86.PltHook] | None = None,
 ) -> Exports:
     imports = imports or {}
     dll_imports = dll_imports or {}
+    plt_hooks = plt_hooks or {}
     root = ET.parse(xml).getroot() if program is None else program
     types = GhidraTypes(root, target)
     structures: dict[str, set[str]] = defaultdict(set)
@@ -246,13 +262,16 @@ def read_ghidra_exports(
         if name not in definitions or definition.get("NAMESPACE", "").startswith("/DWARF/"):
             definitions[name] = definition
     function_nodes = {}
+    named_function_nodes = {}
     for node in root.findall("FUNCTIONS/FUNCTION"):
         if is_switch_case(node.get("NAME", "")):
             continue
         entry_point = node.get("ENTRY_POINT")
         if entry_point:
             try:
-                function_nodes[_parse_hex(entry_point) - bias] = node
+                address = _parse_hex(entry_point) - bias
+                function_nodes[address] = node
+                named_function_nodes[address, node.get("NAME")] = node
             except ValueError as exc:
                 raise ValueError(
                     f"invalid ENTRY_POINT {entry_point!r} for function {node.get('NAME', '<unnamed>')!r} in {xml}"
@@ -270,13 +289,16 @@ def read_ghidra_exports(
         choices = prototypes[name]
         choices[declaration] = choices.get(declaration, frozenset()) | datatype.assumptions
 
-    for function in functions:
+    split_entries = {id(split.function) for split in split_functions}
+    for function in chain(functions, (split.function for split in split_functions)):
         name = function.name.rpartition("::")[2]
         if not IDENTIFIER.fullmatch(name):
             continue
         by_name[name].append(function)
-        addresses[name].add(function.start_address)
-        node = function_nodes.get(function.start_address)
+        split = id(function) in split_entries
+        if not split:
+            addresses[name].add(function.start_address)
+        node = named_function_nodes.get((function.start_address, function.name), function_nodes.get(function.start_address))
         if node is None:
             raise ValueError(f"no typed entry for {function.name!r} at {function.start_address:#x} in {xml}")
         signature = node.findtext("TYPEINFO_CMT", "").strip()
@@ -298,10 +320,14 @@ def read_ghidra_exports(
                 hook_type_assumptions[key] = hook_declaration.assumptions
         elif signature:
             unsupported_hook_prototypes[key] = signature
+        if split:
+            continue
         declaration = hook_declaration if thiscall else _signature(name, node, definition, types) or hook_declaration
         if declaration:
             add_prototype(name, _declare(name, declaration), declaration)
 
+    external_types: dict[str, set[CType | None]] = defaultdict(set)
+    plt_names = {name for name, _ in plt_hooks}
     for node in root.findall("FUNCTIONS/FUNCTION"):
         qualified = node.get("NAME", "")
         if not qualified.startswith("<EXTERNAL>::"):
@@ -312,8 +338,24 @@ def read_ghidra_exports(
         declaration = _signature(name, node, definitions.get(name), types)
         if declaration:
             add_prototype(name, _declare(name, declaration), declaration)
+        if name in plt_names:
+            external_types[name].add(_signature(name, node, definitions.get(name), types, for_hook=True))
+
+    for (name, entry), stub in plt_hooks.items():
+        choices = external_types.get(name, ())
+        if len(choices) != 1 or any(function.start_address == entry for function in by_name[name]):
+            continue
+        declaration, = choices
+        if declaration is None:
+            continue
+        by_name[name].append(Function(f"<EXTERNAL>::{name}", UNKNOWN_FILE_OFFSET, entry, stub.end - entry))
+        key = name, entry
+        function_declarations[key] = _declare(name, declaration)
+        if declaration.assumptions:
+            hook_type_assumptions[key] = declaration.assumptions
 
     data_types = {node.get("ADDRESS"): node for node in root.findall("DATA/DEFINED_DATA")}
+    thumb_markers = {split.function.start_address + 1 for split in split_functions if split.thumb_entry_marker}
     for node in root.findall("SYMBOL_TABLE/SYMBOL"):
         name = node.get("NAME", "")
         raw_address = node.get("ADDRESS", "")
@@ -323,6 +365,8 @@ def read_ghidra_exports(
             address = _parse_hex(raw_address) - bias
         except ValueError:
             continue
+        if address in thumb_markers and (address, name) in named_function_nodes and node.get("SOURCE_TYPE") == "IMPORTED":
+            address -= 1
         if not any(s.start <= address < s.start + s.memory_size for s in segments):
             continue
         addresses[name].add(address)
@@ -358,7 +402,7 @@ def read_ghidra_exports(
             declarations[name] = _declare(name, declaration).replace("extern ", "extern __attribute__((dllimport)) ", 1)
             if declaration.assumptions:
                 import_type_assumptions[import_name] = declaration.assumptions
-    reference_addresses = set()
+    reference_addresses = {split.function.start_address for split in split_functions}
     for node in root.findall("MARKUP/MEMORY_REFERENCE"):
         to_address = node.get("TO_ADDRESS")
         if to_address:
@@ -374,4 +418,5 @@ def read_ghidra_exports(
         unsupported_hook_prototypes=unsupported_hook_prototypes,
         hook_type_assumptions=hook_type_assumptions,
         import_type_assumptions=import_type_assumptions,
+        plt_hooks=plt_hooks,
     )

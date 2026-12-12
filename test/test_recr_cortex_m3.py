@@ -150,6 +150,34 @@ def _wrap(elf: Path, raw: Path, output: Path) -> Path:
     return output
 
 
+@pytest.mark.parametrize("marked", (False, True))
+def test_forced_hook_recovers_a_thumb_tag_in_the_first_halfword(firmware, tmp_path, capsys, marked):
+    elf, xml, _, _, records, _ = firmware
+    root = ET.parse(xml)
+    functions = root.find("FUNCTIONS")
+    function = functions.find("FUNCTION[@NAME='transform']")
+    original = function.find("ADDRESS_RANGE")
+    start = records["transform"]["start_address"]
+    original.set("START", f"{start + 2:x}")
+    ET.SubElement(function, "ADDRESS_RANGE", START=f"{start:x}", END=f"{start:x}")
+    if marked:
+        alias = ET.SubElement(functions, "FUNCTION", NAME="thumb_alias", ENTRY_POINT=f"{start + 1:x}")
+        ET.SubElement(alias, "ADDRESS_RANGE", START=f"{start + 1:x}", END=f"{start + 1:x}")
+        ET.SubElement(ET.SubElement(root.getroot(), "SYMBOL_TABLE"), "SYMBOL",
+                      NAME="thumb_alias", ADDRESS=f"{start + 1:x}", SOURCE_TYPE="IMPORTED")
+    root.write(xml)
+    source, output = (tmp_path / name for name in ("hook.rec", "patched"))
+    source.write_text("int @@transform(int value) { return transform(value) + 1; }")
+    if marked:
+        assert main([str(elf), str(xml), str(source), "-o", str(output)]) == 0
+        assert _run(elf) == 16
+        assert _run(output) == 17
+    else:
+        assert main([str(elf), str(xml), str(source), "-o", str(output)]) == 1
+        assert "within its first range" in capsys.readouterr().err
+        assert not output.exists()
+
+
 @pytest.mark.parametrize("mode", ["elf", "raw", "codezipless"])
 def test_hook_calls_original_and_thumb_function_pointer(firmware, tmp_path, mode):
     elf, xml, raw, manifest, records, _ = firmware

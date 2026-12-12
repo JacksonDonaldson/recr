@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter, defaultdict
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, replace
 from pathlib import Path
 from xml.etree.ElementTree import Element
 
@@ -17,10 +17,10 @@ from binary.pe import PE
 from binary.permissions import PermissionRange
 from diagnostics import Diagnostics, Warning
 from ir import Function
-from parsers.ghidra_xml import parse_with_program
+from parsers.ghidra_xml import _parse_hex, parse_with_program
 from recr import (
     Hook, HookError, _hook, _hook_declaration, _hook_reference_errors, _select_hook_function,
-    _trampoline, _trampoline_space_error,
+    _hook_reference_targets, _split_hook_error, _trampoline, _trampoline_space_error,
 )
 from recompiler.exports import IDENTIFIER, Exports, read_exports
 from recompiler.placement import Space
@@ -37,13 +37,14 @@ class Entry:
     normal: HookError | None = None
     forced: HookError | None = None
     export_address: str | None = None
+    hook_entry: str | None = None
 
 
-def _select(function: Function, exports: Exports, diagnostics: Diagnostics) -> str:
+def _select(function: Function, exports: Exports, diagnostics: Diagnostics, *, at: int | None = None) -> str:
     name = function.name.rpartition("::")[2]
     if not IDENTIFIER.fullmatch(name):
         raise HookError("invalid-hook-name", f"{function.name!r} has no final name usable in a .rec hook")
-    selected, _ = _select_hook_function(name, exports.functions.get(name, []), diagnostics)
+    selected, _ = _select_hook_function(name, exports.functions.get(name, []), diagnostics, at=at)
     if selected is not function:
         raise HookError(
             "ignored-thunk", f"{name!r} resolves to {selected.start_address:#x} instead of {function.start_address:#x}",
@@ -59,7 +60,11 @@ def _placement_error(
     protected = {function.start_address for function in exports.functions[hook.name]}
     possible = Space(
         region for function, regions in ranges
-        if function.start_address not in protected and not (
+        if function.start_address not in protected
+        and (not hook.body_ranges or
+             function.start_address >= hook.body_ranges[-1][1] or
+             function.start_address + function.length <= hook.body_ranges[0][0])
+        and not (
             continuation is not None
             and function.start_address <= continuation < function.start_address + function.length
         )
@@ -85,19 +90,27 @@ def _audit(binary: Path, xml: Path) -> list[Entry]:
         image.require_rewritable()
     bias = image.export_bias(parsed.image_base)
     parsed = image.normalize_export(parsed)
-    exports = read_exports(binary, xml, parsed.functions, bias=bias, pe=image if isinstance(image, PE) else None)
+    exports = read_exports(
+        binary, xml, parsed.functions, bias=bias, pe=image if isinstance(image, PE) else None,
+        split_functions=parsed.split_functions,
+    )
     target = exports.target
     if parsed.isa != target.isa:
         raise ValueError(f"{xml} describes {parsed.isa}, but {binary} uses {target.isa}")
 
     entries = []
+    split_addresses = {}
     for node, (message, reason) in skipped.items():
+        if reason == "ghidra-noncontiguous-function":
+            address = node.attrib["ENTRY_POINT"]
+            split_addresses[_parse_hex(address) - bias, node.get("NAME", "")] = address
+            continue
         error = HookError(reason, message)
         entries.append(Entry(
             node.get("NAME") or "<unnamed>", normal=error, forced=error, export_address=node.get("ENTRY_POINT"),
         ))
     total = len(program.findall("FUNCTIONS/FUNCTION"))
-    if not total or len(entries) + len(parsed.functions) != total:
+    if not total or len(entries) + len(parsed.functions) + len(parsed.split_functions) != total:
         raise ValueError(f"unexpected Ghidra function record count in {xml}")
 
     diagnostics = Diagnostics("pcre2-hook-audit")
@@ -105,39 +118,57 @@ def _audit(binary: Path, xml: Path) -> list[Entry]:
     selected: dict[str, Function] = {}
     hooks: dict[str, Hook] = {}
     candidates: dict[str, Entry] = {}
-    for function in parsed.functions:
+    split_functions = {id(split.function): split for split in parsed.split_functions}
+    for function in (*parsed.functions, *(split.function for split in parsed.split_functions)):
         entry = Entry(function.name, function.start_address)
+        split = split_functions.get(id(function))
+        if split is not None:
+            entry.normal = _split_hook_error(function.name.rpartition("::")[2])
+            entry.export_address = split_addresses.get((function.start_address, function.name))
         entries.append(entry)
         try:
             name = _select(function, exports, diagnostics)
         except HookError as exc:
-            entry.normal = entry.forced = exc
-            continue
-        try:
-            hook = _hook(name, function, image, uplifter, exports, parsed.switch_case_ranges, force=False)
-        except HookError as exc:
-            entry.normal = exc
+            entry.normal = entry.normal or exc
+            if exc.reason not in ("ambiguous-name", "ignored-thunk"):
+                entry.forced = exc
+                continue
             try:
-                hook = _hook(name, function, image, uplifter, exports, parsed.switch_case_ranges, force=True)
+                name = _select(function, exports, diagnostics, at=function.start_address)
+            except HookError as selected_error:
+                entry.forced = selected_error
+                continue
+            entry.hook_entry = f"{name}={function.start_address:#x}"
+        if entry.normal is None:
+            try:
+                hook = _hook(name, function, image, uplifter, exports, parsed.switch_case_ranges, force=False)
+            except HookError as exc:
+                entry.normal = exc
+        if entry.normal is not None:
+            try:
+                hook = _hook(
+                    name, function, image, uplifter, exports, parsed.switch_case_ranges,
+                    force=True, body_ranges=split.hook_ranges if split is not None else (),
+                )
             except HookError as forced_error:
                 entry.forced = forced_error
                 continue
-        hooks[name] = hook
-        selected[name] = function
-        candidates[name] = entry
+        key = entry.hook_entry or name
+        hooks[key] = hook
+        selected[key] = function
+        candidates[key] = entry
 
     # Scan each image once for all entry windows. Overlapping windows still
     # receive independent results because each represents a separate hook.
-    interior: dict[int, list[Hook]] = defaultdict(list)
-    for hook in hooks.values():
-        for address in range(hook.start + target.alignment, hook.resume, target.alignment):
-            interior[address].append(hook)
+    interior = _hook_reference_targets([replace(hook, name=key) for key, hook in hooks.items()], target)
     forced_only = frozenset(name for name, entry in candidates.items() if entry.normal is not None)
-    for name, error in _hook_reference_errors(image, uplifter.isa, target, interior, selected, forced_only):
+    for name, error in _hook_reference_errors(
+        image, uplifter.isa, target, interior, selected, forced_only, parsed, exports, audit=True,
+    ):
         entry = candidates[name]
         if entry.normal is None:
             entry.normal = error
-        if entry.forced is None and error.reason != "possible-entry-pointer":
+        if entry.forced is None and not error.forceable:
             entry.forced = error
 
     ranges = [
@@ -176,7 +207,7 @@ def _report(entries: list[Entry]) -> dict:
     }
     report["entries"] = [
         {"name": entry.name, "address": f"{entry.address:#x}" if entry.address is not None else None,
-         "export_address": entry.export_address, "normal": _error_record(entry.normal),
+         "export_address": entry.export_address, "hook_entry": entry.hook_entry, "normal": _error_record(entry.normal),
          "forced": _error_record(entry.forced)}
         for entry in entries
     ]

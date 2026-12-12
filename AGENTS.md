@@ -63,7 +63,7 @@ Run the listed pcre2 targets with `make -C test <target>`.
 | Target and formats | Codezip compaction | recr hooks and placement limits | End-to-end targets |
 | --- | --- | --- | --- |
 | x86-32 non-PIE ELF and raw | Function removal and outlining, optional CUDA. Outlining excludes functions with MOV to SS. | System V i386, checked entry trampolines, and contiguous extension sections. Dynamic ELF calls use existing absolute PLT stubs. | `e2e-x86`, `e2e-recr ARCH=x86` |
-| x86-64 ELF and raw | Function removal and outlining, optional CUDA | Fixed-width entry jumps and trampolines. Dynamic ELF calls use existing PLT entries. | `e2e`, `e2e-recr` |
+| x86-64 ELF and raw | Function removal and outlining, optional CUDA | Fixed-width entry jumps and trampolines. Dynamic ELF calls use existing PLT entries, and verified import stubs accept `@@` hooks. | `e2e`, `e2e-recr` |
 | Little-endian RV32 ELF and raw | Function removal and outlining, optional CUDA | Fixed-width jumps must reach their targets. Compressed entry windows may span a conditional branch and its fallthrough. Raw manifests declare the ISA and ABI. | `e2e-riscv32`, `e2e-recr` |
 | Little-endian RV64 ELF and raw | Same as RV32 | Same hook and placement limits as RV32. | `e2e-riscv`, `e2e-recr` |
 | Cortex-M3 soft-float ELF and raw | Function removal and LR-safe Thumb outlining, optional CUDA | Thumb B.W hooks require contiguous extension sections. Direct branches and returns can be relocated. Calls, indirect branches, and IT blocks are rejected in entry windows. | `e2e-cortex-m3`, `e2e-recr` |
@@ -82,7 +82,14 @@ Run the listed pcre2 targets with `make -C test <target>`.
   format and can be used alongside `--patchstream`.
 - PE rejects CLR images and load configuration features outside classic CFG.
 - `.rec` hooks marked `@@` can override fallthrough past the declared function
-  extent, unresolved local flow, and heuristic pointer matches.
+  extent, unresolved local flow, and heuristic pointer matches. Split Ghidra
+  functions require `@@` and a complete entry patch in the first range. Their
+  body ranges and gaps are preserved during compaction. Hooks using `@@`
+  can select an exact exported entry with `--hook-entry`. On x86 they can
+  discard entry-reference scan hits verified to start inside another instruction.
+- Cortex-M3 forced hooks can rejoin a Ghidra entry halfword split by its
+  Thumb address marker and can cover a narrow conditional branch and its
+  fallthrough within a verified entry range.
 - Ghidra hook declarations resolve typedef chains, target-specific scalars,
   Windows typedefs, Zig pointer spellings, pointers to arrays and opaque
   types, and known Zig and C aggregates whose layouts match the export.
@@ -184,8 +191,8 @@ make -C test e2e-aarch64
   entries fall in those ranges. Preserve entries outside them even when named
   `<EXTERNAL>::...`, since real PLT stubs can have that prefix. When the export
   supplies no artificial ranges, use the prefix to identify entries to skip.
-- Multi-range functions are currently skipped with a warning. Only add support
-  after the IR has a way to represent function chunks.
+- Keep split Ghidra functions in hook metadata with their original ranges.
+  They are excluded from the compaction function list.
 - Parsers return `ParseResult`; they do not print or modify the binary.
 - Raise `ParseError` for invalid input. `is_supported` must return `False`
   instead of raising.

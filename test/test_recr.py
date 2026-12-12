@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 from struct import Struct
@@ -20,11 +21,14 @@ from binary.raw import RawBinary, Region
 from ir import Address
 from isa.x86_64 import X86_64ISA
 from optimizers.outliner import FunctionRewrite
-from recr import __version__, main
+from parsers.ghidra_xml import parse_with_program
+from recr import __version__, _verified_instruction_interiors, main
 from recompiler.compiler import compile_rec, rewrite_hooks
+from recompiler.exports import read_exports
 from recompiler.patchstream import build_patch_output, select_patch_ranges
 from recompiler.placement import Object, Section, Space, _Image, place
 from recompiler.target import X86_64
+from recompiler.x86 import plt_addresses, plt_hooks
 
 
 TEST = Path(__file__).resolve().parent
@@ -321,6 +325,118 @@ def test_recr_rejects_missing_hook(sample_elf, tmp_path, capsys):
     assert not output.exists()
 
 
+@pytest.mark.parametrize(("flags", "mode"), [
+    pytest.param(("-no-pie", "-Wl,-z,lazy"), "classic", id="classic-lazy"),
+    pytest.param(("-pie", "-Wl,-z,ibtplt,-z,lazy"), "external", id="ibt-pie-external-prototypes"),
+    pytest.param(("-pie", "-Wl,-z,ibtplt,-z,now"), "eager", id="eager-pie"),
+    pytest.param(("-pie", "-Wl,-z,ibtplt"), "plt-got", id="glob-dat"),
+    pytest.param(("-no-pie", "-Wl,-z,lazy"), "unsafe-slot", id="reject-unsafe-initial-slot"),
+])
+def test_recr_hooks_multiple_elf_plt_imports(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], flags: tuple[str, ...], mode: str,
+) -> None:
+    program, binary, export, source, output, receipt = (
+        tmp_path / name for name in ("program.c", "program", "functions.xml", "hooks.rec", "patched", "receipt")
+    )
+    address_of_free = r'__asm__("mov free@GOTPCREL(%rip), %rax\nret\n");' if mode == "plt-got" else ""
+    program.write_text(r"""
+        #include <stdlib.h>
+        #include <string.h>
+        static volatile int observed;
+        void record(int count) { observed += count; }
+        int main(void) {
+            free(malloc(32));
+            free(malloc(48));
+            int length = (int)strlen("abc");
+            return length + observed;
+        }
+        __asm__(".text\n.globl _start\n_start:\ncall main\nmov %eax,%edi\nmov $60,%eax\nsyscall\n"
+                ".type spare,@function\nspare:\n.fill 160,1,0x90\nret\n.size spare,.-spare\n");
+    """ + address_of_free)
+    subprocess.run([
+        "gcc", "-O0", "-nostartfiles", "-fno-builtin", "-fcf-protection=none", *flags,
+        str(program), "-o", str(binary),
+    ], check=True)
+    root = ET.fromstring('<PROGRAM><PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default"/><FUNCTIONS/></PROGRAM>')
+    functions = root.find("FUNCTIONS")
+    prototypes = {"free": "void free(void *ptr)", "strlen": "size_t strlen(const char *text)"}
+    stub_sizes = {}
+    ET.SubElement(ET.SubElement(root, "MEMORY_MAP"), "MEMORY_SECTION",
+                  NAME="EXTERNAL", ARTIFICIAL="y", START_ADDR="70000000", LENGTH="100")
+    with binary.open("rb") as stream:
+        elf = ELFFile(stream)
+        imports = plt_addresses(elf)
+        verified = plt_hooks(elf, imports)
+        for index, (name, signature) in enumerate(prototypes.items()):
+            entry, = imports[name]
+            stub = verified[name, entry]
+            stub_sizes[name] = 16
+            if mode == "plt-got" and name == "free":
+                section = elf.get_section_by_name(".plt.got")
+                assert section["sh_addr"] <= entry < section["sh_addr"] + section["sh_size"]
+                stub_sizes[name] = section["sh_entsize"] or 8
+            address = 0x70000000 + index * 8 if mode == "external" else entry
+            end = address + 1 if mode == "external" else stub.end
+            node = ET.SubElement(functions, "FUNCTION", NAME=f"<EXTERNAL>::{name}", ENTRY_POINT=f"{address:x}")
+            ET.SubElement(node, "ADDRESS_RANGE", START=f"{address:x}", END=f"{end - 1:x}")
+            ET.SubElement(node, "TYPEINFO_CMT").text = signature
+        symbols = elf.get_section_by_name(".symtab")
+        for name in ("record", "spare"):
+            symbol, = symbols.get_symbol_by_name(name)
+            start = symbol["st_value"]
+            node = ET.SubElement(functions, "FUNCTION", NAME=name, ENTRY_POINT=f"{start:x}")
+            ET.SubElement(node, "ADDRESS_RANGE", START=f"{start:x}", END=f"{start + symbol['st_size'] - 1:x}")
+            if name == "record":
+                ET.SubElement(node, "RETURN_TYPE", DATATYPE="void")
+                ET.SubElement(node, "TYPEINFO_CMT").text = "void record(int count)"
+    ET.ElementTree(root).write(export)
+    source.write_text("""
+        void @@free(void *ptr) { record(1); free(ptr); }
+        size_t @@strlen(const char *text) { return strlen(text) + 3; }
+    """)
+    if mode == "unsafe-slot":
+        image = Binary(binary)
+        entry, = imports["free"]
+        offset = image.virtual_to_file(verified["free", entry].slot)
+        with binary.open("r+b") as stream:
+            stream.seek(offset)
+            stream.write(entry.to_bytes(8, "little"))
+        output.write_bytes(b"previous output")
+        receipt.write_bytes(b"previous receipt")
+        assert main([str(binary), str(export), str(source), "-o", str(output), "-r", str(receipt)]) == 1
+        assert "overlaps ELF loader bytes" in capsys.readouterr().err
+        assert (output.read_bytes(), receipt.read_bytes()) == (b"previous output", b"previous receipt")
+        return
+
+    if mode == "classic":
+        original = Binary(binary)
+        parsed, _ = parse_with_program(str(export))
+        exports = read_exports(binary, export, parsed.functions)
+        entry, = imports["free"]
+        interior = {verified["free", entry].jump + 2}
+        assert _verified_instruction_interiors(original, X86_64ISA(), parsed, exports, interior) == interior
+        exports.references.update(interior)
+        assert not _verified_instruction_interiors(original, X86_64ISA(), parsed, exports, interior)
+
+    assert main([str(binary), str(export), str(source), "-o", str(output), "-r", str(receipt)]) == 0
+    original, patched = Binary(binary), Binary(output)
+    for name in prototypes:
+        entry, = imports[name]
+        stub = verified[name, entry]
+        assert patched.read(stub.slot, 8) == original.read(stub.slot, 8)
+        assert patched.read(entry, stub.jump - entry) == original.read(entry, stub.jump - entry)
+        tail_length = stub_sizes[name] - (stub.end - entry)
+        assert patched.read(stub.end, tail_length) == original.read(stub.end, tail_length)
+    assert output.stat().st_size == binary.stat().st_size
+    for bind_now in (False, True):
+        env = os.environ.copy()
+        env.pop("LD_BIND_NOW", None)
+        if bind_now:
+            env["LD_BIND_NOW"] = "1"
+        assert subprocess.run([binary], env=env).returncode == 3
+        assert subprocess.run([output], env=env).returncode == 8
+
+
 @pytest.mark.parametrize("case", ["target", "namespaced-target", "interior", "after-window"])
 def test_recr_protects_ghidra_switch_cases(input_image, tmp_path, capsys, case):
     binary, original_export = input_image
@@ -383,6 +499,111 @@ def test_recr_rejects_ambiguous_hook(sample_elf, tmp_path, capsys, namespaced):
     if namespaced:
         assert "'other_app::min_int' at 0x" in diagnostic
     assert not output.exists()
+
+
+@pytest.mark.parametrize("marker", ("@", "@@"))
+def test_recr_selects_a_duplicate_by_explicit_entry(tmp_path: Path, capsys, marker: str) -> None:
+    assembly, binary, xml, source, output = (
+        tmp_path / name for name in ("input.s", "program", "input.xml", "hook.rec", "patched")
+    )
+    assembly.write_text("""
+        .text
+        .globl _start
+    _start:
+        call first
+        mov %eax, %ebx
+        call second
+        imul $10, %eax
+        lea (%rax,%rbx), %edi
+        mov $60, %eax
+        syscall
+    first:
+        mov $2, %eax
+        ret
+    second:
+        mov $3, %eax
+        ret
+    spare:
+        .fill 128, 1, 0x90
+        ret
+    """)
+    subprocess.run(["gcc", "-nostdlib", "-no-pie", str(assembly), "-o", str(binary)], check=True)
+    image = Binary(binary)
+    root = ET.fromstring('<PROGRAM><PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default"/><FUNCTIONS/></PROGRAM>')
+    functions = root.find("FUNCTIONS")
+    for label, name, size in (("first", "left::value", 6), ("second", "right::value", 6), ("spare", "spare", 129)):
+        entry = image.symbol_address(label)
+        node = ET.SubElement(functions, "FUNCTION", NAME=name, ENTRY_POINT=f"{entry:x}")
+        ET.SubElement(node, "ADDRESS_RANGE", START=f"{entry:x}", END=f"{entry + size - 1:x}")
+        if label != "spare":
+            ET.SubElement(node, "TYPEINFO_CMT").text = "int value(void)"
+    ET.ElementTree(root).write(xml)
+    source.write_text(f"int {marker}value(void) {{ return value() + 1; }}")
+    args = [str(binary), str(xml), str(source), "-o", str(output), "--hook-entry",
+            f"value={image.symbol_address('second'):#x}"]
+    if marker == "@":
+        assert main(args) == 1
+        assert "--hook-entry requires @@" in capsys.readouterr().err
+        assert not output.exists()
+    else:
+        assert main([*args[:-1], f"value={image.symbol_address('second') + 1:#x}"]) == 1
+        assert "must match exactly one original function" in capsys.readouterr().err
+        assert main(args) == 0
+        assert subprocess.run([binary]).returncode == 32
+        assert subprocess.run([output]).returncode == 42
+
+
+@pytest.mark.parametrize(("marker", "alternate_entry"), [("@", False), ("@@", False), ("@@", True)])
+def test_recr_force_rechecks_scanned_x86_instruction_interiors(tmp_path: Path, capsys, marker, alternate_entry):
+    assembly, binary, xml, source, output = (
+        tmp_path / name for name in ("input.s", "program", "input.xml", "hook.rec", "patched")
+    )
+    alternate = "jmp holder+2" if alternate_entry else "ret"
+    assembly.write_text(f"""
+        .text
+        .globl _start
+    _start:
+        call transform
+        mov %eax, %edi
+        mov $60, %eax
+        syscall
+    transform:
+        mov $3, %eax
+        ret
+    holder:
+        .byte 0x48, 0xb8, 0xe9
+        .long transform + 1 - (. + 4)
+        .fill 3, 1, 0
+        ret
+    alternate:
+        {alternate}
+    spare:
+        .fill 128, 1, 0x90
+        ret
+    spare_end:
+    """)
+    subprocess.run(["gcc", "-nostdlib", "-pie", "-Wl,--no-dynamic-linker", str(assembly), "-o", str(binary)], check=True)
+    image = Binary(binary)
+    root = ET.fromstring('<PROGRAM><PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default"/><FUNCTIONS/></PROGRAM>')
+    functions = root.find("FUNCTIONS")
+    for label, stop in (("transform", "holder"), ("holder", "alternate"), ("alternate", "spare"), ("spare", "spare_end")):
+        entry = image.symbol_address(label)
+        end = image.symbol_address(stop)
+        node = ET.SubElement(functions, "FUNCTION", NAME=label, ENTRY_POINT=f"{entry:x}")
+        ET.SubElement(node, "ADDRESS_RANGE", START=f"{entry:x}", END=f"{end - 1:x}")
+        if label == "transform":
+            ET.SubElement(node, "TYPEINFO_CMT").text = "int transform(void)"
+    ET.ElementTree(root).write(xml)
+    source.write_text(f"int {marker}transform(void) {{ return transform() + 1; }}")
+    result = main([str(binary), str(xml), str(source), "-o", str(output)])
+    if marker == "@" or alternate_entry:
+        assert result == 1
+        assert "into its entry window" in capsys.readouterr().err
+        assert not output.exists()
+    else:
+        assert result == 0
+        assert subprocess.run([binary]).returncode == 3
+        assert subprocess.run([output]).returncode == 4
 
 
 @pytest.mark.parametrize("lengths", [(8, 12), (4, 4), (4, 12, 16)], ids=["no-short-entry", "tie", "three-entries"])
@@ -657,6 +878,109 @@ def test_hook_uses_zig_pointers_and_a_c_aggregate(tmp_path, capsys, matching_lay
         assert result == 1
         assert "Recr cannot translate the exported signature 'c.div_t transform" in capsys.readouterr().err
         assert (output.read_bytes(), receipt.read_bytes()) == (b"previous output", b"previous receipt")
+
+
+@pytest.mark.parametrize(("mode", "diagnostic"), [
+    pytest.param("forced", None, id="forced-live-gap"),
+    pytest.param("normal", "Use @@transform", id="requires-force"),
+    pytest.param("short", "within its first range", id="first-range-too-short"),
+    pytest.param("partial", "extends past the function end", id="partial-instruction-in-first-range"),
+    pytest.param("gap-reference", "into its entry window", id="gap-jumps-into-the-patch"),
+    pytest.param("raw", None, id="raw-xml"),
+    pytest.param("raw-overlap", "overlaps protected function 'transform'", id="raw-free-overlaps-gap"),
+])
+def test_split_ghidra_hook_first_range_and_preservation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], mode: str, diagnostic: str | None,
+) -> None:
+    assembly, binary, export, source, output, receipt = (
+        tmp_path / name for name in ("fixture.s", "program", "fixture.xml", "hook.rec", "patched", "receipt")
+    )
+    unexpected_branch = "jmp transform + 3" if mode == "gap-reference" else "nop"
+    assembly.write_text(f"""
+        .text
+        .globl _start
+    _start:
+        xor %edi, %edi
+        call transform
+        mov %eax, %ebx
+        mov $1, %edi
+        call transform
+        lea (%rax,%rbx), %edi
+        mov $60, %eax
+        syscall
+    transform:
+        lea 4(%rdi), %eax
+        test %edi, %edi
+    gap:
+        je gap_owner
+        jmp tail
+        {unexpected_branch}
+    gap_owner:
+        add $3, %eax
+        ret
+    tail:
+        add $2, %eax
+        ret
+    transform_end:
+    spare:
+        .rept 128
+        nop
+        .endr
+        ret
+    spare_end:
+    """)
+    subprocess.run(["gcc", "-nostdlib", "-no-pie", str(assembly), "-o", str(binary)], check=True)
+    before = Binary(binary)
+    names = ("transform", "gap", "gap_owner", "tail", "transform_end", "spare", "spare_end")
+    entry, gap, gap_owner, tail, end, spare, spare_end = (before.symbol_address(name) for name in names)
+    assert gap == entry + 5
+    first_end = gap + {"short": -1, "partial": 1}.get(mode, 0)
+    root = ET.Element("PROGRAM")
+    ET.SubElement(root, "PROCESSOR", LANGUAGE_PROVIDER="x86:LE:64:default:gcc")
+    functions = ET.SubElement(root, "FUNCTIONS")
+    for name, ranges in (
+        ("transform", ((entry, first_end), (tail, end))),
+        ("gap_owner", ((gap_owner, tail),)),
+        ("spare", ((spare, spare_end),)),
+    ):
+        function = ET.SubElement(functions, "FUNCTION", NAME=name, ENTRY_POINT=f"{ranges[0][0]:x}")
+        for start, stop in ranges:
+            ET.SubElement(function, "ADDRESS_RANGE", START=f"{start:x}", END=f"{stop - 1:x}")
+        if name == "transform":
+            ET.SubElement(function, "TYPEINFO_CMT").text = "int transform(int value)"
+    ET.ElementTree(root).write(export)
+    marker = "@" if mode == "normal" else "@@"
+    source.write_text(f"int {marker}transform(int value) {{ return transform(value) + 10; }}")
+
+    input_file, flags = binary, []
+    if mode in ("raw", "raw-overlap"):
+        input_file = tmp_path / "image.yaml"
+        flags = ["--codezipless"]
+        if mode == "raw-overlap":
+            free = dict(address=gap, length=tail - gap, permissions="rx")
+        else:
+            free = dict(address=spare, length=spare_end - spare, permissions="rx")
+        with binary.open("rb") as stream:
+            text = ELFFile(stream).get_section_by_name(".text")
+            region = dict(start_address=text["sh_addr"], file_offset=text["sh_offset"],
+                          length=text["sh_size"], permissions="rx")
+        input_file.write_text(yaml.safe_dump(dict(binary=binary.name, isa="x86_64", regions=[region], freed=[free])))
+
+    output.write_bytes(b"previous output")
+    receipt.write_bytes(b"previous receipt")
+    result = main([str(input_file), str(export), str(source), "-o", str(output), "-r", str(receipt), *flags])
+    if diagnostic is not None:
+        assert result == 1
+        assert diagnostic in capsys.readouterr().err
+        assert (output.read_bytes(), receipt.read_bytes()) == (b"previous output", b"previous receipt")
+        return
+    assert result == 0
+    assert "skipping function transform" not in capsys.readouterr().err
+    assert subprocess.run([binary]).returncode == 14
+    assert subprocess.run([output]).returncode == 34
+    patched = Binary(output)
+    assert patched.read(gap, end - gap) == before.read(gap, end - gap)
+    assert output.stat().st_size == binary.stat().st_size
 
 
 @pytest.mark.parametrize(("flags", "source_type", "accepted", "warning"), [

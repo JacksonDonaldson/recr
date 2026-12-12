@@ -58,6 +58,30 @@ def test_ghidra_win64_uses_header_types_for_conflicting_typedefs() -> None:
     assert elf_types.resolve("DWORD") is None
 
 
+def test_ghidra_win64_mingw_format_union_requires_the_exported_layout() -> None:
+    program = ET.fromstring("""<PROGRAM><DATATYPES>
+      <UNION NAME="__pformat_fpreg_t" NAMESPACE="/DWARF/mingw_pformat.c" SIZE="0x10">
+        <MEMBER NAME="__pformat_fpreg_double_t" DATATYPE="double" OFFSET="0x0" SIZE="0x8" />
+        <MEMBER NAME="__pformat_fpreg_ldouble_t" DATATYPE="long double" OFFSET="0x0" SIZE="0x10" />
+        <MEMBER NAME="field_2" DATATYPE="anon_struct_16_2_b02704d6_for___pformat_fpreg_t_2" OFFSET="0x0" SIZE="0x10" />
+        <MEMBER NAME="__pformat_fpreg_bitmap" DATATYPE="wchar_t[5]" OFFSET="0x0" SIZE="0xa" />
+        <MEMBER NAME="__pformat_fpreg_bits" DATATYPE="ulong" OFFSET="0x0" SIZE="0x4" />
+      </UNION>
+    </DATATYPES></PROGRAM>""")
+    target = replace(X86_64, pe_image_base=0x140000000)
+    datatype = GhidraTypes(program, target).resolve("__pformat_fpreg_t")
+    assert datatype is not None
+    assert datatype.render("value") == "union recr_pformat_fpreg value"
+    definition, = datatype.definitions
+    assert "unsigned short __pformat_fpreg_bitmap[5];" in definition
+    assert "_Alignof(union recr_pformat_fpreg) == 16" in definition
+    assert GhidraTypes(program, X86_64).resolve("__pformat_fpreg_t") is None
+
+    member = program.find("DATATYPES/UNION/MEMBER[@NAME='__pformat_fpreg_bitmap']")
+    member.set("SIZE", "0x8")
+    assert GhidraTypes(program, target).resolve("__pformat_fpreg_t") is None
+
+
 def test_ghidra_zig_aggregate_with_nested_type_name(tmp_path: Path) -> None:
     xml = tmp_path / "program.xml"
     xml.write_text("""<PROGRAM>

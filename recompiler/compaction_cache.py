@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from importlib.metadata import version
@@ -30,7 +31,10 @@ def _directory(uid: int) -> Path:
     return cache.CACHE_ROOT.with_name(f"codezip-recr-{uid}")
 
 
-def entry_path(raw: RawInput, protected: frozenset[int], preserved: frozenset[int]) -> Path | None:
+def entry_path(
+    raw: RawInput, protected: frozenset[int], preserved: frozenset[int],
+    *, preserved_ranges: Sequence[tuple[int, int]] = (),
+) -> Path | None:
     uid = os.getuid()
     directory = _directory(uid)
     try:
@@ -47,6 +51,7 @@ def entry_path(raw: RawInput, protected: frozenset[int], preserved: frozenset[in
         sys.implementation.cache_tag, raw.parsed.isa, sorted(protected), sorted(preserved), raw.parsed.warnings,
         [(f.name, f.start_address, f.file_offset, f.length) for f in raw.parsed.functions],
         raw.parsed.switch_case_ranges,
+        sorted(preserved_ranges),
         [(r.start_address, r.file_offset, r.length, r.flags) for r in binary.regions],
         sorted(raw.symbols.items()),
     )

@@ -308,6 +308,7 @@ def test_rejects_bti_pac_and_control_flow_at_hook_entry(firmware, tmp_path, caps
     ("b helper", 3, 9),
     ("cbz w0, helper\n    add w0, w0, #1\n    ret", 0, 6),
     ("ret", 3, 5),
+    ("mrs x8, fpcr\n    mov w0, #7\n    ret", 3, 9),
 ])
 def test_aarch64_hook_can_relocate_an_entry_branch_or_return(tmp_path, body, initial, status):
     start = _PROGRAM.index("function transform\n")

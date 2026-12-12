@@ -23,6 +23,8 @@ Direct branches, ADR, ADRP, and literal loads keep their width when relocated.
 The encoder checks alignment, displacement, and the original absolute target.
 Landing pads, pointer authentication, and exclusive instructions require
 their original execution context.
+Reads of TPIDR_EL0, FPCR, and FPSR retain their register dependencies and can
+be relocated into a trampoline.
 
 Outlining uses a four-byte BL and a four-byte RET. It moves a subset of
 nontrapping integer instructions after proving that the old X30 value is

@@ -127,17 +127,28 @@ class ELF(Binary):
                 for function in parsed.functions
             ],
             switch_case_ranges=[(start - bias, end - bias) for start, end in parsed.switch_case_ranges],
+            split_functions=[split.rebased(bias) for split in parsed.split_functions],
         )
 
     @cached_property
     def loader_metadata(self) -> LoaderMetadata:
         """Find entry addresses and bytes used by the ELF runtime loader."""
+        metadata, plt = self._loader_metadata_parts
+        return LoaderMetadata(metadata.targets, plt + metadata.ranges)
+
+    @property
+    def loader_fixup_metadata(self) -> LoaderMetadata:
+        """Return loader targets and writes independently of reserved PLT text."""
+        return self._loader_metadata_parts[0]
+
+    @cached_property
+    def _loader_metadata_parts(self) -> tuple[LoaderMetadata, tuple[tuple[int, int], ...]]:
         try:
             return self._read_loader_metadata()
         except (PyElfError, ValueError, IndexError, KeyError, StopIteration, struct.error) as exc:
             raise ELFError(f"failed to read loader metadata in {self.path}. {exc}") from exc
 
-    def _read_loader_metadata(self) -> LoaderMetadata:
+    def _read_loader_metadata(self) -> tuple[LoaderMetadata, tuple[tuple[int, int], ...]]:
         with io.BytesIO(self._data) as stream:
             elf = ELFFile(stream)
             machine = elf.header.e_machine
@@ -145,14 +156,16 @@ class ELF(Binary):
             entry = elf.header.e_entry
             targets = {entry & code_mask} if entry else set()
             executable = self.executable_file_ranges()
+            plt = tuple(
+                (section["sh_addr"], section["sh_addr"] + section["sh_size"])
+                for section in elf.iter_sections()
+                if section.name in (".plt", ".plt.got", ".plt.sec", ".iplt") and section["sh_flags"] & 4
+            )
             ranges = []
-            for section in elf.iter_sections():
-                if section.name in (".plt", ".plt.got", ".plt.sec", ".iplt") and section["sh_flags"] & 4:
-                    ranges.append((section["sh_addr"], section["sh_addr"] + section["sh_size"]))
             dynamic = next((s for s in elf.iter_segments() if isinstance(s, DynamicSegment)), None)
             if dynamic is not None:
                 self._dynamic_metadata(elf, dynamic, executable, targets, ranges)
-            return LoaderMetadata(frozenset(targets), tuple(ranges))
+            return LoaderMetadata(frozenset(targets), tuple(ranges)), plt
 
     def _dynamic_metadata(
         self, elf: ELFFile, dynamic: DynamicSegment, executable: list[tuple[int, int]],

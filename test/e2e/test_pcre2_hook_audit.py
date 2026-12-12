@@ -61,6 +61,13 @@ def test_hook_audit_counts_each_export_record(tmp_path: Path, reference_offset: 
     unsupported:
         .fill 6, 1, 0x90
         ret
+    split:
+        .fill 5, 1, 0x90
+        jmp split_tail
+    split_gap:
+        int3
+    split_tail:
+        ret
     """)
     binary = tmp_path / "fixture"
     subprocess.run(["gcc", "-nostdlib", "-no-pie", str(source), "-o", str(binary)], check=True)
@@ -77,6 +84,7 @@ def test_hook_audit_counts_each_export_record(tmp_path: Path, reference_offset: 
     referenced = address("referenced")
     spare = address("spare")
     unsupported = address("unsupported")
+    split, split_gap, split_tail = (address(name) for name in ("split", "split_gap", "split_tail"))
 
     root = ET.Element("PROGRAM")
     ET.SubElement(root, "PROCESSOR", LANGUAGE_PROVIDER="x86:LE:64:default:gcc")
@@ -96,6 +104,8 @@ def test_hook_audit_counts_each_export_record(tmp_path: Path, reference_offset: 
     function("spare", spare, 33, declaration=False)
     node = function("unsupported", unsupported, 7, declaration=False)
     ET.SubElement(node, "TYPEINFO_CMT").text = "void unsupported(opaque_blob value)"
+    node = function("split", split, split_gap - split)
+    ET.SubElement(node, "ADDRESS_RANGE", START=f"{split_tail:x}", END=f"{split_tail:x}")
     function("switchD_1::caseD_2", spare + 7, 1)
     function("<EXTERNAL>::example", 0x70000000, 1, declaration=False)
     ET.SubElement(
@@ -108,15 +118,21 @@ def test_hook_audit_counts_each_export_record(tmp_path: Path, reference_offset: 
     before = binary.read_bytes(), xml.read_bytes()
     report = _report(_audit(binary, xml))
     assert (binary.read_bytes(), xml.read_bytes()) == before
-    assert report["total"] == 8
+    assert report["total"] == 9
     assert report["normal"]["hookable"]["count"] == (1 if reference_offset == 1 else 2)
-    assert report["forced"]["hookable"]["count"] == (2 if reference_offset == 1 else 3)
+    assert report["forced"]["hookable"]["count"] == (3 if reference_offset == 1 else 4)
     assert report["force_only"] == {
-        "count": 1, "percent": 12.5, "by_normal_reason": {"extent-fallthrough": {"count": 1, "percent": 12.5}},
+        "count": 2, "percent": 22.22, "by_normal_reason": {
+            "extent-fallthrough": {"count": 1, "percent": 11.11},
+            "ghidra-noncontiguous-function": {"count": 1, "percent": 11.11},
+        },
     }
     records = {entry["name"]: entry for entry in report["entries"]}
     assert records["forced"]["normal"]["reason"] == "extent-fallthrough"
     assert records["forced"]["forced"] is None
+    assert records["split"]["normal"]["reason"] == "ghidra-noncontiguous-function"
+    assert records["split"]["forced"] is None
+    assert records["split"]["export_address"] == f"{split:x}"
     assert records["continuation"]["forced"]["reason"] == "short-entry-window"
     assert records["spare"]["forced"]["reason"] == "missing-prototype"
     assert records["unsupported"]["forced"]["reason"] == "unsupported-prototype"

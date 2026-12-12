@@ -12,7 +12,7 @@ rewritten ranges.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import logging
 from pathlib import Path
 import struct
@@ -188,6 +188,7 @@ def _render_receipt(
 def run_pipeline(
     args: argparse.Namespace, *, protected_entries: frozenset[int] = frozenset(),
     preserved_entries: frozenset[int] = frozenset(),
+    preserved_ranges: Sequence[tuple[int, int]] = (),
     binary: Binary | None = None, parsed: ParseResult | None = None,
     diagnostics: Diagnostics | None = None,
     warn: Callable[[str, str], None] | None = None,
@@ -314,18 +315,26 @@ def run_pipeline(
         return 1
 
     functions = []
-    preserved_ranges = []
+    ranges_to_preserve = [
+        (max(start, base), min(end, base + size))
+        for start, end in preserved_ranges
+        for base, size in binary.mapped_ranges()
+        if start < base + size and base < end
+    ]
+    # A skipped ordinary extent has no verified terminator. The hook caller
+    # already protects any continuation of a split function it lifted.
+    fallthrough_targets = set()
     for function in parsed.functions:
         start = function.start_address
-        if start in preserved_entries:
-            preserved_ranges.append((start, start + function.length))
+        end = start + function.length
+        if start in preserved_entries or any(lo < end and start < hi for lo, hi in preserved_ranges):
+            ranges_to_preserve.append((start, end))
+            fallthrough_targets.add(end)
         else:
             functions.append(function)
     uplifter.isa.prepare_disassembly(binary, functions)
     failures = 0
     rejected_ranges: list[tuple[int, int]] = []
-    # The skipped extents have no verified terminator.
-    fallthrough_targets = {end for _, end in preserved_ranges}
     for function in functions:
         LOGGER.debug(
             "uplifting %s @ %#x (%#x bytes)",
@@ -385,10 +394,10 @@ def run_pipeline(
             function.start_address for function in uplifter.function_map.values()
             if any(ref.to.value != function.start_address for ref in function.incoming_references)
         }
-    preserved_ranges.extend(rejected_ranges)
+    ranges_to_preserve.extend(rejected_ranges)
     if parsed.switch_case_ranges:
         mapped_ranges = binary.mapped_ranges()
-        preserved_ranges.extend(
+        ranges_to_preserve.extend(
             (max(start, base), min(end, base + size))
             for start, end in parsed.switch_case_ranges
             for base, size in mapped_ranges
@@ -398,7 +407,7 @@ def run_pipeline(
         fallthrough_targets.update(end for _, end in parsed.switch_case_ranges)
     try:
         protected_entries |= uplifter.entries_to_preserve(
-            preserved_ranges, fallthrough_targets=fallthrough_targets,
+            ranges_to_preserve, fallthrough_targets=fallthrough_targets,
         )
     except (ValueError, BackendError) as exc:
         if isinstance(exc, BackendError):

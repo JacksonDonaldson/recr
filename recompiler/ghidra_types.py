@@ -237,6 +237,43 @@ class GhidraTypes:
                 break
         return None
 
+    def _mingw_format_union(self, node: ET.Element, name: str) -> CType | None:
+        namespace = "/DWARF/mingw_pformat.c"
+        if self.target.pe_image_base is None or node.get("NAMESPACE") != namespace:
+            return None
+        if name == "__pformat_intarg_t":
+            return _record(node, "recr_pformat_intarg", 16, 8, (
+                ("__pformat_long_t", "long", 0, 4, "long"),
+                ("__pformat_llong_t", "int64_t", 0, 8, "int64_t"),
+                ("__pformat_ulong_t", "ulong", 0, 4, "unsigned long"),
+                ("__pformat_ullong_t", "ulonglong", 0, 8, "unsigned long long"),
+                ("__pformat_ushort_t", "wchar_t", 0, 2, "unsigned short"),
+                ("__pformat_uchar_t", "uchar", 0, 1, "unsigned char"),
+                ("__pformat_short_t", "short", 0, 2, "short"),
+                ("__pformat_char_t", "char", 0, 1, "signed char"),
+                ("__pformat_ptr_t", "void *", 0, 8, "void *"),
+                ("__pformat_u128_t", "__uI128", 0, 16, "union { int64_t digits[2]; uint32_t digits32[4]; } {}"),
+            ))
+        if name == "__pformat_fpreg_t":
+            member = node.find("MEMBER[@NAME='field_2']")
+            if member is None:
+                return None
+            datatype = member.get("DATATYPE", "")
+            if not re.fullmatch(r"anon_struct_16_2_[0-9a-f]+_for___pformat_fpreg_t_2", datatype):
+                return None
+            fields = (
+                "struct { unsigned long long __pformat_fpreg_mantissa; "
+                "short __pformat_fpreg_exponent; } {}"
+            )
+            return _record(node, "recr_pformat_fpreg", 16, 16, (
+                ("__pformat_fpreg_double_t", "double", 0, 8, "double"),
+                ("__pformat_fpreg_ldouble_t", "long double", 0, 16, "long double"),
+                ("field_2", datatype, 0, 16, fields),
+                ("__pformat_fpreg_bitmap", "wchar_t[5]", 0, 10, "unsigned short {}[5]"),
+                ("__pformat_fpreg_bits", "ulong", 0, 4, "unsigned long"),
+            ))
+        return None
+
     def _node(self, node: ET.Element, indirect: bool, seen: frozenset[tuple[str, str | None, bool]]) -> CType | None:
         if node.tag == "TYPE_DEF":
             return self.resolve(
@@ -246,6 +283,8 @@ class GhidraTypes:
         if node.tag == "ENUM":
             return self._enum(node, name)
         if node.tag == "STRUCTURE" and (record := self._record(node, name)) is not None:
+            return record
+        if node.tag == "UNION" and (record := self._mingw_format_union(node, name)) is not None:
             return record
         if not indirect:
             return None
@@ -278,9 +317,12 @@ def _record(
               for member in entries]
     if node.get("SIZE") != hex(size) or actual != expected:
         return None
-    tag = f"struct {name}"
+    tag = f"{'union' if node.tag == 'UNION' else 'struct'} {name}"
     macro = f"__RECR_DEFINED_{name.upper()}"
-    fields = " ".join(f"{scalar} {field};" for field, _, _, _, scalar in members)
+    fields = " ".join(
+        (scalar.replace("{}", field) if "{}" in scalar else f"{scalar} {field}") + ";"
+        for field, _, _, _, scalar in members
+    )
     layout = [f"sizeof({tag}) == {size}", f"_Alignof({tag}) == {alignment}"]
     layout.extend(f"offsetof({tag}, {field}) == {offset}" for field, _, offset, _, _ in members)
     assertion = " && ".join(layout)

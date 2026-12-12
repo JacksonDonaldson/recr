@@ -58,7 +58,10 @@ class Uplifter:
         self.binary = binary
         self.function_map: dict[Address, Function] = {}
 
-    def uplift_function(self, function: Function, *, require_terminator: bool = False) -> None:
+    def uplift_function(
+        self, function: Function, *, require_terminator: bool = False,
+        body_ranges: tuple[tuple[int, int], ...] = (),
+    ) -> None:
         """Disassemble ``function``, recover its flow graph, and index it.
 
         The whole declared extent is decoded first.  Control flow is then
@@ -76,6 +79,10 @@ class Uplifter:
         entry regions instead of being rejected.  The function keeps its
         :attr:`~ir.AddressKind.UNK_LOCAL` outgoing reference, so passes that
         require a complete CFG can skip it.
+
+        Hook callers can supply the ordered body ranges of a split function.
+        A transfer into an omitted range stays at its original address, and
+        decoded code beyond the gap can have additional entry regions.
         """
         if function.length <= 0:
             raise ValueError(
@@ -85,18 +92,18 @@ class Uplifter:
 
         start = function.start_address
         end = start + function.length
-        instructions = self._decode_linear(function, start, end)
-        try:
-            self.isa.apply_decode_context(tuple(instructions.values()))
-        except ValueError as exc:
-            raise FunctionExtentError(f"cannot uplift function {function.name}: {exc}", end) from exc
+        instructions = self._decode_linear(function, start, end) if not body_ranges else {
+            address: instruction
+            for lo, hi in body_ranges
+            for address, instruction in self._decode_linear(function, lo, hi).items()
+        }
         if require_terminator:
             last = instructions[next(reversed(instructions))]
             target = self.isa.fallthrough_target(last)
             if target is not None:
                 raise FunctionFallthroughError(function, last, target)
         basic_blocks, outgoing_references = self._recover_flow(
-            function, instructions, start, end
+            function, instructions, start, end, body_ranges=body_ranges,
         )
 
         function.basic_blocks = basic_blocks
@@ -236,6 +243,10 @@ class Uplifter:
             instructions[address] = instruction
             address += instruction.length
 
+        try:
+            self.isa.apply_decode_context(tuple(instructions.values()))
+        except ValueError as exc:
+            raise FunctionExtentError(f"cannot uplift function {function.name}: {exc}", end) from exc
         return instructions
 
     def _recover_flow(
@@ -244,6 +255,7 @@ class Uplifter:
         instructions: dict[int, Instruction],
         start: int,
         end: int,
+        *, body_ranges: tuple[tuple[int, int], ...] = (),
     ) -> tuple[list[BasicBlock], list[Reference]]:
         """Recover predecessors, outgoing references, and basic blocks."""
         outgoing_references: list[Reference] = []
@@ -253,7 +265,7 @@ class Uplifter:
         accepted_unknown_local = False
         possible_entries = None
 
-        while pending or accepted_unknown_local:
+        while pending or accepted_unknown_local or body_ranges:
             if not pending:
                 if possible_entries is None:
                     possible_entries = iter(sorted(instructions))
@@ -293,7 +305,10 @@ class Uplifter:
                     continue
 
                 target_address = target.value
-                if not start <= target_address < end:
+                if not start <= target_address < end or (
+                    body_ranges and target_address not in instructions
+                    and not any(lo <= target_address < hi for lo, hi in body_ranges)
+                ):
                     _append_unique(
                         outgoing_references, Reference(source, target)
                     )

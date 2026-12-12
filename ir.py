@@ -108,7 +108,7 @@ class Instruction:
     flows_from: list[Address] = field(default_factory=list)
     # A target equal to the next address may be an explicit branch or call.
     flows_to: list[Address] = field(default_factory=list)
-    context_dependent: bool = False  # Requires its original execution context.
+    context_dependent: bool = False  # Requires its original execution context to relocate independently.
 
 
 @dataclass
@@ -126,7 +126,11 @@ class BasicBlock:
 
 @dataclass
 class Function:
-    """A function recovered from the input description."""
+    """A function recovered from the input description.
+
+    For split Ghidra hooks, the extent bounds the body ranges. Only the
+    declared ranges own instructions, and the function is kept out of compaction.
+    """
 
     name: str
     file_offset: int
