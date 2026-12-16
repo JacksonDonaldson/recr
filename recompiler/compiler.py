@@ -1,4 +1,4 @@
-"""Compile a .rec translation unit into a statically linkable object."""
+"""Compile a .re.c translation unit into a statically linkable object."""
 
 from __future__ import annotations
 

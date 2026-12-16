@@ -83,7 +83,7 @@ def test_hook_uses_original_functions_and_shadows_exports(input_image, tmp_path,
         xml.write(export)
     output = tmp_path / "hooked"
     receipt = tmp_path / "receipt.yaml"
-    assert main([str(binary), str(export), str(FIXTURES / "sample.rec"), "-o", str(output), "-r", str(receipt)]) == 0
+    assert main([str(binary), str(export), str(FIXTURES / "sample.re.c"), "-o", str(output), "-r", str(receipt)]) == 0
     assert output.stat().st_size == binary.stat().st_size
     original = subprocess.run([binary], check=True, text=True, capture_output=True)
     rewritten = subprocess.run([output], check=True, text=True, capture_output=True)
@@ -140,7 +140,7 @@ def _apply_patchstream(image: Binary, data: bytes, word_format: str, *, verify: 
 ])
 def test_recr_writes_elf_and_patchstream_together(input_image, tmp_path, capsys, options):
     binary, export = input_image
-    args = [str(binary), str(export), str(FIXTURES / "sample.rec")]
+    args = [str(binary), str(export), str(FIXTURES / "sample.re.c")]
     output = tmp_path / "hooked"
     receipt = tmp_path / "receipt.yaml"
     patches = {option: tmp_path / option.removeprefix("--") for option in options}
@@ -190,7 +190,7 @@ def test_recr_rejects_patchstream_path_aliases(input_image, tmp_path, capsys, de
     patch = {"input": binary, "output": output, "receipt": receipt}[destination]
     before = binary.read_bytes()
     assert main([
-        str(binary), str(export), str(FIXTURES / "sample.rec"),
+        str(binary), str(export), str(FIXTURES / "sample.re.c"),
         "-o", str(output), "-r", str(receipt), option, str(patch),
     ]) == 1
     assert "patch stream must use a separate path" in capsys.readouterr().err
@@ -207,7 +207,7 @@ def test_recr_rejects_patchstreams_aliasing_each_other(input_image, tmp_path: Pa
     for path in (output, receipt, checked):
         path.write_bytes(b"existing contents")
     assert main([
-        str(binary), str(export), str(FIXTURES / "sample.rec"),
+        str(binary), str(export), str(FIXTURES / "sample.re.c"),
         "-o", str(output), "-r", str(receipt), "-p", str(checked), "--yolopatchstream", str(unchecked),
     ]) == 1
     assert "patch stream must use a separate path" in capsys.readouterr().err
@@ -284,7 +284,7 @@ def test_fragmented_hook_executes_calls_and_jumps_with_a_static_library(input_im
     source.write_text("int extra(int n) { return n + 7; }\n")
     subprocess.run(["gcc", "-Os", "-fno-pic", "-c", source, "-o", obj], check=True)
     subprocess.run(["ar", "rcs", archive, obj], check=True)
-    rec = tmp_path / "split.rec"
+    rec = tmp_path / "split.re.c"
     rec.write_text("""
         extern int extra(int);
         int @min_int(int a, int b) {
@@ -308,7 +308,7 @@ def test_fragmented_hook_executes_calls_and_jumps_with_a_static_library(input_im
 
 
 def test_recr_rejects_missing_hook(sample_elf, sample_xml, tmp_path, capsys):
-    rec = tmp_path / "missing.rec"
+    rec = tmp_path / "missing.re.c"
     rec.write_text("int @no_such_function(void) { return 0; }")
     output = tmp_path / "output"
     assert main([str(sample_elf), str(sample_xml), str(rec), "-o", str(output)]) == 1
@@ -327,7 +327,7 @@ def test_recr_hooks_multiple_elf_plt_imports(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], flags: tuple[str, ...], mode: str,
 ) -> None:
     program, binary, export, source, output, receipt = (
-        tmp_path / name for name in ("program.c", "program", "functions.xml", "hooks.rec", "patched", "receipt")
+        tmp_path / name for name in ("program.c", "program", "functions.xml", "hooks.re.c", "patched", "receipt")
     )
     # Some linkers keep separate JUMP_SLOT and GLOB_DAT relocations for free.
     # Call the GLOB_DAT stub directly to exercise .plt.got on every linker.
@@ -455,7 +455,7 @@ def test_recr_protects_ghidra_switch_cases(input_image, tmp_path, capsys, case):
         node = ET.SubElement(functions, "FUNCTION", NAME=case_name, ENTRY_POINT=f"ram:{start:x}")
         ET.SubElement(node, "ADDRESS_RANGE", START=f"ram:{start:x}", END=f"ram:{end:x}")
         hook = "min_int"
-    export, rec, output, receipt = (tmp_path / name for name in ("input.xml", "hook.rec", "output", "receipt.yaml"))
+    export, rec, output, receipt = (tmp_path / name for name in ("input.xml", "hook.re.c", "output", "receipt.yaml"))
     root.write(export)
     rec.write_text(f"int @{hook}(int a, int b) {{ return a + b; }}")
     output.write_bytes(b"existing image")
@@ -487,7 +487,7 @@ def test_recr_rejects_ambiguous_hook(sample_elf, sample_xml, tmp_path, capsys, n
         nodes.find("FUNCTION[@NAME='abs_int']").set("NAME", "other_app::min_int")
     else:
         nodes.append(function)
-    export, rec = tmp_path / "duplicate.xml", tmp_path / "duplicate.rec"
+    export, rec = tmp_path / "duplicate.xml", tmp_path / "duplicate.re.c"
     output = tmp_path / "output"
     root.write(export)
     rec.write_text("int @min_int(int a, int b) { return a + b; }")
@@ -503,7 +503,7 @@ def test_recr_rejects_ambiguous_hook(sample_elf, sample_xml, tmp_path, capsys, n
 @pytest.mark.parametrize("marker", ("@", "@@"))
 def test_recr_selects_a_duplicate_by_explicit_entry(tmp_path: Path, capsys, marker: str) -> None:
     assembly, binary, xml, source, output = (
-        tmp_path / name for name in ("input.s", "program", "input.xml", "hook.rec", "patched")
+        tmp_path / name for name in ("input.s", "program", "input.xml", "hook.re.c", "patched")
     )
     assembly.write_text("""
         .text
@@ -555,7 +555,7 @@ def test_recr_selects_a_duplicate_by_explicit_entry(tmp_path: Path, capsys, mark
 @pytest.mark.parametrize(("marker", "alternate_entry"), [("@", False), ("@@", False), ("@@", True)])
 def test_recr_force_rechecks_scanned_x86_instruction_interiors(tmp_path: Path, capsys, marker, alternate_entry):
     assembly, binary, xml, source, output = (
-        tmp_path / name for name in ("input.s", "program", "input.xml", "hook.rec", "patched")
+        tmp_path / name for name in ("input.s", "program", "input.xml", "hook.re.c", "patched")
     )
     alternate = "jmp holder+2" if alternate_entry else "ret"
     assembly.write_text(f"""
@@ -614,7 +614,7 @@ def test_recr_short_hook_exception_requires_two_unequal_entries(sample_elf, tmp_
         start = 0x1000 + index * 0x10
         node = ET.SubElement(functions, "FUNCTION", NAME="target", ENTRY_POINT=f"{start:x}")
         ET.SubElement(node, "ADDRESS_RANGE", START=f"{start:x}", END=f"{start + length - 1:x}")
-    export, rec, output = tmp_path / "duplicate.xml", tmp_path / "duplicate.rec", tmp_path / "output"
+    export, rec, output = tmp_path / "duplicate.xml", tmp_path / "duplicate.re.c", tmp_path / "output"
     ET.ElementTree(root).write(export)
     rec.write_text("int @target(void) { return 0; }")
     assert main([str(sample_elf), str(export), str(rec), "-o", str(output)]) == 1
@@ -623,7 +623,7 @@ def test_recr_short_hook_exception_requires_two_unequal_entries(sample_elf, tmp_
 
 
 def test_placement_failure_preserves_an_existing_output(sample_elf, sample_xml, tmp_path, capsys):
-    rec, output = tmp_path / "too_large.rec", tmp_path / "output"
+    rec, output = tmp_path / "too_large.re.c", tmp_path / "output"
     rec.write_text('int @min_int(int a, int b) { __asm__ volatile(".rept 500\\n nop\\n .endr"); return a + b; }')
     output.write_bytes(b"previous output")
     assert main([str(sample_elf), str(sample_xml), str(rec), "-o", str(output)]) == 1
@@ -632,7 +632,7 @@ def test_placement_failure_preserves_an_existing_output(sample_elf, sample_xml, 
 
 
 def test_writable_data_requires_a_writable_receipt_range(sample_elf, sample_xml, tmp_path, capsys):
-    rec = tmp_path / "writable.rec"
+    rec = tmp_path / "writable.re.c"
     rec.write_text("volatile int state = 3; int @min_int(int a, int b) { return state++; }")
     output = tmp_path / "output"
     assert main([str(sample_elf), str(sample_xml), str(rec), "-o", str(output)]) == 1
@@ -644,7 +644,7 @@ def test_writable_data_requires_a_writable_receipt_range(sample_elf, sample_xml,
 
 
 def test_recr_undefined_import_identifies_the_export_and_reference(sample_elf, sample_xml, tmp_path, capsys):
-    rec = tmp_path / "unresolved.rec"
+    rec = tmp_path / "unresolved.re.c"
     rec.write_text("extern int absent_value; int @min_int(int a, int b) { return absent_value; }")
     output = tmp_path / "output"
     assert main([str(sample_elf), str(sample_xml), str(rec), "-o", str(output)]) == 1
@@ -658,7 +658,7 @@ def test_recr_undefined_import_identifies_the_export_and_reference(sample_elf, s
 def test_recr_missing_compiler_names_the_executable_and_option(sample_elf, sample_xml, tmp_path, capsys):
     compiler = tmp_path / "unavailable-gcc"
     output = tmp_path / "output"
-    rec = tmp_path / "hook.rec"
+    rec = tmp_path / "hook.re.c"
     rec.write_text("int @min_int(int a, int b) { return a; }")
     assert main([
         str(sample_elf), str(sample_xml), str(rec), "--cc", str(compiler), "-o", str(output),
@@ -779,7 +779,7 @@ def test_hook_passes_named_pointers_and_a_callback_to_the_original(tmp_path):
         }
     """)
     subprocess.run(["gcc", "-O0", "-fno-pie", "-no-pie", str(program), "-o", str(binary)], check=True)
-    export, source, output = (tmp_path / name for name in ("fixture.xml", "hook.rec", "patched"))
+    export, source, output = (tmp_path / name for name in ("fixture.xml", "hook.re.c", "patched"))
     root = ET.Element("PROGRAM")
     ET.SubElement(root, "PROCESSOR", LANGUAGE_PROVIDER="x86:LE:64:default")
     types = ET.SubElement(root, "DATATYPES")
@@ -829,7 +829,7 @@ def test_hook_uses_zig_pointers_and_a_c_aggregate(tmp_path, capsys, matching_lay
         }
     """)
     subprocess.run(["gcc", "-O0", "-fno-pie", "-no-pie", str(program), "-o", str(binary)], check=True)
-    export, source, output, receipt = (tmp_path / name for name in ("fixture.xml", "hook.rec", "patched", "receipt"))
+    export, source, output, receipt = (tmp_path / name for name in ("fixture.xml", "hook.re.c", "patched", "receipt"))
     root = ET.fromstring("""<PROGRAM>
       <PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default" />
       <DATATYPES>
@@ -892,7 +892,7 @@ def test_split_ghidra_hook_first_range_and_preservation(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], mode: str, diagnostic: str | None,
 ) -> None:
     assembly, binary, export, source, output, receipt = (
-        tmp_path / name for name in ("fixture.s", "program", "fixture.xml", "hook.rec", "patched", "receipt")
+        tmp_path / name for name in ("fixture.s", "program", "fixture.xml", "hook.re.c", "patched", "receipt")
     )
     unexpected_branch = "jmp transform + 3" if mode == "gap-reference" else "nop"
     assembly.write_text(f"""
@@ -996,7 +996,7 @@ def test_recr_undefined_hook_type_warns_and_checks_prototype(
     xml.find("FUNCTIONS/FUNCTION[@NAME='min_int']/TYPEINFO_CMT").text = (
         "undefined4 min_int(undefined4 a, undefined4 b)"
     )
-    export, source, output, receipt = (tmp_path / name for name in ("types.xml", "hook.rec", "output", "receipt"))
+    export, source, output, receipt = (tmp_path / name for name in ("types.xml", "hook.re.c", "output", "receipt"))
     xml.write(export)
     source.write_text(f"{source_type} @min_int(uint32_t a, uint32_t b) {{ return min_int(a, b); }}")
     output.write_bytes(b"previous output")
@@ -1022,7 +1022,7 @@ def test_recr_warns_only_for_imports_using_an_undefined_type(input_image, tmp_pa
     xml = ET.parse(export)
     for name in ("add", "subtract"):
         xml.find(f"DATATYPES/FUNCTION_DEF[@NAME='{name}']/PARAMETER").set("DATATYPE", "undefined4")
-    export, source, output = (tmp_path / name for name in ("types.xml", "hook.rec", "output"))
+    export, source, output = (tmp_path / name for name in ("types.xml", "hook.re.c", "output"))
     xml.write(export)
     declaration = "extern int add(int, int);\n" if explicit else ""
     source.write_text(declaration + "int @min_int(int a, int b) { return add(min_int(a, b), 0); }")
@@ -1035,7 +1035,7 @@ def test_recr_warns_only_for_imports_using_an_undefined_type(input_image, tmp_pa
 
 
 def test_rec_still_requires_declarations_for_other_imports(tmp_path: Path) -> None:
-    source = tmp_path / "missing.rec"
+    source = tmp_path / "missing.re.c"
     source.write_text("int @target(void) { return target() + other(); }", encoding="utf-8")
     rewritten, names, _ = rewrite_hooks(source.read_text(encoding="utf-8"))
 
@@ -1046,7 +1046,7 @@ def test_rec_still_requires_declarations_for_other_imports(tmp_path: Path) -> No
 
 def test_compiler_warnings_are_visible_and_can_fail_the_build(input_image, tmp_path, capsys):
     binary, export = input_image
-    source, output, receipt = tmp_path / "warning.rec", tmp_path / "output", tmp_path / "receipt"
+    source, output, receipt = tmp_path / "warning.re.c", tmp_path / "output", tmp_path / "receipt"
     source.write_text("int @min_int(int a, int b) { int unused; return a < b ? a : b; }\n")
     args = [str(binary), str(export), str(source), "--cc", "gcc", "-o", str(output), "-r", str(receipt)]
 
@@ -1068,7 +1068,7 @@ def test_compiler_warnings_are_visible_and_can_fail_the_build(input_image, tmp_p
 
 def test_linker_warnings_are_visible_and_can_fail_the_build(input_image, tmp_path, capsys):
     binary, export = input_image
-    source, output, receipt = tmp_path / "warning.rec", tmp_path / "output", tmp_path / "receipt"
+    source, output, receipt = tmp_path / "warning.re.c", tmp_path / "output", tmp_path / "receipt"
     source.write_text("int common_symbol;\nint @min_int(int a, int b) { return a < b ? a : b; }\n")
     other, obj = tmp_path / "other.c", tmp_path / "other.o"
     other.write_text("int common_symbol;\n")

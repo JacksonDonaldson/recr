@@ -76,7 +76,7 @@ def test_recr_runs_fresh_compaction_with_required_cuda(
     output = tmp_path / "hooked"
     receipt = tmp_path / "receipt.yaml"
     assert recr.main([
-        str(binary), str(export), str(FIXTURES / "sample.rec"),
+        str(binary), str(export), str(FIXTURES / "sample.re.c"),
         "--cuda", "-o", str(output), "-r", str(receipt),
     ]) == 0
     assert b"min_int just got called" in subprocess.check_output([output])

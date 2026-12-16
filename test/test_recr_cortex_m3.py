@@ -166,7 +166,7 @@ def test_forced_hook_recovers_a_thumb_tag_in_the_first_halfword(firmware, tmp_pa
         ET.SubElement(ET.SubElement(root.getroot(), "SYMBOL_TABLE"), "SYMBOL",
                       NAME="thumb_alias", ADDRESS=f"{start + 1:x}", SOURCE_TYPE="IMPORTED")
     root.write(xml)
-    source, output = (tmp_path / name for name in ("hook.rec", "patched"))
+    source, output = (tmp_path / name for name in ("hook.re.c", "patched"))
     source.write_text("int @@transform(int value) { return transform(value) + 1; }")
     if marked:
         assert main([str(elf), str(xml), str(source), "-o", str(output)]) == 0
@@ -182,7 +182,7 @@ def test_forced_hook_recovers_a_thumb_tag_in_the_first_halfword(firmware, tmp_pa
 def test_hook_calls_original_and_thumb_function_pointer(firmware, tmp_path, mode):
     elf, xml, raw, manifest, records, _ = firmware
     raw_input = mode != "elf"
-    source, output, patch = (tmp_path / name for name in ("hook.rec", "patched", "patch"))
+    source, output, patch = (tmp_path / name for name in ("hook.re.c", "patched", "patch"))
     source.write_text("int @transform(int value) { int (*volatile fn)(int) = helper; return fn(transform(value)) + 1; }")
     inputs = [manifest] if raw_input else [elf, xml]
     options = []
@@ -293,7 +293,7 @@ def test_thumb_pointer_scan_can_be_overridden_for_a_hook(firmware, tmp_path, cap
     target = records["transform"]["start_address"] + 2
     data[vector - _BASE:vector - _BASE + 4] = (target | 1).to_bytes(4, "little")
     raw.write_bytes(data)
-    source, output, receipt = (tmp_path / name for name in ("hook.rec", "output", "receipt"))
+    source, output, receipt = (tmp_path / name for name in ("hook.re.c", "output", "receipt"))
     hook = "int @transform(int value) { return transform(value) + 1; }"
     source.write_text(hook)
     output.write_bytes(b"existing output")
@@ -318,7 +318,7 @@ def test_thumb_it_in_hook_window_is_rejected(firmware, tmp_path, capsys):
     offset = records["transform"]["start_address"] - _BASE
     data[offset:offset + 2] = bytes.fromhex("18bf")  # IT NE
     raw.write_bytes(data)
-    source = tmp_path / "hook.rec"
+    source = tmp_path / "hook.re.c"
     source.write_text("int @transform(int value) { return value + 1; }")
     assert main([str(manifest), str(source)]) == 1
     assert "cannot move Thumb control flow or an IT block" in capsys.readouterr().err
@@ -357,7 +357,7 @@ def test_thumb_conditional_branch_trampoline_bounds_match_the_encoder(tmp_path):
 
 def test_rejects_armv7em_elf(tmp_path, capsys):
     elf = build(tmp_path, _FIRMWARE, "cortex-m4")
-    source = tmp_path / "hook.rec"
+    source = tmp_path / "hook.re.c"
     source.write_text("")
     # The export is parsed before the ABI is checked.
     xml = tmp_path / "functions.xml"

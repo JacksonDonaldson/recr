@@ -43,7 +43,7 @@ class Entry:
 def _select(function: Function, exports: Exports, diagnostics: Diagnostics, *, at: int | None = None) -> str:
     name = function.name.rpartition("::")[2]
     if not IDENTIFIER.fullmatch(name):
-        raise HookError("invalid-hook-name", f"{function.name!r} has no final name usable in a .rec hook")
+        raise HookError("invalid-hook-name", f"{function.name!r} has no final name usable in a .re.c hook")
     selected, _ = _select_hook_function(name, exports.functions.get(name, []), diagnostics, at=at)
     if selected is not function:
         raise HookError(

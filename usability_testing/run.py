@@ -64,16 +64,12 @@ def build(task: Path) -> list[Path]:
 
 
 def collect(container: str, run: Path) -> None:
-    # Keep untrusted paths and links in the archive. Only copy a regular output.
-    archive = run / "workspace.tar"
-    with archive.open("wb") as stream:
-        subprocess.run(["podman", "cp", f"{container}:/work/.", "-"], stdout=stream, check=True)
-    with tarfile.open(archive) as files:
-        for member in files:
-            if Path(member.name) == Path("patched") and member.isfile():
-                with files.extractfile(member) as src, (run / "patched").open("wb") as dst:
-                    shutil.copyfileobj(src, dst)
-                return
+    workspace = run / "workspace"
+    workspace.mkdir()
+    podman("cp", f"{container}:/work/.", str(workspace))
+    patched = workspace / "patched"
+    if not patched.is_symlink() and patched.is_file():
+        shutil.copyfile(patched, run / "patched")
 
 
 def log_events(lines: TextIO, run: Path, token: str) -> bool:

@@ -165,7 +165,7 @@ def test_dynamic_elf_compaction_and_hooks(tmp_path: Path, machine: str, link: st
     check_output(compacted, 18)
     assert ELF(compacted).read(original.symbol_address("spare"), 1) == b"\xff"
 
-    hook = tmp_path / "test.rec"
+    hook = tmp_path / "test.re.c"
     hook.write_text("""
         extern int shared_add(int);
         int @target(int n, int unused) {

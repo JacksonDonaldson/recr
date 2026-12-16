@@ -184,7 +184,7 @@ def test_codezip_leaves_a64_unwind_sources_and_destinations_out_of_outlining(tmp
 @pytest.mark.parametrize("mode", ("elf", "pie", "raw", "codezipless"))
 def test_hook_relocates_literal_load_and_calls_original(tmp_path, mode):
     elf, xml, raw, manifest, records, offset, _ = _firmware(tmp_path, pie=mode == "pie")
-    source, output, patch, receipt = (tmp_path / name for name in ("hook.rec", "patched", "patch", "receipt.yaml"))
+    source, output, patch, receipt = (tmp_path / name for name in ("hook.re.c", "patched", "patch", "receipt.yaml"))
     source.write_text("int @transform(int value) { return helper(transform(value)) + 1; }")
     options = []
     if mode == "codezipless":
@@ -222,7 +222,7 @@ def test_rejects_elf_branch_protection(tmp_path, capsys):
     .asciz "GNU"
     .long 0xc0000000, 4, 1, 0
     """)
-    source, output, receipt = (tmp_path / name for name in ("hook.rec", "output", "receipt"))
+    source, output, receipt = (tmp_path / name for name in ("hook.re.c", "output", "receipt"))
     source.write_text("int @transform(int value) { return value + 1; }")
     output.write_bytes(b"previous binary")
     receipt.write_bytes(b"previous receipt")
@@ -246,7 +246,7 @@ def test_literal_load_trampoline_reach(firmware, tmp_path, capsys, extra_distanc
     document["regions"].append({"start_address": trampoline, "file_offset": len(raw_data), "length": 64})
     document["freed"] = [{"address": trampoline, "length": 64, "permissions": "rx"}]
     manifest.write_text(yaml.safe_dump(document))
-    source, output, receipt = (tmp_path / name for name in ("hook.rec", "output", "receipt"))
+    source, output, receipt = (tmp_path / name for name in ("hook.re.c", "output", "receipt"))
     source.write_text("int @transform(int value) { return transform(value) + 1; }")
     output.write_bytes(b"previous binary")
     receipt.write_bytes(b"previous receipt")
@@ -294,7 +294,7 @@ def test_rejects_bti_pac_and_control_flow_at_hook_entry(firmware, tmp_path, caps
     entry = records["transform"]["start_address"] - base
     data[entry:entry + 4] = bytes.fromhex(word)
     raw.write_bytes(data)
-    source, output, receipt = (tmp_path / name for name in ("hook.rec", "output", "receipt"))
+    source, output, receipt = (tmp_path / name for name in ("hook.re.c", "output", "receipt"))
     source.write_text("int @transform(int value) { return value + 1; }")
     output.write_bytes(b"previous binary")
     receipt.write_bytes(b"previous receipt")
@@ -316,7 +316,7 @@ def test_aarch64_hook_can_relocate_an_entry_branch_or_return(tmp_path, body, ini
     program = _PROGRAM[:start] + f"function transform\n    {body}\n" + _PROGRAM[end:]
     program = program.replace("mov w0, #3", f"mov w0, #{initial}")
     elf, xml, _, _, _, _, _ = _firmware(tmp_path, program=program)
-    source, output = tmp_path / "hook.rec", tmp_path / "patched"
+    source, output = tmp_path / "hook.re.c", tmp_path / "patched"
     source.write_text("int @transform(int value) { return transform(value) + 1; }")
 
     assert main([str(elf), str(xml), str(source), "--cc", shlex.join(compiler()), "-o", str(output)]) == 0

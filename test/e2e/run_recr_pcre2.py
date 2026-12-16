@@ -531,7 +531,7 @@ def _check(layout: Layout, arch: str, *, cuda: bool) -> None:
     patch = layout.results / "pcre2test.patch"
     command = [
         sys.executable, str(PROJECT_ROOT / "recr.py"), str(binary), str(export),
-        str(HERE / "recr_pcre2.rec"),
+        str(HERE / "recr_pcre2.re.c"),
         *(["--cc", shlex.join(compiler)] if arch != PE_CFG else []),
         *(["--cuda"] if cuda else []),
     ]
@@ -645,7 +645,7 @@ def _check_raw(layout: Layout, binary: Path, compiler: list[str], extension: lis
         receipt = output.with_suffix(".yaml")
         _run([
             sys.executable, str(PROJECT_ROOT / "recr.py"), str(manifest),
-            str(HERE / "recr_pcre2.rec"), "--cc", shlex.join(compiler),
+            str(HERE / "recr_pcre2.re.c"), "--cc", shlex.join(compiler),
             "-o", str(output), "-r", str(receipt), *options, *extension,
         ], cwd=layout.root, log_name=f"recr-{mode}.log", logs=layout.logs)
 

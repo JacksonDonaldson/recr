@@ -140,7 +140,7 @@ def test_elf32_outline_and_keep_absolute_lea_reference(elf32, tmp_path: Path) ->
 
 def test_elf32_recr_hook_and_patch_replay(elf32, tmp_path: Path) -> None:
     binary, export, locations = elf32
-    source, output, patch = (tmp_path / name for name in ("hook.rec", "patched", "patch"))
+    source, output, patch = (tmp_path / name for name in ("hook.re.c", "patched", "patch"))
     source.write_text("int @fn_a(int value) { return fn_a(value) + fn_b(1) + 5; }\n")
     assert recr.main([str(binary), str(export), str(source), "-o", str(output), "-p", str(patch)]) == 0
     assert run_x86(output) == (run_x86(binary) + 67) % 256
@@ -154,7 +154,7 @@ def test_i386_hook_checks_exported_calling_convention(elf32, tmp_path: Path, cap
     xml = ET.parse(export)
     xml.find("FUNCTIONS/FUNCTION[@NAME='fn_a']/TYPEINFO_CMT").text = f"int {convention} fn_a(int value)"
     xml.write(export)
-    source, output, receipt = (tmp_path / name for name in ("hook.rec", "patched", "recr.yaml"))
+    source, output, receipt = (tmp_path / name for name in ("hook.re.c", "patched", "recr.yaml"))
     source.write_text("int @fn_a(int value) { return fn_a(value) + 1; }\n")
     for path in (output, receipt):
         path.write_bytes(b"previous")
@@ -172,7 +172,7 @@ def test_i386_hook_checks_exported_calling_convention(elf32, tmp_path: Path, cap
 
 def test_i386_absolute_relocation_wraps_like_gnu_ld(elf32, tmp_path: Path) -> None:
     binary, export, locations = elf32
-    source, output = tmp_path / "hook.rec", tmp_path / "patched"
+    source, output = tmp_path / "hook.re.c", tmp_path / "patched"
     body = "{ return (unsigned)fn_b - 0x10000000u; }"
     source.write_text(f"int @fn_a(int value) {body}\n")
     assert locations["fn_b"][0] < 0x10000000
@@ -226,7 +226,7 @@ def test_raw_i386_retains_function_referenced_across_mappings(
             dict(start_address=boundary, length=region["length"] - offset, file_offset=region["file_offset"] + offset),
         ]
     manifest.write_text(yaml.safe_dump(document))
-    source, output, receipt = (tmp_path / name for name in ("hook.rec", "patched", "recr.yaml"))
+    source, output, receipt = (tmp_path / name for name in ("hook.re.c", "patched", "recr.yaml"))
     source.write_text("int @fn_a(int value) { return fn_a(value) + 1; }\n")
     assert recr.main([str(manifest), str(export), str(source), "-o", str(output), "-r", str(receipt)]) == 0
     freed = yaml.safe_load(receipt.read_text())["freed"]
@@ -248,7 +248,7 @@ def test_raw_i386_rejects_ghidra_real_mode(elf32, raw_x86, tmp_path: Path, capsy
     xml = ET.parse(export)
     xml.find("PROCESSOR").attrib.update(NAME="x86", LANGUAGE_PROVIDER="x86:LE:16:Real Mode")
     xml.write(export)
-    source, output, receipt = (tmp_path / name for name in ("hook.rec", "patched", "recr.yaml"))
+    source, output, receipt = (tmp_path / name for name in ("hook.re.c", "patched", "recr.yaml"))
     source.write_text("int @fn_a(int value) { return fn_a(value) + 1; }\n")
     for path in (output, receipt):
         path.write_bytes(b"previous")

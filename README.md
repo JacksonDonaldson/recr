@@ -104,6 +104,14 @@ modified:
 
 ## Recompilation with recr
 
+### Offline documentation
+
+Run `recr --docs` for the [recr FAQ](recompiler/faq.md) included with your
+installed version. It covers calling the original function, choosing an input
+format, and checking the result. Run `recr --help` for the full option list.
+
+### Writing hooks
+
 `recr` compiles a C extension for an x86-32, x86-64, RV32, RV64, Cortex-M3, or AArch64 ELF using a
 typed Ghidra XML export. On x86-64, RISC-V, and AArch64, both `codezip` and `recr` accept
 statically and dynamically linked executables, including PIE, and shared objects.
@@ -143,7 +151,7 @@ from its hook uses the original GOT slot through a trampoline, preserving
 lazy and eager binding. Calls that bypass the executable's PLT bypass the hook.
 
 ```sh
-recr ./a.out ./functions.xml ./hooks.rec -o ./a.out.recr -- -Iinclude -Llib -lexample
+recr ./a.out ./functions.xml ./hooks.re.c -o ./a.out.recr -- -Iinclude -Llib -lexample
 ```
 
 On success, the final line on stderr is a JSON object keyed by permissions.
@@ -238,8 +246,8 @@ calls the original, supply the variadic arguments explicitly. Pass a
 
 Code can be split across executable receipt ranges. Each data section needs
 a contiguous range and writable sections require writable space. Placement
-fails if the extension cannot fit. The sample hook and test-only space are in
-`test/fixtures/sample.rec` and `test/fixtures/recr_space.S`.
+fails if the extension cannot fit. See the [sample hook](test/fixtures/sample.re.c)
+and [test-only space](test/fixtures/recr_space.S).
 
 RISC-V builds default to `riscv64-linux-gnu-gcc`. Use `--cc` to select a
 different cross-compiler. Hook and fragment jumps must reach their targets
@@ -254,7 +262,7 @@ preferred image base, even when Ghidra analyzed the binary at a different base.
 
 ```sh
 codezip app.exe functions.xml -o app.compacted.exe --receipt app.yaml
-recr app.exe functions.xml hooks.rec -o app.recr.exe -r app.recr.yaml
+recr app.exe functions.xml hooks.re.c -o app.recr.exe -r app.recr.yaml
 make -C test e2e-recr-pe
 ```
 
@@ -289,13 +297,13 @@ make -C test e2e-recr-pe-cfg
 
 ### Raw firmware images
 
-Pass a `.yaml` or `.yml` manifest and the `.rec` file for a statically linked
+Pass a `.yaml` or `.yml` manifest and the `.re.c` file for a statically linked
 raw image. Relative binary paths are resolved from the manifest directory.
 The default output is `<binary>.recr`.
 
 ```sh
-recr ./firmware.yaml ./hooks.rec -o ./firmware.patched.bin
-recr ./firmware.yaml ./functions.xml ./hooks.rec -o ./firmware.patched.bin
+recr ./firmware.yaml ./hooks.re.c -o ./firmware.patched.bin
+recr ./firmware.yaml ./functions.xml ./hooks.re.c -o ./firmware.patched.bin
 ```
 
 ```yaml
@@ -339,7 +347,7 @@ offset of each retained function from the mapping. If you pass a Ghidra XML expo
 it supplies the ISA, functions, and C types, so omit `isa` and `functions`
 from the manifest. `symbols` binds additional names to fixed virtual addresses.
 An optional `declaration` supplies the C declaration implicitly visible in
-the `.rec` file. Raw RISC-V manifests must include the original architecture
+the `.re.c` file. Raw RISC-V manifests must include the original architecture
 and ABI, for example `riscv: {march: rv64gc, abi: lp64d}` with `isa: riscv64`.
 
 #### Using existing free space
@@ -356,8 +364,8 @@ freed:
 ```
 
 ```sh
-recr ./firmware.yaml ./hooks.rec -o ./firmware.patched.bin
-recr --codezipless ./firmware.yaml ./hooks.rec -o ./firmware.patched.bin
+recr ./firmware.yaml ./hooks.re.c -o ./firmware.patched.bin
+recr --codezipless ./firmware.yaml ./hooks.re.c -o ./firmware.patched.bin
 ```
 
 Each range must fit in one file-backed region, and the ranges must be

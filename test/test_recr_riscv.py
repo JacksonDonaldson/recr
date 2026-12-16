@@ -197,7 +197,7 @@ def test_recr_hooks_a_halfword_aligned_riscv_branch_entry(
         "entry_points": [resume],
         "functions": {"transform": dict(start_address=entry, length=length, declaration="int transform(int value);")},
     }
-    manifest, source, output, receipt = (tmp_path / name for name in ("raw.yaml", "hook.rec", "hooked", "receipt"))
+    manifest, source, output, receipt = (tmp_path / name for name in ("raw.yaml", "hook.re.c", "hooked", "receipt"))
     manifest.write_text(yaml.safe_dump(layout))
     source.write_text("int @transform(int value) { return transform(value) + 10; }\n")
     args = [str(manifest), str(source), "--codezipless", "--cc", shlex.join(RISCV64_CC),
@@ -266,7 +266,7 @@ def riscv64_hook_image(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def test_recr_hooks_the_riscv64_sample(riscv64_hook_image: Path, tmp_path: Path) -> None:
     output = tmp_path / "hooked"
     assert main([
-        str(riscv64_hook_image), str(RISCV64_XML), str(FIXTURES / "sample.rec"),
+        str(riscv64_hook_image), str(RISCV64_XML), str(FIXTURES / "sample.re.c"),
         "-o", str(output), "--cc", shlex.join(RISCV64_CC),
     ]) == 0
     assert output.stat().st_size == riscv64_hook_image.stat().st_size
@@ -293,7 +293,7 @@ def test_recr_splits_riscv64_code_and_relinks_pcrel_pairs(
     archive = tmp_path / "libbonus.a"
     subprocess.run([*RISCV64_CC, "-Os", "-mno-relax", "-c", library, "-o", obj], check=True)
     subprocess.run(["ar", "rcs", archive, obj], check=True)
-    source = tmp_path / "split.rec"
+    source = tmp_path / "split.re.c"
     source.write_text(r'''
         extern int bonus(int);
         int @min_int(int a, int b) {
@@ -457,7 +457,7 @@ def test_recr_hooks_a_riscv32_elf_without_compressed_instructions(tmp_path: Path
                 ET.SubElement(function, "TYPEINFO_CMT").text = "int transform(int arg)"
     export = tmp_path / "bare.xml"
     ET.ElementTree(root).write(export)
-    source = tmp_path / "hook.rec"
+    source = tmp_path / "hook.re.c"
     source.write_text("extern int adjustment; int @transform(int arg) { return transform(arg) + adjustment; }\n")
     output = tmp_path / "hooked"
     patch = tmp_path / "hooked.patch"

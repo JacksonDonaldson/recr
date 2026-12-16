@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile .rec hooks and place them in free regions of a binary."""
+"""Compile .re.c hooks and place them in free regions of a binary."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from bisect import bisect_right
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
+from importlib.resources import files
 from itertools import chain
 import json
 import os
@@ -1186,6 +1187,15 @@ def _hook_entry_argument(value: str) -> tuple[str, int]:
     return name, entry
 
 
+class _ShowDocs(argparse.Action):
+    def __call__(
+        self, parser: argparse.ArgumentParser, namespace: argparse.Namespace,
+        values: object, option_string: str | None = None,
+    ) -> None:
+        sys.stdout.write(files("recompiler").joinpath("faq.md").read_text(encoding="utf-8"))
+        parser.exit()
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     original_argv = argv.copy()
@@ -1194,13 +1204,17 @@ def main(argv: list[str] | None = None) -> int:
         index = argv.index("--")
         argv, flags = argv[:index], argv[index + 1:]
     parser = argparse.ArgumentParser(
-        prog="recr", description="Place compiled .rec hooks into free space in a binary.",
+        prog="recr", description="Place compiled .re.c hooks into free space in a binary.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=warning_help(RECR_WARNINGS) + "\n\nPass additional GCC flags, objects, and static archives after --.",
     )
     parser.add_argument("input", type=Path, metavar="INPUT", help="ELF or PE image, or raw-image YAML manifest")
     parser.add_argument("re_file", type=Path, nargs="?", metavar="EXPORT", help="Ghidra XML function export")
     parser.add_argument("rec", type=Path, metavar="REC", help=".re.c source file")
+    parser.add_argument(
+        "--docs", action=_ShowDocs, nargs=0,
+        help="print the offline FAQ with hook examples, input formats and troubleshooting",
+    )
     parser.add_argument("-o", "--output", type=Path)
     parser.add_argument(
         "-p", "--patchstream", type=Path, metavar="FILE",

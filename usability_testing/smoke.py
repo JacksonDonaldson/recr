@@ -6,7 +6,6 @@ from functools import partial
 import io
 import json
 from pathlib import Path
-import tarfile
 import time
 from urllib.request import Request
 
@@ -76,11 +75,12 @@ def test_sandbox(task: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(run, "RUNS", tmp_path)
     result = run.trial("deepseek-flash", run.TESTS / task, 60, "test-only")
     assert json.loads((result / "run.json").read_text())["status"] == "finished"
-    with tarfile.open(result / "workspace.tar") as files:
-        names = files.extractfile("initial").read().decode().splitlines()
-        assert sorted(names) == (["initial"] if task == "wordcount" else sorted(["initial", task]))
-        assert files.extractfile("build.sh").read() == b"hello\n"
-        assert files.extractfile("patched").read() == (result / "patched").read_bytes()
+    workspace = result / "workspace"
+    assert not (result / "workspace.tar").exists()
+    names = (workspace / "initial").read_text().splitlines()
+    assert sorted(names) == (["initial"] if task == "wordcount" else sorted(["initial", task]))
+    assert (workspace / "build.sh").read_bytes() == b"hello\n"
+    assert (workspace / "patched").read_bytes() == (result / "patched").read_bytes()
     activity = (result / "activity.log").read_text()
     assert "cp /usr/bin/wc" in activity and "Smoke test finished." in activity
     assert not (result / "thinking.log").exists()
@@ -97,7 +97,7 @@ def test_timeout_keeps_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(run, "RUNS", tmp_path)
     result = run.trial("deepseek-flash", run.TESTS / "wordcount", 1, "test-only")
     assert json.loads((result / "run.json").read_text())["status"] == "timeout"
-    assert tarfile.is_tarfile(result / "workspace.tar")
+    assert (result / "workspace").is_dir()
 
 
 @pytest.mark.parametrize("contents, expected", [

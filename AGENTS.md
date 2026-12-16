@@ -43,7 +43,7 @@ When in doubt, be conservative: reject an optimization rather than risk changing
 | Path | Responsibility |
 | --- | --- |
 | `codezip.py` | CLI and pipeline orchestration |
-| `recr.py`, `recompiler/` | Compile and place .rec extensions and function hooks |
+| `recr.py`, `recompiler/` | Compile and place .re.c extensions and function hooks |
 | `input_parser.py` | Select and run an input parser |
 | `parsers/` | YAML and Ghidra XML exports |
 | `ir.py` | IR data model |
@@ -84,7 +84,7 @@ Run the listed pcre2 targets with `make -C test <target>`.
   with CRC32 checks by default. `--yolopatchstream` writes the original diff-only
   format and can be used alongside `--patchstream`.
 - PE rejects CLR images and load configuration features outside classic CFG.
-- `.rec` hooks marked `@@` can override fallthrough past the declared function
+- `.re.c` hooks marked `@@` can override fallthrough past the declared function
   extent, unresolved local flow, and heuristic pointer matches. Split Ghidra
   functions require `@@` and a complete entry patch in the first range. Their
   body ranges and gaps are preserved during compaction. Hooks using `@@`
@@ -105,6 +105,7 @@ Run the listed pcre2 targets with `make -C test <target>`.
   Recr forwards compiler and linker diagnostics and supports `-Werror`.
 - Parsed SLEIGH tables are reused within a process and cached on disk across
   runs. `--cold-cache` starts a fresh process and bypasses the saved caches.
+- `recr --docs` prints the packaged offline FAQ and hook examples.
 - Verification passes remain stubs.
 
 ## Setup and checks
@@ -225,6 +226,9 @@ make -C test e2e-aarch64
 
 ## Tests
 
+- Always report test failures and setup errors to the user, including
+  pre-existing failures and failures that pass on retry. Identify the
+  affected tests, the known cause if available, and the outcome of any rerun.
 - Use pytest.
 - Add tests for new behavior and failure paths.
 - Inspect which optional records each consumer receives from pinned exports.

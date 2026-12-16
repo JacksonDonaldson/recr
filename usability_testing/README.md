@@ -74,16 +74,16 @@ The runner prints its unique `runs/<time>-<agent>-<test>-<id>/` directory.
 Follow the run with `tail -f <run-directory>/activity.log`. Inspect the files
 below without executing untrusted output on the host.
 
-| File | Contents |
+| Path | Contents |
 | --- | --- |
 | `run.json` | Exact prompt, input hashes, model, image, timing, runner status and output presence |
 | `activity.log` | Timestamped OpenCode thinking blocks, summaries, progress messages, tool descriptions, search queries, commands, errors and final response |
 | `events.jsonl` | Timestamped OpenCode events including tool results, step usage and displayed thinking blocks |
 | `stderr.log` | OpenCode and container execution diagnostics |
-| `workspace.tar` | Final contents of `/work`, including agent-created sources, build files and binaries |
+| `workspace/` | Final contents of `/work`, including agent-created sources, build files and binaries |
 | `patched` | Separate byte copy when the agent leaves a regular file at `/work/patched` |
 
-The archive retains file modes. The separate copy is for inspection. Work
+Treat workspace files and links as untrusted. The separate copy is for inspection. Work
 outside `/work` disappears with the container. The runner uses OpenCode's
 `--thinking` display flag without changing the prompt. If the provider supplies
 only token counts, no thinking blocks appear in `activity.log`. A `finished`

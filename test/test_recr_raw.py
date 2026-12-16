@@ -30,7 +30,7 @@ from test.test_recr_x86 import run_x86
 
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
-HOOK = FIXTURES / "recr_raw.rec"
+HOOK = FIXTURES / "recr_raw.re.c"
 
 
 def _isolate_compaction_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -215,7 +215,7 @@ def test_recr_forces_riscv_hook_with_unresolved_local_flow(
     firmware.binary.write_bytes(data)
     assert firmware.run(firmware.binary, tmp_path / "original") == 14
 
-    source, output, receipt = (tmp_path / name for name in ("hook.rec", "output", "receipt"))
+    source, output, receipt = (tmp_path / name for name in ("hook.re.c", "output", "receipt"))
     output.write_bytes(b"existing image")
     receipt.write_bytes(b"existing receipt")
     args = [
@@ -263,7 +263,7 @@ def test_recr_reports_each_failed_trampoline(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, early: bool,
 ) -> None:
     _isolate_compaction_cache(tmp_path, monkeypatch)
-    image, manifest, source = (tmp_path / name for name in ("image.bin", "image.yaml", "hooks.rec"))
+    image, manifest, source = (tmp_path / name for name in ("image.bin", "image.yaml", "hooks.re.c"))
     output, receipt, stream = (tmp_path / name for name in ("output", "receipt", "patchstream"))
     base = 0x400000
     ret = bytes.fromhex("67 80 00 00")
@@ -325,7 +325,7 @@ def test_recr_reports_each_failed_trampoline(
 def test_recr_reports_invalid_hooks_before_compiling(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    image, manifest, source = (tmp_path / name for name in ("image.bin", "image.yaml", "hooks.rec"))
+    image, manifest, source = (tmp_path / name for name in ("image.bin", "image.yaml", "hooks.re.c"))
     output, receipt = tmp_path / "output", tmp_path / "receipt"
     data = bytes.fromhex("b8 00 00 00 00 c3 c3 b8 00 00 00 00")
     image.write_bytes(data)
@@ -363,7 +363,7 @@ def test_recr_reports_invalid_hooks_before_compiling(
 def test_recr_reports_import_and_relocation_errors_before_compaction(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    image, manifest, source = (tmp_path / name for name in ("image.bin", "image.yaml", "extension.rec"))
+    image, manifest, source = (tmp_path / name for name in ("image.bin", "image.yaml", "extension.re.c"))
     output, receipt = tmp_path / "output", tmp_path / "receipt"
     image.write_bytes(bytes.fromhex("67 80 00 00"))
     manifest.write_text(yaml.safe_dump({
@@ -593,7 +593,7 @@ def test_recr_invalidates_raw_compaction_when_switch_case_is_added(
 ) -> None:
     _isolate_compaction_cache(tmp_path, monkeypatch)
     image, manifest, xml, rec, output, receipt = (
-        tmp_path / name for name in ("image.bin", "image.yaml", "image.xml", "empty.rec", "output", "receipt.yaml")
+        tmp_path / name for name in ("image.bin", "image.yaml", "image.xml", "empty.re.c", "output", "receipt.yaml")
     )
     base = 0x400000
     contents = bytes.fromhex("c3 cc 90 c3")
@@ -853,7 +853,7 @@ def test_recr_combines_manifest_and_compacted_space(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     _isolate_compaction_cache(tmp_path, monkeypatch)
-    image, manifest, rec, output, receipt = (tmp_path / name for name in ("raw", "raw.yaml", "hooks.rec", "output", "receipt"))
+    image, manifest, rec, output, receipt = (tmp_path / name for name in ("raw", "raw.yaml", "hooks.re.c", "output", "receipt"))
     base = 0x400000
     data = bytearray(b"\xcc" * 0x210)
     data[:6] = bytes.fromhex("b807000000 c3")
@@ -906,7 +906,7 @@ def test_recr_combines_manifest_and_compacted_space(
 
 
 def test_recr_excludes_function_extents_containing_declared_free_bytes(tmp_path: Path) -> None:
-    image, manifest, rec, output = (tmp_path / name for name in ("raw", "raw.yaml", "empty.rec", "output"))
+    image, manifest, rec, output = (tmp_path / name for name in ("raw", "raw.yaml", "empty.re.c", "output"))
     base = 0x400000
     # The jump in the oversized extent targets the second instruction of callee.
     data = bytes.fromhex("90 c3 e9 fa ff ff ff cc 0f")
@@ -1208,7 +1208,7 @@ def test_recr_requires_force_for_a_hook_whose_extent_falls_through(
         spare = functions["spare"]
         firmware.layout["freed"] = [dict(address=spare["start_address"], length=spare["length"], permissions="rwx")]
     firmware.manifest.write_text(yaml.safe_dump(firmware.layout))
-    source, output, receipt = (tmp_path / name for name in ("hook.rec", "output", "receipt"))
+    source, output, receipt = (tmp_path / name for name in ("hook.re.c", "output", "receipt"))
     source.write_text(HOOK.read_text())
     output.write_bytes(b"previous output")
     receipt.write_bytes(b"previous receipt")
@@ -1268,7 +1268,7 @@ def test_recr_rejects_unsafe_ghidra_reference(
     else:
         assert "hook 'transform' has a reference into its entry window" in diagnostic
         assert f"at {transform + 2:#x}" in diagnostic
-        source = tmp_path / "forced.rec"
+        source = tmp_path / "forced.re.c"
         source.write_text(HOOK.read_text().replace("@transform", "@@transform"))
         assert main([
             str(firmware.manifest), str(export), str(source), "--cc", shlex.join(firmware.compiler),
@@ -1399,7 +1399,7 @@ def test_recr_treats_ghidra_warning_as_error(
 
 @pytest.mark.parametrize("keep", ["none", "import", "symbol", "pointer"])
 def test_replacement_can_use_its_own_body(tmp_path: Path, capsys: pytest.CaptureFixture[str], keep: str) -> None:
-    image, manifest, source = (tmp_path / name for name in ("image.bin", "image.yaml", "hook.rec"))
+    image, manifest, source = (tmp_path / name for name in ("image.bin", "image.yaml", "hook.re.c"))
     output, receipt = tmp_path / "output", tmp_path / "receipt"
     base = 0x400000
     # ENDBR64 and a ten-byte movabs. Only five bytes of the mov are needed for the jump.
@@ -1439,7 +1439,7 @@ def test_replacement_supplies_space_for_another_hooks_original(firmware: Firmwar
     spare = firmware.layout["functions"]["spare"]
     spare["declaration"] = "int spare(int);"
     firmware.manifest.write_text(yaml.safe_dump(firmware.layout))
-    source, output, patch = (tmp_path / name for name in ("mixed.rec", "output", "patch"))
+    source, output, patch = (tmp_path / name for name in ("mixed.re.c", "output", "patch"))
     source.write_text(
         "int @spare(int value) { return transform(value); }\n"
         "int @transform(int value) { return transform(value) + 1; }\n"
