@@ -72,6 +72,9 @@ Run the listed pcre2 targets with `make -C test <target>`.
 
 - x86-64, RISC-V, and AArch64 support dynamic ELF executables, PIE, and shared
   objects. Extension fixups requiring new loader relocations are rejected.
+- Recr allocates trampolines only for originals imported by the extension.
+  With compaction enabled, safe contiguous replacement bodies are available
+  for placement after the landing pad and entry jump.
 - Raw writes and placement use file-backed regions. Raw manifests can declare
   free ranges with explicit permissions. Normal builds combine them with
   reclaimed space and protect overlapping functions from compaction.

@@ -666,6 +666,55 @@ def _freed_overlaps(
     return frozenset(overlapping_entries)
 
 
+def _replacement_tails(
+    hooks: Sequence[Hook], selected: Mapping[str, Function], imports: Mapping[str, int],
+    parsed: ParseResult, exports: Exports, image: Binary, isa: ISA,
+) -> dict[str, tuple[int, int]]:
+    """Find replaced bodies that cannot be entered independently of their hook."""
+    target = exports.target
+    candidates = {}
+    reserved = list(parsed.switch_case_ranges)
+    reserved.extend((s.ranges[0][0], s.ranges[-1][1]) for s in parsed.split_functions)
+    addresses = exports.references.union(imports.values(), chain.from_iterable(exports.addresses.values()))
+    for hook in hooks:
+        if hook.name in imports or hook.body_ranges or hook.plt_slot is not None:
+            continue
+        function = selected[hook.name]
+        start = hook.start + target.jump_size
+        end = function.start_address + function.length
+        if start >= end or any(start <= address < end for address in addresses):
+            continue
+        if isinstance(image, (ELF, PE)) and image.loader_metadata.protects(start, end):
+            continue
+        if any(lo < end and start < hi for lo, hi in reserved):
+            continue
+        if any(other is not function and other.start_address < end and start < other.start_address + other.length
+               for other in parsed.functions):
+            continue
+        candidates[hook.name] = (start, end)
+
+    # Scan the original image once for all hooks, including locations absent
+    # from the export. A local branch disappears with the replaced body.
+    owners = {
+        address: name for name, (start, end) in candidates.items()
+        for address in range(start, end, target.alignment)
+    }
+    if not owners:
+        return {}
+    targets = frozenset(owners)
+    for base, size in image.mapped_ranges():
+        for source, destination in chain(
+            isa.iter_pointer_references(image, base, base + size, targets),
+            isa.iter_address_references(image, base, base + size, targets),
+            isa.iter_control_flow_references(image, base, base + size, targets),
+        ):
+            name = owners[destination]
+            function = selected[name]
+            if not function.start_address <= source < function.start_address + function.length:
+                candidates.pop(name, None)
+    return candidates
+
+
 def _check_trampoline_space(
     hooks: list[Hook], parsed: ParseResult, image: Binary, protected: frozenset[int], isa: ISA, target: Target,
     declared_free: list[PermissionRange],
@@ -971,11 +1020,16 @@ def _build(
             diagnostics.warn(*warning)
     functions = [*parsed.functions, *(split.function for split in splits)]
     preserved = _freed_overlaps(free, functions, protected, imports) if free else frozenset()
+    originals = [hook for hook in hooks if hook.name in imports]
+    tails = {}
     if not args.codezipless:
+        tails = _replacement_tails(hooks, selected, imports, parsed, exports, image, isa)
+        reclaimed = image.permissions_for(tails.values())
+        free.extend(reclaimed)
         # Keep accepted fallthrough extents out of compaction's strict uplift.
         preserved = preserved.union(fallthroughs)
         _check_trampoline_space(
-            hooks, parsed, image, protected | preserved, isa, target, free, preserved_ranges=split_spans,
+            originals, parsed, image, protected | preserved, isa, target, free, preserved_ranges=split_spans,
         )
         compacted = directory / "compacted"
         receipt_path = directory / "codezip.yaml"
@@ -998,17 +1052,18 @@ def _build(
         compaction_modified = receipt.get("modified", [])
         if raw is None:
             image = Binary(compacted)
+        for region in reclaimed:
+            image.write(region.start, b"\xff" * region.size)
     space = Space(free)
     trampolines = []
     trampoline_errors: list[str] = []
-    for hook in hooks:
+    for hook in originals:
         try:
             trampoline = _trampoline(hook, space, isa, target)
         except ValueError as exc:
             trampoline_errors.append(str(exc))
             continue
-        if hook.name in imports:
-            imports[hook.name] = trampoline.address
+        imports[hook.name] = trampoline.address
         trampolines.append(trampoline)
     if trampoline_errors:
         raise ValueError("\n  ".join(trampoline_errors))
@@ -1023,28 +1078,23 @@ def _build(
         destination = extension.sections[symbol.section].address(symbol.offset)
         try:
             entry_jump = target.jump(hook.start, destination)
-            padding = target.padding(hook.size - target.jump_size)
+            padding = b"" if hook.name in tails else target.padding(hook.size - target.jump_size)
         except ValueError as exc:
             raise ValueError(f"entry jump for hook {hook.name!r} failed. {exc}") from exc
         patches.append(Fragment(hook.start, bytearray(entry_jump + padding)))
 
-    output_trampolines = [
-        fragment for hook, fragment in zip(hooks, trampolines, strict=True)
-        if original_bytes is None or hook.name in imports
-    ]
     if isinstance(image, PE):
-        cfg_targets, cfg_imports = pe_link.cfg_references(image, extension, output_trampolines)
+        cfg_targets, cfg_imports = pe_link.cfg_references(image, extension, trampolines)
         tables, headers = pe_link.metadata_fragments(
             image, extension, space, [
-                (fragment, hook.unwind) for hook, fragment in zip(hooks, trampolines, strict=True)
-                if original_bytes is None or hook.name in imports
+                (fragment, hook.unwind) for hook, fragment in zip(originals, trampolines, strict=True)
             ],
             cfg_targets, cfg_imports,
         )
         placed.extend(tables)
         patches.extend(headers)
 
-    for fragment in (*output_trampolines, *placed, *patches):
+    for fragment in (*trampolines, *placed, *patches):
         try:
             image.write(fragment.address, fragment.data)
         except ValueError as exc:
@@ -1059,7 +1109,7 @@ def _build(
     if original_bytes is not None:
         ranges = select_patch_ranges(
             ((fragment.address, fragment.address + len(fragment.data))
-             for fragment in (*output_trampolines, *placed, *patches) if fragment.data),
+             for fragment in (*trampolines, *placed, *patches) if fragment.data),
             rewrites,
         )
         include_checksums = args.patchstream is not None
@@ -1120,7 +1170,7 @@ def _build(
     for region in free:
         counts = totals.setdefault(format_permissions(region.flags), {"freed": 0, "used": 0})
         counts["freed"] += region.size
-    for fragment in chain(output_trampolines, placed):
+    for fragment in chain(trampolines, placed):
         totals[format_permissions(fragment.permissions)]["used"] += len(fragment.data)
     print(json.dumps(totals, sort_keys=True, separators=(",", ":")), file=sys.stderr)
 

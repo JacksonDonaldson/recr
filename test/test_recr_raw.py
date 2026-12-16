@@ -293,7 +293,7 @@ def test_recr_reports_each_failed_trampoline(
             "retained": dict(start_address=base + 0x1000, length=len(retained)),
         },
     }))
-    source.write_text("void @core_4(void) {}\nvoid @valid(void) {}\nvoid @core_2(void) {}\n")
+    source.write_text("".join(f"void @{name}(void) {{ {name}(); }}\n" for name in ("core_4", "valid", "core_2")))
     for destination in (output, receipt, stream):
         destination.write_bytes(b"previous contents")
 
@@ -546,9 +546,7 @@ def test_recr_reuses_raw_compaction_across_hook_edits(
     assert main([*args, "-p", str(patch)]) == 0
     patch_summary = json.loads(capsys.readouterr().err.splitlines()[-1])
     assert set(full_summary) == {"rwx"}
-    full_space = full_summary["rwx"]
-    # The patch stream omits the trampoline's 5-byte mov and 5-byte jump.
-    assert patch_summary == {"rwx": {"freed": full_space["freed"], "used": full_space["used"] - 10}}
+    assert patch_summary == full_summary  # Neither build needs an original trampoline.
     assert compactions == 1
     replay = _apply_patchstream(read_raw_input(manifest).binary, patch.read_bytes(), "Q")
     assert output.read_bytes() == replay
@@ -1397,3 +1395,58 @@ def test_recr_treats_ghidra_warning_as_error(
 
     assert main([*args, "-Wghidra-invalid-address-range", "-Wno-ghidra-invalid-address-range"]) == 0
     assert "missing_range" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("keep", ["none", "import", "symbol", "pointer"])
+def test_replacement_can_use_its_own_body(tmp_path: Path, capsys: pytest.CaptureFixture[str], keep: str) -> None:
+    image, manifest, source = (tmp_path / name for name in ("image.bin", "image.yaml", "hook.rec"))
+    output, receipt = tmp_path / "output", tmp_path / "receipt"
+    base = 0x400000
+    # ENDBR64 and a ten-byte movabs. Only five bytes of the mov are needed for the jump.
+    body = bytes.fromhex("f30f1efa 48b8 0100000000000000") + b"\x90" * 49 + b"\xc3"
+    pointer = base + 14 if keep == "pointer" else base
+    image.write_bytes(body + pointer.to_bytes(8, "little"))
+    manifest.write_text(yaml.safe_dump({
+        "binary": image.name, "isa": "x86_64",
+        "regions": [dict(start_address=base, file_offset=0, length=image.stat().st_size, permissions="rx")],
+        "functions": {"original": dict(start_address=base, length=len(body), declaration="int original(void);")},
+        "symbols": {"other": dict(address=base + 14)} if keep == "symbol" else {},
+    }))
+    expr = "original() + 1" if keep == "import" else "17"
+    source.write_text(f"int @original(void) {{ return {expr}; }}")
+    output.write_bytes(b"old image")
+    receipt.write_bytes(b"old receipt")
+    result = main([str(manifest), str(source), "-o", str(output), "-r", str(receipt), "-fcf-protection=none"])
+    if keep != "none":
+        assert result == 1
+        assert ("no possible trampoline" if keep == "import" else "insufficient cleared") in capsys.readouterr().err
+        assert output.read_bytes() == b"old image"
+        assert receipt.read_bytes() == b"old receipt"
+        return
+    assert result == 0
+    patched = output.read_bytes()
+    assert patched[:5] == body[:4] + b"\xe9"
+    assert patched[9:15] == bytes.fromhex("b811000000c3")
+    assert patched[15:64] == b"\xff" * 49
+    assert patched[64:] == image.read_bytes()[64:]
+    assert yaml.safe_load(receipt.read_text())["freed"] == [
+        dict(address=base + 15, length=49, permissions="rx"),
+    ]
+
+
+@pytest.mark.parametrize("firmware", ["x86_64"], indirect=True)
+def test_replacement_supplies_space_for_another_hooks_original(firmware: Firmware, tmp_path: Path) -> None:
+    spare = firmware.layout["functions"]["spare"]
+    spare["declaration"] = "int spare(int);"
+    firmware.manifest.write_text(yaml.safe_dump(firmware.layout))
+    source, output, patch = (tmp_path / name for name in ("mixed.rec", "output", "patch"))
+    source.write_text(
+        "int @spare(int value) { return transform(value); }\n"
+        "int @transform(int value) { return transform(value) + 1; }\n"
+    )
+    args = [str(firmware.manifest), str(source), "-o", str(output)]
+    assert main(args) == 0
+    assert firmware.run(output, tmp_path / "full") == 15
+    assert main([*args, "-p", str(patch)]) == 0
+    assert _apply_patchstream(read_raw_input(firmware.manifest).binary, patch.read_bytes(), "Q") == output.read_bytes()
+    assert firmware.run(output, tmp_path / "minimal") == 15

@@ -116,6 +116,11 @@ function. When exactly two entries match and the shorter is under 8 bytes,
 recr selects the longer entry. Use `-Wignoring-thunk-function` to report the
 presumed thunk. Calling the hook name
 normally from the extension invokes the selected original through a trampoline.
+If the compiled extension never references the original, recr skips the
+trampoline. With compaction enabled, recr can reuse the bytes after the
+entry jump while keeping any landing pad. Split bodies, loader-protected
+bytes, and bodies with known external references into their interior stay
+reserved.
 C definitions in the extension take precedence over other imported names.
 
 Use `@@AppVprintf` to override fallthrough past the declared function extent,
