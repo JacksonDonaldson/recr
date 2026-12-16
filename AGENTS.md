@@ -156,6 +156,11 @@ make -C test ghidra-xml
 # writes test/build/sample_ghidra.xml
 ```
 
+The x86-64 recr tests analyze the standard and extended sample ELFs separately
+with headless Ghidra. Pytest keeps their XML exports in temporary directories.
+Set `GHIDRA_HOME` to override the default `~/opt/ghidra` installation.
+Parser tests continue to use pinned exports.
+
 Ghidra 12.2 requires JDK 25. On the current development machine:
 
 - Ghidra: `~/opt/ghidra`

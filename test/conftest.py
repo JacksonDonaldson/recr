@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
+import os
 from pathlib import Path
 import subprocess
 
@@ -16,7 +18,6 @@ PROJECT_ROOT = TEST_DIR.parent
 
 SAMPLE_SOURCE = TEST_DIR / "sample.c"
 SAMPLE_ELF = TEST_DIR / "build" / "sample"
-GHIDRA_XML = TEST_DIR / "fixtures" / "sample_ghidra.xml"
 
 ASM_DIR = PROJECT_ROOT / "isa" / "x86_64" / "test"
 OPCODES_SOURCE = ASM_DIR / "opcodes.s"
@@ -73,6 +74,34 @@ def sample_elf() -> Path:
     return _ensure_built(
         TEST_DIR, SAMPLE_ELF, SAMPLE_SOURCE, "test/build/sample"
     )
+
+
+@pytest.fixture(scope="session")
+def ghidra_export(tmp_path_factory: pytest.TempPathFactory) -> Callable[[Path], Path]:
+    """Analyze each test ELF in an isolated headless project."""
+    home = Path(os.environ.get("GHIDRA_HOME", "~/opt/ghidra")).expanduser()
+    headless = home / "support" / "analyzeHeadless"
+    if not headless.is_file():
+        pytest.fail(f"Missing {headless}. Set GHIDRA_HOME to the Ghidra installation.")
+
+    def export(binary: Path) -> Path:
+        project = tmp_path_factory.mktemp("ghidra")
+        xml = project / f"{binary.name}.xml"
+        subprocess.run([
+            str(headless), str(project), "sample", "-import", str(binary.resolve()),
+            "-scriptPath", str(TEST_DIR / "ghidra_scripts"),
+            "-postScript", "ExportGhidraXml.java", str(xml),
+            "-analysisTimeoutPerFile", "300", "-deleteProject",
+        ], check=True)
+        assert xml.is_file(), f"Ghidra did not export {binary}"
+        return xml
+
+    return export
+
+
+@pytest.fixture(scope="session")
+def sample_xml(sample_elf: Path, ghidra_export: Callable[[Path], Path]) -> Path:
+    return ghidra_export(sample_elf)
 
 
 @pytest.fixture(scope="session")

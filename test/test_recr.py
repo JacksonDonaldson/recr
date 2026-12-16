@@ -33,7 +33,6 @@ from recompiler.x86 import plt_addresses, plt_hooks
 
 TEST = Path(__file__).resolve().parent
 FIXTURES = TEST / "fixtures"
-GHIDRA_XML = FIXTURES / "sample_ghidra.xml"
 
 
 def test_version_without_inputs(capsys):
@@ -46,40 +45,32 @@ def test_version_without_inputs(capsys):
 
 
 @pytest.fixture(scope="module")
-def input_image(tmp_path_factory):
+def input_image(tmp_path_factory, ghidra_export):
     path = tmp_path_factory.mktemp("recr")
     binary = path / "sample"
-    export = path / "sample.xml"
     subprocess.run([
         "gcc", "-m64", "-O0", "-g3", "-fno-omit-frame-pointer", "-fno-inline",
-        "-fno-pie", "-no-pie", "-Wl,--section-start=.recr_space=0x500000,-z,ibtplt",
-        str(TEST / "sample.c"), str(FIXTURES / "recr_space.S"), "-o", str(binary),
+        "-fno-pie", "-no-pie", "-fcf-protection=branch", "-Wl,--section-start=.recr_space=0x500000,-z,ibtplt",
+        str(TEST / "sample.c"), str(FIXTURES / "recr_space.S"), str(FIXTURES / "recr_scale.c"), "-o", str(binary),
     ], check=True, capture_output=True)
-    root = ET.parse(GHIDRA_XML)
-    markup = root.getroot().find("MARKUP")
-    if markup is None:
-        markup = ET.SubElement(root.getroot(), "MARKUP")
-    with binary.open("rb") as stream:
-        symbols = ELFFile(stream).get_section_by_name(".symtab")
-        caller, = symbols.get_symbol_by_name("main")
-        callee, = symbols.get_symbol_by_name("min_int")
-        ET.SubElement(
-            markup, "MEMORY_REFERENCE",
-            ADDRESS=f"{caller['st_value']:x}", TO_ADDRESS=f"{callee['st_value']:x}",
-        )
-        for symbol in symbols.iter_symbols():
-            if not symbol.name.startswith(("recr_spare_", "recr_scale")):
-                continue
-            start = symbol["st_value"]
-            function = ET.SubElement(
-                root.find("FUNCTIONS"), "FUNCTION", NAME=symbol.name, ENTRY_POINT=f"{start:x}",
-            )
-            ET.SubElement(function, "ADDRESS_RANGE", START=f"{start:x}", END=f"{start + symbol['st_size'] - 1:x}")
-            if symbol.name == "recr_scale":
-                ET.SubElement(function, "RETURN_TYPE", DATATYPE="double")
-                ET.SubElement(function, "TYPEINFO_CMT").text = "double recr_scale(double value)"
-    root.write(export, encoding="utf-8")
-    return binary, export
+    return binary, ghidra_export(binary)
+
+
+def test_ghidra_exports_match_sample_binaries(
+    sample_elf: Path, sample_xml: Path, input_image: tuple[Path, Path],
+) -> None:
+    for (binary, xml), names in (
+        ((sample_elf, sample_xml), ("main", "min_int")),
+        (input_image, ("main", "min_int", "recr_spare_a", "recr_scale")),
+    ):
+        parsed, _ = parse_with_program(str(xml))
+        functions = {function.name: function for function in parsed.functions}
+        with binary.open("rb") as stream:
+            symbols = ELFFile(stream).get_section_by_name(".symtab")
+            for name in names:
+                symbol, = symbols.get_symbol_by_name(name)
+                assert functions[name].start_address == symbol["st_value"]
+                assert functions[name].length == symbol["st_size"]
 
 
 @pytest.mark.parametrize("namespace", ["", "main_app::console::"], ids=["global", "nested-namespace"])
@@ -316,20 +307,20 @@ def test_fragmented_hook_executes_calls_and_jumps_with_a_static_library(input_im
     assert len(large_fragments) >= 2
 
 
-def test_recr_rejects_missing_hook(sample_elf, tmp_path, capsys):
+def test_recr_rejects_missing_hook(sample_elf, sample_xml, tmp_path, capsys):
     rec = tmp_path / "missing.rec"
     rec.write_text("int @no_such_function(void) { return 0; }")
     output = tmp_path / "output"
-    assert main([str(sample_elf), str(GHIDRA_XML), str(rec), "-o", str(output)]) == 1
+    assert main([str(sample_elf), str(sample_xml), str(rec), "-o", str(output)]) == 1
     assert "must match exactly one original function, found 0" in capsys.readouterr().err
     assert not output.exists()
 
 
 @pytest.mark.parametrize(("flags", "mode"), [
     pytest.param(("-no-pie", "-Wl,-z,lazy"), "classic", id="classic-lazy"),
-    pytest.param(("-pie", "-Wl,-z,ibtplt,-z,lazy"), "external", id="ibt-pie-external-prototypes"),
-    pytest.param(("-pie", "-Wl,-z,ibtplt,-z,now"), "eager", id="eager-pie"),
-    pytest.param(("-pie", "-Wl,-z,ibtplt"), "plt-got", id="glob-dat"),
+    pytest.param(("-fPIE", "-pie", "-Wl,-z,ibtplt,-z,lazy"), "external", id="ibt-pie-external-prototypes"),
+    pytest.param(("-fPIE", "-pie", "-Wl,-z,ibtplt,-z,now"), "eager", id="eager-pie"),
+    pytest.param(("-fPIE", "-pie", "-Wl,-z,ibtplt"), "plt-got", id="glob-dat"),
     pytest.param(("-no-pie", "-Wl,-z,lazy"), "unsafe-slot", id="reject-unsafe-initial-slot"),
 ])
 def test_recr_hooks_multiple_elf_plt_imports(
@@ -338,10 +329,18 @@ def test_recr_hooks_multiple_elf_plt_imports(
     program, binary, export, source, output, receipt = (
         tmp_path / name for name in ("program.c", "program", "functions.xml", "hooks.rec", "patched", "receipt")
     )
-    address_of_free = r'__asm__("mov free@GOTPCREL(%rip), %rax\nret\n");' if mode == "plt-got" else ""
+    # Some linkers keep separate JUMP_SLOT and GLOB_DAT relocations for free.
+    # Call the GLOB_DAT stub directly to exercise .plt.got on every linker.
+    free_stub = r"""
+        extern void release(void *);
+        #define free release
+        __asm__(".pushsection .plt.got,\"ax\",@progbits\n"
+                "release:\njmp *free@GOTPCREL(%rip)\n.byte 0x66,0x90\n.popsection\n");
+    """ if mode == "plt-got" else ""
     program.write_text(r"""
         #include <stdlib.h>
         #include <string.h>
+    """ + free_stub + r"""
         static volatile int observed;
         void record(int count) { observed += count; }
         int main(void) {
@@ -352,7 +351,7 @@ def test_recr_hooks_multiple_elf_plt_imports(
         }
         __asm__(".text\n.globl _start\n_start:\ncall main\nmov %eax,%edi\nmov $60,%eax\nsyscall\n"
                 ".type spare,@function\nspare:\n.fill 160,1,0x90\nret\n.size spare,.-spare\n");
-    """ + address_of_free)
+    """)
     subprocess.run([
         "gcc", "-O0", "-nostartfiles", "-fno-builtin", "-fcf-protection=none", *flags,
         str(program), "-o", str(binary),
@@ -479,8 +478,8 @@ def test_recr_protects_ghidra_switch_cases(input_image, tmp_path, capsys, case):
 
 
 @pytest.mark.parametrize("namespaced", [False, True], ids=["duplicate-record", "namespace-collision"])
-def test_recr_rejects_ambiguous_hook(sample_elf, tmp_path, capsys, namespaced):
-    root = ET.parse(GHIDRA_XML)
+def test_recr_rejects_ambiguous_hook(sample_elf, sample_xml, tmp_path, capsys, namespaced):
+    root = ET.parse(sample_xml)
     nodes = root.find("FUNCTIONS")
     function = nodes.find("FUNCTION[@NAME='min_int']")
     if namespaced:
@@ -623,20 +622,20 @@ def test_recr_short_hook_exception_requires_two_unequal_entries(sample_elf, tmp_
     assert not output.exists()
 
 
-def test_placement_failure_preserves_an_existing_output(sample_elf, tmp_path, capsys):
+def test_placement_failure_preserves_an_existing_output(sample_elf, sample_xml, tmp_path, capsys):
     rec, output = tmp_path / "too_large.rec", tmp_path / "output"
     rec.write_text('int @min_int(int a, int b) { __asm__ volatile(".rept 500\\n nop\\n .endr"); return a + b; }')
     output.write_bytes(b"previous output")
-    assert main([str(sample_elf), str(GHIDRA_XML), str(rec), "-o", str(output)]) == 1
+    assert main([str(sample_elf), str(sample_xml), str(rec), "-o", str(output)]) == 1
     assert "insufficient cleared executable space" in capsys.readouterr().err
     assert output.read_bytes() == b"previous output"
 
 
-def test_writable_data_requires_a_writable_receipt_range(sample_elf, tmp_path, capsys):
+def test_writable_data_requires_a_writable_receipt_range(sample_elf, sample_xml, tmp_path, capsys):
     rec = tmp_path / "writable.rec"
     rec.write_text("volatile int state = 3; int @min_int(int a, int b) { return state++; }")
     output = tmp_path / "output"
-    assert main([str(sample_elf), str(GHIDRA_XML), str(rec), "-o", str(output)]) == 1
+    assert main([str(sample_elf), str(sample_xml), str(rec), "-o", str(output)]) == 1
     diagnostic = capsys.readouterr().err
     assert re.search(r"insufficient cleared space for \.data(?:\.\w+)? \(4 contiguous bytes\)", diagnostic)
     assert "needs rw permissions" in diagnostic
@@ -644,25 +643,25 @@ def test_writable_data_requires_a_writable_receipt_range(sample_elf, tmp_path, c
     assert not output.exists()
 
 
-def test_recr_undefined_import_identifies_the_export_and_reference(sample_elf, tmp_path, capsys):
+def test_recr_undefined_import_identifies_the_export_and_reference(sample_elf, sample_xml, tmp_path, capsys):
     rec = tmp_path / "unresolved.rec"
     rec.write_text("extern int absent_value; int @min_int(int a, int b) { return absent_value; }")
     output = tmp_path / "output"
-    assert main([str(sample_elf), str(GHIDRA_XML), str(rec), "-o", str(output)]) == 1
+    assert main([str(sample_elf), str(sample_xml), str(rec), "-o", str(output)]) == 1
     diagnostic = capsys.readouterr().err
     assert "import at .text.__recr_hook_min_int+" in diagnostic
     assert "undefined exported symbol 'absent_value'" in diagnostic
-    assert str(GHIDRA_XML) in diagnostic
+    assert str(sample_xml) in diagnostic
     assert not output.exists()
 
 
-def test_recr_missing_compiler_names_the_executable_and_option(sample_elf, tmp_path, capsys):
+def test_recr_missing_compiler_names_the_executable_and_option(sample_elf, sample_xml, tmp_path, capsys):
     compiler = tmp_path / "unavailable-gcc"
     output = tmp_path / "output"
     rec = tmp_path / "hook.rec"
     rec.write_text("int @min_int(int a, int b) { return a; }")
     assert main([
-        str(sample_elf), str(GHIDRA_XML), str(rec), "--cc", str(compiler), "-o", str(output),
+        str(sample_elf), str(sample_xml), str(rec), "--cc", str(compiler), "-o", str(output),
     ]) == 1
     diagnostic = capsys.readouterr().err
     assert f"GCC executable {str(compiler)!r} was not found for x86_64" in diagnostic

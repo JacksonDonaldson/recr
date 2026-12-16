@@ -5,7 +5,11 @@
 .globl \name
 .type \name,@function
 \name:
-.fill 143,1,0x90
+# Ghidra treats long NOP runs as padding and truncates the function.
+xor %eax,%eax
+.rept 47
+add $1,%eax
+.endr
 ret
 .size \name,.-\name
 .skip 8
@@ -17,14 +21,5 @@ spare recr_spare_c
 spare recr_spare_d
 spare recr_spare_e
 spare recr_spare_f
-
-.globl recr_scale
-.type recr_scale,@function
-recr_scale:
-    movabs $0x3fe0000000000000,%rax
-    movq %rax,%xmm1
-    addsd %xmm1,%xmm0
-    ret
-.size recr_scale,.-recr_scale
 
 .section .note.GNU-stack,"",@progbits
