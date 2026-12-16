@@ -52,7 +52,7 @@ from recompiler.target import Target, X86_MACHINES
 from uplifter import FunctionExtentError, FunctionFallthroughError, Uplifter
 
 
-__version__ = "8"
+__version__ = "9"
 
 IGNORING_THUNK_FUNCTION = "ignoring-thunk-function"
 UNDEFINED_TYPE = "undefined-type"
