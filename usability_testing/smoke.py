@@ -1,0 +1,127 @@
+"""Opt-in infrastructure checks with real Podman and OpenCode, using a fake model."""
+
+from __future__ import annotations
+
+from functools import partial
+import io
+import json
+from pathlib import Path
+import tarfile
+import time
+from urllib.request import Request
+
+import pytest
+
+import gateway
+import run
+
+
+class Reply(io.BytesIO):
+    status = 200
+    headers = {"Content-Type": "text/event-stream"}
+
+
+def fake_model(request: Request, timeout: int, *, search: bool = False) -> Reply:
+    assert request.get_header("Authorization") == "Bearer test-only"
+    data = json.loads(request.data)
+    assert data["model"] == run.AGENTS["deepseek-flash"]
+    call = data.get("tools") and not any(m["role"] == "tool" for m in data["messages"])
+    command = "ls -A > initial; cp /usr/bin/wc patched; echo hello > build.sh"
+    tool = {
+        "index": 0, "id": "smoke", "type": "function",
+        "function": {"name": "shell", "arguments": json.dumps({"command": command, "description": "Save output"})},
+    }
+
+    if search:
+        tool["function"] = {
+            "name": "websearch", "arguments": json.dumps({"query": "GNU coreutils wc manual"}),
+        }
+
+    def chunk(delta: dict, finish: str | None = None) -> str:
+        payload = {
+            "id": "chatcmpl-123", "object": "chat.completion.chunk", "model": data["model"], "created": 1,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+        }
+        return "data: " + json.dumps(payload) + "\n\n"
+
+    return Reply((
+        chunk({"role": "assistant"})
+        + chunk({"reasoning": "Smoke test display block."})
+        + chunk({"tool_calls": [tool]} if call else {"content": "Smoke test finished."})
+        + chunk({}, "tool_calls" if call else "stop")
+        + "data: [DONE]\n\n"
+    ).encode())
+
+
+def test_activity_includes_display_events(tmp_path: Path) -> None:
+    events = [
+        {"type": "reasoning", "timestamp": 10, "part": {"text": "First line.\nSecond line."}},
+        {"type": "tool_use", "timestamp": 11, "part": {"tool": "shell", "state": {"status": "completed"}}},
+        {"type": "summary", "timestamp": 12, "summary": "Finished."},
+    ]
+    stream = io.StringIO("".join(json.dumps(event) + "\n" for event in events))
+    assert not run.log_events(stream, tmp_path, "dummy-token")
+    assert [line.rstrip() for line in (tmp_path / "activity.log").read_text().splitlines()] == [
+        "[10] OpenCode [reasoning] First line.",
+        "Second line.",
+        "[11] shell [completed]",
+        "[12] OpenCode [summary] Finished.",
+    ]
+    assert not (tmp_path / "thinking.log").exists()
+
+
+@pytest.mark.parametrize("task", ["wordcount", "temperature", "scoreboard"])
+def test_sandbox(task: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gateway, "urlopen", fake_model)
+    monkeypatch.setattr(run, "RUNS", tmp_path)
+    result = run.trial("deepseek-flash", run.TESTS / task, 60, "test-only")
+    assert json.loads((result / "run.json").read_text())["status"] == "finished"
+    with tarfile.open(result / "workspace.tar") as files:
+        names = files.extractfile("initial").read().decode().splitlines()
+        assert sorted(names) == (["initial"] if task == "wordcount" else sorted(["initial", task]))
+        assert files.extractfile("build.sh").read() == b"hello\n"
+        assert files.extractfile("patched").read() == (result / "patched").read_bytes()
+    activity = (result / "activity.log").read_text()
+    assert "cp /usr/bin/wc" in activity and "Smoke test finished." in activity
+    assert not (result / "thinking.log").exists()
+    assert "Smoke test display block." in activity
+    assert "test-only" not in (result / "events.jsonl").read_text()
+
+
+def test_timeout_keeps_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def slow_model(request: Request, timeout: int) -> Reply:
+        time.sleep(5)
+        return fake_model(request, timeout)
+
+    monkeypatch.setattr(gateway, "urlopen", slow_model)
+    monkeypatch.setattr(run, "RUNS", tmp_path)
+    result = run.trial("deepseek-flash", run.TESTS / "wordcount", 1, "test-only")
+    assert json.loads((result / "run.json").read_text())["status"] == "timeout"
+    assert tarfile.is_tarfile(result / "workspace.tar")
+
+
+@pytest.mark.parametrize("contents, expected", [
+    (None, "shell-key"),
+    ("OPENROUTER_API_KEY=", "shell-key"),
+    ("OPENROUTER_API_KEY=file-key", "file-key"),
+    ('# comment\nexport OPENROUTER_API_KEY = "file-key" # comment', "file-key"),
+])
+def test_api_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contents: str | None, expected: str) -> None:
+    monkeypatch.setattr(run, "ROOT", tmp_path)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "shell-key")
+    if contents is not None:
+        (tmp_path / ".env").write_text(contents)
+    assert run.api_key() == expected
+    assert "OPENROUTER_API_KEY" not in run.os.environ
+
+
+def test_websearch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise a real public search without calling OpenRouter."""
+    monkeypatch.setattr(gateway, "urlopen", partial(fake_model, search=True))
+    monkeypatch.setattr(run, "RUNS", tmp_path)
+    result = run.trial("deepseek-flash", run.TESTS / "wordcount", 60, "test-only")
+    events = [json.loads(line) for line in (result / "events.jsonl").read_text().splitlines()]
+    search, = [e["part"]["state"] for e in events if e.get("part", {}).get("tool") == "websearch"]
+    assert search["status"] == "completed", search.get("error")
+    assert "https://" in search["output"]
+    assert "GNU coreutils wc manual" in (result / "activity.log").read_text()

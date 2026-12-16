@@ -1,0 +1,1 @@
+Use recr to add Fahrenheit after each Celsius reading, like 20°C (68.0°F).

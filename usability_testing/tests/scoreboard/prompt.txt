@@ -1,0 +1,1 @@
+Use recr to break tied scores alphabetically by player name on both the leaderboard and the CSV export.
