@@ -49,7 +49,7 @@ When in doubt, be conservative: reject an optimization rather than risk changing
 | `ir.py` | IR data model |
 | `cache.py` | Shared on-disk cache root for the CUDA build and SLA parse |
 | `uplifter.py` | Bytes → instructions → basic blocks → CFG |
-| `isa/` | ISA interface, SLEIGH support, and x86-64, RISC-V, Cortex-M3, and AArch64 backends |
+| `isa/` | ISA interface, SLEIGH support, and x86, RISC-V, Cortex-M3, AArch64, and PowerPC backends |
 | `gpu/` | Optional CUDA backend for range scans and outline matching |
 | `optimizers/` | Function removal and outlining |
 | `binary/` | ELF, PE, and raw binary access |
@@ -58,7 +58,7 @@ When in doubt, be conservative: reject an optimization rather than risk changing
 
 ## Current state
 
-Run the listed pcre2 targets with `make -C test <target>`.
+Run the listed end-to-end targets with `make -C test <target>`.
 
 | Target and formats | Codezip compaction | recr hooks and placement limits | End-to-end targets |
 | --- | --- | --- | --- |
@@ -68,6 +68,7 @@ Run the listed pcre2 targets with `make -C test <target>`.
 | Little-endian RV64 ELF and raw | Same as RV32 | Same hook and placement limits as RV32. | `e2e-riscv`, `e2e-recr` |
 | Cortex-M3 soft-float ELF and raw | Function removal and LR-safe Thumb outlining, optional CUDA | Thumb B.W hooks require contiguous extension sections. Direct branches and returns can be relocated. Calls, indirect branches, and IT blocks are rejected in entry windows. | `e2e-cortex-m3`, `e2e-recr` |
 | Little-endian AArch64 LP64 ELF and raw | Function removal and X30-safe A64 outlining, optional CUDA | A64 B hooks require contiguous extension sections. Direct branches and returns can be relocated. GNU branch protection properties and context-dependent entry instructions are rejected. | `e2e-aarch64`, `e2e-recr ARCH=aarch64` |
+| Big-endian PPC32 and either byte order PPC64, static non-PIE ELF and raw | CPU function removal and LR-safe outlining, including non-leaf code after the last call. Big-endian ELFv1 descriptors preserve code. | System V PPC32 and ELFv2 PPC64. Four-byte B hooks, contiguous extension sections, no new TOC. | `e2e-powerpc`, `e2e-recr-powerpc` |
 | AMD64 PE32+ EXE and DLL | Function removal outside protected loader and unwind ranges | Unsigned native images, including classic CFG and leaf IAT thunks. COFF sections and replacement tables require contiguous cleared space. CFG extensions use Windows-targeted Clang. | `e2e-recr-pe`, `e2e-recr-pe-cfg` |
 
 - x86-64, RISC-V, and AArch64 support dynamic ELF executables, PIE, and shared
@@ -142,6 +143,10 @@ prerelease. The Cortex-M3 tests use GCC and GNU binutils from the
 The AArch64 tests use Zig and QEMU user mode (`qemu-aarch64-static` or
 `qemu-aarch64`). Set `AARCH64_CC` to use a different cross-compiler or
 `AARCH64_QEMU` to override the emulator.
+
+PowerPC tests need Zig, QEMU user mode for ppc, ppc64 and ppc64le, and
+`powerpc64-linux-gnu-as` and `powerpc64-linux-gnu-ld` for ELFv1. Run
+`make -C test e2e-powerpc` to execute the graph workload on all three targets.
 
 Build and run the sample ELF:
 

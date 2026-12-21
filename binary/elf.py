@@ -274,6 +274,22 @@ class ELF(Binary):
     def image_revision(self) -> int:
         return self._revision
 
+    @cached_property
+    def ppc64_local_entries(self) -> dict[int, int]:
+        """Map ELFv2 global entry addresses to nonzero local entry offsets."""
+        offsets = {}
+        with io.BytesIO(self._data) as stream:
+            for section in ELFFile(stream).iter_sections():
+                if not isinstance(section, SymbolTableSection):
+                    continue
+                for symbol in section.iter_symbols():
+                    local = symbol["st_other"]["local"]
+                    if local > 1 and symbol["st_info"]["type"] == "STT_FUNC" and symbol["st_shndx"] != "SHN_UNDEF":
+                        entry = symbol["st_value"]
+                        if offsets.setdefault(entry, 1 << local) != 1 << local:
+                            raise ELFError(f"conflicting PowerPC64 local entries at {entry:#x}")
+        return offsets
+
     @lru_cache(maxsize=16)
     def symbol_address(self, name: str) -> int | None:
         with io.BytesIO(self._data) as stream:

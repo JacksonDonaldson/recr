@@ -1,0 +1,393 @@
+"""PowerPC export selection, compaction, placement and original calls."""
+
+from __future__ import annotations
+
+import shlex
+import subprocess
+import xml.etree.ElementTree as ET
+
+from elftools.elf.elffile import ELFFile
+import pytest
+import yaml
+
+from binary.binary import Binary
+import codezip
+from input_parser import ParseError, parse_re_file
+from isa import create_isa
+from parsers import ghidra_xml
+from recr import main
+from recompiler import powerpc
+from recompiler.exports import read_exports
+from recompiler.placement import Fragment, Relocation, Section, Symbol
+from recompiler.raw import read_raw_input
+from recompiler.target import PPC_TARGETS
+from test.powerpc_toolchain import TARGETS, build, compiler, run
+from test.test_recr import _apply_patchstream
+
+
+_PROGRAM = r"""
+.macro begin name
+.global \name
+.type \name,@function
+\name:
+.endm
+.macro end name
+.size \name, . - \name
+.endm
+
+begin _start
+    li 3,3
+    cmpwi 3,3
+    bl transform
+    lis 9, indirect@ha
+    addi 9,9,indirect@l
+    mtctr 9
+    bctrl
+    li 0,1
+    sc
+    b .
+end _start
+
+begin transform
+    addi 3,3,5
+    slwi 3,3,1
+    blr
+end transform
+
+begin indirect
+    addi 3,3,2
+    blr
+end indirect
+
+.p2align 8
+begin spare
+    .rept 128
+    nop
+    .endr
+    blr
+end spare
+"""
+
+
+@pytest.fixture(params=TARGETS)
+def firmware(request, tmp_path):
+    isa = request.param
+    elf = build(tmp_path, isa, _PROGRAM, "fixture.elf")
+    xml, raw, manifest = (tmp_path / x for x in ("functions.xml", "image.bin", "image.yaml"))
+    width, order = isa[3:5], "LE" if isa.endswith("le") else "BE"
+    root = ET.Element("PROGRAM")
+    ET.SubElement(root, "PROCESSOR", NAME="PowerPC", LANGUAGE_PROVIDER=f"PowerPC:{order}:{width}:default:gcc",
+                  ENDIAN="little" if order == "LE" else "big")
+    functions = ET.SubElement(root, "FUNCTIONS")
+    records = {}
+    with elf.open("rb") as stream:
+        image = ELFFile(stream)
+        text = image.get_section_by_name(".text")
+        raw.write_bytes(text.data())
+        base, offset = text["sh_addr"], text["sh_offset"]
+        for name in ("_start", "transform", "indirect", "spare"):
+            symbol, = image.get_section_by_name(".symtab").get_symbol_by_name(name)
+            start, size = symbol["st_value"], symbol["st_size"]
+            records[name] = {"start_address": start, "length": size}
+            node = ET.SubElement(functions, "FUNCTION", NAME=name, ENTRY_POINT=f"{start:x}")
+            ET.SubElement(node, "ADDRESS_RANGE", START=f"{start:x}", END=f"{start + size - 1:x}")
+            if name == "transform":
+                records[name]["declaration"] = "int transform(int value);"
+                ET.SubElement(node, "TYPEINFO_CMT").text = "int transform(int value)"
+                ET.SubElement(node, "RETURN_TYPE", DATATYPE="int")
+                ET.SubElement(node, "REGISTER_VAR", NAME="value", DATATYPE="int", REGISTER="r3")
+    ET.ElementTree(root).write(xml)
+    manifest.write_text(yaml.safe_dump({
+        "isa": isa, "binary": raw.name, "functions": records, "entry_points": [base],
+        "regions": [{"start_address": base, "file_offset": 0, "length": raw.stat().st_size}],
+    }))
+    return isa, elf, xml, manifest, records, offset
+
+
+def test_codezip_powerpc(firmware, tmp_path):
+    isa, elf, xml, _, records, _ = firmware
+    assert run(isa, elf) == 18
+    parsed = parse_re_file(str(xml))
+    assert parsed.isa == isa
+    target = read_exports(elf, xml, parsed.functions).target
+    assert (target.isa, target.bits) == (isa, int(isa[3:5]))
+    output, receipt = tmp_path / "out", tmp_path / "receipt.yaml"
+    assert codezip.main([str(elf), str(xml), "-o", str(output), "-r", str(receipt)]) == 0
+    assert run(isa, output) == 18
+    assert output.stat().st_size == elf.stat().st_size
+    freed = yaml.safe_load(receipt.read_text())["freed"]
+    assert [(r["address"], r["length"]) for r in freed] == [
+        (records["spare"]["start_address"], records["spare"]["length"])
+    ]
+
+
+@pytest.mark.parametrize("mode", ["elf", "raw", "codezipless"])
+def test_hook_original(firmware, mode, tmp_path):
+    isa, elf, xml, manifest, records, offset = firmware
+    source, output = tmp_path / "test.re.c", tmp_path / "out"
+    source.write_text("int @transform(int value) { return transform(value) + 7; }")
+    args = [str(elf), str(xml)] if mode == "elf" else [str(manifest)]
+    if mode == "codezipless":
+        doc = yaml.safe_load(manifest.read_text())
+        spare = records["spare"]
+        doc["freed"] = [{"address": spare["start_address"], "length": spare["length"], "permissions": "rx"}]
+        manifest.write_text(yaml.safe_dump(doc))
+        args.append("--codezipless")
+    patch = tmp_path / "stream"
+    assert main([*args, str(source), "--cc", shlex.join(compiler(isa)), "-o", str(output), "-p", str(patch)]) == 0
+    original = Binary(elf) if mode == "elf" else read_raw_input(manifest).binary
+    assert _apply_patchstream(original, patch.read_bytes(), "I" if isa == "ppc32" else "Q") == output.read_bytes()
+    executable = output
+    if mode != "elf":
+        data = bytearray(elf.read_bytes())
+        assert output.stat().st_size == (tmp_path / "image.bin").stat().st_size
+        data[offset:offset + output.stat().st_size] = output.read_bytes()
+        executable = tmp_path / "raw.elf"
+        executable.write_bytes(data)
+        executable.chmod(0o755)
+    assert executable.stat().st_size == elf.stat().st_size
+    assert run(isa, executable) == 25
+
+
+@pytest.mark.parametrize("language,order", [
+    ("PowerPC:BE:64:64-32addr", "big"), ("PowerPC:BE:32:A2ALT", "big"),
+    ("PowerPC:BE:64:VLE-32addr", "big"), ("PowerPC:BE:64:default", "little"),
+    ("PowerPC:LE:32:default", "little"), ("PowerPC:BE:32", "big"),
+])
+def test_unsupported_export(tmp_path, language, order):
+    xml = tmp_path / "invalid.xml"
+    xml.write_text(f'<PROGRAM><PROCESSOR NAME="PowerPC" LANGUAGE_PROVIDER="{language}" ENDIAN="{order}"/></PROGRAM>')
+    assert not ghidra_xml.is_supported(str(xml))
+    with pytest.raises(ParseError, match="PowerPC"):
+        parse_re_file(str(xml))
+
+
+def test_export_fallback_and_mismatch(firmware, tmp_path, capsys):
+    name, elf, xml, _, _, _ = firmware
+    root = ET.parse(xml)
+    processor = root.find("PROCESSOR")
+    if name == "ppc32":
+        processor.set("LANGUAGE_PROVIDER", "PowerPC:BE:32:e500:default")
+        root.write(xml)
+        assert parse_re_file(str(xml)).isa == name
+    processor.attrib.pop("LANGUAGE_PROVIDER")
+    processor.set("ADDRESS_MODEL", name[3:5] + "-bit")
+    root.write(xml)
+    assert parse_re_file(str(xml)).isa == name
+    processor.set("ADDRESS_MODEL", "64-bit")
+    processor.set("ENDIAN", "big" if name == "ppc64le" else "little")
+    root.write(xml)
+    output, receipt = tmp_path / "out", tmp_path / "receipt"
+    output.write_bytes(b"previous binary")
+    receipt.write_bytes(b"previous receipt")
+    assert codezip.main([str(elf), str(xml), "-o", str(output), "-r", str(receipt)]) == 1
+    error = capsys.readouterr().err
+    assert "PowerPC ELF machine" in error or "expected an ELF" in error
+    assert output.read_bytes() == b"previous binary" and receipt.read_bytes() == b"previous receipt"
+
+
+def test_reject_abi_and_preserve_outputs(firmware, tmp_path, capsys):
+    name, elf, xml, _, _, _ = firmware
+    output, receipt, source = (tmp_path / p for p in ("out", "receipt", "hook.re.c"))
+    source.write_text("int @transform(int value) { return value; }")
+    args = [str(elf), str(xml), str(source), "-o", str(output), "-r", str(receipt), "--cc", shlex.join(compiler(name))]
+    assert main(args) == 0
+    previous = output.read_bytes(), receipt.read_bytes()
+    invalid = bytearray(elf.read_bytes())
+    offset = 36 if name == "ppc32" else 48
+    invalid[offset:offset + 4] = (1).to_bytes(4, create_isa(name).byteorder)
+    elf.write_bytes(invalid)
+    assert main(args) == 1
+    error = capsys.readouterr().err
+    assert "PowerPC" in error and "flags" in error
+    assert previous == (output.read_bytes(), receipt.read_bytes())
+
+
+def test_raw_hook_reach_boundary(firmware, tmp_path, capsys):
+    name, _, _, manifest, records, _ = firmware
+    output, receipt, source = (tmp_path / p for p in ("out", "receipt", "hook.re.c"))
+    source.write_text("int @transform(int value) { return value + 1; }")
+    args = [str(manifest), str(source), "--codezipless", "-o", str(output), "-r", str(receipt),
+            "--cc", shlex.join(compiler(name)), "--", "-falign-functions=4"]
+    doc = yaml.safe_load(manifest.read_text())
+    entry = records["transform"]["start_address"]
+    spare = records["spare"]["start_address"]
+    split = spare - doc["regions"][0]["start_address"]
+    doc["regions"][0]["length"] = split
+    doc["regions"].append({"file_offset": split, "length": records["spare"]["length"]})
+    del doc["functions"]["spare"]
+    for displacement in ((1 << 25) - 4, 1 << 25):
+        destination = entry + displacement
+        doc["regions"][1]["start_address"] = destination
+        doc["freed"] = [{"address": destination, "length": records["spare"]["length"], "permissions": "rx"}]
+        manifest.write_text(yaml.safe_dump(doc))
+        result = main(args)
+        if displacement < 1 << 25:
+            assert result == 0
+            saved = (output.read_bytes(), receipt.read_bytes())
+            assert saved[0][entry - doc["regions"][0]["start_address"]:][:4] == (0x49FFFFFC).to_bytes(
+                4, create_isa(name).byteorder,
+            )
+        else:
+            assert result == 1
+            assert "insufficient cleared space" in capsys.readouterr().err
+            assert saved == (output.read_bytes(), receipt.read_bytes())
+
+
+@pytest.mark.parametrize("name", ["ppc64", "ppc64le"])
+@pytest.mark.parametrize("separate", [False, True])
+def test_local_and_global_entries_share_hook(name, tmp_path, separate):
+    source = _PROGRAM.replace("bl transform", """
+        lis 12, transform@ha
+        addi 12,12,transform@l
+        mtctr 12
+        bctrl
+        bl transform
+    """).replace("begin transform", """
+        begin transform
+        addis 2,12,1
+        addi 2,2,-8
+        .localentry transform,.-transform
+    """)
+    elf = build(tmp_path, name, source, "dual.elf")
+    image = Binary(elf)
+    entry = image.symbol_address("transform")
+    assert image.ppc64_local_entries == {entry: 8}
+    assert run(name, elf) == 44
+    xml = tmp_path / "input.xml"
+    root = ET.Element("PROGRAM")
+    order = "LE" if name.endswith("le") else "BE"
+    ET.SubElement(root, "PROCESSOR", LANGUAGE_PROVIDER=f"PowerPC:{order}:64:A2ALT:default")
+    functions = ET.SubElement(root, "FUNCTIONS")
+    entries = [("transform", 8), (".transform", 12)] if separate else [("transform", 20)]
+    for symbol, size in [*entries, ("spare", 516)]:
+        start = entry + 8 if symbol == ".transform" else image.symbol_address(symbol)
+        node = ET.SubElement(functions, "FUNCTION", NAME=symbol, ENTRY_POINT=f"{start:x}")
+        ET.SubElement(node, "ADDRESS_RANGE", START=f"{start:x}", END=f"{start + size - 1:x}")
+        if symbol == "transform":
+            ET.SubElement(node, "TYPEINFO_CMT").text = "int transform(int value)"
+            ET.SubElement(node, "RETURN_TYPE", DATATYPE="int")
+            ET.SubElement(node, "REGISTER_VAR", DATATYPE="int", NAME="value", REGISTER="r3")
+    ET.ElementTree(root).write(xml)
+    hook, output = tmp_path / "test.re.c", tmp_path / "out"
+    hook.write_text("int @transform(int value) { return transform(value) + 7; }")
+    assert main([str(elf), str(xml), str(hook), "--cc", shlex.join(compiler(name)), "-o", str(output)]) == 0
+    assert Binary(output).read(entry, 8) == image.read(entry, 8)
+    assert run(name, output) == 65
+    if separate:
+        functions.find("FUNCTION[@NAME='.transform']").set("NAME", "unrelated")
+        ET.ElementTree(root).write(xml)
+        previous = output.read_bytes()
+        assert main([str(elf), str(xml), str(hook), "-o", str(output)]) == 1
+        assert output.read_bytes() == previous
+
+
+def test_context_dependent_entry_rejected(firmware, tmp_path, capsys):
+    name, _, _, manifest, records, _ = firmware
+    raw, source = tmp_path / "image.bin", tmp_path / "test.re.c"
+    data = bytearray(raw.read_bytes())
+    offset = records["transform"]["start_address"] - records["_start"]["start_address"]
+    data[offset:offset + 4] = (0x48000005).to_bytes(4, create_isa(name).byteorder)
+    raw.write_bytes(data)
+    source.write_text("int @@transform(int value) { return value; }")
+    assert main([str(manifest), str(source), "-o", str(tmp_path / "out")]) == 1
+    assert "cannot move PowerPC control flow" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
+
+
+def test_elfv1_descriptors_preserve_code_and_reject_hooks(tmp_path, capsys):
+    asm, obj, elf = (tmp_path / name for name in ("descriptors.s", "descriptors.o", "descriptors"))
+    asm.write_text("""
+        .abiversion 1
+        .section ".opd","aw"
+        .p2align 3
+        .global _start
+    _start:
+        .quad entry,.TOC.@tocbase,0
+        .quad retained,.TOC.@tocbase,0
+        .text
+        .global entry,retained,spare
+    entry:
+        li 0,1
+        li 3,42
+        sc
+        b .
+    retained: blr
+    spare: nop
+        blr
+    """)
+    subprocess.run(["powerpc64-linux-gnu-as", "-a64", "-o", obj, asm], check=True)
+    subprocess.run(["powerpc64-linux-gnu-ld", "-melf64ppc", "-o", elf, obj], check=True)
+    image = Binary(elf)
+    records = {name: {"start_address": image.symbol_address(name), "length": size, "file_offset": -1}
+               for name, size in [("entry", 16), ("retained", 4), ("spare", 8)]}
+    manifest, output, receipt = (tmp_path / name for name in ("functions.yaml", "out", "receipt.yaml"))
+    manifest.write_text(yaml.safe_dump({"isa": "ppc64", "functions": records}))
+    assert codezip.main([str(elf), str(manifest), "-o", str(output), "-r", str(receipt)]) == 0
+    assert run("ppc64", elf) == run("ppc64", output) == 42
+    freed, = yaml.safe_load(receipt.read_text())["freed"]
+    assert (freed["address"], freed["length"]) == (image.symbol_address("spare"), 8)
+    previous = (output.read_bytes(), receipt.read_bytes())
+    hook = tmp_path / "hook.re.c"
+    hook.write_text("int @entry(void) { return 1; }")
+    xml = tmp_path / "functions.xml"
+    xml.write_text('<PROGRAM><PROCESSOR LANGUAGE_PROVIDER="PowerPC:BE:64:default"/></PROGRAM>')
+    assert main([str(elf), str(xml), str(hook), "-o", str(output), "-r", str(receipt)]) == 1
+    assert "requires ELFv2" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+
+@pytest.mark.parametrize("name", TARGETS)
+def test_extension_fixups_and_invalid_fields(name):
+    target = PPC_TARGETS[name]
+    symbol = Symbol("function", "SHN_UNDEF", 0)
+    address = 0x4000000
+    cases = [
+        (1, 4, 0, 0x10208000, 0x10208000),
+        (3, 2, 0, 0x4567, 0x4567),
+        (26, 4, 0, address - 8, 0xFFFFFFF8),
+        (10, 4, 0x48000001, address - 4, 0x4BFFFFFD),
+        (11, 4, 0x41820000, address + 32764, 0x41827FFC),
+    ]
+    if target.bits == 32:
+        cases.extend([(4, 2, 0, 0x12348000, 0x8000), (5, 2, 0, 0x12348000, 0x1234), (6, 2, 0, 0x12348000, 0x1235)])
+    else:
+        cases.extend([(38, 8, 0, 0x123456789A, 0x123456789A), (44, 8, 0, address + 4, 4)])
+    for kind, width, word, value, expected in cases:
+        field = word.to_bytes(width, target.byteorder)
+        section = Section(".text", field, 6, 4, fragments=[Fragment(address, bytearray(field))])
+        relocation = Relocation(0, kind, symbol, 0)
+        powerpc.apply(section, relocation, lambda *_: value, target)
+        assert section.fragments[0].data == expected.to_bytes(width, target.byteorder)
+        with pytest.raises(ValueError, match="outside the section"):
+            powerpc.validate_relocation(section, Relocation(1, kind, symbol, 0), target)
+    section = Section(".text", bytes(8), 6, 4)
+    for kind in (10, 11, 9999):
+        with pytest.raises(ValueError):
+            powerpc.validate_relocation(section, Relocation(0, kind, symbol, 0), target)
+    if target.bits == 64:
+        with pytest.raises(ValueError, match="global entry"):
+            powerpc.use_local_entries(section, {0}, target)
+    with pytest.raises(ValueError, match="padding"):
+        target.padding(2)
+
+
+@pytest.mark.parametrize("word,result", [(0x41820008, 12), (0x40820008, 15)])
+def test_branch_entry_trampoline(firmware, tmp_path, word, result):
+    name, elf, _, manifest, records, offset = firmware
+    raw, source, out = (tmp_path / file for file in ("image.bin", "branch.re.c", "out"))
+    data = bytearray(raw.read_bytes())
+    base = records["_start"]["start_address"]
+    start = records["transform"]["start_address"]
+    # A conditional branch to a nearby target needs both a relocated
+    # displacement and a continuation from the trampoline.
+    data[start - base:start - base + 4] = word.to_bytes(4, create_isa(name).byteorder)
+    raw.write_bytes(data)
+    source.write_text("int @transform(int value) { return transform(value) + 7; }")
+    assert main([str(manifest), str(source), "--cc", shlex.join(compiler(name)), "-o", str(out)]) == 0
+    wrapper = bytearray(elf.read_bytes())
+    wrapper[offset:offset + len(data)] = out.read_bytes()
+    executable = tmp_path / "branch.elf"
+    executable.write_bytes(wrapper)
+    executable.chmod(0o755)
+    assert run(name, executable) == result

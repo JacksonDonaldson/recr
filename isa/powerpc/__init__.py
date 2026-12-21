@@ -1,0 +1,312 @@
+"""CPU backend for classic fixed-width PowerPC instructions."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from dataclasses import replace
+from itertools import chain
+from typing import AbstractSet, Iterator
+
+from capstone import CS_ARCH_PPC, CS_MODE_32, CS_MODE_64, CS_MODE_BIG_ENDIAN, Cs
+
+from binary.binary import Binary
+from ir import Address, AddressKind, BasicBlock, Function, Instruction, InstructionType as Kind, JumpRange
+from isa.isa import DecodedFlow, ISA
+from isa.link_liveness import link_dead_after_window
+from isa.powerpc import encoding as enc
+from isa.powerpc.state import Form, State, classify
+
+
+class PPC32ISA(ISA):
+    name = "ppc32"
+    pointer_size = 4
+    byteorder = "big"
+    track_interior_references = True
+    supports_outlining = True
+
+    def __init__(self) -> None:
+        self.bits = self.pointer_size * 8
+        self.mask = (1 << self.bits) - 1
+        self.state = State(self.pointer_size)
+        self._outline_registers = frozenset(self.state.gpr) - {self.state.gpr[i] for i in (1, 2, 13)}
+        mode = CS_MODE_32 if self.bits == 32 else CS_MODE_64
+        self.decoder = Cs(CS_ARCH_PPC, mode | (CS_MODE_BIG_ENDIAN if self.byteorder == "big" else 0))
+
+    def _flow(self, word: int, address: int) -> DecodedFlow:
+        op, xo = word >> 26, word >> 1 & 1023
+        following = Address.absolute((address + 4) & self.mask)
+        conditional = (word >> 21 & 20) != 20
+        if op in (16, 18):
+            target = Address.absolute(enc.destination(word, address, self.bits))
+            kind = Kind.CALL if word & 1 else Kind.BRANCH
+            flows = (target, following) if word & 1 or op == 16 and conditional else (target,)
+        elif op == 19 and xo in (16, 528):
+            if word & 1:
+                kind, flows = Kind.CALL_INDIRECT, (Address.unknown_nonlocal(), following)
+            elif xo == 16 and not conditional:
+                kind, flows = Kind.RET, ()
+            else:
+                kind = Kind.BRANCH
+                flows = (Address.unknown_local(), following) if conditional else (Address.unknown_local(),)
+        elif op in (2, 3, 17) or op == 31 and xo in (4, 68):
+            kind, flows = Kind.CALL_INDIRECT, (Address.unknown_nonlocal(), following)
+        else:
+            kind = Kind.NOP if word == enc.NOP else Kind.ARITHMETIC
+            flows = (following,)
+        return DecodedFlow(address, 4, kind, flows)
+
+    def _decode(self, data: bytes, address: int) -> tuple[int, Form, DecodedFlow]:
+        word = int.from_bytes(data, self.byteorder)
+        if len(data) != 4 or next(self.decoder.disasm_lite(data, address, 1), None) is None:
+            raise ValueError(f"invalid PowerPC instruction at {address:#x}")
+        return word, classify(word, self.bits == 64), self._flow(word, address)
+
+    def _instruction(self, data: bytes, address: int) -> Instruction:
+        word, form, flow = self._decode(data, address)
+        reads, writes, fixed = self.state.effects(word, form)
+        return Instruction(data, flow.type, 4, address, depends_on=reads, modifies=writes,
+                           flows_to=list(flow.flows_to), context_dependent=fixed)
+
+    def disassemble(self, binary: Binary, address: int) -> Instruction:
+        enc.check_address(address, self.bits)
+        return self._instruction(binary.read(address, 4), address)
+
+    def decode_flows(self, binary: Binary, address: int) -> DecodedFlow:
+        enc.check_address(address, self.bits)
+        return self._decode(binary.read(address, 4), address)[2]
+
+    def fallthrough_target(self, instruction: Instruction) -> int | None:
+        if instruction.type is Kind.BRANCH and len(instruction.flows_to) == 1:
+            return None
+        following = (instruction.address + 4) & self.mask
+        return following if Address.absolute(following) in instruction.flows_to else None
+
+    def jump_displacement_range(self) -> JumpRange:
+        return enc.BRANCH
+
+    def outline_call_target_bounds(self, first: int, last: int) -> tuple[int, int]:
+        return max(0, last + enc.BRANCH.minimum), min(self.mask & ~3, first + enc.BRANCH.maximum)
+
+    def outline_call_target_intervals(self, first: int, last: int) -> tuple[tuple[int, int], ...]:
+        return (self.outline_call_target_bounds(last, first),)
+
+    def call_instruction_length(self) -> int:
+        return 4
+
+    def ret_instruction_length(self) -> int:
+        return 4
+
+    def make_call_instruction(self) -> Instruction:
+        return Instruction((0x48000001).to_bytes(4, self.byteorder), Kind.OUTLINE_RESULT_CALL, 4,
+                           depends_on=[self.state.pc], modifies=[self.state.lr, self.state.pc])
+
+    def make_return_instruction(self) -> Instruction:
+        return self._instruction(enc.BLR.to_bytes(4, self.byteorder), 0)
+
+    def is_outlinable(self, instruction: Instruction) -> bool:
+        if (instruction.context_dependent or instruction.type not in (Kind.ARITHMETIC, Kind.NOP)
+                or instruction.flows_to != [Address.absolute(instruction.address + 4)]):
+            return False
+        # Only non-recording integer operations. Exclude SP, TOC and
+        # thread/small-data registers and all memory and special state.
+        return (self._outline_registers.issuperset(instruction.modifies)
+                and self._outline_registers.issuperset(instruction.depends_on))
+
+    def can_reorder_across(self, instruction: Instruction) -> bool:
+        return self.is_outlinable(instruction)
+
+    def add_extra_stack_space(self, instruction: Instruction, pointer_size: int) -> Instruction:
+        return instruction
+
+    def can_outline_region(
+        self, function: Function, block: BasicBlock, instructions: list[Instruction],
+        window_start: int, window_length: int,
+    ) -> bool:
+        end = window_start + window_length
+        if not 0 <= window_start < end <= len(instructions) or not all(
+            self.is_outlinable(item) for item in instructions[window_start:end]
+        ):
+            return False
+        by_address = {i.address: i for bb in function.basic_blocks for i in bb.instructions}
+        # Shrinking the window shifts every later instruction. Earlier calls
+        # keep their PC and link value, but a local link can materialize a
+        # code address or enter the region being rewritten.
+        start = instructions[window_start].address
+        for item in by_address.values():
+            if not item.context_dependent:
+                continue
+            word = int.from_bytes(item.original_data, self.byteorder)
+            if item.address >= start or not enc.is_link_branch(word):
+                return False
+            if item.type is Kind.CALL:
+                target = item.flows_to[0].value
+                if target in by_address and target != function.start_address:
+                    return False
+
+        words = ((i.address, int.from_bytes(i.original_data, self.byteorder)) for i in by_address.values())
+        if any(target in by_address and target != function.start_address for _, target in self._constructions(words)):
+            return False
+
+        def dead(item: Instruction) -> bool | None:
+            if self.state.lr in item.depends_on:
+                return False
+            if self.state.lr in item.modifies:
+                return True
+            return None
+
+        return link_dead_after_window(instructions, end, by_address, dead)
+
+    def _encoded(self, item: Instruction, address: int) -> bytes:
+        enc.check_address(address, self.bits)
+        if item.length != 4 or len(item.original_data) != 4:
+            raise ValueError("PowerPC requires 4-byte instructions")
+        if address == item.address:
+            return item.original_data
+        if item.context_dependent:
+            raise ValueError("PowerPC instruction requires its original execution context")
+        word = int.from_bytes(item.original_data, self.byteorder)
+        if word >> 26 in (16, 18) and item.flows_to:
+            target = enc.destination(word, item.address, self.bits)
+            return enc.encode(word, address, target, self.bits).to_bytes(4, self.byteorder)
+        return item.original_data
+
+    def required_length(self, instruction: Instruction, address: int) -> int:
+        return len(self._encoded(instruction, address))
+
+    def can_encode(self, instruction: Instruction, address: int) -> bool:
+        try:
+            self._encoded(instruction, address)
+        except ValueError:
+            return False
+        return True
+
+    def _updated(self, item: Instruction, data: bytes, address: int, *, targeted: bool = False) -> Instruction:
+        flows = self._flow(int.from_bytes(data, self.byteorder), address).flows_to
+        if item.type is Kind.OUTLINE_RESULT_CALL and not targeted and not item.flows_to:
+            flows = ()
+        return replace(item, address=address, original_data=data, flows_from=[], flows_to=list(flows))
+
+    def relocate_instruction(self, instruction: Instruction, new_base_address: int) -> Instruction:
+        data = self._encoded(instruction, new_base_address)
+        return self._updated(instruction, data, new_base_address)
+
+    def set_instruction_target(self, instruction: Instruction, new_target_address: Address) -> Instruction:
+        if new_target_address.kind is not AddressKind.ABSOLUTE:
+            raise ValueError("expected an absolute PowerPC target")
+        word = int.from_bytes(instruction.original_data, self.byteorder)
+        encoded = enc.encode(word, instruction.address, new_target_address.value, self.bits)
+        return self._updated(instruction, encoded.to_bytes(4, self.byteorder), instruction.address, targeted=True)
+
+    def try_interpret_as_pointer(self, binary: Binary, offset: int) -> set[Address]:
+        result = set()
+        for width in range(4, self.pointer_size + 1, 4):
+            try:
+                data = binary.read(offset, width)
+            except ValueError:
+                continue
+            result.add(Address.absolute(int.from_bytes(data, self.byteorder)))
+        return result
+
+    def _words(self, binary: Binary, start: int, end: int) -> Iterator[tuple[int, int]]:
+        for address in range((max(0, start) + 3) & ~3, min(end, self.mask + 1), 4):
+            try:
+                data = binary.read(address, 4)
+            except ValueError:
+                continue
+            yield address, int.from_bytes(data, self.byteorder)
+
+    def decode_control_flow_range(self, binary: Binary, start: int, end: int) -> Iterator[DecodedFlow]:
+        for address, word in self._words(binary, start, end):
+            if word >> 26 in (2, 3, 16, 17, 18, 19, 31):
+                if word >> 26 == 31 and word >> 1 & 1023 not in (4, 68):
+                    continue
+                if word >> 26 == 19 and word >> 1 & 1023 not in (16, 528):
+                    continue
+                try:
+                    yield self._decode(word.to_bytes(4, self.byteorder), address)[2]
+                except ValueError:
+                    continue
+
+    def iter_control_flow_references(
+        self, binary: Binary, start: int, end: int, targets: AbstractSet[int],
+    ) -> Iterator[tuple[int, int]]:
+        for flow in self.decode_control_flow_range(binary, start, end):
+            # A link branch to the next word explicitly targets its continuation.
+            if flow.type is Kind.CALL and flow.flows_to[0].value == flow.address + 4 and flow.address + 4 in targets:
+                yield flow.address, flow.address + 4
+            yield from flow.references(targets)
+
+    def iter_address_references(
+        self, binary: Binary, start: int, end: int, targets: AbstractSet[int],
+    ) -> Iterator[tuple[int, int]]:
+        if not targets or start >= end:
+            return
+        # Include one immediately adjacent consumer across a mapping boundary.
+        # Credit the last mapped word only for a two-instruction construction.
+        words = self._words(binary, start, end)
+        after = (end + 3) & ~3
+        if after - 4 >= start:
+            words = chain(words, self._words(binary, after, after + 4))
+        for source, target in self._constructions(words, after):
+            if target in targets:
+                yield source, target
+
+    def _constructions(
+        self, words: Iterable[tuple[int, int]], after: int | None = None,
+    ) -> Iterator[tuple[int, int]]:
+        # Track constant-building instructions through register copies. Keep
+        # potential bases across unrelated instructions, never across holes.
+        values: dict[int, int] = {}
+        link = previous = None
+        for address, word in words:
+            if previous != address - 4:
+                values.clear()
+                link = None
+            previous = address
+            op, t, a, b = word >> 26, word >> 21 & 31, word >> 16 & 31, word >> 11 & 31
+            low = word & 0xFFFF
+            if address == after:
+                if not (op in (24, 25) and t in values or op == 14 and a and a in values):
+                    break
+            if enc.is_link_branch(word):
+                link = address + 4
+                continue
+            if word & 0xFC1FFFFF == 0x7C0803A6:  # mtlr replaces the previous link
+                link = None
+                continue
+            if word & 0xFC1FFFFF == 0x7C0802A6 and link is not None:  # mflr
+                dest, result = t, link
+            elif op == 31 and word >> 1 & 1023 == 444 and t == b and t in values:  # mr
+                dest, result = a, values[t]
+            elif op in (24, 25) and t in values:  # ori / oris
+                dest, result = a, values[t] | (low << (16 if op == 25 else 0))
+            elif self.bits == 64 and word & 0xFC00FFFF == 0x780007C6 and t in values:  # sldi 32
+                dest, result = a, values[t] << 32
+            elif op in (14, 15) or 32 <= op <= 55 or op in (58, 62):
+                if self.bits == 64 and word >> 16 == 0x3C4C:  # ELFv2 global entry, r12 = entry
+                    base = address
+                elif a == 0:
+                    base = 0
+                elif a in values:
+                    base = values[a]
+                else:
+                    continue
+                offset = enc.signed(low & (~3 if op in (58, 62) else -1), 16)
+                result = base + (offset << (16 if op == 15 else 0))
+                dest = t if op < 32 else None
+            else:
+                continue
+            result &= self.mask
+            if dest is not None:
+                values[dest] = result
+            yield (address - 4 if address == after else address), result
+
+
+class PPC64ISA(PPC32ISA):
+    name = "ppc64"
+    pointer_size = 8
+
+
+class PPC64LEISA(PPC64ISA):
+    name = "ppc64le"
+    byteorder = "little"

@@ -16,8 +16,8 @@ from ir import Address, Instruction, InstructionType, JumpRange
 from isa.isa import ISA
 from isa.riscv.encoding import UPPER, relative_immediate
 from isa.x86_64 import X86ISA
-from recompiler import aarch64, arm, coff, riscv
-from recompiler.target import X86_64, Target
+from recompiler import aarch64, arm, coff, powerpc, riscv
+from recompiler.target import PPC_MACHINES, X86_64, Target
 
 
 _I386_RELOCATION_NAMES = {value: name for name, value in ENUM_RELOC_TYPE_i386.items()}
@@ -92,10 +92,12 @@ class Section:
         data, offset = self._location(address, width)
         return int.from_bytes(data[offset:offset + width], "little")
 
-    def write_word(self, address: int, value: int, width: int, *, signed: bool = False) -> None:
+    def write_word(
+        self, address: int, value: int, width: int, *, signed: bool = False, byteorder: str = "little",
+    ) -> None:
         data, offset = self._location(address, width)
         try:
-            encoded = value.to_bytes(width, "little", signed=signed)
+            encoded = value.to_bytes(width, byteorder, signed=signed)
         except OverflowError as exc:
             field = "signed" if signed else "unsigned"
             raise ValueError(f"value {value:#x} at {address:#x} does not fit a {field} {width * 8}-bit field") from exc
@@ -149,7 +151,14 @@ class Object:
             symtab = elf.get_section_by_name(".symtab")
             if symtab is None:
                 raise ValueError("the extension object has no .symtab symbol table. Check for strip options in the compiler command")
+            local_entries: dict[int, set[int]] = {}
             for entry in symtab.iter_symbols():
+                if target.machine == "EM_PPC64" and entry["st_shndx"] in sections and entry["st_info"]["type"] == "STT_FUNC":
+                    local = entry["st_other"]["local"]
+                    if local == 3:
+                        local_entries.setdefault(entry["st_shndx"], set()).add(entry["st_value"])
+                    elif local > 1:
+                        raise ValueError(f"unsupported PowerPC64 local entry for {entry.name!r}")
                 if target.machine == "EM_ARM" and entry.name.split(".")[0] == "$a":
                     raise ValueError("Cortex-M3 extension contains ARM-state code")
                 if entry.name and entry["st_shndx"] in sections:
@@ -176,6 +185,8 @@ class Object:
                         destination.relocations.append(Relocation(
                             offset, kind, _symbol(symtab.get_symbol(entry["r_info_sym"]), target), addend,
                         ))
+            for index, entries in local_entries.items():
+                powerpc.use_local_entries(sections[index], entries, target)
         return cls(sections, symbols)
 
     def imports(self) -> set[str]:
@@ -188,6 +199,8 @@ class Object:
 def _relocation_name(kind: int, target: Target) -> str:
     if target.pe_image_base is not None:
         return coff.relocation_name(kind)
+    if target.machine in PPC_MACHINES:
+        return powerpc.relocation_name(kind, target.bits)
     if target.machine == "EM_RISCV":
         return riscv.relocation_name(kind)
     if target.machine == "EM_ARM":
@@ -243,6 +256,8 @@ def validate_relocations(object_: Object, imports: dict[str, int], target: Targe
                 elif target.machine == "EM_ARM":
                     arm.validate_relocation(section, relocation)
                     continue
+                elif target.machine in PPC_MACHINES:
+                    width, signed = powerpc.validate_relocation(section, relocation, target)
                 elif target.machine == "EM_AARCH64":
                     width, signed = aarch64.validate_relocation(section, relocation, target.position_independent)
                 else:
@@ -584,7 +599,7 @@ def place(
         region = space.allocate(len(section.data), alignment, section.permissions, bounds=bounds, near=near)
         if region is not None:
             section.fragments.append(Fragment(region.start, bytearray(section.data), permissions=region.flags))
-        elif target.pe_image_base is not None or target.machine in ("EM_ARM", "EM_AARCH64", "EM_386"):
+        elif target.pe_image_base is not None or target.machine in ("EM_ARM", "EM_AARCH64", "EM_386", *PPC_MACHINES):
             raise ValueError(
                 f"insufficient cleared space for {section.name} ({len(section.data)} contiguous bytes). "
                 f"The section {space.describe_capacity(alignment, section.permissions, bounds)}"
@@ -622,6 +637,8 @@ def place(
                     riscv.apply(object_, section, relocation, resolve, target.bits)
                 elif target.machine == "EM_ARM":
                     arm.apply(object_, section, relocation, imports, thumb_imports)
+                elif target.machine in PPC_MACHINES:
+                    powerpc.apply(section, relocation, resolve, target)
                 elif target.machine == "EM_AARCH64":
                     aarch64.apply(section, relocation, resolve)
                 else:

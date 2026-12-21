@@ -21,7 +21,7 @@ GHIDRA_PROJECT_DIR ?= /tmp/opencode/ghidra_projects
 GHIDRA_PROJECT ?= codezip_sample
 GHIDRA_XML := $(BUILD_DIR)/sample_ghidra.xml
 
-.PHONY: all run ghidra-xml e2e e2e-x86 e2e-riscv e2e-riscv32 e2e-cortex-m3 e2e-aarch64 e2e-recr e2e-recr-pe e2e-recr-pe-cfg e2e-hook-audit e2e-mutation clean
+.PHONY: all run ghidra-xml e2e e2e-x86 e2e-riscv e2e-riscv32 e2e-cortex-m3 e2e-aarch64 e2e-powerpc e2e-recr-powerpc e2e-recr e2e-recr-pe e2e-recr-pe-cfg e2e-hook-audit e2e-mutation clean
 
 all: $(TARGET) $(RED_ZONE_OBJECT)
 
@@ -70,6 +70,12 @@ e2e-cortex-m3:
 
 e2e-aarch64:
 	$(PYTHON) $(CURDIR)/e2e/run_e2e.py --arch aarch64
+
+e2e-powerpc:
+	$(PYTHON) $(CURDIR)/e2e/run_powerpc.py
+
+e2e-recr-powerpc:
+	$(PYTHON) $(CURDIR)/e2e/run_powerpc.py --recr
 
 e2e-recr:
 	$(PYTHON) $(CURDIR)/e2e/run_recr_pcre2.py $(if $(ARCH),--arch $(ARCH)) $(if $(filter 1,$(CUDA)),--cuda)

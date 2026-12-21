@@ -1,0 +1,116 @@
+"""Exercise PowerPC LR liveness and actual shared body placement."""
+
+from __future__ import annotations
+
+import pytest
+
+from binary.raw import RawBinary, Region
+from ir import Address, FreeSpace, Function, InstructionType
+from optimizers import outliner
+from test.isa.test_powerpc import BASE, Image
+from test.powerpc_toolchain import TARGETS, assemble
+from uplifter import Uplifter
+
+
+_BODY = """
+    addi 3,3,17
+    mulli 3,3,5
+    xor 3,3,4
+    slwi 3,3,2
+    subf 3,4,3
+    ori 3,3,3
+"""
+
+
+def _stack_frame(name: str) -> tuple[str, str]:
+    if name == "ppc32":
+        save, load = "stwu 1,-32(1)\nstw 0,36(1)", "lwz 0,36(1)"
+    else:
+        save, load = "stdu 1,-32(1)\nstd 0,48(1)", "ld 0,48(1)"
+    return f"mflr 0\n{save}", f"{load}\naddi 1,1,32"
+
+
+@pytest.mark.parametrize("name", TARGETS)
+@pytest.mark.parametrize("reachable", [True, False])
+@pytest.mark.parametrize("call", ["", "bl .+1024", "bctrl"], ids=["leaf", "direct", "indirect"])
+def test_outline_or_reject_placement(name, reachable, call, tmp_path):
+    prefix, suffix = "mflr 0", "mtlr 0\nblr"
+    if call:
+        save, restore = _stack_frame(name)
+        prefix = f"{save}\n{call}"
+        suffix = f"{restore}\n{suffix}"
+    site = assemble(tmp_path, name, f"{prefix}\n{_BODY}\n{suffix}")
+    offset = 16 if call else 4
+    original = bytes(128) + site * 3
+    path = tmp_path / "image"
+    path.write_bytes(original)
+    image = RawBinary(path, [Region(BASE, 0, len(original), 5)])
+    uplifter = Uplifter(name, image)
+    starts = [BASE + 128 + i * len(site) for i in range(3)]
+    for i, start in enumerate(starts):
+        uplifter.uplift_function(Function(str(i), start - BASE, start, len(site)))
+    uplifter.build_xrefs()
+    for function in uplifter.function_map.values():
+        assert all(ref.to.value == function.start_address for ref in function.incoming_references)
+    space = BASE if reachable else BASE + (1 << 26)
+    result = outliner.run_optimizer(image, uplifter, uplifter.isa, [FreeSpace(Address.absolute(space), 128)])
+    if not reachable:
+        assert not result.selected_matches and image.image_bytes() == original
+        return
+    shared, = result.extracted_instructions
+    address = shared.start_location.value
+    assert image.read(address, 28) == assemble(tmp_path, name, _BODY + "\nblr")
+    for start in starts:
+        assert image.read(start, offset) == site[:offset]
+        flow = uplifter.isa.decode_flows(image, start + offset)
+        assert flow.type is InstructionType.CALL
+        assert flow.flows_to == (Address.absolute(address), Address.absolute(start + offset + 4))
+        tail = site[offset + 24:]
+        assert image.read(start + offset + 4, len(tail)) == tail
+        assert uplifter.function_map[Address.absolute(start)].length == len(site)
+
+
+@pytest.mark.parametrize("suffix,safe", [
+    ("blr", False), ("mtlr 0\nblr", True), ("mflr 8\nmtlr 0\nblr", False),
+    ("beq 1f\nmtlr 0\nblr\n1: blr", False),
+    ("beq 1f\nmtlr 0\nblr\n1: mtlr 8\nblr", True),
+    ("b .+1024", False), ("bl .+1024\nmtlr 0\nblr", False),
+    ("lwarx 5,0,6\nstwcx. 5,0,6\nmtlr 0\nblr", False),
+    ("lis 8,0x401\nori 8,8,8\nmtlr 0\nblr", False),
+])
+def test_lr_must_be_dead_on_every_path(tmp_path, suffix, safe):
+    raw = assemble(tmp_path, "ppc32", f"mflr 0\n{_BODY}\n{suffix}")
+    uplifter = Uplifter("ppc32", Image(raw))
+    function = Function("site", 0, BASE, len(raw))
+    uplifter.uplift_function(function, require_terminator=True)
+    block = function.basic_blocks[0]
+    assert uplifter.isa.can_outline_region(function, block, block.instructions, 1, 6) == safe
+
+
+@pytest.mark.parametrize("prefix,suffix,safe", [
+    ("bl .+1024\nbctrl", "", True),
+    ("bl .-12", "", True),  # Recursion targets the fixed entry.
+    ("bl .-8", "", False),
+    ("bl .+1024", "beq 1f\nmtlr 0\nblr\n1:", True),
+    ("bctrl", "mflr 8", False),
+    ("bl .+1024", "beq 1f\nblr\n1:", False),
+    ("bl .+1024", "bctrl", False),
+    ("bctrl", "bl .+1024", False),
+    ("bl .+4", "", False),
+    ("bcl 20,31,.+4\nmflr 8", "", False),
+    ("bl .+1024\nmflr 8", "", False),
+    ("bctrl\nmflr 8", "", False),
+    ("sc", "", False),
+    ("tw 31,3,4", "", False),
+    ("sync", "", False),
+    ("lwarx 5,0,6\nstwcx. 5,0,6", "", False),
+])
+def test_calls_and_barriers_around_window(tmp_path, prefix, suffix, safe):
+    save, restore = _stack_frame("ppc32")
+    raw = assemble(tmp_path, "ppc32", f"{save}\n{prefix}\n{_BODY}\n{restore}\n{suffix}\nmtlr 0\nblr")
+    uplifter = Uplifter("ppc32", Image(raw))
+    function = Function("site", 0, BASE, len(raw))
+    uplifter.uplift_function(function, require_terminator=True)
+    block = function.basic_blocks[0]
+    start = len(save.splitlines()) + len(prefix.splitlines())
+    assert uplifter.isa.can_outline_region(function, block, block.instructions, start, 6) == safe

@@ -56,7 +56,7 @@ def entry_path(
         sorted(raw.symbols.items()),
     )
     digest.update(json.dumps(metadata).encode())
-    if raw.parsed.isa in ("aarch64", "cortex_m3"):
+    if raw.parsed.isa in ("aarch64", "cortex_m3", "ppc32", "ppc64", "ppc64le"):
         digest.update(version("capstone").encode())
 
     # Editable and installed builds both include these sources and decoder tables.

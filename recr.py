@@ -39,16 +39,17 @@ from isa.cortex_m3.encoding import (
     branch_encoding as thumb_branch_encoding, it_mask, pc_data_displacement_range, pc_data_offset,
 )
 from isa.isa import ISA
+from isa.powerpc.encoding import displacement_range as ppc_displacement_range
 from isa.riscv.encoding import UPPER, relative_immediate
 from optimizers.outliner import FunctionRewrite
 from parsers.yaml import EXTENSIONS as YAML_EXTENSIONS
-from recompiler import compaction_cache, pe as pe_link
+from recompiler import compaction_cache, pe as pe_link, powerpc
 from recompiler.compiler import CompilerError, HOOK_PREFIX, compile_rec, rewrite_hooks
 from recompiler.exports import IDENTIFIER, Exports, read_exports
 from recompiler.patchstream import build_patch_output, select_patch_ranges
 from recompiler.placement import Fragment, Object, Space, place, validate_relocations
 from recompiler.raw import FUNCTION_OUTSIDE_EXECUTABLE_RANGE, SKIP_SHORT_FUNCTIONS, RawInput, read_raw_input
-from recompiler.target import Target, X86_MACHINES
+from recompiler.target import PPC_MACHINES, Target, X86_MACHINES
 from uplifter import FunctionExtentError, FunctionFallthroughError, Uplifter
 
 
@@ -220,6 +221,15 @@ def _hook(
     if pad and binary.read(entry, min(entry_limit - entry, len(pad))) != pad:
         pad = b""
     start = entry + len(pad)
+    if target.machine == "EM_PPC64":
+        # Global callers establish r2 from r12. Local callers already have
+        # r2 and bypass those instructions. Both enter the same hook here.
+        local = binary.ppc64_local_entries.get(entry, 0) if isinstance(binary, ELF) else 0
+        prefix = binary.read(entry, min(8, entry_limit - entry))
+        if powerpc.toc_prologue(prefix, target.byteorder) and local in (0, 8):
+            start += 8
+        elif local or int.from_bytes(prefix[:4], target.byteorder) >> 16 == 0x3C4C:
+            raise HookError("entry-control-flow", f"{label} has an unsupported PowerPC64 global entry")
     if body_ranges and entry_limit - start < target.jump_size:
         raise HookError(
             "short-entry-window",
@@ -275,14 +285,15 @@ def _hook(
                 "entry-control-flow",
                 f"{label} cannot move Thumb control flow or an IT block at {instruction.address:#x}",
             )
-        if target.machine == "EM_AARCH64" and (
+        if target.machine in ("EM_AARCH64", *PPC_MACHINES) and (
             instruction.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT)
             or (branch and not direct)
             or instruction.context_dependent
         ):
+            arch = "PowerPC" if target.machine in PPC_MACHINES else "AArch64"
             raise HookError(
                 "entry-control-flow",
-                f"{label} cannot move AArch64 control flow or a context-dependent instruction at {instruction.address:#x}",
+                f"{label} cannot move {arch} control flow or a context-dependent instruction at {instruction.address:#x}",
             )
         stolen.append(instruction)
         end += instruction.length
@@ -579,6 +590,12 @@ def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow
             # The PC used for literal loads and ADR is word-aligned.
             lower = max(lower, ((destination - hi + 3) & ~3) - bias)
             upper = min(upper, ((destination - lo) & ~3) + 3 - bias)
+    elif target.machine in PPC_MACHINES:
+        for instruction in hook.instructions:
+            word = int.from_bytes(instruction.original_data, target.byteorder)
+            if word >> 26 in (16, 18) and not word & 2:
+                lo, hi = ppc_displacement_range(word).sources(instruction.flows_to[0].value)
+                lower, upper = max(lower, lo), min(upper, hi)
     elif target.machine == "EM_AARCH64":
         for instruction in hook.instructions:
             word = int.from_bytes(instruction.original_data, "little")
@@ -868,6 +885,8 @@ def _build(
     else:
         parsed, exports, image = raw.parsed, raw.exports, raw.binary
     target = exports.target
+    if target.machine in PPC_MACHINES and args.cuda:
+        raise ValueError("PowerPC compaction does not support --cuda")
     isa_name = args.isa or parsed.isa
     if isa_name != target.isa:
         selection = "--isa" if args.isa else str(args.re_file)
@@ -902,6 +921,8 @@ def _build(
                 exports.hook_type_assumptions.get((name, function.start_address), frozenset()),
                 diagnostics,
             )
+            if target.machine == "EM_PPC64" and id(function) not in split_functions:
+                function = powerpc.hook_body(image, function, parsed.functions, target.byteorder)
         except ValueError as exc:
             hook_errors[name] = str(exc)
             continue
@@ -984,12 +1005,26 @@ def _build(
             )
             site = relocation.describe(section, "import")
             errors.append(f"cannot resolve {site} using {args.re_file}. {exc}")
+    if target.machine == "EM_PPC64":
+        for name, address in imports.items():
+            if name in selected:
+                continue
+            # A REL24 call does not supply the global entry address in r12.
+            # Without a proven common TOC we cannot bypass the setup either.
+            if any(r.kind == powerpc.REL24 and r.symbol.name == name
+                   for section in extension.sections.values() for r in section.relocations):
+                if (isinstance(image, ELF) and address in image.ppc64_local_entries
+                        or int.from_bytes(image.read(address, 4), target.byteorder) >> 16 == 0x3C4C):
+                    errors.append(f"PowerPC64 import {name!r} requires a global entry and TOC setup")
     # Imports of hooked functions resolve to trampolines placed after compaction.
     fixed_imports = {name: address for name, address in imports.items() if name not in selected}
     errors.extend(validate_relocations(extension, fixed_imports, target))
     if errors:
         raise ValueError("\n  ".join(errors))
-    protected = frozenset((*imports.values(), *(f.start_address for name in names for f in exports.functions[name])))
+    protected = frozenset((
+        *imports.values(), *(f.start_address for name in names for f in exports.functions[name]),
+        *(f.start_address for f in selected.values()),
+    ))
     if raw is not None:
         protected |= raw.protected_entries
     splits = [split_functions[id(function)] for function in selected.values() if id(function) in split_functions]

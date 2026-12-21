@@ -9,9 +9,11 @@ from elftools.elf.elffile import ELFFile
 
 from isa.aarch64 import encoding as a64
 from isa.cortex_m3 import encoding as thumb
+from isa.powerpc import encoding as ppc
 from isa.riscv.encoding import JUMP
 
 
+PPC_MACHINES = ("EM_PPC", "EM_PPC64")
 X86_MACHINES = ("EM_386", "EM_X86_64")
 
 
@@ -27,10 +29,16 @@ class Target:
     guard_cf: bool = False
 
     @property
+    def byteorder(self) -> str:
+        return "big" if self.isa in ("ppc32", "ppc64") else "little"
+
+    @property
     def compiler(self) -> str:
         if self.pe_image_base is not None:
             return "x86_64-w64-mingw32-gcc"
         return {
+            "EM_PPC": "powerpc-linux-gnu-gcc",
+            "EM_PPC64": "powerpc64le-linux-gnu-gcc" if self.byteorder == "little" else "powerpc64-linux-gnu-gcc",
             "EM_AARCH64": "aarch64-linux-gnu-gcc",
             "EM_386": "gcc", "EM_X86_64": "gcc", "EM_ARM": "arm-none-eabi-gcc", "EM_RISCV": "riscv64-linux-gnu-gcc",
         }[self.machine]
@@ -63,6 +71,10 @@ class Target:
             return ("-mcpu=cortex-m3", "-mthumb", "-mfloat-abi=soft", "-ffreestanding")
         if self.machine == "EM_AARCH64":
             return ("-ffreestanding", "-mno-outline-atomics")
+        if self.machine == "EM_PPC":
+            return ("-m32", "-ffreestanding")
+        if self.machine == "EM_PPC64":
+            return ("-m64", "-mabi=elfv2", "-ffreestanding")
         float_abi = ("", "f", "d")[(self.flags & 6) >> 1]
         abi = ("lp64" if self.bits == 64 else "ilp32") + float_abi
         return (
@@ -74,9 +86,11 @@ class Target:
     def accepts_object(self, elf: ELFFile) -> bool:
         if (
             elf.header.e_type != "ET_REL" or elf.header.e_machine != self.machine
-            or elf.elfclass != self.bits or not elf.little_endian
+            or elf.elfclass != self.bits or elf.little_endian != (self.byteorder == "little")
         ):
             return False
+        if self.machine in PPC_MACHINES:
+            return elf.header.e_flags == self.flags
         if self.machine in X86_MACHINES:
             return True
         if self.machine == "EM_ARM":
@@ -87,6 +101,8 @@ class Target:
         return flags & 14 == self.flags & 14 and (self.compressed or not flags & 1)
 
     def jump(self, source: int, destination: int) -> bytes:
+        if self.machine in PPC_MACHINES:
+            return ppc.encode(0x48000000, source, destination, self.bits).to_bytes(4, self.byteorder)
         if self.machine == "EM_AARCH64":
             return a64.jump(source, destination)
         if self.machine == "EM_ARM":
@@ -123,6 +139,10 @@ class Target:
             if size % 4:
                 raise ValueError(f"cannot emit {size} bytes of AArch64 hook padding")
             return a64.NOP * (size // 4)
+        if self.machine in PPC_MACHINES:
+            if size % 4:
+                raise ValueError(f"cannot emit {size} bytes of PowerPC hook padding")
+            return ppc.NOP.to_bytes(4, self.byteorder) * (size // 4)
         word, remainder = divmod(size, 4)
         if remainder and (remainder != 2 or not self.compressed):
             raise ValueError(f"cannot emit {size} bytes of RISC-V hook padding with {self.alignment}-byte alignment")
@@ -132,6 +152,10 @@ class Target:
 X86_32 = Target("x86", "EM_386", 32)
 X86_64 = Target("x86_64", "EM_X86_64", 64)
 CORTEX_M3 = Target("cortex_m3", "EM_ARM", 32, 0x05000200)
+PPC32 = Target("ppc32", "EM_PPC", 32)
+PPC64 = Target("ppc64", "EM_PPC64", 64, 2)
+PPC64LE = Target("ppc64le", "EM_PPC64", 64, 2)
+PPC_TARGETS = {target.isa: target for target in (PPC32, PPC64, PPC64LE)}
 AARCH64 = Target("aarch64", "EM_AARCH64", 64)
 
 
@@ -158,6 +182,8 @@ def _is_armv7m(elf: ELFFile) -> bool:
 
 def raw_target(isa: str, riscv: object) -> Target:
     """Select an extension ABI for an image with no executable header."""
+    if isa in PPC_TARGETS:
+        return PPC_TARGETS[isa]
     if isa == X86_32.isa:
         return X86_32
     if isa == X86_64.isa:
@@ -185,7 +211,25 @@ def raw_target(isa: str, riscv: object) -> Target:
     return Target(isa, "EM_RISCV", bits, flags, march)
 
 
+def powerpc_target(elf: ELFFile, *, compaction: bool = False) -> Target:
+    machine, flags = elf.header.e_machine, elf.header.e_flags
+    if elf.header.e_type != "ET_EXEC" or any(elf.iter_segments("PT_DYNAMIC")):
+        raise ValueError("PowerPC requires a static non-PIE executable")
+    if machine == "EM_PPC" and elf.elfclass == 32 and flags == 0 and not elf.little_endian:
+        return PPC32
+    if machine == "EM_PPC64" and elf.elfclass == 64:
+        descriptors = elf.get_section_by_name(".opd") is not None
+        if flags == 2 and not descriptors:
+            return PPC64LE if elf.little_endian else PPC64
+        if compaction and not elf.little_endian and flags in (0, 1) and descriptors:
+            return PPC64
+        raise ValueError(f"PowerPC64 requires ELFv2 (flags 0x2) without function descriptors. Received flags {flags:#x}")
+    raise ValueError(f"unsupported PowerPC ELF class, byte order or ABI flags ({flags:#x})")
+
+
 def executable_target(elf: ELFFile) -> Target:
+    if elf.header.e_machine in PPC_MACHINES:
+        return powerpc_target(elf)
     pie = elf.header.e_type == "ET_DYN"
     if elf.header.e_type not in ("ET_EXEC", "ET_DYN") or not elf.little_endian:
         endian = "little-endian" if elf.little_endian else "big-endian"

@@ -166,6 +166,27 @@ def _detect_isa(root: ET.Element) -> str:
 
     name = (processor.get("NAME") or "").lower()
     address_model = (processor.get("ADDRESS_MODEL") or "").lower()
+    if (parts and parts[0] == "POWERPC") or (not parts and name == "powerpc"):
+        endian = (processor.get("ENDIAN") or "").lower()
+        if parts:
+            # Ghidra also chooses e500 and A2ALT for ordinary System V
+            # executables. Accept only the native-width address models.
+            variants = {"32": ("DEFAULT", "E500"), "64": ("DEFAULT", "A2ALT")}
+            if len(parts) < 4 or parts[3] not in variants.get(parts[2], ()):
+                raise ParseError(f"unsupported Ghidra processor: {language!r}")
+            order = {"LE": "little", "BE": "big"}.get(parts[1])
+            width = parts[2]
+            if endian and order != endian:
+                raise ParseError(f"inconsistent PowerPC endianness for {language!r}")
+        else:
+            order = endian
+            width = "64" if "64" in address_model else "32" if "32" in address_model else ""
+        if order == "big" and width in ("32", "64"):
+            return f"ppc{width}"
+        if order == "little" and width == "64":
+            return "ppc64le"
+        raise ParseError(f"unsupported PowerPC processor: {language or address_model!r}")
+
     if name in ("x86", "x86_64", "x86-64"):
         if (processor.get("ENDIAN") or "little").lower() != "little":
             raise ParseError(f"unsupported Ghidra processor endianness: {processor.get('ENDIAN')!r}")

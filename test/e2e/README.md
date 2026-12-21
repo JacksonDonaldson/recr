@@ -28,6 +28,27 @@ make -C test e2e-riscv32
 make -C test e2e-aarch64
 ```
 
+## PowerPC shortest paths
+
+`make -C test e2e-powerpc` builds a freestanding graph workload with Zig
+for `ppc32`, `ppc64` and `ppc64le`. It exports ELF symbol ranges, runs
+each image under QEMU before and after compaction, compares every distance,
+checks the receipt against the file changes and verifies that three edge
+cost functions call one shared body. Each saves LR on the stack and calls
+a helper via BL or BCTRL before the shared arithmetic. The check compares
+the frame setup, original calls and restore sequences byte for byte.
+Outputs go under `test/build/e2e/<isa>/`.
+
+`make -C test e2e-recr-powerpc` also exports each executable with headless
+Ghidra, hooks `routes` and checks that calling the original twice produces
+two complete copies of the baseline output. Set `GHIDRA_HOME` to override
+the Ghidra location.
+
+Install Zig and QEMU user mode for ppc, ppc64 and ppc64le. Override `ZIG`
+or set `PPC32_CC`, `PPC64_CC` and `PPC64LE_CC` to compatible compiler
+commands. Use `PPC32_QEMU`, `PPC64_QEMU` and `PPC64LE_QEMU` for emulator
+paths. The separate ELFv1 pytest fixture uses GNU PowerPC64 binutils.
+
 ## Recr hooks in upstream pcre2test
 
 ```sh

@@ -204,13 +204,20 @@ ISA contract:
         the old value before reading it or return through a different
         register.
 
+        On PowerPC, BL writes LR without changing r1. Every continuation
+        must overwrite LR before a read. The shared body ends in BLR.
+        Existing calls must precede the window in address order and keep
+        their original PCs. Direct calls into the function interior and
+        other context-dependent instructions exclude the function.
+        The window cannot rely on memory, special state, r1, r2 or r13.
+
         can_reorder_across allows architectures to mark barriers in addition
         to the outliner's register and memory dependency checks. RISC-V keeps
         calls, atomics, system instructions, and PC-relative instructions in
         place during block reordering.
 
-        try_interpret_as_pointer reads little-endian pointer-sized and 32-bit
-        values at offset, and returns every Address that could be read.  A
+        try_interpret_as_pointer reads pointer-sized and 32-bit values in the
+        target byte order at offset, and returns every Address that could be read.  A
         width whose read would cross unmapped memory is omitted, so an offset
         near the end of a mapped range can still yield a 32-bit address.
 
@@ -311,6 +318,12 @@ ISA contract:
         32-bit function pointer. ELF relocation writes the Thumb bit when
         materializing a function pointer.
 
+        On PowerPC, r0-r31, lr, ctr, xer and pc use the native width.
+        A zero RA field in base-or-zero operands omits the base read.
+        All condition fields alias cr. PPC64 scalar floating registers
+        alias the low-numbered 128-bit VSX registers. Reservation state
+        and floating-point status are tracked separately.
+
         On AArch64, W registers alias X registers, WSP aliases SP, and
         scalar and lane views of SIMD registers alias the full 128-bit V
         register. XZR and WZR contribute no state. NZCV is one flag state.
@@ -347,6 +360,9 @@ ISA contract:
             Cortex-M3 direct branches use PC + 4. Supported Thumb literal loads
             and ADR forms use word-aligned PC + 4. Both retain their original
             instruction width.
+            PowerPC B and BC use the current instruction address or a
+            sign-extended absolute target and retain their four-byte width.
+            Original link branches stay fixed because LR can supply data.
             AArch64 branches, ADR, and literal loads use the current
             instruction address. ADRP uses its 4 KiB page address. All
             relocated AArch64 instructions retain their 4-byte width.

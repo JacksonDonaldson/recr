@@ -37,7 +37,9 @@ from isa import ISA_REGISTRY
 from optimizers import function_remover, outliner
 from parsers.base import ParseResult
 from recompiler.aarch64 import has_branch_protection
-from recompiler.target import AARCH64, CORTEX_M3, X86_32, executable_target
+from recompiler.target import (
+    AARCH64, CORTEX_M3, PPC_MACHINES, PPC_TARGETS, X86_32, executable_target, powerpc_target,
+)
 from uplifter import FunctionExtentError, FunctionFallthroughError, Uplifter
 
 LOGGER = logging.getLogger("codezip")
@@ -264,8 +266,14 @@ def run_pipeline(
             diagnostics.error("cannot use %s %s. %s", type(binary).__name__, args.binary, exc)
             return 1
 
+    local_entries: frozenset[int] = frozenset()
     fixed_target = None
-    if isa_name == CORTEX_M3.isa:
+    if isa_name in PPC_TARGETS or isinstance(binary, ELF) and binary.machine in PPC_MACHINES:
+        fixed_target = PPC_TARGETS.get(isa_name)
+        if fixed_target is None or isinstance(binary, ELF) and binary.machine != fixed_target.machine:
+            diagnostics.error("PowerPC ELF machine and selected ISA %r disagree", isa_name)
+            return 1
+    elif isa_name == CORTEX_M3.isa:
         fixed_target = CORTEX_M3
     elif isa_name == X86_32.isa or isinstance(binary, ELF) and binary.machine == X86_32.machine:
         fixed_target = X86_32
@@ -275,13 +283,18 @@ def run_pipeline(
         try:
             with args.binary.open("rb") as stream:
                 elf = ELFFile(stream)
-                if executable_target(elf).isa != fixed_target.isa or isa_name != fixed_target.isa:
+                actual = powerpc_target(elf, compaction=True) if binary.machine in PPC_MACHINES else executable_target(elf)
+                if actual.isa != fixed_target.isa and binary.machine in PPC_MACHINES:
+                    raise ValueError(f"expected an ELF for {fixed_target.isa}, received {actual.isa}")
+                if actual.isa != fixed_target.isa or isa_name != fixed_target.isa:
                     raise ValueError(f"expected an ELF and function export for {fixed_target.isa}, got ISA {isa_name!r}")
+                if binary.machine == "EM_PPC64":
+                    local_entries = frozenset(binary.ppc64_local_entries)
                 entry = elf.header.e_entry & (~1 if fixed_target == CORTEX_M3 else -1)
                 if fixed_target == CORTEX_M3 and _has_arm_unwind(elf):
                     outline_image = False
                     LOGGER.info("skipping Thumb outlining for an ELF with EHABI unwind recipes")
-                if fixed_target in (AARCH64, X86_32):
+                if fixed_target in (AARCH64, X86_32) or binary.machine in PPC_MACHINES:
                     unwind = _dwarf_unwind_ranges(elf)
                     outline_image = unwind is not None and (fixed_target != AARCH64 or not has_branch_protection(elf))
                     unwind_ranges = unwind or []
@@ -306,7 +319,12 @@ def run_pipeline(
         diagnostics.error("x86-32 mappings must fit in the 32-bit address space")
         return 1
 
-    if parsed.functions and isa_name in ISA_REGISTRY and ISA_REGISTRY[isa_name].supports_outlining:
+    if isa_name in PPC_TARGETS:
+        limit = 1 << fixed_target.bits
+        if any(start < 0 or start + size > limit for start, size in binary.mapped_ranges()):
+            diagnostics.error("PowerPC mappings must fit in the %d-bit address space", fixed_target.bits)
+            return 1
+    elif parsed.functions and isa_name in ISA_REGISTRY and ISA_REGISTRY[isa_name].supports_outlining:
         prepare_cuda()
     try:
         uplifter = Uplifter(isa_name, binary)
@@ -433,7 +451,7 @@ def run_pipeline(
             space.size,
             space.diagnostic,
         )
-    outline_entries = protected_entries
+    outline_entries = protected_entries | local_entries
     outline_space = free_space
     unwind_space = []
     if unwind_ranges:
