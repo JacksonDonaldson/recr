@@ -28,6 +28,11 @@ make -C test e2e-riscv32
 make -C test e2e-aarch64
 ```
 
+## CPU outlining audit
+
+`make -C test e2e-outline-audit` compares generated function families on
+every registered ISA. See the [method, results and remaining gaps](outline_audit.md).
+
 ## PowerPC shortest paths
 
 `make -C test e2e-powerpc` builds a freestanding graph workload with Zig

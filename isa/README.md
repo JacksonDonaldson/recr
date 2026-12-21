@@ -137,6 +137,63 @@ once the backend implements the following behavior.
   [x86-64 tests](../test/optimizers/test_outliner.py) and
   [RV32/RV64 tests](../test/optimizers/test_riscv_outliner.py) as examples.
 
+## Outlining effectiveness and coverage
+
+Maximize net bytes reclaimed subject to the rewriting constraints in
+[AGENTS.md](../AGENTS.md). Check for both unsafe rewrites and missed safe,
+profitable opportunities. Apply each restriction at the narrowest scope
+that preserves semantics. An instruction that must stay at its original
+address can still permit outlining elsewhere in the function. Justify
+function-wide exclusions with the specific hazard they prevent.
+
+### Generate representative functions
+
+Generate a reproducible corpus for each supported word size, byte order and
+ABI. Plant repeated sequences with enough copies and reachable free space
+to make extraction profitable. Vary the surrounding code independently of
+the sequence. Include these families where applicable.
+
+- Leaf and non-leaf functions, frameless functions, small and large frames,
+  and return addresses saved in a register or on the stack.
+- Direct, indirect and recursive calls, with candidates before, between and
+  after existing calls.
+- Conditional paths, loops, multiple returns and shared epilogues.
+- Stack-relative loads, stores and address calculations, position-independent
+  code, ABI-specific register use and context-dependent instructions outside
+  the candidate.
+- Compiler-generated functions at multiple optimization levels including
+  size optimization. Inspect the emitted instructions to verify that the
+  intended opportunities survived compilation.
+
+### Verify both outcomes
+
+For each applicable family, pair a known-safe, profitable case with a
+nearby unsafe case. State the expected outcome independently of the
+backend. Exercise reference recovery, matching, safety checks, placement
+and rewriting together. Assert that the intended sites actually call a
+shared body, that continuations and fixed instructions are preserved and
+that rejected sites remain intact. Compare observable results before and
+after rewriting on hardware or under emulation. A successful outline in
+one family cannot stand in for another.
+
+### Audit missed opportunities
+
+Extend the [generated CPU audit](../test/e2e/outline_audit.md) when adding a
+backend. Run `make -C test e2e-outline-audit` across the registry.
+
+Report eligible functions, candidate sites discovered, sites passing
+safety checks, sites actually rewritten, shared bodies and net bytes
+reclaimed by target and family. Count shared body and return costs once
+and include call and padding costs. Separate space obtained by removing
+functions. Record rejection reasons by stage, including candidates lost
+before matching. Use the known planted sites as a denominator so an
+overly restrictive filter cannot hide misses.
+
+Investigate families with zero or unexpectedly low success. Reduce missed
+opportunities to regression tests, improve the implementation when safety
+can be proved, and document any remaining restrictions or untested cases.
+Keep correctness checks mandatory regardless of the measured savings.
+
 ## End-to-end checks and coverage audits
 
 - Ship a runnable end-to-end workload for every new ISA. Use the x86-64 and

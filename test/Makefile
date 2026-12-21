@@ -77,6 +77,10 @@ e2e-powerpc:
 e2e-recr-powerpc:
 	$(PYTHON) $(CURDIR)/e2e/run_powerpc.py --recr
 
+.PHONY: e2e-outline-audit
+e2e-outline-audit:
+	cd .. && $(PYTHON) -m test.e2e.audit_outlining $(ARCH)
+
 e2e-recr:
 	$(PYTHON) $(CURDIR)/e2e/run_recr_pcre2.py $(if $(ARCH),--arch $(ARCH)) $(if $(filter 1,$(CUDA)),--cuda)
 

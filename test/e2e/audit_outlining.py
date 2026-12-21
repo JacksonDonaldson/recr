@@ -1,0 +1,220 @@
+"""Measure CPU outline selection and verify the emitted images under QEMU."""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+from elftools.elf.elffile import ELFFile
+
+from binary.binary import Binary
+from ir import Address, FreeSpace, Function, InstructionType
+from isa import ISA, ISA_REGISTRY
+from optimizers import outliner
+from test.e2e.outline_corpus import LEVELS, SPACE, build, families, target_for
+from uplifter import Uplifter
+
+
+BUILD = Path(__file__).resolve().parents[1] / "build" / "outline-audit"
+
+
+def required_families(name: str) -> set[str]:
+    """Minimum successful extractions, independent of the backend's current decisions."""
+    if name in ("x86", "x86_64"):
+        return {"branch", "loop", "recursive", "bare", "varied"}
+    framed = {"small", "large", "register", "branch", "returns", "loop"}
+    if name.startswith("riscv"):
+        return framed | {"bare", "recursive", "stack", "varied"}
+    if name.startswith("ppc"):
+        return framed | {"direct", "indirect", "recursive"}
+    return framed | {"direct", "indirect", "before", "between"}
+
+
+def _compiler_opportunities(functions: list[Function], isa: ISA) -> int:
+    """Count functions with a profitable, identical contiguous run before layout."""
+    runs: dict[bytes, set[int]] = defaultdict(set)
+    for fn in functions:
+        for block in fn.basic_blocks:
+            items = block.instructions
+            for start in range(len(items)):
+                data = b""
+                for i in range(start, len(items)):
+                    if not isa.is_outlinable(items[i]):
+                        break
+                    data += items[i].original_data
+                    if isa.can_outline_region(fn, block, items, start, i - start + 1):
+                        runs[data].add(fn.start_address)
+    candidates = set()
+    for data, sites in runs.items():
+        savings = len(sites) * (len(data) - isa.call_instruction_length())
+        if savings > len(data) + isa.ret_instruction_length():
+            candidates.update(sites)
+    return len(candidates)
+
+
+def _windows(uplifter: Uplifter, symbols: dict[str, int]) -> tuple[dict[int, set[int]], Counter]:
+    """Check each marked window independently of match discovery."""
+    windows = {}
+    results = Counter()
+    isa = uplifter.isa
+    for fn in uplifter.function_map.values():
+        start = symbols[fn.name + "_begin"]
+        end = symbols[fn.name + "_end"]
+        block, = [b for b in fn.basic_blocks if any(i.address == start for i in b.instructions)]
+        selected = [i for i in block.instructions if start <= i.address < end]
+        assert sum(i.length for i in selected) == end - start
+        windows[fn.start_address] = {i.address for i in selected}
+        offset = block.instructions.index(selected[0])
+        if not all(isa.is_outlinable(i) for i in selected):
+            results["instruction"] += 1
+        elif not isa.can_outline_region(fn, block, block.instructions, offset, len(selected)):
+            results["region"] += 1
+        else:
+            results["accepted"] += 1
+    return windows, results
+
+
+def audit_family(
+    uplifter: Uplifter, family: str, symbols: dict[str, int], spare: int, local_entries: set[int],
+) -> dict:
+    isa, image = uplifter.isa, uplifter.binary
+    functions = list(uplifter.function_map.values())
+    protected = {
+        fn.start_address for fn in functions
+        if fn.start_address in local_entries
+        or any(r.to.value != fn.start_address for r in fn.incoming_references)
+    }
+    eligible = [fn for fn in outliner._eligible_functions(uplifter, isa) if fn.start_address not in protected]
+    windows, safety = _windows(uplifter, symbols) if family not in LEVELS else ({}, Counter())
+    fixed = [
+        i for fn in functions for b in fn.basic_blocks for i in b.instructions if i.context_dependent
+    ]
+    compiler_candidates = _compiler_opportunities(eligible, isa) if family in LEVELS else None
+    space = [FreeSpace(Address.absolute(spare), SPACE)]
+    baseline = {fn.start_address: image.read(fn.start_address, fn.length) for fn in functions}
+    result = outliner.extract_instruction_regions(image, uplifter, isa, protected_entries=frozenset(protected))
+    assert result is not None
+    planned = len(result.layouts)
+    if result.plans:
+        result = outliner.relink_in_instructions(image, uplifter, isa, result, space)
+        if result.selected_matches:
+            space = result.free_space
+    matched = {b.containing_function.start_address for m in result.matches for b in m.blocks}
+    rewrites = result.function_rewrites()
+    live = family.startswith("live_") or (
+        family == "bare" and isa.name in ("aarch64", "cortex_m3", "ppc32", "ppc64", "ppc64le")
+    )
+    targets = {}
+    for layout in result.layouts.values():
+        address = layout.function.start_address
+        for replacement in layout.replacements:
+            if address in windows and windows[address] <= set(replacement.removed_addresses):
+                targets[address] = replacement.call.outline_target.start_location
+        if live:
+            # Independent prologues and epilogues may still be extracted.
+            for replacement in layout.replacements:
+                assert windows[address].isdisjoint(replacement.removed_addresses), (isa.name, family)
+            for old in windows[address]:
+                item = layout.old_to_new[old]
+                offset = old - address
+                assert image.read(item.address, item.length) == baseline[address][offset:offset + item.length]
+        for block, index in layout.call_sites:
+            call = block.instructions[index]
+            flow = isa.decode_flows(image, call.address)
+            assert flow.type is InstructionType.CALL
+            assert flow.flows_to == (call.outline_target.start_location, Address.absolute(call.address + call.length))
+    for start, data in baseline.items():
+        if not any(r.start == start for r in rewrites):
+            assert image.read(start, len(data)) == data
+    for item in fixed:
+        assert image.read(item.address, item.length) == item.original_data
+    for shared in result.extracted_instructions:
+        ret = isa.make_return_instruction()
+        assert image.read(shared.instructions[-1].address, ret.length) == ret.original_data
+    net = sum(slot.size for slot in space) - SPACE
+    assert net == sum(r.original_end - r.live_end for r in rewrites) - sum(
+        i.length for b in result.extracted_instructions for i in b.instructions
+    )
+    if family in required_families(isa.name):
+        assert len(targets) == len(functions) and len(set(targets.values())) == 1 and net > 0, (isa.name, family)
+    return dict(
+        family=family, functions=len(functions), unsafe=live, eligible=len(eligible),
+        local_entries=len(local_entries & protected), interior_references=len(protected - local_entries),
+        matched=len(matched), window_checks=dict(safety), compiler_candidates=compiler_candidates,
+        planned=planned, rewritten=len(rewrites), full=len(targets),
+        bodies=len(result.extracted_instructions), net_bytes=net,
+    )
+
+
+def audit(name: str) -> list[dict]:
+    directory = BUILD / name
+    directory.mkdir(parents=True, exist_ok=True)
+    target = target_for(name)
+    original, size = build(directory, target)
+    runner = os.environ.get(name.upper() + "_QEMU") or shutil.which(f"qemu-{target.qemu}-static") or f"qemu-{target.qemu}"
+    expected = subprocess.check_output([runner, original], timeout=15)
+    assert len(expected) == size
+    image = Binary(original)
+    local_entries = set(image.ppc64_local_entries) if name.startswith("ppc64") else set()
+    groups = [*families(target), *LEVELS]
+    with original.open("rb") as stream:
+        symbols = list(ELFFile(stream).get_section_by_name(".symtab").iter_symbols())
+        addresses = {s.name: s["st_value"] & (~1 if name == "cortex_m3" else -1) for s in symbols}
+        lengths = {s.name: s["st_size"] for s in symbols}
+
+    uplifter = Uplifter(name, image)
+    functions = {}
+    for family in groups:
+        for i in range(3):
+            label = f"{family}_{i}"
+            start, length = addresses[label], lengths[label]
+            # ELFv2 symbol sizes can include LLVM's minimal traceback table.
+            if name.startswith("ppc64") and image.read(start + length - 12, 12) == bytes(12):
+                length -= 12
+            fn = Function(label, -1, start, length)
+            uplifter.uplift_function(fn, require_terminator=True)
+            functions[label] = fn
+    uplifter.build_xrefs()
+    rows = []
+    for index, family in enumerate(groups):
+        # Isolate families so a match in one cannot suppress another.
+        members = [functions[f"{family}_{i}"] for i in range(3)]
+        uplifter.function_map = {Address.absolute(f.start_address): f for f in members}
+        row = audit_family(uplifter, family, addresses, addresses["spare"] + SPACE * index, local_entries)
+        rows.append(row)
+    output = directory / "rewritten"
+    output.write_bytes(image.image_bytes())
+    output.chmod(0o755)
+    assert output.stat().st_size == original.stat().st_size
+    observed = subprocess.check_output([runner, output], timeout=15)
+    assert observed == expected, name
+    (directory / "results.json").write_text(json.dumps(rows, indent=2) + "\n")
+    return rows
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("targets", nargs="*")
+    targets = parser.parse_args().targets or list(ISA_REGISTRY)
+    for name in targets:
+        if name not in ISA_REGISTRY:
+            parser.error(f"unknown target {name}")
+    print("Target       Full windows   Unsafe intact   Compiled rewrites   Net bytes")
+    for name in targets:
+        rows = audit(name)
+        good = [r for r in rows if not r["unsafe"] and r["window_checks"]]
+        full = sum(r["full"] for r in good)
+        total = sum(r["functions"] for r in good)
+        unsafe = sum(r["functions"] for r in rows if r["unsafe"])
+        compiled = sum(r["rewritten"] for r in rows if r["family"] in LEVELS)
+        net = sum(r["net_bytes"] for r in rows)
+        print(f"{name:<12} {full:>3}/{total:<3} {unsafe:>13} {compiled:>19} {net:>14}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
