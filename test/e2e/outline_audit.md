@@ -45,8 +45,8 @@ runs Thumb code in QEMU user mode.
   epilogue in the same function can still be outlined. Every emitted call
   must reach its assigned body and continuation. The runner checks fixed
   instructions, file size, and output words from three inputs under QEMU.
-  Fixed instructions include original x86-32 calls, recursive ARM calls
-  and ARM PC-relative data instructions.
+  Fixed instructions include original x86-32 and PowerPC calls, PowerPC
+  barriers, recursive ARM calls and ARM PC-relative data.
 - **C rewrites** count functions with any extraction out of nine C
   functions per target. Each set of three uses `-O2`, `-Os` or `-Os -fPIC`.
   The independent `compiler_candidates` scan looks for profitable identical
@@ -64,32 +64,37 @@ the marked window. Use the rejection stage and the disassembly together
 when diagnosing a miss. `required_families` guards successful assembly
 cases against regression. Extend it as additional families start passing.
 
-## Results with subset selection and fixed call sites
+## Results with PowerPC call preservation
 
 Zig 0.17.1 built the same 834 functions before and after these changes.
-All nine rewritten images reproduced the original outputs. The comparison
-counts complete marked windows and net bytes across all families.
+All nine rewritten images reproduced the original outputs. The baseline
+includes subset selection and fixed call sites on x86-32 and ARM.
 
 | Target | Windows before | Windows after | Accepted | Unsafe intact | C rewrites after | Bytes before | Bytes after |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| x86 | 15/42 | 42/42 | 42 | 42/42 | 0/9 | 178 | 474 |
-| x86_64 | 15/42 | 42/42 | 42 | 42/42 | 9/9 | 168 | 556 |
-| riscv32 | 30/45 | 39/45 | 39 | 45/45 | 9/9 | 704 | 1,036 |
-| riscv64 | 30/45 | 39/45 | 39 | 45/45 | 9/9 | 704 | 1,036 |
-| cortex_m3 | 30/39 | 36/39 | 36 | 42/42 | 7/9 | 536 | 688 |
-| aarch64 | 30/39 | 36/39 | 36 | 42/42 | 9/9 | 616 | 792 |
-| ppc32 | 27/39 | 27/39 | 27 | 42/42 | 6/9 | 512 | 528 |
-| ppc64 | 27/39 | 27/39 | 27 | 42/42 | 0/9 | 432 | 448 |
-| ppc64le | 27/39 | 27/39 | 27 | 42/42 | 0/9 | 432 | 448 |
+| x86 | 42/42 | 42/42 | 42 | 42/42 | 0/9 | 474 | 474 |
+| x86_64 | 42/42 | 42/42 | 42 | 42/42 | 9/9 | 556 | 556 |
+| riscv32 | 39/45 | 39/45 | 39 | 45/45 | 9/9 | 1,036 | 1,036 |
+| riscv64 | 39/45 | 39/45 | 39 | 45/45 | 9/9 | 1,036 | 1,036 |
+| cortex_m3 | 36/39 | 36/39 | 36 | 42/42 | 7/9 | 688 | 688 |
+| aarch64 | 36/39 | 36/39 | 36 | 42/42 | 9/9 | 792 | 792 |
+| ppc32 | 27/39 | 36/39 | 36 | 42/42 | 6/9 | 528 | 648 |
+| ppc64 | 27/39 | 36/39 | 36 | 42/42 | 0/9 | 448 | 568 |
+| ppc64le | 27/39 | 36/39 | 36 | 42/42 | 0/9 | 448 | 568 |
 
-Both runs found 810 eligible functions in profitable matches. The number
-of functions rewritten increased from 259 to 397, the number of shared
-bodies from 91 to 137, and net savings from 4,282 to 6,006 bytes. Complete
-extractions increased from 231 to 315, covering all 315 positive windows
-that now pass the ISA checks. The compiler scan found candidates in 49 functions.
-Rewrites in those groups increased from 16 to 49.
+Both runs found 810 functions in profitable matches. Actual rewrites
+rose from 397 to 424, shared bodies from 137 to 146, and net savings
+from 6,006 to 6,366 bytes. Complete extractions rose from 315 to
+342 of 369 positive windows. All 384 unsafe windows stayed intact.
+The compiler scan found 49 candidates. All 49 were rewritten.
 
 ### What changed
+
+On PowerPC, `before` and `between` retain the original calls at their
+original addresses. The `context` family leaves SYNC in place. Together
+these recover nine more full windows and 120 bytes per target.
+
+### Earlier improvements
 
 The clearest reproducer is `direct` versus `varied`. With identical
 setup on x86 and RISC-V, the full match includes instructions on both
@@ -128,11 +133,8 @@ interior and ADRs pointing inside the function prevent rewriting.
 - **Cortex-M3 and AArch64** still exclude stack loads and stores from
   shared bodies. A memory fault could expose the temporary link value.
   The ADR exception excludes literal accesses and AArch64 ADRP.
-- **PowerPC** extracts arithmetic following a direct, indirect or recursive
-  call with LR saved on the stack. Later calls must remain pinned.
-  SYNC excludes an entire function, and stack traffic cannot enter a
-  shared body. All 18 PPC64 C functions had ELFv2 local entries and were
-  protected before matching.
+- **PowerPC** excludes traps, reservations, stack accesses in shared
+  bodies and functions with ELFv2 local entries.
 
 See [TODO.md](../../TODO.md) for follow-up work. The corpus covers a
 subset of ABI and execution environments.

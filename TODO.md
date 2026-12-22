@@ -11,9 +11,8 @@ Measure net bytes reclaimed and keep the paired unsafe cases intact.
 - [x] **Cortex-M3 and AArch64** — Outline around recursive calls to the
   fixed entry and ADRs targeting addresses outside the function. Preserve
   their PCs and exclude calls into the function interior.
-- [ ] **PowerPC** — Investigate extraction before or between existing calls
-  while preserving each call's PC and observable link value. Determine
-  when a synchronization barrier outside the window can stay in place.
+- [x] **PowerPC** — Outline before and between calls. Keep original
+  link values and synchronization barriers in place with a skip branch.
 - [ ] **ARM and PowerPC stack accesses** — Prove when stack-relative
   loads and stores can move without changing effective addresses or
   exposing the temporary link register on faults.

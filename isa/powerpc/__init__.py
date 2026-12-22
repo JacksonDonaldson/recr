@@ -103,6 +103,15 @@ class PPC32ISA(ISA):
     def make_return_instruction(self) -> Instruction:
         return self._instruction(enc.BLR.to_bytes(4, self.byteorder), 0)
 
+    def make_outline_skip(self, function: Function, address: int, resume: int) -> Instruction | None:
+        if not any(i.context_dependent and i.address >= resume
+                   for block in function.basic_blocks for i in block.instructions):
+            return None
+        if resume <= address + 4:
+            raise ValueError("no room for a PowerPC outline jump")
+        word = enc.encode(0x48000000, address, resume, self.bits)
+        return self._instruction(word.to_bytes(4, self.byteorder), address)
+
     def is_outlinable(self, instruction: Instruction) -> bool:
         if (instruction.context_dependent or instruction.type not in (Kind.ARITHMETIC, Kind.NOP)
                 or instruction.flows_to != [Address.absolute(instruction.address + 4)]):
@@ -128,15 +137,15 @@ class PPC32ISA(ISA):
         ):
             return False
         by_address = {i.address: i for bb in function.basic_blocks for i in bb.instructions}
-        # Shrinking the window shifts every later instruction. Earlier calls
-        # keep their PC and link value, but a local link can materialize a
-        # code address or enter the region being rewritten.
-        start = instructions[window_start].address
+        # The skip keeps later link values and barriers at their original
+        # PCs. Local links can still materialize an address inside the window.
         for item in by_address.values():
             if not item.context_dependent:
                 continue
             word = int.from_bytes(item.original_data, self.byteorder)
-            if item.address >= start or not enc.is_link_branch(word):
+            if classify(word, self.bits == 64) is Form.BARRIER:
+                continue
+            if not enc.is_link_branch(word):
                 return False
             if item.type is Kind.CALL:
                 target = item.flows_to[0].value

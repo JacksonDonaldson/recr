@@ -31,8 +31,6 @@ def required_families(name: str) -> set[str]:
     framed = {"small", "large", "register", "branch", "returns", "loop"}
     if name.startswith("riscv"):
         return framed | {"bare", "recursive", "stack", "varied", "direct", "indirect", "context"}
-    if name.startswith("ppc"):
-        return framed | {"direct", "indirect", "recursive"}
     return framed | {"direct", "indirect", "before", "between", "recursive", "context"}
 
 

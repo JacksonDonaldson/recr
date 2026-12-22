@@ -74,7 +74,9 @@ def test_outline_or_reject_placement(name, reachable, call, tmp_path):
     ("blr", False), ("mtlr 0\nblr", True), ("mflr 8\nmtlr 0\nblr", False),
     ("beq 1f\nmtlr 0\nblr\n1: blr", False),
     ("beq 1f\nmtlr 0\nblr\n1: mtlr 8\nblr", True),
-    ("b .+1024", False), ("bl .+1024\nmtlr 0\nblr", False),
+    ("b .+1024", False), ("bl .+1024\nmtlr 0\nblr", True),
+    ("bclrl 20,0\nmtlr 0\nblr", False),
+    ("sync\nmflr 8\nmtlr 0\nblr", False),
     ("lwarx 5,0,6\nstwcx. 5,0,6\nmtlr 0\nblr", False),
     ("lis 8,0x401\nori 8,8,8\nmtlr 0\nblr", False),
 ])
@@ -94,15 +96,17 @@ def test_lr_must_be_dead_on_every_path(tmp_path, suffix, safe):
     ("bl .+1024", "beq 1f\nmtlr 0\nblr\n1:", True),
     ("bctrl", "mflr 8", False),
     ("bl .+1024", "beq 1f\nblr\n1:", False),
-    ("bl .+1024", "bctrl", False),
-    ("bctrl", "bl .+1024", False),
+    ("bl .+1024", "bctrl", True),
+    ("bctrl", "bl .+1024", True),
     ("bl .+4", "", False),
     ("bcl 20,31,.+4\nmflr 8", "", False),
     ("bl .+1024\nmflr 8", "", False),
     ("bctrl\nmflr 8", "", False),
     ("sc", "", False),
     ("tw 31,3,4", "", False),
-    ("sync", "", False),
+    ("sync", "", True),
+    ("isync", "eieio", True),
+    ("sync", "lwarx 5,0,6", False),
     ("lwarx 5,0,6\nstwcx. 5,0,6", "", False),
 ])
 def test_calls_and_barriers_around_window(tmp_path, prefix, suffix, safe):
@@ -114,3 +118,28 @@ def test_calls_and_barriers_around_window(tmp_path, prefix, suffix, safe):
     block = function.basic_blocks[0]
     start = len(save.splitlines()) + len(prefix.splitlines())
     assert uplifter.isa.can_outline_region(function, block, block.instructions, start, 6) == safe
+
+
+@pytest.mark.parametrize("name", TARGETS)
+@pytest.mark.parametrize("following", ["bl .+1024", "bctrl", "sync", "isync", "eieio"])
+def test_outline_before_fixed_powerpc_instruction(tmp_path, name, following):
+    save, restore = _stack_frame(name)
+    site = assemble(tmp_path, name, f"{save}\nbl .+1024\n{_BODY}\n{following}\n{restore}\nmtlr 0\nblr")
+    path = tmp_path / "image"
+    path.write_bytes(bytes(128) + site * 3)
+    image = RawBinary(path, [Region(BASE, 0, path.stat().st_size, 5)])
+    up = Uplifter(name, image)
+    starts = [BASE + 128 + i * len(site) for i in range(3)]
+    for start in starts:
+        up.uplift_function(Function(str(start), -1, start, len(site)))
+    space = [FreeSpace(Address.absolute(BASE), 128)]
+    result = outliner.run_optimizer(image, up, up.isa, space)
+    match, = result.selected_matches
+    shared, = result.extracted_instructions
+    assert match.estimated_savings == sum(r.size for r in space) - 128 == 20
+    for start in starts:
+        assert image.read(start, 16) == site[:16]
+        assert up.isa.decode_flows(image, start + 16).flows_to == (shared.start_location, Address.absolute(start + 20))
+        skip = up.isa.decode_flows(image, start + 20)
+        assert skip.type is InstructionType.BRANCH and skip.flows_to == (Address.absolute(start + 40),)
+        assert image.read(start + 40, len(site) - 40) == site[40:]

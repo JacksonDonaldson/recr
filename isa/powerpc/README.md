@@ -58,19 +58,25 @@ Ordinary link instructions stay at their original PC because code may use
 the link value as data. Traps, barriers and reservation operations also
 require their original context.
 
-The outliner emits BL and BLR. Only straight-line integer operations
-independent of r1, r2, r13, memory and special registers may move into a
-shared body. Every continuation must overwrite LR before reading it.
+## Outlining
+
+The BL and BLR form shares straight-line integer operations independent
+of r1, r2, r13, memory and special registers. Every continuation must
+overwrite LR before reading it.
 For example, a non-leaf function can save LR on the stack, make a direct
 or indirect call, run shared arithmetic, then reload the saved value
 and restore LR with MTLR. The stack frame and original call stay intact.
 
-The window must follow all original calls in address order because
-compaction moves later instructions. Direct calls into the function
-interior, traps, barriers and reservation instructions exclude the
-function. Address recovery follows link values through MFLR until another
-link branch or MTLR replaces LR. Known interior references, ELFv2 local
-entries and runtime unwind coverage also restrict outlining.
+An outline call before an existing link branch, SYNC, ISYNC or EIEIO
+returns to a B over the reclaimed bytes. This preserves the original
+instruction PCs and ordering. A branch through LR still reads the old
+link before replacing it. Direct calls into the function interior, traps
+and reservation instructions exclude the function. Address recovery
+follows link values through MFLR until another link branch or MTLR
+replaces LR.
+
+Known interior references, ELFv2 local entries and runtime unwind
+coverage also restrict outlining.
 
 ## Extensions
 

@@ -226,10 +226,10 @@ ISA contract:
 
         On PowerPC, BL writes LR without changing r1. Every continuation
         must overwrite LR before a read. The shared body ends in BLR.
-        Existing calls must precede the window in address order and keep
-        their original PCs. Direct calls into the function interior and
-        other context-dependent instructions exclude the function.
-        The window cannot rely on memory, special state, r1, r2 or r13.
+        Existing calls and synchronization barriers stay at their original
+        PCs. Earlier windows use make_outline_skip. Direct calls into the
+        function interior, traps and reservations exclude the function.
+        A BL-based window cannot rely on memory, special state, r1, r2 or r13.
 
         can_reorder_across allows architectures to mark barriers in addition
         to the outliner's register and memory dependency checks. RISC-V keeps
