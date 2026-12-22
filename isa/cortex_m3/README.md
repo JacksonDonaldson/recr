@@ -24,10 +24,23 @@ References use even code addresses. Pointer reads consider every mapped byte
 offset for a little-endian 32-bit value and clear its Thumb bit. Direct flow
 scans consider halfword-aligned starts. Address construction recovery covers
 narrow and wide ADR, PC-relative literal and prefetch operands, and MOVW/MOVT.
-The wide-move scan matches both halves conservatively and can read a
-consecutive MOVT across a mapping boundary. Instruction scheduling and
-register copies can introduce extra references. ELF and raw inputs should
-describe function extents without embedded literal pools.
+The wide-move scan normally matches both halves independently and can read
+a consecutive MOVT across a mapping boundary. This covers register copies,
+instruction scheduling and addresses formed across function boundaries.
+
+During whole-image reference recovery, an unconditional MOVW immediately
+followed by MOVT on the same register can establish the low half for that
+MOVT alone. Both instructions must share a lifted block with a single
+fallthrough into MOVT. An unresolved transfer in their function, an IT
+predicate, or another possible entry at MOVT or the second halfword of
+MOVW prevents this refinement. The check uses the original pointer, branch
+and address scans across all mappings, plus ELF, Ghidra and raw entry
+metadata. The low half remains available to other MOVT instructions.
+
+This analysis assumes compiler-generated code where indirect transfers
+between functions use function entries or other identified targets. Describe
+contiguous functions without embedded literal pools and include any
+application-specific indirect entries in the raw manifest or export.
 
 Direct branches, ADR, supported literal loads and prefetches retain their
 original width when relocated. Literal LDRD uses a signed direction bit and

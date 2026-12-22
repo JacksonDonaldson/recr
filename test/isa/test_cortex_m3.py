@@ -313,6 +313,71 @@ def test_thumb_address_references_survive_split_reads_and_repeated_immediates(tm
     assert list(isa.iter_address_references(binary, base + 5, base + 12, {base + 64})) == [(base + 8, base + 64)]
 
 
+@pytest.mark.parametrize(("pair", "extra", "keep"), [
+    ("movw r3,#0x6d00; movt r3,#0x217b", "", False),
+    ("movw r3,#0x6d01; movt r3,#0x217b", "", False),
+    ("movw r3,#0x6d00; movt r3,#0x217b", "movt r0,#0x217b", True),
+    ("movw r3,#0x6d00; movt r0,#0x217b", "", True),
+    ("movw r3,#0x6d00; mov r3,r0; movt r3,#0x217b", "", True),
+    ("it eq; movweq r3,#0x6d00; movt r3,#0x217b", "", True),
+    ("beq 1f; movw r3,#0x6d00; 1: movt r3,#0x217b", "", True),
+    ("movw r3,#0x6d00; movt r3,#0x217b; bx r1", "", True),
+    ("movw r3,#0x6d00; movt r3,#0x217b; blx r1", "", True),
+    ("movw r3,#0x6d00; movt r3,#0x217b", "b.w pair+4", True),
+    ("movw r3,#0x6d00; movt r3,#0x217b", "b.w pair+2", True),
+    ("movw r3,#0x6d00; movt r3,#0x217b", ".word 0x08000005", True),
+    ("movw r3,#0x6d00; movt r3,#0x217b", "adr.w r0,pair+4", True),
+    ("movw r3,#0x6d00; movt r3,#0x217b", "movw r0,#5; movt r0,#0x800", True),
+])
+def test_thumb_movt_requires_a_unique_low_half(tmp_path, pair, extra, keep):
+    # Mixing the heap limit and a table pointer keeps an unrelated spare.
+    base, live, spare = 0x08000000, 0x217b6d00, 0x217b6e10
+    code = assemble(tmp_path, f"{pair}; bx lr")
+    data = assemble(tmp_path, f"""
+        pair: {pair}; bx lr
+        movw r0,#0x6e11
+        movt r0,#0x0807
+        bx lr
+        {extra}
+    """)
+    path = tmp_path / "thumb.bin"
+    path.write_bytes(data + assemble(tmp_path, "bx lr; bx lr"))
+    binary = RawBinary(path, [
+        Region(base, 0, len(data), 5), Region(live, len(data), 2, 5), Region(spare, len(data) + 2, 2, 5),
+    ])
+    uplifter = Uplifter("cortex_m3", binary)
+    real, decoy = Function("live", -1, live, 2), Function("spare", -1, spare, 2)
+    for function in (Function("pair", -1, base, len(code)), real, decoy):
+        uplifter.uplift_function(function, require_terminator=True)
+    uplifter.build_xrefs()
+    assert bool(decoy.incoming_references) is keep
+    if not keep:
+        assert {ref.from_.value for ref in real.incoming_references} == {base, base + 4}
+
+
+def test_thumb_movw_can_feed_another_movt_across_a_tail_call(tmp_path):
+    base, target = 0x08000000, 0x217b6e10
+    data = assemble(tmp_path, """
+        movw r0,#0x6e11
+        movt r0,#0x0807
+        b.n finish
+    finish:
+        movt r0,#0x217b
+        bx lr
+        bx lr
+    """)
+    path = tmp_path / "firmware.bin"
+    path.write_bytes(data)
+    uplifter = Uplifter("cortex_m3", RawBinary(path, [
+        Region(base, 0, 16, 5), Region(target, 16, 2, 5),
+    ]))
+    live = Function("live", -1, target, 2)
+    for function in (Function("load", -1, base, 10), Function("finish", -1, base + 10, 6), live):
+        uplifter.uplift_function(function, require_terminator=True)
+    uplifter.build_xrefs()
+    assert {ref.from_.value for ref in live.incoming_references} == {base, base + 10}
+
+
 def test_it_context_distinguishes_implicit_and_explicit_flag_updates(tmp_path):
     raw = assemble(tmp_path, """
     cmp r0,#0

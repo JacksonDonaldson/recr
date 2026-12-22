@@ -14,7 +14,9 @@ from binary.permissions import PermissionRange
 import codezip
 from ir import InstructionType
 from isa import create_isa
+from parsers import ghidra_xml
 from recr import Hook, _trampoline_at, _trampoline_window, main
+from recompiler import compaction_cache
 from recompiler.placement import Object, Space, place, validate_relocations
 from recompiler.raw import read_raw_input
 from recompiler.target import CORTEX_M3
@@ -218,6 +220,106 @@ def test_codezip_preserves_entry_and_vector_targets(firmware, tmp_path):
     assert not list(isa.iter_pointer_references(original, _BASE, _BASE + raw.stat().st_size, {target}))
     assert (entry, target) in set(isa.iter_address_references(original, entry, entry + 8, {target}))
     assert compacted.read(target, 2) == original.read(target, 2)
+
+
+@pytest.mark.parametrize("entry", [None, "symbol", "reference", "elf"])
+def test_codezip_thumb_movt_alternate_entries(tmp_path, entry):
+    # Only the low half of the spare's address is used in other. The
+    # unconnected indirect jump there must not invalidate the pair in load.
+    source = r"""
+.syntax unified
+.thumb
+.text
+.global _start
+.thumb_func
+_start:
+    bl load
+    movs r0,#7
+    movs r7,#1
+    svc #0
+    bx lr
+.size _start, . - _start
+.thumb_func
+load:
+    movw r3,#0x1234
+    movt r3,#0x0800
+    bx lr
+.size load, . - load
+.thumb_func
+other:
+    movw r0,#:lower16:spare
+    movt r0,#0x2000
+    bx r1
+.size other, . - other
+.thumb_func
+spare:
+    bx lr
+.size spare, . - spare
+.word other
+"""
+    if entry == "elf":
+        source = source.replace("    movt r3", ".global alternate\nalternate:\n    movt r3")
+    elf = build(tmp_path, source)
+    program = ET.Element("PROGRAM")
+    ET.SubElement(program, "PROCESSOR", LANGUAGE_PROVIDER="ARM:LE:32:Cortex:default")
+    functions = ET.SubElement(program, "FUNCTIONS")
+    with elf.open("rb") as stream:
+        table = ELFFile(stream).get_section_by_name(".symtab")
+        for name in ("_start", "load", "other", "spare"):
+            symbol, = table.get_symbol_by_name(name)
+            start = symbol["st_value"] & ~1
+            node = ET.SubElement(functions, "FUNCTION", NAME=name, ENTRY_POINT=f"{start:x}")
+            ET.SubElement(node, "ADDRESS_RANGE", START=f"{start:x}", END=f"{start + symbol['st_size'] - 1:x}")
+    original = Binary(elf)
+    high = (original.symbol_address("load") & ~1) + 4
+    spare = original.symbol_address("spare") & ~1
+    if entry == "symbol":
+        ET.SubElement(ET.SubElement(program, "SYMBOL_TABLE"), "SYMBOL", NAME="alternate", ADDRESS=f"{high | 1:x}")
+    if entry == "reference":
+        ET.SubElement(ET.SubElement(program, "MARKUP"), "MEMORY_REFERENCE",
+                      ADDRESS=f"{_BASE:x}", TO_ADDRESS=f"ram:{high:x}")
+    export, output, receipt = (tmp_path / name for name in ("input.xml", "compacted", "receipt.yaml"))
+    ET.ElementTree(program).write(export)
+    parsed = ghidra_xml.parse(str(export))
+    assert parsed.isa == "cortex_m3"
+    assert (high in parsed.thumb_entry_points) == (entry in ("symbol", "reference"))
+    assert codezip.main([str(elf), str(export), "-o", str(output), "-r", str(receipt)]) == 0
+    assert _run(elf) == _run(output) == 7
+    freed = {item["address"] for item in yaml.safe_load(receipt.read_text())["freed"]}
+    assert (spare in freed) == (entry is None)
+    assert Binary(output).read(spare, 2) == (b"\xff\xff" if entry is None else original.read(spare, 2))
+
+
+def test_thumb_raw_movt_entry_invalidates_cached_placement(firmware, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(compaction_cache, "_directory", lambda uid: tmp_path / "cache")
+    _, _, raw, manifest, _, _ = firmware
+    document = yaml.safe_load(manifest.read_text())
+    code = raw.read_bytes()
+    load, spare = _BASE + len(code), 0x217b6e10
+    pair = assemble(tmp_path, "movw r3,#0x6d00; movt r3,#0x217b; bx lr")
+    code += pair + assemble(tmp_path, "movw r0,#0x6e10; movt r0,#0x0807; bx lr")
+    storage = assemble(tmp_path, "nop; nop; nop; bx lr")
+    raw.write_bytes(code + storage)
+    document["regions"][0]["length"] = len(code)
+    document["regions"].append(dict(start_address=spare, length=len(storage), file_offset=len(code), permissions="rwx"))
+    document["functions"]["load"] = dict(start_address=load, length=len(pair))
+    document["functions"]["storage"] = dict(start_address=spare, length=len(storage))
+    document["entry_points"].append(load | 1)
+    manifest.write_text(yaml.safe_dump(document))
+    source, output, receipt = (tmp_path / name for name in ("hook.re.c", "patched", "receipt.yaml"))
+    source.write_text("static volatile int count = 1; int @transform(int value) { return value + count; }")
+    args = [str(manifest), str(source), "-o", str(output), "-r", str(receipt)]
+    assert main(args) == 0
+    before = output.read_bytes(), receipt.read_bytes()
+    assert before[0][len(code):len(code) + 4] == (1).to_bytes(4, "little")
+
+    # Both runs protect the same function. The second entry bypasses MOVW.
+    document["entry_points"].append((load + 4) | 1)
+    manifest.write_text(yaml.safe_dump(document))
+    assert load + 4 in read_raw_input(manifest).parsed.thumb_entry_points
+    assert main(args) == 1
+    assert "insufficient cleared space for .data" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == before
 
 
 @pytest.mark.parametrize("guard", ["interior_reference", "unwind_recipe"])

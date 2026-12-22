@@ -120,8 +120,28 @@ def parse_with_program(
     result = ParseResult(
         isa=isa, functions=functions, warnings=warnings,
         switch_case_ranges=switch_case_ranges, image_base=image_base, split_functions=split_functions,
+        thumb_entry_points=_thumb_entry_points(root) if isa == "cortex_m3" else frozenset(),
     )
     return result, root
+
+
+def _thumb_entry_points(root: ET.Element) -> frozenset[int]:
+    """Keep possible alternate instruction starts, including labels without functions."""
+    entries = set()
+    for path, attribute in (
+        ("FUNCTIONS/FUNCTION", "ENTRY_POINT"),
+        ("SYMBOL_TABLE/SYMBOL", "ADDRESS"),
+        ("MARKUP/MEMORY_REFERENCE", "TO_ADDRESS"),
+    ):
+        for element in root.iterfind(path):
+            value = element.get(attribute)
+            if value and not value.startswith("EXTERNAL:"):
+                try:
+                    entries.add(_parse_hex(value) & ~1)
+                except ValueError:
+                    # Optional records can name a non-memory address space.
+                    continue
+    return frozenset(entries)
 
 
 def _thumb_aliases(elements: list[ET.Element]) -> tuple[set[ET.Element], set[int]]:

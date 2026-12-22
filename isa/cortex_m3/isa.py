@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import replace
-from itertools import chain
+from itertools import chain, pairwise
 from struct import Struct
-from typing import TYPE_CHECKING, AbstractSet, Iterator, Sequence
+from typing import TYPE_CHECKING, AbstractSet, Iterator, Mapping, Sequence
 
 from capstone import CS_ARCH_ARM, CS_MODE_MCLASS, CS_MODE_THUMB, Cs
 from capstone import arm
@@ -714,8 +714,61 @@ class CortexM3ISA(LinkRegisterISA):
                     yield address, address + length
             yield from flow.references(targets)
 
+    @staticmethod
+    def _movt_candidates(binary: Binary, function: Function) -> Iterator[tuple[int, int]]:
+        """Find unpredicated writes of both halves on a single fallthrough edge."""
+        if any(ref.to.kind is not AddressKind.ABSOLUTE for ref in function.outgoing_references):
+            return
+        for block in function.basic_blocks:
+            for low, high in pairwise(block.instructions):
+                if low.length != 4 or high.length != 4 or low.context_dependent or high.context_dependent:
+                    continue
+                first = int.from_bytes(low.original_data, "little")
+                second = int.from_bytes(high.original_data, "little")
+                movw, movt = wide_move(first, 4), wide_move(second, 4)
+                if (movw is None or movw[0] != 0xF240 or movt is None or movt[0] != 0xF2C0
+                        or low.modifies != high.modifies):
+                    continue
+                if (high.address != low.address + 4 or high.flows_from != [Address.absolute(low.address)]
+                        or low.flows_to != [Address.absolute(high.address)]):
+                    continue
+                # An alternate decode can straddle MOVW. An IT up to three
+                # wide instructions before MOVW can predicate it, even when
+                # that IT lies outside the supplied function extent.
+                if any(it_mask(word, length) or (at == low.address - 2 and length == 4)
+                       for at, word, length in _scan_halfwords(binary, low.address - 14, low.address)):
+                    continue
+                yield high.address, movw[1] & ~1
+
+    def movt_inputs(
+        self, binary: Binary, functions: Sequence[Function], entries: AbstractSet[int],
+    ) -> dict[int, int]:
+        """Restrict a MOVT only after checking alternate entries across the original image."""
+        candidates = {
+            at: value for function in functions
+            for at, value in self._movt_candidates(binary, function)
+            if at not in entries and at - 2 not in entries
+        }
+        if not candidates:
+            return {}
+
+        # Entering the second half of MOVW can also bypass its register write.
+        # Use the unrestricted scanner here so one proof never relies on another.
+        targets = frozenset(address for at in candidates for address in (at - 2, at))
+        for start, size in binary.mapped_ranges():
+            end = start + size
+            for _, dest in chain(
+                self.iter_pointer_references(binary, start, end, targets),
+                self.iter_control_flow_references(binary, start, end, targets),
+                self.iter_address_references(binary, start, end, targets),
+            ):
+                candidates.pop(dest, None)
+                candidates.pop(dest + 2, None)
+        return candidates
+
     def iter_address_references(
         self, binary: Binary, start: int, end: int, targets: AbstractSet[int],
+        *, movt_inputs: Mapping[int, int] | None = None,
     ) -> Iterator[tuple[int, int]]:
         # Match the low and high immediates separately. They can be scheduled
         # apart, copied between registers, or materialized on different paths.
@@ -742,6 +795,15 @@ class CortexM3ISA(LinkRegisterISA):
                 opcode, immediate = move
                 if opcode == 0xF240 and address < end and immediate & 0xFFFE in halves:
                     lows[immediate & 0xFFFE].append(address)
+                elif opcode == 0xF2C0 and movt_inputs is not None and address in movt_inputs:
+                    # Only this MOVT has a proven input. Its MOVW can still
+                    # reach a later MOVT, even in another function.
+                    target = immediate << 16 | movt_inputs[address]
+                    if target in targets:
+                        if start <= address - 4 < end:
+                            yield address - 4, target
+                        if address < end:
+                            yield address, target
                 elif opcode == 0xF2C0:
                     highs.setdefault(immediate, address)
         for low, sources in lows.items():

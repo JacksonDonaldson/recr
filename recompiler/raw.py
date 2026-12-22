@@ -234,6 +234,8 @@ def read_raw_input(
     parsed.functions = _check_functions(binary, parsed.functions, target.alignment, warn)
     entries = _entry_points(binary, document.get("entry_points", []), thumb=target.machine == "EM_ARM")
     declared_references = entries | set(symbols.values())
+    if target.machine == "EM_ARM":
+        parsed.thumb_entry_points |= frozenset(address & ~1 for address in declared_references)
     points = sorted(declared_references)
     if codezipless and "freed" not in document:
         raise ValueError("--codezipless requires a 'freed' list of address, length, and permissions mappings")

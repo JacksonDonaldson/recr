@@ -52,3 +52,4 @@ class ParseResult:
     switch_case_ranges: list[tuple[int, int]] = field(default_factory=list)  # Half-open byte ranges.
     image_base: int | None = None
     split_functions: list[SplitFunction] = field(default_factory=list)
+    thumb_entry_points: frozenset[int] = frozenset()

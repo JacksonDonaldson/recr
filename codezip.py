@@ -22,6 +22,7 @@ from typing import TypedDict
 from elftools.common.exceptions import DWARFError, ELFError
 from elftools.dwarf.callframe import FDE
 from elftools.elf.elffile import ELFFile
+from elftools.elf.sections import SymbolTableSection
 
 from binary.binary import Binary
 from binary.elf import ELF
@@ -289,6 +290,7 @@ def run_pipeline(
             return 1
 
     local_entries: dict[int, int] = {}
+    thumb_entries = set(parsed.thumb_entry_points)
     fixed_target = None
     if isa_name in PPC_TARGETS or isinstance(binary, ELF) and binary.machine in PPC_MACHINES:
         fixed_target = PPC_TARGETS.get(isa_name)
@@ -316,6 +318,13 @@ def run_pipeline(
                     else:
                         protected_entries |= frozenset(binary.ppc64_local_entries)
                 entry = elf.header.e_entry & (~1 if fixed_target == CORTEX_M3 else -1)
+                if fixed_target == CORTEX_M3:
+                    thumb_entries.update(binary.loader_metadata.targets)
+                    thumb_entries.update(
+                        symbol["st_value"] & ~1 for section in elf.iter_sections()
+                        if isinstance(section, SymbolTableSection)
+                        for symbol in section.iter_symbols() if symbol["st_shndx"] != "SHN_UNDEF"
+                    )
                 if fixed_target == CORTEX_M3 and _has_arm_unwind(elf):
                     outline_image = False
                     LOGGER.info("skipping Thumb outlining for an ELF with EHABI unwind recipes")
@@ -426,7 +435,10 @@ def run_pipeline(
 
     LOGGER.info("recovering cross-references")
     try:
-        uplifter.build_xrefs(include_interior=scan_interior, include_interior_pointers=isinstance(binary, PE))
+        uplifter.build_xrefs(
+            include_interior=scan_interior, include_interior_pointers=isinstance(binary, PE),
+            thumb_entries=thumb_entries,
+        )
     except (ValueError, BackendError) as exc:
         if isinstance(exc, BackendError):
             fail_on_fallback(exc)

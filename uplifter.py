@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Sequence
+from functools import partial
 from itertools import chain
 from typing import TYPE_CHECKING, AbstractSet
 
@@ -16,7 +17,7 @@ from ir import (
     InstructionType,
     Reference,
 )
-from isa import ISA, create_isa
+from isa import ISA, CortexM3ISA, create_isa
 
 if TYPE_CHECKING:
     from binary.binary import Binary
@@ -153,7 +154,10 @@ class Uplifter:
                 )
         return frozenset(protected)
 
-    def build_xrefs(self, *, include_interior: bool = False, include_interior_pointers: bool = False) -> None:
+    def build_xrefs(
+        self, *, include_interior: bool = False, include_interior_pointers: bool = False,
+        thumb_entries: AbstractSet[int] = frozenset(),
+    ) -> None:
         """Recover cross-references across the full binary.
 
         This runs after every function has been uplifted.  It scans mapped
@@ -185,12 +189,16 @@ class Uplifter:
         # ELF loader metadata covers rebased pointers into function bodies.
         # Searching the raw image for those small offsets finds unrelated data.
         pointer_targets = targets if include_interior_pointers or self.isa.track_interior_references else entry_targets
+        address_references = self.isa.iter_address_references
+        if isinstance(self.isa, CortexM3ISA):
+            inputs = self.isa.movt_inputs(self.binary, tuple(self.function_map.values()), thumb_entries)
+            address_references = partial(self.isa.iter_address_references, movt_inputs=inputs)
         seen: dict[int, set[Reference]] = {}
         for start, size in sorted(self.binary.mapped_ranges()):
             end = start + size
             for address, target in chain(
                 self.isa.iter_pointer_references(self.binary, start, end, pointer_targets),
-                self.isa.iter_address_references(self.binary, start, end, targets),
+                address_references(self.binary, start, end, targets),
                 self.isa.iter_control_flow_references(self.binary, start, end, targets),
             ):
                 owner = interior_owners.get(target)

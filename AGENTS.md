@@ -91,6 +91,9 @@ Run the listed end-to-end targets with `make -C test <target>`.
   body ranges and gaps are preserved during compaction. Hooks using `@@`
   can select an exact exported entry with `--hook-entry`. On x86 they can
   discard entry-reference scan hits verified to start inside another instruction.
+- Cortex-M3 compaction recognizes adjacent MOVW/MOVT pairs in lifted code.
+  Unresolved transfers in the containing function or possible entries that
+  bypass MOVW keep the conservative scan. See [Thumb reference recovery](isa/cortex_m3/README.md).
 - Cortex-M3 forced hooks can rejoin a Ghidra entry halfword split by its
   Thumb address marker and can cover a narrow conditional branch and its
   fallthrough within a verified entry range.

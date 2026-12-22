@@ -50,7 +50,7 @@ def entry_path(
     metadata = (
         sys.implementation.cache_tag, raw.parsed.isa, sorted(protected), sorted(preserved), raw.parsed.warnings,
         [(f.name, f.start_address, f.file_offset, f.length) for f in raw.parsed.functions],
-        raw.parsed.switch_case_ranges,
+        raw.parsed.switch_case_ranges, sorted(raw.parsed.thumb_entry_points),
         sorted(preserved_ranges),
         [(r.start_address, r.file_offset, r.length, r.flags) for r in binary.regions],
         sorted(raw.symbols.items()),

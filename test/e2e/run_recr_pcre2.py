@@ -638,7 +638,8 @@ def _check_raw(layout: Layout, binary: Path, compiler: list[str], extension: lis
     functions = {}
     signatures = {name: f"int {name}({parameters});" for name, parameters in HOOKS.items()}
     signatures[OVECTOR_COUNT] = f"uint32_t {OVECTOR_COUNT}(void *);"
-    for name in (*signatures, *SPARES):
+    # Include the code that materializes the heap limit in both input formats.
+    for name in (*signatures, *SPARES, "_sbrk"):
         address, length = symbols[name]
         functions[name] = dict(start_address=address & ~1, length=length)
         if name in signatures:
