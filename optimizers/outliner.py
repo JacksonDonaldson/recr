@@ -1,7 +1,7 @@
 """Aggressive function outlining.
 
 This pass finds repeated instruction regions, extracts them into a shared
-target block, and replaces each source site with a call.  It must run after the
+target block, and replaces each source site with a call or tail branch. It must run after the
 function remover.  Unwind information is intentionally out of scope for now.
 """
 
@@ -73,6 +73,7 @@ class BasicBlockMatch:
     common_length: int
     estimated_savings: int
     is_subset: bool = False
+    is_tail: bool = False
 
     @property
     def block_count(self) -> int:
@@ -162,7 +163,7 @@ class _InstructionIndex:
 
 @dataclass(eq=False)
 class _BlockReplacement:
-    """A source block with its shared instructions replaced by a call."""
+    """A source block with its shared instructions replaced by a call or branch."""
 
     original: BasicBlock
     instructions: list[Instruction]
@@ -205,8 +206,9 @@ class _OutlineCandidate:
 
     def build_plan(self, isa: "ISA") -> _ReplacementPlan:
         shared = _placeholder_block()
+        make_transfer = isa.make_tail_branch if self.match.is_tail else isa.make_call_instruction
         replacements = [
-            _make_replacement(block, window, shared, isa)
+            _make_replacement(block, window, shared, make_transfer())
             for block, window in zip(self.match.blocks, self.windows, strict=True)
         ]
         return _ReplacementPlan(self.match, replacements, shared, self.extracted_instructions)
@@ -309,6 +311,7 @@ def extract_instruction_regions(
         seen.add(signature)
         result.matches.append(match)
 
+    result.matches.extend(_find_tail_matches(index.blocks, isa))
     result.matches.sort(key=_match_sort_key)
     if not result.matches:
         LOGGER.info("outliner found no profitable basic-block matches")
@@ -522,6 +525,44 @@ def _potential_call_targets(plan: _ReplacementPlan, isa: ISA) -> tuple[tuple[int
         if not reachable:
             break
     return reachable
+
+
+def _find_tail_matches(blocks: list[BasicBlock], isa: ISA) -> Iterator[BasicBlockMatch]:
+    """Group by the last stack access through the return, then extend left in order."""
+    groups: dict[tuple[bytes, ...], list[tuple[BasicBlock, int]]] = {}
+    for block in blocks:
+        bounds = isa.outline_tail(block)
+        if bounds is not None:
+            first, last = bounds
+            key = tuple(i.original_data for i in block.instructions[last:])
+            groups.setdefault(key, []).append((block, first))
+    for key, sites in groups.items():
+        if len(sites) < 2:
+            continue
+        count = len(key)
+        limit = min(len(block.instructions) - first for block, first in sites)
+        while count < limit and len({b.instructions[-count - 1].original_data for b, _ in sites}) == 1:
+            count += 1
+        # The original returns disappear at every site. Generate one
+        # identical return after the shared body just as for a call match.
+        body = tuple(sites[0][0].instructions[-count:-1])
+        length = sum(i.length for i in body)
+        size = length + isa.ret_instruction_length()
+        savings = (len(sites) - 1) * size - len(sites) * isa.call_instruction_length()
+        if savings > 0:
+            yield BasicBlockMatch(
+                tuple(block for block, _ in sites), body, frozenset(i.original_data for i in body),
+                length, savings, is_tail=True,
+            )
+
+
+def _tail_candidate(match: BasicBlockMatch) -> _OutlineCandidate:
+    count = len(match.common_instructions) + 1
+    windows = [
+        _OutlineWindow(b.instructions, len(b.instructions) - count, b.instructions[-count:])
+        for b in match.blocks
+    ]
+    return _OutlineCandidate(match, windows, list(match.common_instructions))
 
 
 def _find_indexed_matches(index: _InstructionIndex, isa: ISA) -> Iterator[BasicBlockMatch]:
@@ -792,6 +833,11 @@ def try_generate_replacement_bytes(
     find_window: Callable[[BasicBlock, tuple[bytes, ...]], _OutlineWindow | None] | None = None,
 ) -> _ReplacementPlan | None:
     """Try the full intersection, then its profitable contiguous subsets."""
+    if match.is_tail:
+        for tail in _find_tail_matches(list(match.blocks), isa):
+            if tail.blocks == match.blocks and tail.common_instructions == match.common_instructions:
+                return _tail_candidate(tail).build_plan(isa)
+        return None
     encodings_by_block: dict[int, dict[bytes, Instruction]] = {}
 
     def encodings_for(block: BasicBlock) -> dict[bytes, Instruction]:
@@ -1203,8 +1249,12 @@ def _select_plans(
     selected: list[_OutlineCandidate] = []
     deferred: list[_OutlineCandidate] = []
     failed: list[BasicBlockMatch] = []
+    tails: list[BasicBlockMatch] = []
     used: set[int] = set()
     for offset, match in enumerate(matches):
+        if match.is_tail:
+            tails.append(match)
+            continue
         if any(id(block) in used for block in match.blocks):
             continue
         if check_regions is not None and offset >= batch_end:
@@ -1258,6 +1308,17 @@ def _select_plans(
         if not any(id(block) in used for block in candidate.match.blocks):
             selected.append(candidate)
             used.update(id(block) for block in candidate.match.blocks)
+    if tails:
+        # Each block belongs to at most one tail group. Compare that
+        # group against all the calls it would displace, including subsets.
+        owners = {id(b): i for i, c in enumerate(selected) for b in c.match.blocks}
+        displaced: set[int] = set()
+        for tail in tails:
+            overlap = {owners[id(b)] for b in tail.blocks if id(b) in owners} - displaced
+            if tail.estimated_savings > sum(selected[i].match.estimated_savings for i in overlap):
+                displaced.update(overlap)
+                selected.append(_tail_candidate(tail))
+        selected = [c for i, c in enumerate(selected) if i not in displaced]
     return [candidate.build_plan(isa) for candidate in selected]
 
 
@@ -1387,10 +1448,9 @@ def _reordered_window(
 
 
 def _make_replacement(
-    block: BasicBlock, window: _OutlineWindow, shared: BasicBlock, isa: "ISA",
+    block: BasicBlock, window: _OutlineWindow, shared: BasicBlock, call: Instruction,
 ) -> _BlockReplacement:
     start, selected = window.start, window.selected
-    call = isa.make_call_instruction()
     call.outline_target = shared
     instructions = (
         window.instructions[:start]
@@ -1483,20 +1543,14 @@ def _layout_function(
         block_layout = _BlockLayout(block=block, instructions=instructions, start_address=address)
         layouts.append(block_layout)
         for instruction in items:
-            if instruction.type is InstructionType.OUTLINE_RESULT_CALL:
+            if replacement is not None and instruction is replacement.call:
                 new_instruction = replace(
                     instruction,
                     address=address,
                     flows_from=[],
                     flows_to=[],
                 )
-                if (
-                    replacement is not None
-                    and instruction is replacement.call
-                ):
-                    old_to_new[replacement.replaced_first_address] = (
-                        new_instruction
-                    )
+                old_to_new[replacement.replaced_first_address] = new_instruction
                 if instruction.outline_target is not None:
                     call_sites.append((block_layout, len(instructions)))
             else:
@@ -1693,6 +1747,11 @@ def _try_place(
         try:
             for block_layout, position, call in checks:
                 patched = isa.set_instruction_target(call, destination)
+                if plan.match.is_tail and (
+                    patched.type is not InstructionType.BRANCH or patched.flows_to != [destination]
+                    or patched.length != call.length or not isa.can_encode(patched, patched.address)
+                ):
+                    raise ValueError("cannot encode the tail branch")
                 patches.append((block_layout, position, patched))
         except ValueError:
             continue
@@ -1706,7 +1765,9 @@ def _try_place(
             except ValueError:
                 failed = True
                 break
-            if new_instruction.length != instruction.length:
+            if new_instruction.length != instruction.length or (
+                plan.match.is_tail and new_instruction.original_data != instruction.original_data
+            ):
                 failed = True
                 break
             relocated.append(new_instruction)
@@ -2017,7 +2078,7 @@ def _outlinable_encoding(
         return cache[id(instruction)]
 
     encoding = None
-    if isa.is_outlinable(instruction):
+    if isa.is_call_outlinable(instruction):
         encoding = _canonical_encoding(isa, instruction)
     if cache is not None:
         cache[id(instruction)] = encoding

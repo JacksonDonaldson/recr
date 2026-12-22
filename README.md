@@ -12,7 +12,8 @@ wiring through writing the modified binary are implemented. The pipeline fills
 every freed range with `0xff`, writes the result to the output path, and can
 write a YAML receipt of freed and rewritten ranges. The outliner finds
 profitable basic-block matches, extracts them into free space, replaces source
-sites with calls, and regenerates the affected functions. Verification is still
+sites with calls or branches to shared endings, and regenerates the affected
+functions. Verification is still
 a stub, so the written binary is unverified.
 
 ## Planned pipeline
@@ -392,7 +393,8 @@ Function records use even code addresses. Raw `entry_points` also accept
 Thumb pointers with bit 0 set.
 
 Codezip reclaims unreferenced function extents and outlines repeated Thumb
-instructions when the link register is dead at the continuation. CUDA can
+instructions when the link register is dead at the continuation. It can
+also branch to identical function endings while preserving LR. CUDA can
 accelerate reference scanning and outline matching. List externally
 reachable and application-specific indirect entry points in raw manifests,
 and include the mapped region containing the interrupt vector table.
@@ -414,7 +416,8 @@ System V i386 extensions with `gcc -m32`. See the
 Use `isa: aarch64` in YAML or the Ghidra language `AARCH64:LE:64:v8A`.
 Both tools accept little-endian LP64 ELF and raw images. Codezip reclaims
 unreferenced functions and outlines repeated instructions when the old X30
-value is dead. CUDA can accelerate reference scans and outline matching.
+value is dead. It can also share identical endings with a non-linking
+branch. CUDA can accelerate reference scans and outline matching.
 Recr defaults to `aarch64-linux-gnu-gcc`,
 places each extension section in a contiguous range, and uses a single
 `B` instruction for each hook entry and trampoline return. Direct branches

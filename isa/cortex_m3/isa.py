@@ -17,12 +17,12 @@ from isa.cortex_m3.encoding import (
     B16, BC16, BC32, BL, BLX_REGISTER, CB, JUMP_RANGE, adr_offset, branch_encoding, check_address,
     encode_pc_data, it_mask, jump, pc_data_offset, wide_move,
 )
-from isa.isa import DecodedFlow, ISA
-from isa.link_liveness import arm_needs_outline_skip, link_dead_after_window
+from isa.isa import DecodedFlow
+from isa.link_liveness import LinkRegisterISA, TailOperation, arm_needs_outline_skip
 
 if TYPE_CHECKING:
     from binary.binary import Binary
-    from ir import BasicBlock, Function
+    from ir import Function
 
 
 _FLAGS = StateSpace(StateSpaceKind.FLAG, "xpsr", 4)
@@ -190,7 +190,7 @@ def _valid_operands(insn) -> bool:
     return kind not in (arm.ARM_INS_PLDW, arm.ARM_INS_SG)
 
 
-class CortexM3ISA(ISA):
+class CortexM3ISA(LinkRegisterISA):
     name = "cortex_m3"
     pointer_size = 4
     track_interior_references = True
@@ -459,6 +459,22 @@ class CortexM3ISA(ISA):
     def make_return_instruction(self) -> Instruction:
         return self._instruction(self._decode(bytes.fromhex("7047"), 0))  # BX LR
 
+    def make_tail_branch(self) -> Instruction:
+        return self._instruction(self._decode(jump(0, 0), 0))
+
+    def _tail_operation(self, instruction: Instruction) -> TailOperation | None:
+        word = int.from_bytes(instruction.original_data, "little")
+        if instruction.length == 2:
+            if word & 0xF000 == 0x9000:  # STR/LDR Rt,[sp,#imm]
+                return TailOperation.STACK_ACCESS
+            if word & 0xFF80 == 0xB000:  # ADD sp,#imm
+                return TailOperation.FRAME_RESTORE
+        elif word & 0xFFFF in (0xF8CD, 0xF8DD) and word >> 28 < 13:
+            return TailOperation.STACK_ACCESS
+        elif word & 0xE000FFFF == 0x4000E8BD:  # POP.W {...,lr}
+            return TailOperation.FRAME_RESTORE
+        return None
+
     def make_outline_skip(self, function: Function, address: int, resume: int) -> Instruction | None:
         if not arm_needs_outline_skip(function, resume):
             return None
@@ -479,7 +495,7 @@ class CortexM3ISA(ISA):
     def outline_call_target_intervals(self, first: int, last: int) -> tuple[tuple[int, int], ...]:
         return ((max(0, first + JUMP_RANGE.minimum), min(_ADDRESS_MASK - 1, last + JUMP_RANGE.maximum)),)
 
-    def is_outlinable(self, instruction: Instruction) -> bool:
+    def is_call_outlinable(self, instruction: Instruction) -> bool:
         if (
             instruction.context_dependent
             or instruction.type not in (InstructionType.ARITHMETIC, InstructionType.NOP)
@@ -504,24 +520,10 @@ class CortexM3ISA(ISA):
             or first & 0xFBF0 in (0xF200, 0xF240, 0xF2A0, 0xF2C0) and not word & (1 << 31)
         )
 
-    def can_reorder_across(self, instruction: Instruction) -> bool:
-        return self.is_outlinable(instruction)
-
     def add_extra_stack_space(self, instruction: Instruction, pointer_size: int) -> Instruction:
         return instruction
 
-    def can_outline_region(
-        self, function: Function, block: BasicBlock, instructions: list[Instruction],
-        window_start: int, window_length: int,
-    ) -> bool:
-        window_end = window_start + window_length
-        if not 0 <= window_start < window_end <= len(instructions) or not all(
-            self.is_outlinable(item) for item in instructions[window_start:window_end]
-        ):
-            return False
-        by_address = {
-            item.address: item for basic_block in function.basic_blocks for item in basic_block.instructions
-        }
+    def _valid_outline_context(self, function: Function, by_address: dict[int, Instruction]) -> bool:
         low_halves: set[int] = set()
         high_halves = {0}
         limit = function.start_address + function.length
@@ -555,7 +557,7 @@ class CortexM3ISA(ISA):
         ):
             return False
 
-        return link_dead_after_window(instructions, window_end, by_address, self._link_is_dead)
+        return True
 
     @staticmethod
     def _link_is_dead(instruction: Instruction) -> bool | None:

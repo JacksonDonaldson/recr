@@ -351,7 +351,9 @@ def test_link_liveness_and_call_placement(isa, tmp_path):
         lwarx 6,0,4
     """)
     items = [isa.disassemble(Image(data), BASE + n) for n in range(0, len(data), 4)]
-    assert [isa.is_outlinable(i) for i in items] == [False, True, True, False, False, False, False, False]
+    assert [isa.is_call_outlinable(i) for i in items] == [False, True, True, False, False, False, False, False]
+    assert [isa.is_outlinable(i) for i in items] == [False, True, True, True, False, False, False, False]
+    assert not isa.can_reorder_across(items[3])  # MTLR r0 belongs only in an identical tail.
     function = Function("site", -1, BASE, 20)
     block = BasicBlock(Address.absolute(BASE), function, items[:5])
     function.basic_blocks = [block]

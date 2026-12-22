@@ -95,7 +95,8 @@ def test_thumb_outline_rejects_moves_with_observable_effects(tmp_path, source):
     image = Image(assemble(tmp_path, source))
     isa = create_isa("cortex_m3")
     instruction = isa.disassemble(image, image.base)
-    assert not isa.is_outlinable(instruction)
+    assert not isa.is_call_outlinable(instruction)
+    assert isa.is_outlinable(instruction) == (source in ("add sp,#4", "ldr r0,[sp]"))
     assert not isa.can_reorder_across(instruction)
 
 

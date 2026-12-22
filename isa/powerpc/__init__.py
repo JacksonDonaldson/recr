@@ -10,14 +10,14 @@ from typing import AbstractSet, Iterator
 from capstone import CS_ARCH_PPC, CS_MODE_32, CS_MODE_64, CS_MODE_BIG_ENDIAN, Cs
 
 from binary.binary import Binary
-from ir import Address, AddressKind, BasicBlock, Function, Instruction, InstructionType as Kind, JumpRange
-from isa.isa import DecodedFlow, ISA
-from isa.link_liveness import link_dead_after_window
+from ir import Address, AddressKind, Function, Instruction, InstructionType as Kind, JumpRange
+from isa.isa import DecodedFlow
+from isa.link_liveness import LinkRegisterISA, TailOperation
 from isa.powerpc import encoding as enc
 from isa.powerpc.state import Form, State, classify
 
 
-class PPC32ISA(ISA):
+class PPC32ISA(LinkRegisterISA):
     name = "ppc32"
     pointer_size = 4
     byteorder = "big"
@@ -103,6 +103,22 @@ class PPC32ISA(ISA):
     def make_return_instruction(self) -> Instruction:
         return self._instruction(enc.BLR.to_bytes(4, self.byteorder), 0)
 
+    def make_tail_branch(self) -> Instruction:
+        return self._instruction((0x48000000).to_bytes(4, self.byteorder), 0)
+
+    def _tail_operation(self, instruction: Instruction) -> TailOperation | None:
+        word = int.from_bytes(instruction.original_data, self.byteorder)
+        op, reg, base = word >> 26, word >> 21 & 31, word >> 16 & 31
+        if word == 0x7C0803A6 or word >> 15 == 0x7042:  # MTLR r0 or ADDI r1,r1,+imm
+            return TailOperation.FRAME_RESTORE
+        # LWZ/STW or LD/STD with r1 base, no update or index register.
+        if base == 1 and (op in (32, 36) or self.bits == 64 and op in (58, 62) and not word & 3):
+            if reg == 0 and op in (32, 58):
+                return TailOperation.FRAME_RESTORE
+            if self.state.gpr[reg] in self._outline_registers and reg != 0:
+                return TailOperation.STACK_ACCESS
+        return None
+
     def make_outline_skip(self, function: Function, address: int, resume: int) -> Instruction | None:
         if not any(i.context_dependent and i.address >= resume
                    for block in function.basic_blocks for i in block.instructions):
@@ -112,7 +128,7 @@ class PPC32ISA(ISA):
         word = enc.encode(0x48000000, address, resume, self.bits)
         return self._instruction(word.to_bytes(4, self.byteorder), address)
 
-    def is_outlinable(self, instruction: Instruction) -> bool:
+    def is_call_outlinable(self, instruction: Instruction) -> bool:
         if (instruction.context_dependent or instruction.type not in (Kind.ARITHMETIC, Kind.NOP)
                 or instruction.flows_to != [Address.absolute(instruction.address + 4)]):
             return False
@@ -121,22 +137,10 @@ class PPC32ISA(ISA):
         return (self._outline_registers.issuperset(instruction.modifies)
                 and self._outline_registers.issuperset(instruction.depends_on))
 
-    def can_reorder_across(self, instruction: Instruction) -> bool:
-        return self.is_outlinable(instruction)
-
     def add_extra_stack_space(self, instruction: Instruction, pointer_size: int) -> Instruction:
         return instruction
 
-    def can_outline_region(
-        self, function: Function, block: BasicBlock, instructions: list[Instruction],
-        window_start: int, window_length: int,
-    ) -> bool:
-        end = window_start + window_length
-        if not 0 <= window_start < end <= len(instructions) or not all(
-            self.is_outlinable(item) for item in instructions[window_start:end]
-        ):
-            return False
-        by_address = {i.address: i for bb in function.basic_blocks for i in bb.instructions}
+    def _valid_outline_context(self, function: Function, by_address: dict[int, Instruction]) -> bool:
         # The skip keeps later link values and barriers at their original
         # PCs. Local links can still materialize an address inside the window.
         for item in by_address.values():
@@ -156,14 +160,14 @@ class PPC32ISA(ISA):
         if any(target in by_address and target != function.start_address for _, target in self._constructions(words)):
             return False
 
-        def dead(item: Instruction) -> bool | None:
-            if self.state.lr in item.depends_on:
-                return False
-            if self.state.lr in item.modifies:
-                return True
-            return None
+        return True
 
-        return link_dead_after_window(instructions, end, by_address, dead)
+    def _link_is_dead(self, instruction: Instruction) -> bool | None:
+        if self.state.lr in instruction.depends_on:
+            return False
+        if self.state.lr in instruction.modifies:
+            return True
+        return None
 
     def _encoded(self, item: Instruction, address: int) -> bytes:
         enc.check_address(address, self.bits)

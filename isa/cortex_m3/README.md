@@ -46,6 +46,11 @@ the function interior, IT, system or exclusive-monitor instructions, and
 external references to interior instructions exclude the function.
 Thumb ELF outlining is disabled for images carrying EHABI unwind recipes.
 
+For single-block functions ending in BX LR, a B.W can share identical
+endings with immediate-offset word loads and stores through SP. The
+ending can include a narrow ADD to SP and a wide POP restoring LR.
+The branch preserves SP and LR even if a stack access faults.
+
 CUDA scans Thumb pointers and direct flow candidates from the mapped image.
 Range decoding classifies direct flows and common narrow arithmetic and NOP
 encodings on the device. Capstone validates direct flows and classifies the

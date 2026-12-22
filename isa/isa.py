@@ -160,6 +160,18 @@ class ISA(ABC):
         """Return whether ``instruction`` may be moved into an outlined block."""
         return False
 
+    def is_call_outlinable(self, instruction: Instruction) -> bool:
+        """Return whether the instruction may participate in a call-based match."""
+        return self.is_outlinable(instruction)
+
+    def outline_tail(self, block: "BasicBlock") -> tuple[int, int] | None:
+        """Return inclusive start indices for suffixes shareable via a direct branch."""
+        return None
+
+    def make_tail_branch(self) -> Instruction:
+        """Return an untargeted non-linking branch with the outline call's size and reach."""
+        raise ValueError(f"tail sharing is disabled for {self.name}")
+
     def can_reorder_across(self, instruction: Instruction) -> bool:
         """Return whether dependency analysis may move code across this instruction."""
         return True

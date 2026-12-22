@@ -26,7 +26,7 @@ their original execution context.
 Reads of TPIDR_EL0, FPCR, and FPSR retain their register dependencies and can
 be relocated into a trampoline.
 
-Outlining uses a four-byte BL and a four-byte RET. It moves a subset of
+Call-based outlining uses a four-byte BL and a four-byte RET. It moves a subset of
 nontrapping integer instructions after proving that the old X30 value is
 dead along every continuation. A recursive BL to the function entry and
 an ADR targeting an address outside the function keep their original PCs.
@@ -36,6 +36,11 @@ the function itself, ADRP, literal accesses, context-dependent instructions,
 and interior address materializations or references. ELF outlining also
 excludes images with GNU branch protection and source or placement ranges
 covered by runtime unwind records.
+
+In single-block functions, a direct B can share identical endings with
+unsigned-offset W or X loads and stores through SP. The ending can include
+a post-indexed LDP of X29 and X30 before RET. The branch leaves SP and
+X30 alone, preserving their values at each potentially faulting access.
 
 CUDA scans pointers and direct-flow candidates and supplies batched flow
 decoding. It classifies direct branches and common integer instructions.

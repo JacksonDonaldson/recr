@@ -36,7 +36,7 @@ Types:
             pc_relative     # forms a PC-relative address without jumping
             outline_result_call
 
-        BasicBlock outline_target
+        BasicBlock outline_target  # shared body for an outline_result_call or tail branch
         uint length
         ulonglong address
 
@@ -114,6 +114,9 @@ ISA contract:
                 -> Iterator[DecodedFlow]
         pointer_size: int
         function is_outlinable(instruction) -> bool
+        function is_call_outlinable(instruction) -> bool
+        function outline_tail(block) -> (first_start, last_start) | None
+        function make_tail_branch() -> Instruction
         function can_reorder_across(instruction) -> bool
         function add_extra_stack_space(instruction, pointer_size) -> Instruction
         function make_call_instruction() -> Instruction
@@ -146,6 +149,28 @@ ISA contract:
         instruction's final length.  make_return_instruction returns the return
         used to end a shared block.  The outliner patches the call's target with
         set_instruction_target after placing the shared block.
+
+        is_outlinable must hold for every extracted instruction.
+        is_call_outlinable restricts the call matcher to the subset safe
+        to consider under a new link. It defaults to is_outlinable.
+        The call also needs the region proof below.
+
+        outline_tail defaults to None. It may return an inclusive interval
+        of instruction indices where a shareable suffix can start. The
+        suffix must end in the exact make_return_instruction encoding.
+        Match every instruction in order, including duplicates. Replace
+        the suffix and return with make_tail_branch, a direct BRANCH of
+        the same length and reach as the outline call. It has exactly one
+        successor and preserves all state except the PC. Use one copy of
+        the body with no stack bias, followed by one matching return.
+        Reject a relocation that changes any body bytes.
+
+        Cortex-M3, AArch64 and PowerPC allow this form in single-block
+        functions with a supported SP-relative data access. The transfer
+        leaves the stack pointer and link register unchanged. The same
+        operations run in the same order, including any frame restore.
+        A fault sees the original effective address and register values
+        at the relocated instruction PC.
 
         make_outline_skip normally returns None so the remaining code can
         move up. To preserve later instruction addresses, it can emit a
@@ -214,12 +239,12 @@ ISA contract:
         link or address value. Calls into the function interior and other
         PC-relative data forms exclude the function from outlining.
 
-        On Cortex-M3, BL writes LR and leaves SP alone. The outlined window
+        On Cortex-M3, BL writes LR and leaves SP alone. A BL-based window
         must neither read nor write LR. The reordered continuation and all
         successor paths must leave the old LR dead. An unpredicated link
         write or an ABI return through the stack can end the proof.
 
-        On AArch64, BL writes X30 and leaves SP alone. The outlined window
+        On AArch64, BL writes X30 and leaves SP alone. A BL-based window
         must neither read nor write X30. Every continuation must overwrite
         the old value before reading it or return through a different
         register.

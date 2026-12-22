@@ -90,7 +90,8 @@ def test_a64_outline_requires_x30_dead_on_every_path(tmp_path, suffix, accepted)
 def test_a64_outline_rejects_unsafe_instructions(tmp_path, source):
     isa = create_isa("aarch64")
     instruction = isa.disassemble(Image(section(build(tmp_path, source, "unsafe"))), BASE)
-    assert not isa.is_outlinable(instruction)
+    assert not isa.is_call_outlinable(instruction)
+    assert isa.is_outlinable(instruction) == (source == "ldr x0,[sp]")
     assert not isa.can_reorder_across(instruction)
 
 

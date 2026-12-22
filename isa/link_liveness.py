@@ -2,9 +2,75 @@
 
 from __future__ import annotations
 
+from abc import abstractmethod
 from collections.abc import Callable, Mapping, Sequence
+from enum import Enum, auto
 
-from ir import AddressKind, Function, Instruction, InstructionType
+from ir import Address, AddressKind, BasicBlock, Function, Instruction, InstructionType
+from isa.isa import ISA
+
+
+class TailOperation(Enum):
+    STACK_ACCESS = auto()
+    FRAME_RESTORE = auto()
+
+
+class LinkRegisterISA(ISA):
+    """Share faulting stack accesses only by branching to an identical suffix."""
+
+    @abstractmethod
+    def is_call_outlinable(self, instruction: Instruction) -> bool: ...
+
+    @abstractmethod
+    def _tail_operation(self, instruction: Instruction) -> TailOperation | None: ...
+
+    @abstractmethod
+    def _valid_outline_context(self, function: Function, by_address: dict[int, Instruction]) -> bool: ...
+
+    @abstractmethod
+    def _link_is_dead(self, instruction: Instruction) -> bool | None: ...
+
+    def is_outlinable(self, instruction: Instruction) -> bool:
+        return self.is_call_outlinable(instruction) or (
+            not instruction.context_dependent
+            and instruction.flows_to == [Address.absolute(instruction.address + instruction.length)]
+            and self._tail_operation(instruction) is not None
+        )
+
+    def can_reorder_across(self, instruction: Instruction) -> bool:
+        return self.is_call_outlinable(instruction)
+
+    def can_outline_region(
+        self, function: Function, block: BasicBlock, instructions: list[Instruction],
+        window_start: int, window_length: int,
+    ) -> bool:
+        end = window_start + window_length
+        if not 0 <= window_start < end <= len(instructions) or not all(
+            self.is_call_outlinable(item) for item in instructions[window_start:end]
+        ):
+            return False
+        by_address = {i.address: i for bb in function.basic_blocks for i in bb.instructions}
+        return self._valid_outline_context(function, by_address) and link_dead_after_window(
+            instructions, end, by_address, self._link_is_dead,
+        )
+
+    def outline_tail(self, block: BasicBlock) -> tuple[int, int] | None:
+        function, items = block.containing_function, block.instructions
+        if (function is None or len(function.basic_blocks) != 1 or not items
+                or items[-1].type is not InstructionType.RET
+                or items[-1].original_data != self.make_return_instruction().original_data):
+            return None
+        # The branch preserves LR. Execute the suffix in its original
+        # order and include an access beyond the frame restore itself.
+        latest = None
+        start = len(items) - 1
+        while start and self.is_outlinable(items[start - 1]):
+            start -= 1
+            if latest is None and self._tail_operation(items[start]) is TailOperation.STACK_ACCESS:
+                latest = start
+        if latest is None or not self._valid_outline_context(function, {i.address: i for i in items}):
+            return None
+        return start, latest
 
 
 def arm_needs_outline_skip(function: Function, resume: int) -> bool:

@@ -305,6 +305,14 @@ optimizers/outliner.py:
         each subset by net savings at the sites that pass the ISA checks.
         Keep full matches first during layout retries and target placement.
 
+        For an ISA with outline_tail, group eligible endings by the exact
+        sequence from the last supported stack access through the return.
+        Extend left while all instructions match within the proven limits.
+        A direct non-linking branch replaces each entire ending, including
+        its return. Charge one shared body and return plus every branch.
+        Choose the ending only if it saves more than all displaced calls.
+        Preserve instruction order and bytes with no stack adjustment.
+
         if extracted_instructions or basic_blocks_to_regenerate are empty:
             return failure
         
@@ -380,7 +388,7 @@ optimizers/outliner.py:
         bb_match = map from basic_block -> int best_matches
 
         for each instruction in this basic block:
-            if isa.is_outlinable(instruction):
+            if isa.is_call_outlinable(instruction):
                 add 1 to each basic block in instruction_map[instruction]
 
         reduced_bb_match = throw away all basic blocks where the savings formula above is <= 0.

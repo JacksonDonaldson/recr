@@ -101,6 +101,8 @@ class Instruction:
     its context is preserved, as with a PowerPC call kept at its original PC.
     The outliner can also pin an otherwise relocatable instruction based on
     its target, as with a recursive ARM call to the function entry.
+    A synthesized outline call has a continuation. A BRANCH with an
+    outline_target transfers to a shared function ending without linking.
     """
 
     original_data: bytes

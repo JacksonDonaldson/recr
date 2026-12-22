@@ -127,6 +127,12 @@ once the backend implements the following behavior.
   call's effects on the reordered window and its control-flow paths in
   `can_outline_region`. Prove that any register or stack slot the call
   overwrites is dead where it is overwritten or that its value is preserved.
+- For instructions that can move only in a shared ending, restrict
+  `is_call_outlinable` and `can_reorder_across`. Use `outline_tail` and
+  `make_tail_branch` to preserve the incoming link and stack state.
+  Check the effects of faults as well as successful execution. The
+  [stack tests](../test/optimizers/test_stack_tails.py) verify the branch,
+  exact suffix bytes, register effects and rejection paths.
 - Use `add_extra_stack_space` to preserve effective addresses if the call
   changes the stack pointer. It can return the instruction directly when the
   stack pointer is unaffected. Reject an adjustment that changes instruction

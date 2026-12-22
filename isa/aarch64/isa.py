@@ -16,12 +16,12 @@ from isa.aarch64.encoding import (
     ADDRESS_MASK, ADR, ADRP, BRANCH26, LITERAL, PAGE_MASK, branch_immediate, check_address,
     data_immediate, jump, load_store_scale,
 )
-from isa.isa import DecodedFlow, ISA
-from isa.link_liveness import arm_needs_outline_skip, link_dead_after_window
+from isa.isa import DecodedFlow
+from isa.link_liveness import LinkRegisterISA, TailOperation, arm_needs_outline_skip
 
 if TYPE_CHECKING:
     from binary.binary import Binary
-    from ir import BasicBlock, Function
+    from ir import Function
 
 
 def _register(name: str, size: int = 8) -> StateSpace:
@@ -274,7 +274,7 @@ def _valid_operands(insn: CsInsn) -> bool:
     return True
 
 
-class AArch64ISA(ISA):
+class AArch64ISA(LinkRegisterISA):
     name = "aarch64"
     pointer_size = 8
     track_interior_references = True
@@ -409,6 +409,19 @@ class AArch64ISA(ISA):
     def make_return_instruction(self) -> Instruction:
         return self._instruction(self._decode(_RET, 0))
 
+    def make_tail_branch(self) -> Instruction:
+        return self._instruction(self._decode(jump(0, 0), 0))
+
+    def _tail_operation(self, instruction: Instruction) -> TailOperation | None:
+        word = int.from_bytes(instruction.original_data, "little")
+        # Unsigned-offset STR/LDR Wt or Xt, [sp, #imm], without writeback.
+        if word & 0xBF8003E0 == 0xB90003E0 and word & 31 != 30:
+            return TailOperation.STACK_ACCESS
+        # LDP x29,x30,[sp],#positive
+        if word & 0xFFE07FFF == 0xA8C07BFD and word & 0x1F8000:
+            return TailOperation.FRAME_RESTORE
+        return None
+
     def make_outline_skip(self, function: Function, address: int, resume: int) -> Instruction | None:
         if not arm_needs_outline_skip(function, resume):
             return None
@@ -424,7 +437,7 @@ class AArch64ISA(ISA):
         bounds = self.jump_displacement_range()
         return ((max(0, first + bounds.minimum), min(ADDRESS_MASK & ~3, last + bounds.maximum)),)
 
-    def is_outlinable(self, instruction: Instruction) -> bool:
+    def is_call_outlinable(self, instruction: Instruction) -> bool:
         if (
             instruction.context_dependent or instruction.type not in _STRAIGHT
             or instruction.flows_to != [Address.absolute(instruction.address + 4)]
@@ -443,24 +456,10 @@ class AArch64ISA(ISA):
             or word & 0x1F000000 == 0x1B000000
         )
 
-    def can_reorder_across(self, instruction: Instruction) -> bool:
-        return self.is_outlinable(instruction)
-
     def add_extra_stack_space(self, instruction: Instruction, pointer_size: int) -> Instruction:
         return instruction
 
-    def can_outline_region(
-        self, function: Function, block: BasicBlock, instructions: list[Instruction],
-        window_start: int, window_length: int,
-    ) -> bool:
-        end = window_start + window_length
-        if not 0 <= window_start < end <= len(instructions) or not all(
-            self.is_outlinable(item) for item in instructions[window_start:end]
-        ):
-            return False
-        by_address = {
-            item.address: item for basic_block in function.basic_blocks for item in basic_block.instructions
-        }
+    def _valid_outline_context(self, function: Function, by_address: dict[int, Instruction]) -> bool:
         moves = _WideMoves()
         limit = function.start_address + function.length
         for item in by_address.values():
@@ -481,7 +480,7 @@ class AArch64ISA(ISA):
         interior = set(by_address) - {function.start_address}
         if next(moves.references(interior), None) is not None:
             return False
-        return link_dead_after_window(instructions, end, by_address, self._link_is_dead)
+        return True
 
     def _link_is_dead(self, instruction: Instruction) -> bool | None:
         if _LINK in instruction.depends_on:

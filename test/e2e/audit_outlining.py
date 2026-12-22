@@ -31,24 +31,32 @@ def required_families(name: str) -> set[str]:
     framed = {"small", "large", "register", "branch", "returns", "loop"}
     if name.startswith("riscv"):
         return framed | {"bare", "recursive", "stack", "varied", "direct", "indirect", "context"}
-    return framed | {"direct", "indirect", "before", "between", "recursive", "context"}
+    return framed | {"direct", "indirect", "before", "between", "recursive", "context", "stack"}
 
 
 def _compiler_opportunities(functions: list[Function], isa: ISA) -> int:
     """Count functions with a profitable, identical contiguous run before layout."""
     runs: dict[bytes, set[int]] = defaultdict(set)
+    tails: dict[bytes, set[int]] = defaultdict(set)
     for fn in functions:
         for block in fn.basic_blocks:
             items = block.instructions
+            bounds = isa.outline_tail(block)
+            if bounds is not None:
+                for start in range(bounds[0], bounds[1] + 1):
+                    tails[b"".join(i.original_data for i in items[start:])].add(fn.start_address)
             for start in range(len(items)):
                 data = b""
                 for i in range(start, len(items)):
-                    if not isa.is_outlinable(items[i]):
+                    if not isa.is_call_outlinable(items[i]):
                         break
                     data += items[i].original_data
                     if isa.can_outline_region(fn, block, items, start, i - start + 1):
                         runs[data].add(fn.start_address)
     candidates = set()
+    for data, sites in tails.items():
+        if len(sites) * (len(data) - isa.call_instruction_length()) > len(data):
+            candidates.update(sites)
     for data, sites in runs.items():
         savings = len(sites) * (len(data) - isa.call_instruction_length())
         if savings > len(data) + isa.ret_instruction_length():
@@ -69,8 +77,11 @@ def _windows(uplifter: Uplifter, symbols: dict[str, int]) -> tuple[dict[int, set
         assert sum(i.length for i in selected) == end - start
         windows[fn.start_address] = {i.address for i in selected}
         offset = block.instructions.index(selected[0])
+        bounds = isa.outline_tail(block)
         if not all(isa.is_outlinable(i) for i in selected):
             results["instruction"] += 1
+        elif bounds is not None and bounds[0] <= offset:
+            results["accepted"] += 1
         elif not isa.can_outline_region(fn, block, block.instructions, offset, len(selected)):
             results["region"] += 1
         else:
@@ -131,8 +142,14 @@ def audit_family(
         for block, index in layout.call_sites:
             call = block.instructions[index]
             flow = isa.decode_flows(image, call.address)
-            assert flow.type is InstructionType.CALL
-            assert flow.flows_to == (call.outline_target.start_location, Address.absolute(call.address + call.length))
+            if call.type is InstructionType.BRANCH:
+                assert flow.type is InstructionType.BRANCH and flow.flows_to == (call.outline_target.start_location,)
+                offset = call.address - address
+                tail = baseline[address][offset:]
+                assert image.read(flow.flows_to[0].value, len(tail)) == tail
+            else:
+                assert flow.type is InstructionType.CALL
+                assert flow.flows_to == (call.outline_target.start_location, Address.absolute(call.address + call.length))
     for start, data in baseline.items():
         if not any(r.start == start for r in rewrites):
             assert image.read(start, len(data)) == data

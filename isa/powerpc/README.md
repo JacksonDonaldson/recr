@@ -75,6 +75,12 @@ and reservation instructions exclude the function. Address recovery
 follows link values through MFLR until another link branch or MTLR
 replaces LR.
 
+In single-block functions ending in BLR, a non-linking B can share
+identical endings with displacement-based LWZ/STW or PPC64 LD/STD
+accesses through r1. The shared ending may include the r0 reload,
+positive stack adjustment and MTLR r0. Every access retains its original
+offset, order and register state, including LR on a fault.
+
 Known interior references, ELFv2 local entries and runtime unwind
 coverage also restrict outlining.
 

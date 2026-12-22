@@ -13,9 +13,9 @@ Measure net bytes reclaimed and keep the paired unsafe cases intact.
   their PCs and exclude calls into the function interior.
 - [x] **PowerPC** — Outline before and between calls. Keep original
   link values and synchronization barriers in place with a skip branch.
-- [ ] **ARM and PowerPC stack accesses** — Prove when stack-relative
-  loads and stores can move without changing effective addresses or
-  exposing the temporary link register on faults.
+- [x] **ARM and PowerPC stack accesses** — Use non-linking branches to
+  identical endings in single-block functions. Preserve effective
+  addresses and the link register even if a load or store faults.
 - [ ] **PPC64 ELFv2** — Preserve both global and local entry behavior,
   including TOC setup, when compacting functions with local entries.
 - [ ] **RISC-V** — Investigate pre-call windows where the callee can be
