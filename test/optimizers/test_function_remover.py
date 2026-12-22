@@ -8,13 +8,12 @@ import pytest
 
 from ir import Address, FreeSpace, Function, Reference
 from optimizers import function_remover
-from test.uplift_sample import uplift_sample
 
 
 @pytest.fixture(scope="module")
-def optimized_sample():
+def optimized_sample(uplifted_sample):
     """Return the sample after xref recovery and function removal."""
-    parsed, binary, uplifter = uplift_sample()
+    parsed, binary, uplifter = uplifted_sample
     uplifter.build_xrefs()
     free_space = function_remover.run_optimizer(binary, uplifter, uplifter.isa)
     return parsed, uplifter, free_space
@@ -32,8 +31,8 @@ def test_unreferenced_function_is_marked_as_free_space(
     parsed, uplifter, free_space = optimized_sample
     unused = _function(parsed, "unreferenced_function")
 
-    assert unused.start_address == 0x401B8E
-    assert unused.length == 0x34
+    assert unused.start_address == uplifter.binary.symbol_address(unused.name)
+    assert unused.length > 0
     assert unused.incoming_references == []
 
     entry = Address.absolute(unused.start_address)

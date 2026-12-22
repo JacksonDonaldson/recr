@@ -13,7 +13,7 @@ license-files = ["LICENSE", "UNLICENSE", "LICENSE-Ghidra", "NOTICE-Ghidra"]
 dependencies = ["capstone==6.0.0a11", "pyelftools>=0.31", "PyYAML>=6.0"]
 
 [project.optional-dependencies]
-test = ["pytest>=8.0"]
+test = ["pytest>=8.0", "unicorn>=2,<3", "ziglang==0.17.1"]
 
 [project.scripts]
 codezip = "codezip:main"

@@ -21,7 +21,6 @@ from ir import (
 )
 from isa import create_isa
 from optimizers import function_remover, outliner
-from test.uplift_sample import uplift_sample
 from uplifter import Uplifter
 
 RAX = StateSpace(StateSpaceKind.REGISTER, "RAX", 8)
@@ -239,9 +238,9 @@ def test_red_zone_outliner_leaves_unsafe_sites_unchanged(
 
 
 @pytest.fixture(scope="module")
-def sample_matches():
+def sample_matches(uplifted_sample):
     """Return matches from the real sample without modifying it."""
-    parsed, binary, uplifter = uplift_sample()
+    parsed, binary, uplifter = uplifted_sample
     uplifter.build_xrefs()
     function_remover.run_optimizer(binary, uplifter, uplifter.isa)
     result = outliner.extract_instruction_regions(
@@ -492,9 +491,8 @@ def test_sample_outliner_selects_the_shared_mix_expression(
     assert {
         (space.start.value, space.size) for space in result.free_space
     } == {
-        (0x401BDF, 0x8),
-        (0x401C04, 0x8),
-        (0x401C29, 0x8),
+        (block.containing_function.start_address + block.containing_function.length - 8, 8)
+        for block in match.blocks
     }
 
 

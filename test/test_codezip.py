@@ -8,34 +8,49 @@ import re
 import shutil
 import subprocess
 
+import pytest
 import yaml
 
 from binary.binary import Binary
 from binary.permissions import PermissionRange
 from codezip import _render_receipt, build_arg_parser, main, run_pipeline
+from input_parser import parse_re_file
 from ir import Address, FreeSpace
 
-GHIDRA_XML = Path(__file__).parent / "fixtures" / "sample_ghidra.xml"
-YAML_EXPORT = GHIDRA_XML.with_suffix(".yaml")
-
-# Ranges freed by the unreferenced-function pass and the outliner.
-FREE_RANGES = (
-    (0x4010A0, 0x5),
-    (0x401B9C, 0x26),
-    (0x401BDF, 0x8),
-    (0x401C04, 0x8),
-    (0x401C29, 0x8),
-)
-
-# Live code rewritten by outlining: the shared block and its three callers.
-MODIFIED_RANGES = (
-    (0x401B8E, 0xE),
-    (0x401BC2, 0x1D),
-    (0x401BE7, 0x1D),
-    (0x401C0C, 0x1D),
-)
-
 SHARED_BLOCK = bytes.fromhex("897dfc8b45fc01c083c00389c7c3")
+MIX_CALLERS = ("mix_a", "mix_b", "mix_c")
+
+
+@pytest.fixture(scope="module")
+def sample_ranges(sample_xml: Path) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """Expected ranges from the input functions and the known shared expression."""
+    functions = {f.name: f for f in parse_re_file(str(sample_xml)).functions}
+    # The startup objects may supply multiple unused static PIE helpers.
+    freed = [
+        (f.start_address, f.length) for f in functions.values()
+        if f.name.startswith("_dl_relocate_static_pie")
+    ]
+    unused = functions["unreferenced_function"]
+    shared_size = len(SHARED_BLOCK)
+    modified = [(unused.start_address, shared_size)]
+    freed.append((unused.start_address + shared_size, unused.length - shared_size))
+
+    # A five-byte call replaces the expression, excluding the shared ret.
+    saved = shared_size - 1 - 5
+    for name in MIX_CALLERS:
+        caller = functions[name]
+        modified.append((caller.start_address, caller.length - saved))
+        freed.append((caller.start_address + caller.length - saved, saved))
+    return sorted(freed), sorted(modified)
+
+
+@pytest.fixture(scope="module")
+def expected_receipt(sample_ranges) -> dict:
+    freed, modified = sample_ranges
+    return {
+        "freed": [{"address": address, "length": length, "permissions": "rx"} for address, length in freed],
+        "modified": [{"address": address, "length": length} for address, length in modified],
+    }
 
 
 def test_verbose_defaults_to_disabled() -> None:
@@ -90,47 +105,51 @@ def test_receipt_takes_a_path() -> None:
 
 
 def test_pipeline_writes_binary_with_free_space_filled(
-    caplog, capsys, sample_elf: Path, tmp_path: Path
+    caplog, capsys, sample_elf: Path, sample_xml: Path, sample_ranges, tmp_path: Path
 ) -> None:
     caplog.set_level(logging.DEBUG, logger="codezip")
     output = tmp_path / "sample.codezip"
 
     result = main(
-        [str(sample_elf), str(GHIDRA_XML), "--verbose", "-o", str(output)]
+        [str(sample_elf), str(sample_xml), "--verbose", "-o", str(output)]
     )
 
     assert result == 0
-    assert "function main @ 0x40182b" in capsys.readouterr().out
+    freed, modified = sample_ranges
+    functions = parse_re_file(str(sample_xml)).functions
+    unused = next(f for f in functions if f.name == "unreferenced_function")
+    binary = Binary(sample_elf)
+    assert f"function main @ {binary.symbol_address('main'):#x}" in capsys.readouterr().out
 
-    assert "uplifted 44/45 function(s)" in caplog.text
+    # The startup stub falls through its declared extent and is skipped.
+    assert f"uplifted {len(functions) - 1}/{len(functions)} function(s)" in caplog.text
     assert "recovering cross-references" in caplog.text
     assert "incoming reference(s)" in caplog.text
     assert "removing unreferenced functions" in caplog.text
-    assert "marked 2 function(s) as free space" in caplog.text
+    assert f"marked {len(freed) - len(MIX_CALLERS)} function(s) as free space" in caplog.text
     assert (
-        "free space 0x401b8e (0x34 bytes): "
+        f"free space {unused.start_address:#x} ({unused.length:#x} bytes): "
         "unreferenced function unreferenced_function"
     ) in caplog.text
     assert re.search(
         r"selected 1 of \d+ outline match\(es\)", caplog.text
     )
-    assert "filling 5 free space range(s) with 0xff" in caplog.text
+    assert f"filling {len(freed)} free space range(s) with 0xff" in caplog.text
     assert f"writing modified binary to {output}" in caplog.text
 
     original = sample_elf.read_bytes()
     actual = output.read_bytes()
     assert len(actual) == len(original)
 
-    binary = Binary(sample_elf)
     expected = bytearray(original)
-    for address, size in FREE_RANGES:
+    for address, size in freed:
         offset = binary.virtual_to_file(address)
         expected[offset : offset + size] = b"\xff" * size
 
     # Everything outside the rewritten live-code ranges must match the
     # original apart from the freed ranges.
     modified_offsets: set[int] = set()
-    for address, size in MODIFIED_RANGES:
+    for address, size in modified:
         offset = binary.virtual_to_file(address)
         modified_offsets.update(range(offset, offset + size))
     for index, expected_byte in enumerate(expected):
@@ -138,27 +157,30 @@ def test_pipeline_writes_binary_with_free_space_filled(
             assert actual[index] == expected_byte
 
     # The shared block starts with the extracted expression and ends in ret.
-    shared_offset = binary.virtual_to_file(MODIFIED_RANGES[0][0])
+    shared_offset = binary.virtual_to_file(unused.start_address)
     assert (
         actual[shared_offset : shared_offset + len(SHARED_BLOCK)]
         == SHARED_BLOCK
     )
 
     # Each caller keeps its frame and replaces the expression with a call.
-    for address, _ in MODIFIED_RANGES[1:]:
+    for name in MIX_CALLERS:
+        address = binary.symbol_address(name)
         offset = binary.virtual_to_file(address)
-        assert actual[offset + 0xC] == 0xE8
+        call = actual[offset + 0xC : offset + 0x11]
+        assert call[0] == 0xE8
+        assert address + 0x11 + int.from_bytes(call[1:], "little", signed=True) == unused.start_address
 
 
 def test_outline_report_prints_matches_and_exits(
-    capsys, sample_elf: Path, tmp_path: Path
+    capsys, sample_elf: Path, sample_xml: Path, tmp_path: Path
 ) -> None:
     output = tmp_path / "sample.codezip"
 
     result = main(
         [
             str(sample_elf),
-            str(GHIDRA_XML),
+            str(sample_xml),
             "-o",
             str(output),
             "--report-outline-matches",
@@ -176,7 +198,7 @@ def test_outline_report_prints_matches_and_exits(
 
 
 def test_receipt_records_freed_and_modified_ranges(
-    sample_elf: Path, tmp_path: Path
+    sample_elf: Path, sample_xml: Path, expected_receipt, tmp_path: Path
 ) -> None:
     output = tmp_path / "sample.codezip"
     receipt = tmp_path / "sample.receipt.yaml"
@@ -184,7 +206,7 @@ def test_receipt_records_freed_and_modified_ranges(
     result = main(
         [
             str(sample_elf),
-            str(GHIDRA_XML),
+            str(sample_xml),
             "-o",
             str(output),
             "--receipt",
@@ -193,43 +215,26 @@ def test_receipt_records_freed_and_modified_ranges(
     )
 
     assert result == 0
-    assert receipt.read_text(encoding="utf-8") == (
-        "freed:\n"
-        "  - address: 0x4010a0\n"
-        "    length: 0x5\n"
-        "    permissions: rx\n"
-        "  - address: 0x401b9c\n"
-        "    length: 0x26\n"
-        "    permissions: rx\n"
-        "  - address: 0x401bdf\n"
-        "    length: 0x8\n"
-        "    permissions: rx\n"
-        "  - address: 0x401c04\n"
-        "    length: 0x8\n"
-        "    permissions: rx\n"
-        "  - address: 0x401c29\n"
-        "    length: 0x8\n"
-        "    permissions: rx\n"
-        "modified:\n"
-        "  - address: 0x401b8e\n"
-        "    length: 0xe\n"
-        "  - address: 0x401bc2\n"
-        "    length: 0x1d\n"
-        "  - address: 0x401be7\n"
-        "    length: 0x1d\n"
-        "  - address: 0x401c0c\n"
-        "    length: 0x1d\n"
-    )
+    assert yaml.safe_load(receipt.read_text(encoding="utf-8")) == expected_receipt
 
 
 def test_yaml_and_ghidra_produce_the_same_sample_output(
-    sample_elf: Path, tmp_path: Path,
+    sample_elf: Path, sample_xml: Path, tmp_path: Path,
 ) -> None:
+    parsed = parse_re_file(str(sample_xml))
+    sample_yaml = tmp_path / "sample.yaml"
+    sample_yaml.write_text(yaml.safe_dump({
+        "isa": parsed.isa,
+        "functions": {
+            f.name: {"start_address": f.start_address, "file_offset": f.file_offset, "length": f.length}
+            for f in parsed.functions
+        },
+    }))
     xml_output, yaml_output = tmp_path / "from-xml", tmp_path / "from-yaml"
     xml_receipt, yaml_receipt = tmp_path / "xml.receipt.yaml", tmp_path / "yaml.receipt.yaml"
     for export, output, receipt in (
-        (GHIDRA_XML, xml_output, xml_receipt),
-        (YAML_EXPORT, yaml_output, yaml_receipt),
+        (sample_xml, xml_output, xml_receipt),
+        (sample_yaml, yaml_output, yaml_receipt),
     ):
         assert main([
             str(sample_elf), str(export), "-o", str(output), "--receipt", str(receipt),
@@ -242,21 +247,21 @@ def test_yaml_and_ghidra_produce_the_same_sample_output(
     assert (rewritten.stdout, rewritten.stderr) == (original.stdout, original.stderr)
 
 
-def test_in_memory_pipeline_captures_receipt_and_rewrites_without_writes(sample_elf: Path, tmp_path: Path) -> None:
+def test_in_memory_pipeline_captures_receipt_and_rewrites_without_writes(
+    sample_elf: Path, sample_xml: Path, sample_ranges, expected_receipt, tmp_path: Path,
+) -> None:
     output, receipt_path = tmp_path / "image", tmp_path / "receipt.yaml"
     options = build_arg_parser().parse_args([
-        str(sample_elf), str(GHIDRA_XML), "-o", str(output), "--receipt", str(receipt_path),
+        str(sample_elf), str(sample_xml), "-o", str(output), "--receipt", str(receipt_path),
     ])
     image = Binary(sample_elf)
     receipt = {}
     assert run_pipeline(options, binary=image, in_memory_receipt=receipt) == 0
-    assert receipt == {
-        "freed": [{"address": address, "length": length, "permissions": "rx"} for address, length in FREE_RANGES],
-        "modified": [{"address": address, "length": length} for address, length in MODIFIED_RANGES],
-    }
+    assert receipt == expected_receipt
+    freed, _ = sample_ranges
     assert not output.exists() and not receipt_path.exists()
-    assert image.read(MODIFIED_RANGES[0][0], len(SHARED_BLOCK)) == SHARED_BLOCK
-    for address, length in FREE_RANGES:
+    assert image.read(image.symbol_address("unreferenced_function"), len(SHARED_BLOCK)) == SHARED_BLOCK
+    for address, length in freed:
         assert image.read(address, length) == b"\xff" * length
 
 
@@ -313,32 +318,33 @@ def test_receipt_sorts_ranges_by_address() -> None:
 
 
 def test_default_output_is_binary_path_plus_codezip(
-    sample_elf: Path, tmp_path: Path
+    sample_elf: Path, sample_xml: Path, tmp_path: Path
 ) -> None:
     binary = tmp_path / "sample"
     shutil.copyfile(sample_elf, binary)
 
-    result = main([str(binary), str(GHIDRA_XML)])
+    result = main([str(binary), str(sample_xml)])
 
     assert result == 0
     assert (tmp_path / "sample.codezip").is_file()
 
 
 def test_non_verbose_mode_does_not_pretty_print(
-    capsys, sample_elf: Path, tmp_path: Path
+    capsys, sample_elf: Path, sample_xml: Path, sample_ranges, tmp_path: Path
 ) -> None:
     result = main(
-        [str(sample_elf), str(GHIDRA_XML), "-o", str(tmp_path / "out")]
+        [str(sample_elf), str(sample_xml), "-o", str(tmp_path / "out")]
     )
 
     assert result == 0
     captured = capsys.readouterr()
     assert captured.out == ""
-    remaining = sum(size for _, size in FREE_RANGES)
+    freed, _ = sample_ranges
+    remaining = sum(size for _, size in freed)
     used = len(SHARED_BLOCK)
     assert captured.err.splitlines()[-1] == (
         f"codezip reclaimed {remaining + used} bytes, used {used} bytes for outlined code, "
-        f"and left {remaining} bytes free in {len(FREE_RANGES)} ranges."
+        f"and left {remaining} bytes free in {len(freed)} ranges."
     )
 
 
@@ -459,11 +465,13 @@ def test_pipeline_preserves_switch_cases_and_overlapping_functions(tmp_path: Pat
     assert yaml.safe_load(receipt.read_text()) == {"freed": [{"address": 0x401006, "length": 1, "permissions": "rx"}]}
 
 
-def test_receipt_write_error_reports_published_binary(capsys, sample_elf: Path, tmp_path: Path) -> None:
+def test_receipt_write_error_reports_published_binary(
+    capsys, sample_elf: Path, sample_xml: Path, tmp_path: Path,
+) -> None:
     output = tmp_path / "out.elf"
     receipt = tmp_path / "missing" / "receipt.yaml"
 
-    assert main([str(sample_elf), str(GHIDRA_XML), "-o", str(output), "--receipt", str(receipt)]) == 1
+    assert main([str(sample_elf), str(sample_xml), "-o", str(output), "--receipt", str(receipt)]) == 1
     assert f"codezip: error: modified binary written to {output}, but cannot write receipt to {receipt}" in capsys.readouterr().err
     assert output.is_file()
     assert not receipt.exists()

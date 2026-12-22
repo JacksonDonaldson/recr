@@ -123,12 +123,18 @@ Run the listed end-to-end targets with `make -C test <target>`.
 
 ## Setup and checks
 
+See the [test setup guide](test/setup.md) for non-CUDA dependencies on
+x86-64 Fedora, Debian and Ubuntu. Use `./install.sh --check` to verify the
+installed tools. Source the environment in each shell before testing.
+
 ```sh
-python -m pip install -e '.[test]'
-python -m pytest -q
+./install.sh
+source .venv/test-env
+python -m pytest -q --ignore=test/gpu
 ```
 
-CUDA acceleration is optional for the CLI. The GPU tests require `nvcc`
+Use `python -m pytest -q` to include the GPU suite. CUDA acceleration is
+optional for the CLI. The GPU tests require `nvcc`
 and access to a CUDA device. The backend loads the shared library built from
 `gpu/kernels.cu` using `ctypes`. Both the kernel build and
 the parsed SLEIGH specification are cached under the system temporary
@@ -174,18 +180,13 @@ make -C test ghidra-xml
 # writes test/build/sample_ghidra.xml
 ```
 
-The x86-64 recr tests analyze the standard and extended sample ELFs separately
-with headless Ghidra. Pytest keeps their XML exports in temporary directories.
-Set `GHIDRA_HOME` to override the default `~/opt/ghidra` installation.
-Parser tests continue to use pinned exports.
+Use the session `sample_xml` fixture with `sample_elf`. The extended x86-64
+and RV64 recr samples each get their own headless Ghidra analysis. Pytest
+keeps the exports in temporary directories. Set `GHIDRA_HOME` to override
+the default `~/opt/ghidra` installation. Parser tests use pinned exports.
 
-Ghidra 12.2 requires JDK 25. On the current development machine:
-
-- Ghidra: `~/opt/ghidra`
-- JDK 25: `~/opt/jdk-25`
-- `JAVA_HOME_OVERRIDE` is set in Ghidra's `support/launch.properties`
-
-Override `GHIDRA_HOME` on the make command line if Ghidra lives elsewhere.
+Ghidra 12.2 requires JDK 25. The installer records both `GHIDRA_HOME`
+and `JAVA_HOME` in `.venv/test-env`.
 
 Run the opt-in end-to-end pcre2 check (Ghidra, network on first run, about
 4 minutes):
@@ -261,7 +262,7 @@ make -C test e2e-aarch64
 - Use `tmp_path` for malformed or temporary inputs; do not write into the repo.
 - Do not use blanket module-level skips. Mark individual pending tests.
 - If `test/sample.c` changes, rebuild it and regenerate the Ghidra and
-  equivalent YAML fixtures, including the RV64 Ghidra metadata used by recr.
+  equivalent YAML fixtures, including the RV64 Ghidra metadata.
 - Generated fixtures must not contain machine-specific paths, usernames, or
   timestamps. Sanitize them before committing.
 - Run tests for the affected behavior. Run the full suite with

@@ -19,7 +19,7 @@ import yaml
 
 from run_e2e import (
     Layout, PCRE2_COMMIT, PROJECT_ROOT, X86_LAYOUT, Target, _checkout, _fail, _ghidra_export,
-    _git_head, _layout, _prepare_dirs, _read_receipt, _run, _target, _verify_codezipped,
+    _git_head, _layout, _prepare_dirs, _read_receipt, _run, _target, _verify_codezipped, pcre2_cmake_flags,
 )
 from binary.binary import Binary
 from binary.pe import GUARD_CF, GUARD_FUNCTION_TABLE, LOAD_CONFIG, GuardCF, PE
@@ -143,8 +143,10 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
     _run([
         "cmake", "-S", str(layout.source), "-B", str(build),
         f"-DCMAKE_C_COMPILER={';'.join(cmake_compiler)}",
-        f"-DCMAKE_C_FLAGS={shlex.join(build_flags)}", *options,
+        pcre2_cmake_flags(build_flags, cortex_m3=arm), *options,
         "-DPCRE2_BUILD_TESTS=OFF", "-DPCRE2_BUILD_PCRE2GREP=OFF",
+        # We link pcre2test ourselves, without the optional interactive shell.
+        "-DPCRE2_SUPPORT_LIBREADLINE=OFF",
         "-DPCRE2_SUPPORT_JIT=OFF", "-DBUILD_SHARED_LIBS=OFF", "-DBUILD_STATIC_LIBS=ON",
     ], cwd=layout.root, log_name="configure.log", logs=layout.logs)
     _run([
@@ -359,9 +361,9 @@ def _typed_export(layout: Layout, binary: Path, arch: str, compiler: list[str],
     definition.set("DATATYPE", "unsigned int")
 
     if pe:
-        imported = ET.SubElement(functions, "FUNCTION", NAME="<EXTERNAL>::IsDBCSLeadByteEx", ENTRY_POINT="EXTERNAL:1")
-        ET.SubElement(imported, "RETURN_TYPE", DATATYPE="int")
-        ET.SubElement(imported, "TYPEINFO_CMT").text = "int IsDBCSLeadByteEx(unsigned int, unsigned char)"
+        imported = ET.SubElement(functions, "FUNCTION", NAME="<EXTERNAL>::GetLastError", ENTRY_POINT="EXTERNAL:1")
+        ET.SubElement(imported, "RETURN_TYPE", DATATYPE="DWORD")
+        ET.SubElement(imported, "TYPEINFO_CMT").text = "DWORD GetLastError(void)"
     ET.ElementTree(root).write(path, encoding="utf-8")
     return path
 

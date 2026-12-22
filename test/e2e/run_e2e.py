@@ -130,6 +130,15 @@ SOURCE_DIR = X86_LAYOUT.source
 RESULT_DIR = X86_LAYOUT.results
 
 
+def pcre2_cmake_flags(flags: tuple[str, ...], *, cortex_m3: bool) -> str:
+    """Set C flags for the upstream library build only."""
+    if cortex_m3:
+        # PCRE2 10.49 passes int32_t* to read_number(int*). ARM GCC uses
+        # 32-bit long for int32_t and GCC 14+ treats this warning as an error.
+        flags += ("-Wno-error=incompatible-pointer-types",)
+    return f"-DCMAKE_C_FLAGS={shlex.join(flags)}"
+
+
 def _target(arch: str) -> Target:
     if arch == X86_64:
         return Target(

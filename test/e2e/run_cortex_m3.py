@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import shlex
 import struct
 import subprocess
 import sys
@@ -15,7 +14,8 @@ from elftools.elf.elffile import ELFFile
 from grep_corpus import _subjects, _testdata_files, extract
 from run_e2e import (
     PCRE2_COMMIT, Binary, Layout, Target, X86_LAYOUT, _checkout, _fail, _ghidra_export, _git_head,
-    _layout, _parse_export, _prepare_dirs, _run, _verify_codezipped, _write_json, PROJECT_ROOT,
+    _layout, _parse_export, _prepare_dirs, _run, _verify_codezipped, _write_json, pcre2_cmake_flags,
+    PROJECT_ROOT,
 )
 from ir import Address, InstructionType
 from isa.cortex_m3 import CortexM3ISA
@@ -70,7 +70,7 @@ def _build(layout: Layout, compiler: str, *, cortex: bool) -> Path:
         configure.extend(("-DCMAKE_SYSTEM_NAME=Generic", "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY"))
     _run([
         "cmake", "-S", str(layout.source), "-B", str(build),
-        f"-DCMAKE_C_COMPILER={compiler}", f"-DCMAKE_C_FLAGS={shlex.join(flags)}",
+        f"-DCMAKE_C_COMPILER={compiler}", pcre2_cmake_flags(flags, cortex_m3=cortex),
         "-DPCRE2_BUILD_TESTS=OFF", "-DPCRE2_BUILD_PCRE2GREP=OFF", "-DPCRE2_SUPPORT_JIT=OFF",
         "-DBUILD_SHARED_LIBS=OFF", "-DBUILD_STATIC_LIBS=ON", *configure,
     ], cwd=layout.root, log_name=f"configure-{name}.log", logs=layout.logs)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from elftools.elf.elffile import ELFFile
 import pytest
 
 from ir import (
@@ -12,17 +13,10 @@ from ir import (
     InstructionType,
     Reference,
 )
-from test.uplift_sample import uplift_sample
 from uplifter import FunctionFallthroughError, Uplifter
 
 
-@pytest.fixture(scope="session")
-def uplifted_sample():
-    """Return the parsed sample, its binary, and a fully uplifted function map."""
-    return uplift_sample()
-
-
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="module")
 def cross_referenced_sample(uplifted_sample):
     """Return the uplifted sample after cross-reference recovery."""
     parsed, binary, uplifter = uplifted_sample
@@ -42,10 +36,28 @@ def _instructions(function: Function) -> list[Instruction]:
     ]
 
 
-def test_every_sample_function_is_uplifted(uplifted_sample) -> None:
+def _calls_to(parsed, caller: str, callee: str) -> list[Instruction]:
+    """Identify direct calls by their encoded displacement, independently of the IR edges."""
+    target = _function(parsed, callee).start_address
+    return [
+        ins for ins in _instructions(_function(parsed, caller))
+        if ins.original_data == b"\xe8" + (target - ins.address - 5).to_bytes(4, "little", signed=True)
+    ]
+
+
+def test_every_sample_function_is_uplifted(uplifted_sample, sample_elf) -> None:
     parsed, _, uplifter = uplifted_sample
 
-    assert len(parsed.functions) == 45
+    # Startup functions vary with the linker and libc. Check all 37 C functions.
+    with sample_elf.open("rb") as stream:
+        symbols = ELFFile(stream).get_section_by_name(".symtab")
+        functions = {
+            (s.name, s["st_value"], s["st_size"]) for s in symbols.iter_symbols()
+            if s["st_info"]["type"] == "STT_FUNC" and s["st_info"]["bind"] == "STB_GLOBAL"
+            and s["st_size"] and not s.name.startswith("_")
+        }
+    assert len(functions) == 37
+    assert functions <= {(f.name, f.start_address, f.length) for f in parsed.functions}
     assert len(uplifter.function_map) == len(parsed.functions)
 
     for function in parsed.functions:
@@ -136,54 +148,27 @@ def test_branches_split_basic_blocks(uplifted_sample) -> None:
     parsed, _, _ = uplifted_sample
     function = _function(parsed, "divide_safe")
 
-    assert [block.start_location for block in function.basic_blocks] == [
-        Address.absolute(0x40119B),
-        Address.absolute(0x4011AF),
-        Address.absolute(0x4011B6),
-        Address.absolute(0x4011BD),
-    ]
-    assert [
-        block.instructions[-1].address for block in function.basic_blocks
-    ] == [0x4011AD, 0x4011B4, 0x4011BA, 0x4011BE]
-
-    branch = next(
-        instruction
-        for instruction in _instructions(function)
-        if instruction.address == 0x4011AD
-    )
+    entry, zero, divide, join = function.basic_blocks
+    branch = entry.instructions[-1]
     assert branch.type is InstructionType.BRANCH
-    assert branch.flows_to == [
-        Address.absolute(0x4011B6),
-        Address.absolute(0x4011AF),
+    assert branch.flows_to == [divide.start_location, zero.start_location]
+    assert zero.start_location == Address.absolute(branch.address + branch.length)
+    assert zero.instructions[-1].flows_to == [join.start_location]
+    assert divide.instructions[-1].flows_to == [join.start_location]
+    assert join.instructions[0].flows_from == [
+        Address.absolute(zero.instructions[-1].address),
+        Address.absolute(divide.instructions[-1].address),
     ]
-
-    join = next(
-        instruction
-        for instruction in _instructions(function)
-        if instruction.address == 0x4011BD
-    )
-    assert join.flows_from == [
-        Address.absolute(0x4011B4),
-        Address.absolute(0x4011BA),
-    ]
+    assert join.instructions[-1].type is InstructionType.RET
 
 
 def test_calls_do_not_end_a_basic_block(uplifted_sample) -> None:
     parsed, _, _ = uplifted_sample
-    function = _function(parsed, "main")
-    containing_block = {
-        instruction.address: block
-        for block in function.basic_blocks
-        for instruction in block.instructions
-    }
-
-    call = next(
-        instruction
-        for instruction in _instructions(function)
-        if instruction.address == 0x40189E
-    )
+    call, = _calls_to(parsed, "main", "add")
     assert call.type is InstructionType.CALL
-    assert containing_block[0x40189E] is containing_block[0x4018A3]
+    block = next(b for b in _function(parsed, "main").basic_blocks if call in b.instructions)
+    following = block.instructions[block.instructions.index(call) + 1]
+    assert following.address == call.address + call.length
 
 
 def test_outgoing_references_cover_calls_branches_and_fallthrough(
@@ -192,72 +177,23 @@ def test_outgoing_references_cover_calls_branches_and_fallthrough(
     parsed, _, _ = uplifted_sample
 
     start = _function(parsed, "_start")
-    assert (
-        Reference(
-            Address.absolute(0x40108F), Address.unknown_nonlocal()
-        )
-        in start.outgoing_references
-    )
-    assert (
-        Reference(Address.absolute(0x401095), Address.absolute(0x401096))
-        in start.outgoing_references
-    )
+    call, = (ins for ins in _instructions(start) if ins.type is InstructionType.CALL)
+    assert Reference(Address.absolute(call.address), Address.unknown_nonlocal()) in start.outgoing_references
+    last = _instructions(start)[-1]
+    assert Reference(
+        Address.absolute(last.address), Address.absolute(start.start_address + start.length)
+    ) in start.outgoing_references
 
     printf = _function(parsed, "<EXTERNAL>::printf")
-    assert (
-        Reference(Address.absolute(0x401064), Address.unknown_local())
-        in printf.outgoing_references
-    )
+    jump = _instructions(printf)[-1]
+    assert jump.type is InstructionType.BRANCH
+    assert Reference(Address.absolute(jump.address), Address.unknown_local()) in printf.outgoing_references
 
-    main = _function(parsed, "main")
-    assert (
-        Reference(Address.absolute(0x40189E), Address.absolute(0x401156))
-        in main.outgoing_references
-    )
-
-
-def test_uplift_rejects_a_zero_length_function(uplifted_sample) -> None:
-    _, _, uplifter = uplifted_sample
-    function = Function(
-        name="empty",
-        file_offset=-1,
-        start_address=0x401156,
-        length=0,
-    )
-
-    with pytest.raises(ValueError, match="has no bytes"):
-        uplifter.uplift_function(function)
-    assert function.basic_blocks == []
-
-
-def test_uplift_rejects_instruction_past_function_end(
-    uplifted_sample,
-) -> None:
-    _, _, uplifter = uplifted_sample
-    function = Function(
-        name="truncated",
-        file_offset=-1,
-        start_address=0x401156,
-        length=1,
-    )
-
-    with pytest.raises(ValueError, match="extends past the function end"):
-        uplifter.uplift_function(function)
-    assert function.basic_blocks == []
-
-
-def test_uplift_rejects_unreachable_instructions(uplifted_sample) -> None:
-    _, _, uplifter = uplifted_sample
-    function = Function(
-        name="fragment",
-        file_offset=-1,
-        start_address=0x4011B4,
-        length=0x9,
-    )
-
-    with pytest.raises(ValueError, match="unreachable from entry"):
-        uplifter.uplift_function(function)
-    assert function.basic_blocks == []
+    add = _function(parsed, "add")
+    direct, = _calls_to(parsed, "main", "add")
+    assert Reference(
+        Address.absolute(direct.address), Address.absolute(add.start_address)
+    ) in _function(parsed, "main").outgoing_references
 
 
 class _CodeBinary:
@@ -272,6 +208,24 @@ class _CodeBinary:
         if offset < 0 or offset + length > len(self.data):
             raise ValueError(f"virtual address {address:#x} is not mapped")
         return self.data[offset : offset + length]
+
+    def mapped_ranges(self) -> list[tuple[int, int]]:
+        return [(self.base, len(self.data))]
+
+
+@pytest.mark.parametrize(("code", "diagnostic"), [
+    pytest.param("", "has no bytes", id="empty"),
+    pytest.param("e8", "extends past the function end", id="truncated-call"),
+    pytest.param("eb 01 90 c3", "unreachable from entry", id="jump-over-nop"),
+])
+def test_uplift_rejects_invalid_function_extents(code: str, diagnostic: str) -> None:
+    data = bytes.fromhex(code)
+    # Allow the decoder to read past the declared end of the truncated call.
+    uplifter = Uplifter("x86_64", _CodeBinary(0x1000, data + bytes(4)))
+    function = Function("fragment", -1, 0x1000, len(data))
+    with pytest.raises(ValueError, match=diagnostic):
+        uplifter.uplift_function(function)
+    assert function.basic_blocks == []
 
 
 @pytest.mark.parametrize(("isa_name", "encoded", "falls_through"), [
@@ -361,30 +315,21 @@ def test_sample_jump_table_function_is_uplifted(uplifted_sample) -> None:
     parsed, _, _ = uplifted_sample
     function = _function(parsed, "switch_dispatch")
 
-    assert function.start_address == 0x401B37
+    entry, dispatch, *cases, join = function.basic_blocks
+    indirect = dispatch.instructions[-1]
+    assert indirect.type is InstructionType.BRANCH
     assert function.has_unk_local_reference()
     assert function.outgoing_references == [
-        Reference(Address.absolute(0x401B53), Address.unknown_local())
+        Reference(Address.absolute(indirect.address), Address.unknown_local())
     ]
 
-    # The indirect jump hides every case body, including the default.  Each
-    # one is recovered as its own entry region.
-    assert [block.start_location for block in function.basic_blocks] == [
-        Address.absolute(address)
-        for address in (
-            0x401B37,
-            0x401B48,
-            0x401B56,
-            0x401B5D,
-            0x401B64,
-            0x401B6B,
-            0x401B72,
-            0x401B79,
-            0x401B80,
-            0x401B87,
-            0x401B8C,
-        )
-    ]
+    # Seven case bodies and the default each get a separate block.
+    assert len(cases) == 8
+    assert entry.instructions[-1].flows_to == [cases[-1].start_location, dispatch.start_location]
+    assert cases[0].start_location == Address.absolute(indirect.address + indirect.length)
+    for case in cases:
+        assert case.instructions[-1].flows_to == [join.start_location]
+    assert join.instructions[-1].type is InstructionType.RET
 
 
 def test_has_unk_local_reference_distinguishes_functions(
@@ -441,15 +386,21 @@ def test_pretty_print_writes_blocks_and_flow_details(
     assert function.pretty_print() is None
     output = capsys.readouterr().out
 
+    entry, zero, divide, _ = function.basic_blocks
+    branch = entry.instructions[-1]
+    address = function.start_address
     assert (
-        "function divide_safe @ 0x40119b "
-        "(0x24 bytes, 4 blocks, 14 instructions)"
+        f"function divide_safe @ {address:#x} "
+        f"({function.length:#x} bytes, 4 blocks, {len(_instructions(function))} instructions)"
     ) in output
-    assert "  block 0 @ 0x40119b (7 instructions, 0x14 bytes)" in output
-    assert "0x4011ad  7507" in output
+    assert (
+        f"  block 0 @ {address:#x} ({len(entry.instructions)} instructions, "
+        f"{zero.start_location.value - address:#x} bytes)"
+    ) in output
+    assert f"{branch.address:#x}  {branch.original_data.hex()}" in output
     assert "branch" in output
-    assert "to=[0x4011b6, 0x4011af]" in output
-    assert "from=[0x4011b4, 0x4011ba]" in output
+    assert f"to=[{divide.start_location.value:#x}, {zero.start_location.value:#x}]" in output
+    assert f"from=[{zero.instructions[-1].address:#x}, {divide.instructions[-1].address:#x}]" in output
 
 
 def test_pretty_print_renders_unknown_flow_kinds(
@@ -460,8 +411,10 @@ def test_pretty_print_renders_unknown_flow_kinds(
     _function(parsed, "<EXTERNAL>::printf").pretty_print()
     assert "to=[UNK_LOCAL]" in capsys.readouterr().out
 
-    _function(parsed, "_start").pretty_print()
-    assert "to=[UNK_NONLOCAL, 0x401095]" in capsys.readouterr().out
+    start = _function(parsed, "_start")
+    call, = (ins for ins in _instructions(start) if ins.type is InstructionType.CALL)
+    start.pretty_print()
+    assert f"to=[UNK_NONLOCAL, {call.address + call.length:#x}]" in capsys.readouterr().out
 
 
 def test_pretty_print_summarizes_large_state_lists(
@@ -481,60 +434,50 @@ def test_pretty_print_summarizes_large_state_lists(
 def test_build_xrefs_records_direct_callers(cross_referenced_sample) -> None:
     parsed, _, _ = cross_referenced_sample
 
-    add = _function(parsed, "add")
-    divide_safe = _function(parsed, "divide_safe")
-
-    assert (
-        Reference(Address.absolute(0x40189E), Address.absolute(0x401156))
-        in add.incoming_references
-    )
-    assert (
-        Reference(Address.absolute(0x4018D4), Address.absolute(0x40119B))
-        in divide_safe.incoming_references
-    )
-    assert (
-        Reference(Address.absolute(0x4018E6), Address.absolute(0x40119B))
-        in divide_safe.incoming_references
-    )
+    for name, count in (("add", 1), ("divide_safe", 2)):
+        target = _function(parsed, name)
+        calls = _calls_to(parsed, "main", name)
+        assert len(calls) == count
+        for call in calls:
+            assert Reference(
+                Address.absolute(call.address), Address.absolute(target.start_address)
+            ) in target.incoming_references
 
 
 def test_build_xrefs_records_pointer_references(cross_referenced_sample) -> None:
-    parsed, _, _ = cross_referenced_sample
+    parsed, binary, _ = cross_referenced_sample
     frame_dummy = _function(parsed, "frame_dummy")
-
-    assert (
-        Reference(Address.absolute(0x403DF8), Address.absolute(0x401150))
-        in frame_dummy.incoming_references
-    )
+    slot = binary.symbol_address("__frame_dummy_init_array_entry")
+    assert slot is not None
+    assert binary.read(slot, 8) == frame_dummy.start_address.to_bytes(8, "little")
+    assert Reference(
+        Address.absolute(slot), Address.absolute(frame_dummy.start_address)
+    ) in frame_dummy.incoming_references
 
 
 def test_build_xrefs_records_32_bit_immediate_references(
     cross_referenced_sample,
 ) -> None:
-    parsed, _, _ = cross_referenced_sample
+    parsed, binary, _ = cross_referenced_sample
     main = _function(parsed, "main")
+    start = _function(parsed, "_start")
 
-    # _start loads main's address with ``mov rdi, 0x40182b``.  That is a
-    # 32-bit immediate, not a pointer-sized value, so it is recovered from the
-    # 32-bit interpretation of the instruction bytes.
-    assert (
-        Reference(Address.absolute(0x40108B), Address.absolute(0x40182B))
-        in main.incoming_references
-    )
+    # The non-PIE startup stub loads main with a 32-bit immediate.
+    code = binary.read(start.start_address, start.length)
+    immediate = code.index(main.start_address.to_bytes(4, "little"))
+    assert Reference(
+        Address.absolute(start.start_address + immediate), Address.absolute(main.start_address)
+    ) in main.incoming_references
 
 
-def test_build_xrefs_ignores_fallthrough_edges(
-    cross_referenced_sample,
-) -> None:
-    parsed, _, _ = cross_referenced_sample
-    printf = _function(parsed, "<EXTERNAL>::printf")
-
-    # 0x40105a is alignment padding after the preceding PLT stub.  Its NOP
-    # falls through into printf, but it is not a reference to printf.
-    assert (
-        Reference(Address.absolute(0x40105A), Address.absolute(0x401060))
-        not in printf.incoming_references
-    )
+def test_build_xrefs_ignores_fallthrough_edges() -> None:
+    # Alignment padding falls through to the next function without calling it.
+    binary = _CodeBinary(0x1000, bytes.fromhex("90 c3"))
+    uplifter = Uplifter("x86_64", binary)
+    target = Function("target", -1, 0x1001, 1)
+    uplifter.uplift_function(target)
+    uplifter.build_xrefs()
+    assert not target.incoming_references
 
 
 def test_build_xrefs_never_computes_state_effects(
@@ -562,10 +505,8 @@ def test_build_xrefs_never_computes_state_effects(
 
     assert scanned
     add = _function(parsed, "add")
-    assert (
-        Reference(Address.absolute(0x40189E), Address.absolute(0x401156))
-        in add.incoming_references
-    )
+    call, = _calls_to(parsed, "main", "add")
+    assert Reference(Address.absolute(call.address), Address.absolute(add.start_address)) in add.incoming_references
 
 
 def test_build_xrefs_is_unique_and_idempotent(cross_referenced_sample) -> None:
@@ -588,10 +529,12 @@ def test_pretty_print_renders_incoming_references(
 ) -> None:
     parsed, _, _ = cross_referenced_sample
 
-    _function(parsed, "add").pretty_print()
+    add = _function(parsed, "add")
+    add.pretty_print()
     output = capsys.readouterr().out
 
     assert "incoming references (2 references):" in output
-    assert "0x40189e -> 0x401156" in output
-    assert "0x401be0 -> 0x401156" in output
+    for caller in ("main", "mix_a"):
+        call, = _calls_to(parsed, caller, "add")
+        assert f"{call.address:#x} -> {add.start_address:#x}" in output
 

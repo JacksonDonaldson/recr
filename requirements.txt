@@ -2,3 +2,5 @@ capstone==6.0.0a11
 pyelftools>=0.31
 PyYAML>=6.0
 pytest>=8.0
+unicorn>=2,<3
+ziglang==0.17.1

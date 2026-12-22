@@ -56,21 +56,23 @@ def input_image(tmp_path_factory, ghidra_export):
     return binary, ghidra_export(binary)
 
 
+def _assert_ghidra_matches_elf(binary: Path, xml: Path, isa: str, *names: str) -> None:
+    parsed, _ = parse_with_program(str(xml))
+    assert parsed.isa == isa
+    functions = {function.name: function for function in parsed.functions}
+    with binary.open("rb") as stream:
+        symbols = ELFFile(stream).get_section_by_name(".symtab")
+        for name in names:
+            symbol, = symbols.get_symbol_by_name(name)
+            assert functions[name].start_address == symbol["st_value"]
+            assert functions[name].length == symbol["st_size"]
+
+
 def test_ghidra_exports_match_sample_binaries(
     sample_elf: Path, sample_xml: Path, input_image: tuple[Path, Path],
 ) -> None:
-    for (binary, xml), names in (
-        ((sample_elf, sample_xml), ("main", "min_int")),
-        (input_image, ("main", "min_int", "recr_spare_a", "recr_scale")),
-    ):
-        parsed, _ = parse_with_program(str(xml))
-        functions = {function.name: function for function in parsed.functions}
-        with binary.open("rb") as stream:
-            symbols = ELFFile(stream).get_section_by_name(".symtab")
-            for name in names:
-                symbol, = symbols.get_symbol_by_name(name)
-                assert functions[name].start_address == symbol["st_value"]
-                assert functions[name].length == symbol["st_size"]
+    _assert_ghidra_matches_elf(sample_elf, sample_xml, "x86_64", "main", "min_int")
+    _assert_ghidra_matches_elf(*input_image, "x86_64", "main", "min_int", "recr_spare_a", "recr_scale")
 
 
 @pytest.mark.parametrize("namespace", ["", "main_app::console::"], ids=["global", "nested-namespace"])

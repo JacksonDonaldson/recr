@@ -15,9 +15,8 @@ static int make_miss(const uint8_t *subject, size_t length, void *match_data, in
     if (count(match_data) == 0)
         return 0;
 #ifdef RECR_TEST_PE
-    /* Resolve a Windows API call through the original image's IAT. */
-    if (IsDBCSLeadByteEx(0, 'A'))
-        return 0;
+    /* Exercise the original IAT without depending on the thread's last error. */
+    (void)GetLastError();
 #endif
     countdown = recr_pcre2_next(countdown, recr_pcre2_period);
     return countdown == 1;

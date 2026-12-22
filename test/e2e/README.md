@@ -68,6 +68,8 @@ RV32, RV64, Cortex-M3, and AArch64. It runs natively on x86-64, under QEMU
 user mode on x86-32, RISC-V, and AArch64, and under Unicorn with newlib stdin/stdout
 adapters on Cortex-M3.
 The separate PE target runs three AMD64 Windows variants under Wine.
+The runner links `pcre2test` directly and disables CMake's optional Readline
+support so a development library in the sysroot cannot change the link.
 
 The extension hooks the normal and DFA matchers and calls both originals
 through their trampolines. A countdown in the extension's writable data
@@ -150,8 +152,9 @@ original matcher and the injected hook.
 Each target runs the same normal and DFA matcher hooks and upstream control
 input used on ELF. The typed export uses COFF symbol and exception extents
 and supplies a different analysis base. The hook also calls a Windows API
-through the image's import address table. The runner checks original,
-codezipped, and hooked output, verifies the receipts and PE checksums,
+through the image's import address table. It calls `GetLastError` and discards
+the result so the thread's error state cannot affect matching. The runner
+checks original, codezipped, and hooked output, verifies the receipts and PE checksums,
 and replays the patch stream byte for byte. It requires the relocatable
 outputs to preserve their original base fixups and add the extension's fixups.
 
@@ -178,6 +181,11 @@ override the Windows-targeted Clang command.
 python -m pip install 'unicorn>=2,<3'
 make -C test e2e-cortex-m3
 ```
+
+For both Cortex-M3 workloads the upstream PCRE2 10.49 library build keeps
+the pointer type mismatch in `read_repeat_counts` as a warning on GCC 14+.
+ARM GCC defines `int32_t` as a 32-bit `long`, while `read_number` expects an
+`int *`. The firmware and extension builds retain their normal diagnostics.
 
 This check needs CMake, a native C compiler, `arm-none-eabi-gcc` with
 newlib, and the same Ghidra and JDK setup as the other workload tests.
@@ -207,6 +215,10 @@ below.
 
 ## Prerequisites
 
+The [test installer](../setup.md) sets up the tools below on x86-64 Fedora,
+Debian and Ubuntu. Source `.venv/test-env` from the repository root before
+running the targets.
+
 - Linux x86-64 with a C compiler, `make`, `git`, and autotools
   (`autoconf`, `automake`, `libtoolize`).
 - Ghidra 12.2 with JDK 25, at `~/opt/ghidra` by default. Override the location
@@ -220,7 +232,7 @@ below.
   `/usr/riscv64-linux-gnu` sysroot. On Ubuntu:
 
   ```sh
-  sudo apt install gcc-riscv64-linux-gnu qemu-user-static
+  sudo apt install gcc-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user
   ```
 
   Override the defaults with `RISCV64_CC` (which may include compiler

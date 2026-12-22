@@ -1,0 +1,90 @@
+# Test setup on x86-64 Linux
+
+Run these commands as a regular user from the repository root. The installer uses
+`sudo` for distribution packages. Run it from the checkout where you will test.
+
+```sh
+./install.sh
+source .venv/test-env
+python -m pytest -q --ignore=test/gpu
+```
+
+The installer targets Fedora with DNF and Debian or Ubuntu with APT. Use current
+package repositories with OpenJDK 25, such as Fedora 45, Debian 13, Ubuntu 24.04
+or Ubuntu 26.04. Ubuntu needs the Universe repository. Ubuntu 22.04 lacks
+`passt` in its standard repositories, so the full installer targets newer
+Ubuntu releases. Allow several GiB for
+cross-compilers, emulators and test builds. The setup needs network access and
+a writable home directory. Review pending offline updates before installing
+packages on Fedora. DNF can invalidate a queued update.
+
+In each new Bash session, run `source .venv/test-env`. This activates the
+checkout's Python environment and selects the JDK, Ghidra, and matching RV64
+compiler and sysroot. Activating only `.venv/bin/activate` misses these settings.
+The installer leaves shell startup files alone. Rerun it to update the environment
+after dependency changes. Run `./install.sh --check` to repeat its local checks
+without installing packages. These check commands and Python imports, compile
+32-bit x86 code, link a newlib program, and run an RV64 Linux binary in QEMU.
+
+## Dependencies by workload
+
+| Workload | Required tools |
+| --- | --- |
+| Python tests and CLIs | Python 3.10+, venv, pip, setuptools 77+ for the editable build, Capstone 6.0.0a11, pyelftools, PyYAML and pytest. The test extra also installs Unicorn 2 and Zig 0.17.1 from the ziglang wheel. See [pyproject.toml](../pyproject.toml) for version constraints. |
+| Native ELF and raw tests | GNU Make, GCC, glibc headers, GNU binutils including ELF32 support, and NASM 2.16.02 or newer. The x86-32 fixtures compile with `-m32`. The loader tests need GNU ld and glibc with RELR support. |
+| Headless exports | [Ghidra 12.2](https://github.com/NationalSecurityAgency/ghidra/releases/tag/Ghidra_12.2_build) and a full JDK 25, including `javac`. |
+| RV32 and RV64 | RISC-V GNU binutils for both XLENs, cross GCC, an RV64 glibc sysroot with development files and loader, and Zig for the static RV32 musl workload. |
+| Cortex-M3 | `arm-none-eabi` GCC, assembler, linker, objdump and newlib with `nosys.specs`. The firmware workloads run in Unicorn. |
+| AArch64 and PowerPC | Zig with cross-target support. PowerPC ELFv1 also uses `powerpc64-linux-gnu-as` and `powerpc64-linux-gnu-ld`. |
+| Cross-execution and outlining audit | QEMU user mode for i386, x86_64, arm, aarch64, riscv32, riscv64, ppc, ppc64 and ppc64le. The runners accept either `qemu-<cpu>-static` or `qemu-<cpu>`. |
+| PCRE2 end-to-end tests and audits | Git, Autoconf, Automake, Libtool, Perl, pkg-config and CMake. The first build fetches the pinned upstream source. |
+| Windows PE end-to-end tests | MinGW-w64 GCC and binutils for x86-64, Wine with 64-bit support, and Windows-targeted Clang for Control Flow Guard. |
+| [Usability smoke tests](../usability_testing/README.md) | Rootless Podman, pasta from passt, subordinate UID/GID ranges and cgroup resource limits. Run as a regular user. The runner fetches its pinned OpenCode client and Debian image on first use. The smoke suite uses a simulated model, with one live public web search. |
+| Installer | Bash, sudo, CA certificates, curl, sha256sum, tar, xz and unzip. |
+
+## Tool locations
+
+- The installer uses an explicit `GHIDRA_HOME` or reuses Ghidra 12.2 in
+  `~/opt/ghidra`. Otherwise it installs the verified release in
+  `~/opt/ghidra_12.2_PUBLIC`. Put the checkout in a path without hidden
+  directories for end-to-end runs. Ghidra rejects project paths containing
+  components that begin with a dot.
+- Fedora's distribution cross GCC handles freestanding RISC-V builds. For RV64
+  Linux the installer uses the [Bootlin LP64D glibc SDK](https://toolchains.bootlin.com/downloads/releases/toolchains/riscv64-lp64d/tarballs/)
+  under `~/opt`. Debian and Ubuntu use the packaged cross GCC and
+  `/usr/riscv64-linux-gnu`. Override `RISCV64_CC` and `RISCV64_SYSROOT` together
+  after sourcing the environment to use another SDK.
+- The installer puts `zig` in `.venv/bin`. If the distribution NASM is too old,
+  it builds NASM 3.02 there. NASM 2.16.01 emits an incorrect PTWRITE encoding.
+  The Ghidra, SDK and NASM downloads are checked against pinned SHA-256 hashes.
+
+## Additional checks
+
+```sh
+make -C test e2e-outline-audit
+make -C test e2e
+make -C test e2e-mutation
+make -C test e2e-recr
+(cd usability_testing && python -m pytest -q smoke.py)
+```
+
+See the [end-to-end guide](e2e/README.md) for the architecture-specific targets,
+emulator overrides and prerequisites for each check. Run `e2e` before
+`e2e-mutation` to prepare its inputs. The installer omits CUDA. To include
+`test/gpu`, install `nvcc` separately, provide a CUDA device and run
+`python -m pytest -q` without the ignore option.
+
+## Host-dependent results
+
+Compiler flags, toolchain versions and startup objects can change function
+addresses, instructions and segment boundaries. Pytest runs headless Ghidra
+on the local x86-64 sample once per session and separately on the extended
+x86-64 and RV64 hook samples. The CLI comparison generates equivalent YAML
+from the same export. Only parser tests use the committed sample metadata.
+Run `python test/uplift_sample.py --no-pretty` to check the local x86-64
+sample in a fresh temporary Ghidra project.
+
+PCRE2's upstream `RunTest` selects its optional French locale test using
+`locale -a` on the host. If that lists `fr_FR`, the x86-32, RV32 and AArch64
+musl builds can fail baseline test 3 on accented characters. The target libc
+uses different character classes. This failure occurs before codezip runs.

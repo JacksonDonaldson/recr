@@ -1,0 +1,70 @@
+"""Check the compiler options and Windows import for the PCRE2 workloads."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from pathlib import Path
+import shlex
+from types import ModuleType, SimpleNamespace
+
+import pytest
+
+import run_cortex_m3
+import run_e2e
+import run_recr_pcre2
+from recompiler.exports import read_ghidra_exports
+from recompiler.target import X86_64
+
+
+@pytest.mark.parametrize(("runner", "arch"), [
+    (run_cortex_m3, "x86_64"), (run_cortex_m3, "cortex_m3"),
+    (run_recr_pcre2, "x86_64"), (run_recr_pcre2, "cortex_m3"), (run_recr_pcre2, "riscv64"),
+])
+def test_pcre2_library_build_flags(
+    runner: ModuleType, arch: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(run_e2e, "BUILD_ROOT", tmp_path)
+    commands: list[list[str]] = []
+
+    def record(command: list[str], **kwargs: object) -> None:
+        commands.append(command)
+
+    monkeypatch.setattr(runner, "_run", record)
+    cortex = arch == "cortex_m3"
+    layout = run_e2e._layout(arch)
+    if runner is run_cortex_m3:
+        runner._build(layout, "arm-none-eabi-gcc" if cortex else "cc", cortex=cortex)
+    else:
+        _, _, target_flags = runner._build(layout, arch)
+        assert "-Wno-error=incompatible-pointer-types" not in target_flags
+        assert "-DPCRE2_SUPPORT_LIBREADLINE=OFF" in commands[0]
+
+    flag = "-Wno-error=incompatible-pointer-types"
+    config = next(arg for arg in commands[0] if arg.startswith("-DCMAKE_C_FLAGS="))
+    flags = shlex.split(config.split("=", 1)[1])
+    assert (flag in flags) == cortex
+    assert ("-mcpu=cortex-m3" in flags) == cortex
+    assert all(flag not in command for command in commands[1:])
+
+
+def test_pe_export_resolves_get_last_error_from_the_iat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base = 0x140000000
+    layout = run_e2e.Layout(tmp_path, tmp_path, tmp_path, tmp_path, tmp_path, tmp_path)
+    names = (
+        *run_recr_pcre2.HOOKS, *run_recr_pcre2.SPARES, run_recr_pcre2.PERIOD,
+        run_recr_pcre2.OVECTOR_COUNT, "recr_pcre2_spare_tables",
+    )
+    symbols = {name: (base + 0x1000 + i * 16, 16) for i, name in enumerate(names)}
+    monkeypatch.setattr(run_recr_pcre2, "_pe_symbols", lambda *_: symbols)
+    monkeypatch.setattr(run_recr_pcre2, "PE", lambda _: SimpleNamespace(image_base=base))
+    xml = run_recr_pcre2._typed_export(layout, tmp_path / "fixture.exe", "pe-x86_64", [], ())
+    target = replace(X86_64, pe_image_base=base)
+    slot = base + 0x4000
+    exports = read_ghidra_exports(xml, [], [], target, dll_imports={"GetLastError": {slot}})
+    assert exports.addresses["__imp_GetLastError"] == {slot}
+    assert exports.declarations["GetLastError"] == (
+        "extern __attribute__((dllimport)) unsigned long GetLastError(void);"
+    )
+    assert "GetLastError" not in read_ghidra_exports(xml, [], [], target).declarations

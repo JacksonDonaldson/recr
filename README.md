@@ -437,9 +437,13 @@ Run `make -C test e2e-powerpc` to check all three targets under QEMU.
 
 ## Development
 
+On x86-64 Fedora, Debian or Ubuntu, see the [test setup guide](test/setup.md)
+for dependencies and end-to-end checks. To run the non-GPU tests:
+
 ```sh
-python -m pip install -e '.[test]'
-python -m pytest -q
+./install.sh
+source .venv/test-env
+python -m pytest -q --ignore=test/gpu
 ```
 
 To uplift and pretty-print every function in the sample input:

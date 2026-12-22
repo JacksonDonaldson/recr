@@ -1,10 +1,11 @@
 # Build the codezip sample input: a 37-function, non-PIE x86-64 ELF with
-# full debug information.  -O0 keeps every function as a separate symbol.
+# full debug information. Request the branch landing pads and switch jump
+# table exercised by the tests even when GCC disables them at -O0.
 
 CC ?= cc
 CFLAGS ?= -m64 -O0 -g3 -fno-omit-frame-pointer -fno-inline \
-          -fno-pie -Wall -Wextra -Wpedantic
-LDFLAGS ?= -m64 -no-pie
+          -fno-pie -fcf-protection=branch -fjump-tables -Wall -Wextra -Wpedantic
+LDFLAGS ?= -m64 -no-pie -Wl,-z,ibtplt,-z,relro
 LDLIBS ?=
 NASM ?= nasm
 PYTHON ?= python3
@@ -25,7 +26,7 @@ GHIDRA_XML := $(BUILD_DIR)/sample_ghidra.xml
 
 all: $(TARGET) $(RED_ZONE_OBJECT)
 
-$(TARGET): $(SOURCE) | $(BUILD_DIR)
+$(TARGET): $(SOURCE) Makefile | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(SOURCE) $(LDFLAGS) $(LDLIBS) -o $@
 
 # Red-zone outlining fixture; the test reads function bounds from its symbols.

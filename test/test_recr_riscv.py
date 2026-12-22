@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import os
 from pathlib import Path
 import shlex
@@ -20,14 +21,13 @@ from isa import create_isa
 from recr import Hook, _trampoline, main
 from recompiler.placement import Object, Section, Space, Symbol, _Image, place
 from recompiler.target import raw_target
-from test.test_recr import _apply_patchstream
+from test.test_recr import _apply_patchstream, _assert_ghidra_matches_elf
 
 
 TEST = Path(__file__).resolve().parent
 FIXTURES = TEST / "fixtures"
 RISCV64_CC = shlex.split(os.environ.get("RISCV64_CC", "riscv64-linux-gnu-gcc"))
 RISCV64_SYSROOT = os.environ.get("RISCV64_SYSROOT", "/usr/riscv64-linux-gnu")
-RISCV64_XML = FIXTURES / "sample_riscv64_ghidra.xml"
 
 
 @pytest.mark.parametrize("offset", [0x100000, 0x100002], ids=["last-reachable", "out-of-range"])
@@ -263,10 +263,23 @@ def riscv64_hook_image(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return binary
 
 
-def test_recr_hooks_the_riscv64_sample(riscv64_hook_image: Path, tmp_path: Path) -> None:
+@pytest.fixture(scope="module")
+def riscv64_hook_xml(riscv64_hook_image: Path, ghidra_export: Callable[[Path], Path]) -> Path:
+    return ghidra_export(riscv64_hook_image)
+
+
+def test_riscv64_ghidra_export_matches_hook_image(riscv64_hook_image: Path, riscv64_hook_xml: Path) -> None:
+    _assert_ghidra_matches_elf(
+        riscv64_hook_image, riscv64_hook_xml, "riscv64", "main", "min_int", "recr_spare_a", "recr_scale",
+    )
+
+
+def test_recr_hooks_the_riscv64_sample(
+    riscv64_hook_image: Path, riscv64_hook_xml: Path, tmp_path: Path,
+) -> None:
     output = tmp_path / "hooked"
     assert main([
-        str(riscv64_hook_image), str(RISCV64_XML), str(FIXTURES / "sample.re.c"),
+        str(riscv64_hook_image), str(riscv64_hook_xml), str(FIXTURES / "sample.re.c"),
         "-o", str(output), "--cc", shlex.join(RISCV64_CC),
     ]) == 0
     assert output.stat().st_size == riscv64_hook_image.stat().st_size
@@ -285,7 +298,7 @@ def test_recr_hooks_the_riscv64_sample(riscv64_hook_image: Path, tmp_path: Path)
 
 
 def test_recr_splits_riscv64_code_and_relinks_pcrel_pairs(
-    riscv64_hook_image: Path, tmp_path: Path,
+    riscv64_hook_image: Path, riscv64_hook_xml: Path, tmp_path: Path,
 ) -> None:
     library = tmp_path / "library.c"
     library.write_text("int bonus(int arg) { return arg + 5; }\n")
@@ -305,7 +318,7 @@ def test_recr_splits_riscv64_code_and_relinks_pcrel_pairs(
     output = tmp_path / "split"
     receipt = tmp_path / "receipt.yaml"
     assert main([
-        str(riscv64_hook_image), str(RISCV64_XML), str(source), "-o", str(output),
+        str(riscv64_hook_image), str(riscv64_hook_xml), str(source), "-o", str(output),
         "-r", str(receipt), "--cc", shlex.join(RISCV64_CC), "--", "-mcmodel=medany",
         str(archive),
     ]) == 0

@@ -12,6 +12,7 @@ import pytest
 
 from isa.sleigher import X86Sleigher
 from isa.x86_64 import X86_64ISA
+from test.uplift_sample import uplift_sample
 
 TEST_DIR = Path(__file__).parent
 PROJECT_ROOT = TEST_DIR.parent
@@ -72,7 +73,7 @@ def _ensure_built(
 def sample_elf() -> Path:
     """Return the built sample ELF."""
     return _ensure_built(
-        TEST_DIR, SAMPLE_ELF, SAMPLE_SOURCE, "test/build/sample"
+        TEST_DIR, SAMPLE_ELF, (SAMPLE_SOURCE, TEST_DIR / "Makefile"), "test/build/sample"
     )
 
 
@@ -102,6 +103,12 @@ def ghidra_export(tmp_path_factory: pytest.TempPathFactory) -> Callable[[Path], 
 @pytest.fixture(scope="session")
 def sample_xml(sample_elf: Path, ghidra_export: Callable[[Path], Path]) -> Path:
     return ghidra_export(sample_elf)
+
+
+@pytest.fixture(scope="module")
+def uplifted_sample(sample_elf: Path, sample_xml: Path):
+    """Give each optimizer its own mutable function map for the same export."""
+    return uplift_sample(sample_elf, sample_xml)
 
 
 @pytest.fixture(scope="session")
