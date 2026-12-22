@@ -1067,7 +1067,7 @@ def test_riscv_cuda_outline_link_liveness(
         expected_exits[name] = live_block_exits(function, isa._definitely_writes_link)
         rows = summarize_link_graph(function, isa._definitely_writes_link)
         assert rows is not None
-        assert isa._live_exit_addresses(function, solve_link_graph(rows)) == expected_exits[name]
+        assert isa._live_exit_masks(function, solve_link_graph(rows)) == expected_exits[name]
 
     launch = gpu.riscv_link_liveness
     batches = []

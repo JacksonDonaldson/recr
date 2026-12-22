@@ -64,7 +64,7 @@ Run the listed end-to-end targets with `make -C test <target>`.
 | --- | --- | --- | --- |
 | x86-32 non-PIE ELF and raw | Function removal and outlining, optional CUDA. Outlining preserves call addresses by jumping over reclaimed bytes and excludes functions with MOV to SS. | System V i386, checked entry trampolines, and contiguous extension sections. Dynamic ELF calls use existing absolute PLT stubs. | `e2e-x86`, `e2e-recr ARCH=x86` |
 | x86-64 ELF and raw | Function removal and outlining, optional CUDA | Fixed-width entry jumps and trampolines. Dynamic ELF calls use existing PLT entries, and verified import stubs accept `@@` hooks. | `e2e`, `e2e-recr` |
-| Little-endian RV32 ELF and raw | Function removal and outlining, optional CUDA | Fixed-width jumps must reach their targets. Compressed entry windows may span a conditional branch and its fallthrough. Raw manifests declare the ISA and ABI. | `e2e-riscv32`, `e2e-recr` |
+| Little-endian RV32 ELF and raw | Function removal and outlining around fixed calls, including proven JALR and C.JALR targets. Each shared body uses one proven dead link register. All registers are live at returns. Optional CUDA. | Fixed-width jumps must reach their targets. Compressed entry windows may span a conditional branch and its fallthrough. Raw manifests declare the ISA and ABI. | `e2e-riscv32`, `e2e-recr` |
 | Little-endian RV64 ELF and raw | Same as RV32 | Same hook and placement limits as RV32. | `e2e-riscv`, `e2e-recr` |
 | Cortex-M3 soft-float ELF and raw | Function removal and LR-safe Thumb outlining, optional CUDA | Thumb B.W hooks require contiguous extension sections. Direct branches and returns can be relocated. Calls, indirect branches, and IT blocks are rejected in entry windows. | `e2e-cortex-m3`, `e2e-recr` |
 | Little-endian AArch64 LP64 ELF and raw | Function removal and X30-safe A64 outlining, optional CUDA | A64 B hooks require contiguous extension sections. Direct branches and returns can be relocated. GNU branch protection properties and context-dependent entry instructions are rejected. | `e2e-aarch64`, `e2e-recr ARCH=aarch64` |
@@ -252,6 +252,13 @@ make -C test e2e-aarch64
   affected tests, the known cause if available, and the outcome of any rerun.
 - Use pytest.
 - Add tests for new behavior and failure paths.
+- For every change to rewriting safety, follow the ISA guide's
+  [coverage requirements](isa/README.md#test-combinations-of-safety-assumptions).
+- Use mutation testing for each new or changed safety check. Disable one
+  check at a time in an isolated copy and verify that a regression test fails
+  for the expected reason. Restore the check and verify that the test
+  passes. Report which test caught each mutation and any assumptions the
+  tests could not verify independently.
 - Inspect which optional records each consumer receives from pinned exports.
   Supplement sections that are absent or empty with populated fixtures that
   follow the export format. Cover absent and incomplete records where they

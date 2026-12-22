@@ -125,7 +125,9 @@ ISA contract:
         function outline_call_target_intervals(first, last) -> tuple[(min, max), ...] | None
         function jump_displacement_range() -> JumpRange
         function make_return_instruction() -> Instruction
+        function make_return_for_call(call) -> Instruction
         function uses_red_zone(function) -> bool
+        function outline_context(functions, *, callers=None) -> context manager
         function can_outline_region(function, block, instructions,
                 window_start, window_length) -> bool
         function relocate_instruction(instruction, new_base_address) -> Instruction
@@ -172,6 +174,10 @@ ISA contract:
         A fault sees the original effective address and register values
         at the relocated instruction PC.
 
+        make_return_for_call builds the shared return from one patched
+        transfer. All sites must agree on the return encoding. The default
+        calls make_return_instruction, including for tail branches.
+
         make_outline_skip normally returns None so the remaining code can
         move up. To preserve later instruction addresses, it can emit a
         state-preserving unconditional branch from the outline call's
@@ -201,6 +207,13 @@ ISA contract:
         including RBP-relative locals in a frame-pointer function that never
         subtracts from RSP, and when a stack-pointer update cannot be modeled.
 
+        outline_context scopes ISA analysis to one selection pass over
+        unchanged functions. Only eligible functions can supply callee
+        proofs. The optional callers collection supplies all lifted functions,
+        including protected ones, to check for alternate entries into address
+        calculations. It defaults to the eligible functions. It cannot prove
+        that all callers are known. The default implementation does nothing.
+
         can_outline_region decides whether replacing
         instructions[window_start:window_start + window_length] with a call can
         be done without changing behavior.
@@ -226,9 +239,24 @@ ISA contract:
         CALL rel32 with zero displacement followed in the same block by a
         one-byte POP to a register other than ESP as a push and pop.
 
-        On RISC-V the call writes the alternate link register x5 (t0) and
-        leaves SP alone. The register must be dead at the reordered window's
-        exit and the window must neither read nor write it. Functions with
+        On RISC-V, outline_link_mask takes the same arguments as
+        can_outline_region and returns bit n for each usable register xn.
+        A call can use any integer register except zero, sp, gp and tp.
+        It must be dead at the reordered window's exit and the window
+        must neither read nor write it. Each shared body uses a single
+        register valid at every participating site. Pass its number to
+        make_call_instruction and derive the matching return from JAL's rd.
+        Only synthesized calls carry the explicit continuation for a JAL
+        outside the conventional ra and t0 pair. Raw decoding still reports
+        these as branches.
+
+        Every original return makes all candidates live. Track each value
+        through eligible direct and statically resolved callees. A read
+        before an overwrite blocks borrowing that register. If a path can
+        return the value unchanged, continue checking the caller's suffix.
+        Unresolved calls keep all candidates live except an explicit link
+        destination overwritten without first reading it. A non-linking
+        jump preserves each later call's PC and link value. Functions with
         LR/SC instructions are ineligible because a new jump can change the
         reservation sequence's forward-progress guarantees.
 

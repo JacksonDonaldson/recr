@@ -17,7 +17,8 @@ from ir import (
     InstructionType,
     Reference,
 )
-from isa import ISA, CortexM3ISA, create_isa
+from isa import ISA, CortexM3ISA, RISCV32ISA, RISCV64ISA, create_isa
+from isa.riscv.call_targets import indirect_targets
 
 if TYPE_CHECKING:
     from binary.binary import Binary
@@ -212,6 +213,16 @@ class Uplifter:
                 if reference not in known:
                     known.add(reference)
                     references.append(reference)
+
+        if isinstance(self.isa, (RISCV32ISA, RISCV64ISA)):
+            # A branch can separate AUIPC from its consumer in file order.
+            # Keep these callees alive before the outliner analyzes calls.
+            for call, target in indirect_targets(self.function_map.values(), self.isa.xlen):
+                callee = self.function_map.get(Address.absolute(target))
+                if callee is not None:
+                    _append_unique(callee.incoming_references, Reference(
+                        Address.absolute(call.address), Address.absolute(target),
+                    ))
 
     def _decode_linear(
         self, function: Function, start: int, end: int

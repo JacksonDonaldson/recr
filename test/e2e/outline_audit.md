@@ -22,9 +22,11 @@ One family interleaves stack traffic. Each positive family has a negative
 variant that makes the overwritten stack slot or link register observable.
 A bare leaf is itself a negative control where returning requires the
 incoming link register. On x86 the return address already lives on the
-stack. RISC-V outlines with t0 and leaves ra untouched.
+stack. RISC-V can use any eligible register that is dead at every site.
 
-All functions are lifted together for cross-reference recovery. Each
+All functions are lifted together for cross-reference recovery. The
+RISC-V analysis also receives the lifted `noop` callee so it can check
+the actual return path. The callee is outside the measured families. Each
 family then competes for its own 256 bytes of nearby executable space
 so other families cannot consume its placement. The runner exercises
 the shared CPU outliner directly, with interior-reference and PPC64 local
@@ -46,12 +48,13 @@ runs Thumb code in QEMU user mode.
   must reach its assigned body and continuation. A tail branch must have
   a single target containing the exact original suffix. The runner checks fixed
   instructions, file size, and output words from three inputs under QEMU.
-  Fixed instructions include original x86-32 and PowerPC calls, PowerPC
+  Fixed instructions include original x86-32, RISC-V and PowerPC calls, PowerPC
   barriers and TOC setup, recursive ARM calls and ARM PC-relative data.
 - **C rewrites** count functions with any extraction out of nine C
   functions per target. Each set of three uses `-O2`, `-Os` or `-Os -fPIC`.
   The independent `compiler_candidates` scan looks for profitable identical
   contiguous runs in eligible functions passing the ISA checks before layout.
+  It charges each site for a required jump over reclaimed space.
   Compiler output can change with the toolchain.
 - **Net bytes** equal the increase in free space across all families,
   including compiled cases and independent extractions in negative controls.
@@ -65,31 +68,45 @@ the marked window. Use the rejection stage and the disassembly together
 when diagnosing a miss. `required_families` guards successful assembly
 cases against regression. Extend it as additional families start passing.
 
-## Results with PowerPC call preservation, shared endings and ELFv2 entries
+## Results with RISC-V link selection
 
-Zig 0.17.1 built the same 834 functions before and after these changes.
-All nine rewritten images reproduced the original outputs. The baseline
-includes subset selection and fixed call sites on x86-32 and ARM.
+Zig 0.17.1 built 1,008 measured functions. All nine rewritten images
+reproduced the original outputs under QEMU.
 
-| Target | Windows before | Windows after | Accepted | Unsafe intact | C rewrites after | Bytes before | Bytes after |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| x86 | 42/42 | 42/42 | 42 | 42/42 | 0/9 | 474 | 474 |
-| x86_64 | 42/42 | 42/42 | 42 | 42/42 | 9/9 | 556 | 556 |
-| riscv32 | 39/45 | 39/45 | 39 | 45/45 | 9/9 | 1,036 | 1,036 |
-| riscv64 | 39/45 | 39/45 | 39 | 45/45 | 9/9 | 1,036 | 1,036 |
-| cortex_m3 | 36/39 | 39/39 | 39 | 42/42 | 7/9 | 688 | 746 |
-| aarch64 | 36/39 | 39/39 | 39 | 42/42 | 9/9 | 792 | 860 |
-| ppc32 | 27/39 | 39/39 | 39 | 42/42 | 6/9 | 528 | 732 |
-| ppc64 | 27/39 | 39/39 | 39 | 42/42 | 9/9 | 448 | 796 |
-| ppc64le | 27/39 | 39/39 | 39 | 42/42 | 9/9 | 448 | 796 |
+| Target | Full windows | Accepted | Unsafe intact | C rewrites | Net bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| x86 | 42/42 | 42 | 42/42 | 0/9 | 474 |
+| x86_64 | 42/42 | 42 | 42/42 | 9/9 | 556 |
+| riscv32 | 87/87 | 87 | 90/90 | 9/9 | 1,876 |
+| riscv64 | 87/87 | 87 | 90/90 | 9/9 | 1,876 |
+| cortex_m3 | 39/39 | 39 | 42/42 | 7/9 | 746 |
+| aarch64 | 39/39 | 39 | 42/42 | 9/9 | 860 |
+| ppc32 | 39/39 | 39 | 42/42 | 6/9 | 732 |
+| ppc64 | 39/39 | 39 | 42/42 | 9/9 | 796 |
+| ppc64le | 39/39 | 39 | 42/42 | 9/9 | 796 |
 
-The number of functions in profitable matches increased from 810 to 828,
-actual rewrites from 397 to 442, shared bodies from 137 to 152, and net
-savings from 6,006 to 7,032 bytes. Complete extractions rose from 315 to
-357 of 369 positive windows. All 384 unsafe windows stayed intact. The
-compiler scan identified 67 candidates, up from 49. All 67 were rewritten.
+Of 1,002 functions in profitable matches, 574 were rewritten using 196
+shared bodies, saving 8,712 bytes. All 453 positive windows were extracted
+and all 474 unsafe windows stayed intact. The compiler scan identified 67
+candidates and all 67 were rewritten.
 
 ### What changed
+
+On each RISC-V target, 45 positive windows precede a definite overwrite
+of `t0`. Another 42 in the `restore_*` families use `ra` while preserving
+`t0` for a caller outside the lifted functions. These families save 688
+bytes per target. The bare leaf has no saved `ra` to restore.
+
+The 45 `live_return_*` controls also return `t0` to an unlifted caller.
+The other 45 controls read it locally. Both sets read `ra` before a
+possible restore. The audit checks the call destination, the register
+encoded in the shared return, the marked instructions and QEMU output.
+
+All nine C samples per RISC-V target now share code even though they
+return without overwriting `t0` after calling `bump`. The previous audit
+with a fixed `t0` rewrote none. The [RISC-V CLI tests](../optimizers/test_riscv_outliner.py)
+exercise both `t0` and `t6`, including calls through pointers loaded
+from memory, conditional overwrites and reads after nested returns.
 
 On PowerPC, `before` and `between` retain the original calls at their
 original addresses. The `context` family leaves SYNC in place. Together
@@ -140,8 +157,9 @@ interior and ADRs pointing inside the function prevent rewriting.
 - **x86-32** rejects unpaired calls to the next instruction and partial
   stack operations. The compiler scan found no qualifying runs in its
   nine C functions.
-- **RISC-V** keeps t0 live before an ordinary call because its callee
-  might inspect it.
+- **RISC-V** requires a known eligible entry for proofs about a direct
+  or statically resolved callee. A possible read of the outline link or
+  a path that returns it from the rewritten function blocks extraction.
 - **ARM and PowerPC** share stack accesses only in identical endings of
   single-block functions with a supported return. ARM still excludes
   literal accesses and AArch64 ADRP. PowerPC still excludes traps,

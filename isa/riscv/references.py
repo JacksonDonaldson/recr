@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from binary.binary import Binary
 
 
-def _operation(word: int, length: int, xlen: int) -> tuple[str, int, int, int, int] | None:
+def address_operation(word: int, length: int, xlen: int) -> tuple[str, int, int, int, int] | None:
     """Return (operation, destination, first register, second register, immediate)."""
     rd = (word >> 7) & 31
     if length == 4:
@@ -102,6 +102,28 @@ def _operation(word: int, length: int, xlen: int) -> tuple[str, int, int, int, i
     return None
 
 
+def arithmetic_value(operation: str, lhs: int, rhs: int, immediate: int, mask: int) -> int:
+    """Evaluate a register-only address calculation at the target width."""
+    name = operation.removesuffix("w")
+    if name == "add":
+        result = lhs + rhs + immediate
+    elif name == "sub":
+        result = lhs - rhs
+    elif name == "shift":
+        result = lhs << immediate
+    elif name == "or":
+        result = lhs | immediate
+    elif name == "xor":
+        result = lhs ^ immediate
+    elif name == "and":
+        result = lhs & immediate
+    else:
+        raise ValueError(f"unknown address calculation {operation}")
+    if operation.endswith("w"):
+        result = sign_extend(result & 0xFFFFFFFF, 32)
+    return result & mask
+
+
 def _values(
     binary: Binary, operation: str, left: frozenset[int], right: frozenset[int],
     immediate: int, address: int, length: int, mask: int,
@@ -130,23 +152,8 @@ def _values(
             if len(data) == width:
                 values.add(int.from_bytes(data, "little", signed=kind < 4) & mask)
     elif operation != "kill":
-        name = operation.removesuffix("w")
         for lhs, rhs in product(left, right):
-            if name == "add":
-                result = lhs + rhs + immediate
-            elif name == "sub":
-                result = lhs - rhs
-            elif name == "shift":
-                result = lhs << immediate
-            elif name == "or":
-                result = lhs | immediate
-            elif name == "xor":
-                result = lhs ^ immediate
-            else:
-                result = lhs & immediate
-            if operation.endswith("w"):
-                result = sign_extend(result & 0xFFFFFFFF, 32)
-            values.add(result & mask)
+            values.add(arithmetic_value(operation, lhs, rhs, immediate, mask))
     return frozenset(values), frozenset(references)
 
 
@@ -210,7 +217,7 @@ def _scan(
         word = int.from_bytes(data[offset:offset + length], "little")
         if not word:
             continue
-        operation = _operation(word, length, xlen)
+        operation = address_operation(word, length, xlen)
         if operation is not None:
             name, rd, rs1, rs2, immediate = operation
             left = _ZERO if rs1 == 0 else values.get(rs1, _EMPTY)

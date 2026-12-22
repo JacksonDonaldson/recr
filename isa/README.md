@@ -171,16 +171,54 @@ the sequence. Include these families where applicable.
   size optimization. Inspect the emitted instructions to verify that the
   intended opportunities survived compilation.
 
+### Test combinations of safety assumptions
+
+For each optimization that relies on register liveness, stack state,
+control flow or cross-function analysis, list the assumptions that make
+the rewrite safe. Generate cases that vary each assumption independently
+and exercise interactions between them.
+
+For interprocedural analysis, generate complete chains in which a caller
+invokes the function containing the candidate and that function invokes
+a callee. For each supported ISA variant, test every applicable combination
+of the following three dimensions.
+
+- How the caller enters the candidate function.
+- How the candidate function calls its callee.
+- Where the overwritten state is observed. Cover reads in the candidate,
+  in the callee, in the caller after return and after multiple returns.
+
+Vary the two calls independently. Include direct, register-indirect,
+memory-indirect, multi-instruction and compressed forms where supported.
+Exercise both relaxed and unrelaxed encodings. Also vary whether each path
+preserves the value, overwrites it unconditionally or conditionally, or
+reads it before writing. Include known and unresolved targets, protected
+functions, recursion, address-taken functions, entries missing from the
+metadata and multiple callers with conflicting liveness requirements.
+
+Make the observed value affect the program's output, even for state that
+compilers rarely preserve across calls. For example, on RV32 and RV64,
+have the candidate set `t0` before the repeated sequence and call a helper
+that preserves it. Have the outer caller read `t0` after returning, then
+repeat with an overwrite before the read. Exercise `jal`, an unrelaxed
+`auipc` plus `jalr` pair and a call through a register as incoming calls.
+
+Check the linked instructions against the intended call forms. Verify
+that the analysis encounters each expected control-flow category at the
+intended call site. Report and fail on missing coverage, including cases
+where the linker changed an encoding or the analysis missed an incoming
+call. Define the expected cases independently of the backend's results.
+
 ### Verify both outcomes
 
-For each applicable family, pair a known-safe, profitable case with a
-nearby unsafe case. State the expected outcome independently of the
-backend. Exercise reference recovery, matching, safety checks, placement
-and rewriting together. Assert that the intended sites actually call a
-shared body, that continuations and fixed instructions are preserved and
-that rejected sites remain intact. Compare observable results before and
-after rewriting on hardware or under emulation. A successful outline in
-one family cannot stand in for another.
+For each applicable family and call-chain combination, pair a known-safe,
+profitable case with a nearby unsafe case. State the expected outcome
+independently of the backend. Exercise reference recovery, matching,
+safety checks, placement and rewriting together. Assert that the intended
+sites actually call a shared body, that continuations and fixed instructions
+are preserved and that rejected sites remain intact. Compare observable
+results before and after rewriting on hardware or under emulation. A
+successful outline in one family cannot stand in for another.
 
 ### Audit missed opportunities
 

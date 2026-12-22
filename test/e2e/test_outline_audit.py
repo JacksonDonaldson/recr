@@ -20,8 +20,12 @@ def test_registered_target_has_paired_controls(name):
     assert required_families(name) <= cases.keys()
     source = assembly(target, 4)
     for family in cases:
-        if not family.startswith("live_") and (family != "bare" or family in required_families(name)):
+        if not family.startswith(("live_", "restore_")) and (family != "bare" or family in required_families(name)):
             assert "live_" + family in cases
+            if name.startswith("riscv"):
+                assert "live_return_" + family in cases
+                if family != "bare":
+                    assert "restore_" + family in cases
         for i in range(3):
             assert source.count(f"\n{family}_{i}_begin:\n") == source.count(f"\n{family}_{i}_end:\n") == 1
 

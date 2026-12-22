@@ -99,8 +99,13 @@ class Instruction:
 
     An ISA can allow outlining around a context-dependent instruction when
     its context is preserved, as with a PowerPC call kept at its original PC.
-    The outliner can also pin an otherwise relocatable instruction based on
-    its target, as with a recursive ARM call to the function entry.
+    The outliner can also pin an otherwise relocatable instruction, as with
+    a recursive ARM call or a RISC-V call whose link value is observable.
+    A direct call's target precedes its continuation in flows_to. RISC-V
+    call analysis can prove an indirect target without changing these flows.
+    On RISC-V all GPRs are live at every original RET. A synthesized
+    outline call modifies the chosen link register and the matching
+    return depends on it, even when raw decoding would report a branch.
     A synthesized outline call has a continuation. A BRANCH with an
     outline_target transfers to a shared function ending without linking.
     """

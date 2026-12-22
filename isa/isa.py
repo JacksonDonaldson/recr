@@ -7,8 +7,9 @@ concrete ISA implements; see :mod:`isa.x86_64` for the first implementation.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, AbstractSet, ClassVar, Iterator, Sequence
+from typing import TYPE_CHECKING, AbstractSet, ClassVar, Iterable, Iterator, Sequence
 
 from ir import Address, AddressKind, Instruction, InstructionType, JumpRange
 
@@ -200,6 +201,10 @@ class ISA(ABC):
         """Return a return instruction for the end of a shared block."""
         raise ValueError(f"outlining is disabled for {self.name}")
 
+    def make_return_for_call(self, call: Instruction) -> Instruction:
+        """Build the shared return matching a patched outline call or tail branch."""
+        return self.make_return_instruction()
+
     def make_outline_skip(self, function: "Function", address: int, resume: int) -> Instruction | None:
         """Optionally jump from the outline call's return PC to the unshifted suffix.
 
@@ -211,6 +216,12 @@ class ISA(ABC):
     def uses_red_zone(self, function: "Function") -> bool:
         """Return whether ``function`` accesses memory below the stack pointer."""
         return False
+
+    def outline_context(
+        self, functions: Sequence["Function"], *, callers: Iterable["Function"] | None = None,
+    ) -> AbstractContextManager[None]:
+        """Use eligible callees for proofs and all lifted functions to check alternate entries."""
+        return nullcontext()
 
     def can_outline_region(
         self,

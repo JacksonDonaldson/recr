@@ -221,6 +221,10 @@ uplifter.py:
                 isa.disassemble(offset)
                     if that succeeds, check each of the flows_to addresses. If any of them map to a function,
                     add a ref from here to there in that function's incoming_references list.
+
+            On RISC-V, also follow register constants across lifted control
+            flow. Add proven indirect calls to their targets' incoming
+            references before deciding which functions can be removed.
                 
 
     Model:
@@ -298,6 +302,16 @@ optimizers/outliner.py:
                         - add the extracted instructions block to extracted_instructions
                         - add all of the modifications to basic_blocks_to_regenerate
                 
+        Scope selection to isa.outline_context. On RISC-V, compute
+        live integer registers together. Treat all as live at each return
+        from the function being rewritten. Use eligible direct and
+        statically resolved callee summaries, following the continuation
+        for each register a callee can return unchanged. Exclude all
+        registers touched by the reordered window. Choose the common
+        link and compatible sites with the greatest net savings for each
+        match. Derive the shared return from the patched call. Discard
+        liveness facts before layout changes the instruction graph.
+
         After selecting full matches, revisit failed intersections using
         only blocks that are still unclaimed. Group physically contiguous
         sequences of indexed instructions by their canonical order. Try
@@ -327,7 +341,7 @@ optimizers/outliner.py:
             If isa.make_outline_skip supplies a jump after the outline call,
             charge its size to that site before accepting the match. Terminate
             the block with the checked jump and resume at the original end of
-            the reordered window. This keeps later x86-32 calls, ARM recursive
+            the reordered window. This keeps later x86-32 and RISC-V calls, ARM recursive
             calls, supported ARM ADR instructions, PowerPC calls and PowerPC
             synchronization barriers at their original PCs.
 

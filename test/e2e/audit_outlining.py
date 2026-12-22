@@ -15,7 +15,7 @@ from elftools.elf.elffile import ELFFile
 from binary.binary import Binary
 from codezip import _protected_interiors
 from ir import Address, FreeSpace, Function, InstructionType
-from isa import ISA, ISA_REGISTRY
+from isa import ISA, ISA_REGISTRY, RISCV32ISA, RISCV64ISA
 from optimizers import outliner
 from test.e2e.outline_corpus import LEVELS, SPACE, build, families, target_for
 from uplifter import Uplifter
@@ -31,14 +31,16 @@ def required_families(name: str) -> set[str]:
                 "direct", "indirect", "returns", "stack", "before", "between", "context"}
     framed = {"small", "large", "register", "branch", "returns", "loop"}
     if name.startswith("riscv"):
-        return framed | {"bare", "recursive", "stack", "varied", "direct", "indirect", "context"}
+        saved = framed | {"recursive", "stack", "varied", "direct", "indirect", "context", "before", "between"}
+        return saved | {"bare"} | {"restore_" + family for family in saved}
     return framed | {"direct", "indirect", "before", "between", "recursive", "context", "stack"}
 
 
 def _compiler_opportunities(functions: list[Function], isa: ISA) -> int:
     """Count functions with a profitable, identical contiguous run before layout."""
-    runs: dict[bytes, set[int]] = defaultdict(set)
+    runs: dict[tuple[bytes, int], dict[int, int]] = defaultdict(dict)
     tails: dict[bytes, set[int]] = defaultdict(set)
+    call_length = isa.call_instruction_length()
     for fn in functions:
         for block in fn.basic_blocks:
             items = block.instructions
@@ -52,25 +54,41 @@ def _compiler_opportunities(functions: list[Function], isa: ISA) -> int:
                     if not isa.is_call_outlinable(items[i]):
                         break
                     data += items[i].original_data
-                    if isa.can_outline_region(fn, block, items, start, i - start + 1):
-                        runs[data].add(fn.start_address)
+                    if len(data) <= call_length:
+                        continue
+                    if isinstance(isa, (RISCV32ISA, RISCV64ISA)):
+                        mask = isa.outline_link_mask(fn, block, items, start, i - start + 1)
+                    else:
+                        mask = int(isa.can_outline_region(fn, block, items, start, i - start + 1))
+                    if not mask:
+                        continue
+                    pc = items[start].address
+                    try:
+                        jump = isa.make_outline_skip(fn, pc + call_length, pc + len(data))
+                    except ValueError:
+                        continue
+                    saved = len(data) - call_length - (jump.length if jump else 0)
+                    while mask:
+                        bit = mask & -mask
+                        sites = runs[data, bit]
+                        if saved > sites.get(fn.start_address, 0):
+                            sites[fn.start_address] = saved
+                        mask ^= bit
     candidates = set()
     for data, sites in tails.items():
-        if len(sites) * (len(data) - isa.call_instruction_length()) > len(data):
+        if len(sites) * (len(data) - call_length) > len(data):
             candidates.update(sites)
-    for data, sites in runs.items():
-        savings = len(sites) * (len(data) - isa.call_instruction_length())
-        if savings > len(data) + isa.ret_instruction_length():
+    for (data, _), sites in runs.items():
+        if sum(sites.values()) > len(data) + isa.ret_instruction_length():
             candidates.update(sites)
     return len(candidates)
 
 
-def _windows(uplifter: Uplifter, symbols: dict[str, int]) -> tuple[dict[int, set[int]], Counter]:
+def _windows(isa: ISA, functions: list[Function], symbols: dict[str, int]) -> tuple[dict[int, set[int]], Counter]:
     """Check each marked window independently of match discovery."""
     windows = {}
     results = Counter()
-    isa = uplifter.isa
-    for fn in uplifter.function_map.values():
+    for fn in functions:
         start = symbols[fn.name + "_begin"]
         end = symbols[fn.name + "_end"]
         block, = [b for b in fn.basic_blocks if any(i.address == start for i in b.instructions)]
@@ -92,22 +110,28 @@ def _windows(uplifter: Uplifter, symbols: dict[str, int]) -> tuple[dict[int, set
 
 def audit_family(
     uplifter: Uplifter, family: str, symbols: dict[str, int], spare: int, local_entries: dict[int, int],
+    helper: Function | None = None,
 ) -> dict:
     isa, image = uplifter.isa, uplifter.binary
     functions = list(uplifter.function_map.values())
     protected = _protected_interiors(uplifter, local_entries)
     eligible = [fn for fn in outliner._eligible_functions(uplifter, isa) if fn.start_address not in protected]
-    windows, safety = _windows(uplifter, symbols) if family not in LEVELS else ({}, Counter())
+    if helper is not None:
+        # Supply the actual call target without counting it as a marked site.
+        uplifter.function_map[Address.absolute(helper.start_address)] = helper
+    known = eligible if helper is None else [*eligible, helper]
+    with isa.outline_context(known, callers=uplifter.function_map.values()):
+        windows, safety = _windows(isa, functions, symbols) if family not in LEVELS else ({}, Counter())
+        compiler_candidates = _compiler_opportunities(eligible, isa) if family in LEVELS else None
     fixed = [
         i for fn in functions for b in fn.basic_blocks for i in b.instructions
         if i.context_dependent
-        or isa.name == "x86" and i.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT)
+        or isa.name in ("x86", "riscv32", "riscv64") and i.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT)
         or isa.name in ("cortex_m3", "aarch64") and (
             i.type is InstructionType.PC_RELATIVE
             or i.type is InstructionType.CALL and i.flows_to[0].value == fn.start_address
         )
     ]
-    compiler_candidates = _compiler_opportunities(eligible, isa) if family in LEVELS else None
     space = [FreeSpace(Address.absolute(spare), SPACE)]
     baseline = {fn.start_address: image.read(fn.start_address, fn.length) for fn in functions}
     result = outliner.extract_instruction_regions(image, uplifter, isa, protected_entries=frozenset(protected))
@@ -144,6 +168,16 @@ def audit_family(
                 offset = call.address - address
                 tail = baseline[address][offset:]
                 assert image.read(flow.flows_to[0].value, len(tail)) == tail
+            elif isinstance(isa, (RISCV32ISA, RISCV64ISA)):
+                data = int.from_bytes(image.read(call.address, 4), "little")
+                rd = (data >> 7) & 31
+                assert data & 127 == 0x6F and rd not in (0, 2, 3, 4)
+                assert flow.flows_to[0] == call.outline_target.start_location
+                assert call.flows_to == [flow.flows_to[0], Address.absolute(call.address + 4)]
+                ret = call.outline_target.instructions[-1]
+                assert int.from_bytes(image.read(ret.address, 4), "little") == (rd << 15 | 0x67)
+                if family.startswith("restore_") and address in targets:
+                    assert rd == 1
             else:
                 assert flow.type is InstructionType.CALL
                 assert flow.flows_to == (call.outline_target.start_location, Address.absolute(call.address + call.length))
@@ -155,7 +189,7 @@ def audit_family(
     for item in fixed:
         assert image.read(item.address, item.length) == item.original_data
     for shared in result.extracted_instructions:
-        ret = isa.make_return_instruction()
+        ret = shared.instructions[-1] if isinstance(isa, (RISCV32ISA, RISCV64ISA)) else isa.make_return_instruction()
         assert image.read(shared.instructions[-1].address, ret.length) == ret.original_data
     net = sum(slot.size for slot in space) - SPACE
     assert net == sum(end - start for r in rewrites for start, end in r.freed_ranges()) - sum(
@@ -163,6 +197,8 @@ def audit_family(
     )
     if family in required_families(isa.name):
         assert len(targets) == len(functions) and len(set(targets.values())) == 1 and net > 0, (isa.name, family)
+    if family.startswith("live_return_"):
+        assert safety == {"region": len(functions)}, (isa.name, family, safety)
     return dict(
         family=family, functions=len(functions), unsafe=live, eligible=len(eligible),
         local_entries=len(local_entries.keys() & baseline.keys()),
@@ -191,6 +227,10 @@ def audit(name: str) -> list[dict]:
         lengths = {s.name: s["st_size"] for s in symbols}
 
     uplifter = Uplifter(name, image)
+    helper = None
+    if name.startswith("riscv"):
+        helper = Function("noop", -1, addresses["noop"], lengths["noop"])
+        uplifter.uplift_function(helper, require_terminator=True)
     functions = {}
     for family in groups:
         for i in range(3):
@@ -208,7 +248,7 @@ def audit(name: str) -> list[dict]:
         # Isolate families so a match in one cannot suppress another.
         members = [functions[f"{family}_{i}"] for i in range(3)]
         uplifter.function_map = {Address.absolute(f.start_address): f for f in members}
-        row = audit_family(uplifter, family, addresses, addresses["spare"] + SPACE * index, local_entries)
+        row = audit_family(uplifter, family, addresses, addresses["spare"] + SPACE * index, local_entries, helper)
         rows.append(row)
     output = directory / "rewritten"
     output.write_bytes(image.image_bytes())

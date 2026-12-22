@@ -32,13 +32,36 @@ that would require editing a separate low-immediate instruction.
 
 ## Outlining
 
-The shared call uses `jal t0, target` and the return uses `jalr zero, 0(t0)`.
+The shared call uses `jal rd, target` and the return uses `jalr zero, 0(rd)`.
 Both encodings are four bytes, and stack-relative operands keep their offsets.
-A backward liveness analysis follows all CFG paths and checks the reordered
-suffix at each candidate site. Calls and unresolved exits can observe a live
-`t0` value. A standard ABI return leaves it dead unless the return uses it.
-The shared block may contain scalar instructions that leave `t0` alone.
-Functions with LR/SC are excluded to preserve reservation progress guarantees.
+The same register must work at every participating site. The outliner can
+choose any integer register except `zero`, `sp`, `gp` and `tp`. It prefers
+`t0` and then `ra` when savings tie. A function that saved `ra` can borrow it
+if the original code restores or overwrites it before any read.
+
+A backward analysis tracks all candidates together. The shared instructions
+must neither read nor write the chosen register. The reordered continuation
+must overwrite it before any read or return on every path. A caller using
+a function pointer can observe the value even if every known caller ignores
+it. Functions with LR/SC are excluded to preserve reservation progress.
+
+For a direct or statically resolved call to an eligible entry, the outliner
+tracks which incoming registers the callee reads before writing and which
+can return unchanged. Unchanged values require a proof after the call.
+Calls retain their conservative argument reads. Unknown transfers and
+unresolved call cycles keep incoming values live. An explicit link write
+replaces the old value before entering a callee, except when JALR reads
+that register to compute the target.
+
+For each instruction order, the planner compares savings from the sites
+that can use each register. This applies to full matches and subsets.
+A four-byte `jal zero` skips reclaimed bytes before a later call, preserving
+the original return PC. The planner charges that jump to the site. The
+patched call supplies the register for the shared return. Input JALs
+outside the conventional `ra` and `t0` pair retain their branch classification.
+
+The optional CUDA solver still handles the `t0` bit for batched graphs.
+The CPU solves the remaining bits and handles the entire graph on fallback.
 
 ## Cross-references
 
@@ -55,6 +78,23 @@ uses the ELF global pointer symbol or the conventional startup sequence that
 initializes GP. The scan follows linear instruction sequences. References
 that depend on runtime values or nonlocal register data flow remain outside
 its scope.
+
+For lifted functions, a separate analysis follows register constants across
+control flow to resolve JALR and C.JALR calls. It handles AUIPC and LUI,
+register copies and integer arithmetic, including compressed forms. It
+intersects known values at joins and loop headers. Alternate entries start
+with unknown registers. Loads invalidate their destination, and calls
+discard prior constants. An unresolved local jump prevents proofs that
+depend on an earlier register write.
+
+The analysis checks for other resolved calls entering partway through
+an address calculation. The uplifter records call references before function
+removal, including when a branch places the low half of an address
+calculation earlier in the file.
+The outliner recomputes the targets over the remaining functions to check
+the callee's use of each candidate register and the caller's continuation. Only calls
+to exact function entries participate. The underlying instructions retain
+their indirect control-flow classification.
 
 ## Tests
 

@@ -187,6 +187,15 @@ def families(t: Target) -> dict[str, tuple[str, str]]:
     if t.triple in ("x86", "x86_64", "riscv32", "riscv64"):
         cases["varied"] = cases["direct"]
     for family, (prefix, suffix) in list(cases.items()):
+        if t.triple.startswith("riscv"):
+            # A saved ra can be borrowed even when an unlifted caller observes
+            # t0. Reading ra before the restore removes that last option.
+            if family != "bare":
+                cases["restore_" + family] = (prefix, suffix)
+            cases["live_return_" + family] = (prefix, "add a0,a0,ra; " + suffix)
+            suffix = suffix.replace("ret", "li t0,7; ret") + "; li t0,7"
+            cases[family] = (prefix, suffix)
+            suffix = "add a0,a0,ra; " + suffix
         if family != "bare" or t.register is None or t.triple.startswith("riscv"):
             cases["live_" + family] = (prefix + "; " + t.live[0], t.live[1] + "; " + suffix)
     return cases
@@ -215,16 +224,21 @@ def assembly(t: Target, size: int) -> str:
 
     source = [".text", t.header, function("_start", t.entry.format(size=size)), function("noop", t.ret)]
     for family, (before, after) in families(t).items():
+        base = family.removeprefix("live_return_").removeprefix("live_").removeprefix("restore_")
         body = [op.format(k) for op, k in zip([t.add, t.xor] * 4, [5, 1, 17, 3, 19, 7, 29, 15])]
-        if family.removeprefix("live_") == "stack":
+        if base == "stack":
             body.insert(4, t.stack)
         for i in range(3):
             site = f"{family}_{i}"
             setup, prefix, suffix = t.setup, before, after
-            if family.removeprefix("live_") == "varied":
+            if base == "varied":
                 setup, prefix, suffix = _variant(t, i, before, after)
             source.append(function(site, setup, prefix.replace("{site}", site),
                                    site + "_begin:", *body, site + "_end:", suffix, t.ret))
+            if family.startswith(("live_return_", "restore_")):
+                # The wrapper is executed but deliberately omitted from the lifted functions.
+                source.append(function("observe_" + site, t.save, "li t0,37", "call " + site,
+                                       "add a0,a0,t0", t.restore, t.ret))
     source.append(f".balign 16\nspare:\n.space {SPACE * (len(families(t)) + len(LEVELS))}")
     return "\n".join(source) + "\n"
 
@@ -235,6 +249,7 @@ LEVELS = {"O2": ["-O2"], "Os": ["-Os"], "pic": ["-Os", "-fPIC"]}
 
 def build(directory: Path, t: Target) -> tuple[Path, int]:
     names = [f"{family}_{i}" for family in (*families(t), *LEVELS) for i in range(3)]
+    names = ["observe_" + name if name.startswith(("live_return_", "restore_")) else name for name in names]
     declarations = [f"unsigned {name}(unsigned, callback);" for name in names]
     calls = [f"out[{len(names)} * k + {i}] = {name}(inputs[k], noop);" for i, name in enumerate(names)]
     size = 4 * len(calls) * 3

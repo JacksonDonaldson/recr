@@ -5,6 +5,7 @@ from __future__ import annotations
 from array import array
 from bisect import bisect_right
 from collections.abc import Callable, Iterable, Iterator, Sequence, Set
+from contextlib import contextmanager
 from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
@@ -15,13 +16,14 @@ from isa.isa import DecodedFlow, ISA
 from isa.riscv.cuda_states import StateBatch, state_spaces, state_tables, transfer_effects
 from isa.riscv.encoding import COMPRESSED_JUMP, JUMP, UPPER, RelativeImmediate, relative_immediate, sign_extend
 from isa.riscv.liveness import (
-    KEEP, LIVE, LinkRow, link_transfer, live_block_exits, solve_link_graph, summarize_link_graph,
+    ALL, LINKS, T0, CallLinks, LinkRow, analyze_calls, link_transfer, live_block_exits, register_mask,
+    solve_link_graph, summarize_link_graph,
 )
 from isa.riscv.native_references import ImageCache
 from isa.riscv.references import scan
 from isa.riscv.sleigher import RISCVSlaSpec
 from isa.sleigher.sla import ResolvedConstructor
-from ir import Address, AddressKind, BasicBlock, Function, Instruction, InstructionType, JumpRange, StateSpace, StateSpaceKind
+from ir import Address, AddressKind, BasicBlock, Function, Instruction, InstructionType, JumpRange
 
 if TYPE_CHECKING:
     import gpu
@@ -30,7 +32,6 @@ if TYPE_CHECKING:
 
 _WORD = Struct("<I")
 _DOUBLEWORD = Struct("<Q")
-_OUTLINE_CALL = b"\xef\x02\x00\x00"
 _CUDA_MIN_BLOCKS_PER_FUNCTION = 4
 _CUDA_MAX_BLOCKS_PER_FUNCTION = 1024
 _CUDA_MIN_LINK_BATCH_BLOCKS = 32
@@ -51,6 +52,7 @@ def _load_spec(filename: str) -> RISCVSlaSpec:
 
 class _RISCVISA(ISA):
     supports_outlining = True
+    outline_registers = LINKS
     _RANGE_CHUNK = 1 << 20
     _CUDA_STATE_MIN_BYTES = 1 << 14
     _sla_filename: str
@@ -69,12 +71,12 @@ class _RISCVISA(ISA):
         self._state_spaces = state_spaces(self.pointer_size)
         self._state_tables: tuple[gpu.GpuTables, int] | None = None
         self._reference_image = ImageCache()
-        self._link = StateSpace(StateSpaceKind.REGISTER, "t0", self.pointer_size)
         # Relocation normally follows a can_encode check with the same fields.
         self._checked_encoding = lru_cache(maxsize=1)(self._encode_fields)
         self._independent_encoding = lru_cache(maxsize=32768)(self._check_independent_encoding)
+        self._call_links: CallLinks | None = None
         self._outline_liveness: dict[
-            int, tuple[tuple[list[Instruction], ...], set[int] | None]
+            int, tuple[tuple[list[Instruction], ...], dict[int, int] | None]
         ] = {}
 
     def _check_address(self, address: int) -> None:
@@ -377,7 +379,7 @@ class _RISCVISA(ISA):
         return opcode in (0x03, 0x13, 0x1B, 0x23, 0x33, 0x37, 0x3B)
 
     def _definitely_writes_link(self, instruction: Instruction) -> bool:
-        return self._link in instruction.modifies and (
+        return bool(instruction.modifies) and (
             instruction.type is InstructionType.PC_RELATIVE
             or self._ordinary_instruction(instruction)
         )
@@ -385,16 +387,17 @@ class _RISCVISA(ISA):
     def is_outlinable(self, instruction: Instruction) -> bool:
         flows = instruction.flows_to
         return (
-            self._ordinary_instruction(instruction)
-            and self._link not in instruction.modifies
-            and self._link not in instruction.depends_on
+            not instruction.context_dependent
+            and self._ordinary_instruction(instruction)
             and len(flows) == 1
             and flows[0].kind is AddressKind.ABSOLUTE
             and flows[0].value == instruction.address + instruction.length
         )
 
     def can_reorder_across(self, instruction: Instruction) -> bool:
-        return instruction.type is InstructionType.NOP or self._ordinary_instruction(instruction)
+        return not instruction.context_dependent and (
+            instruction.type is InstructionType.NOP or self._ordinary_instruction(instruction)
+        )
 
     @staticmethod
     def _has_reservation(lists: tuple[list[Instruction], ...]) -> bool:
@@ -406,8 +409,21 @@ class _RISCVISA(ISA):
         )
 
     @staticmethod
-    def _live_exit_addresses(function: Function, verdicts: Sequence[int]) -> set[int]:
-        return {block.start_location.value for block, live in zip(function.basic_blocks, verdicts, strict=True) if live}
+    def _live_exit_masks(function: Function, verdicts: Sequence[int]) -> dict[int, int]:
+        return {b.start_location.value: live for b, live in zip(function.basic_blocks, verdicts, strict=True)}
+
+    @contextmanager
+    def outline_context(
+        self, functions: Sequence[Function], *, callers: Iterable[Function] | None = None,
+    ) -> Iterator[None]:
+        previous = self._call_links
+        self._call_links = analyze_calls(functions, self._definitely_writes_link, callers, self.xlen)
+        self._outline_liveness.clear()
+        try:
+            yield
+        finally:
+            self._call_links = previous
+            self._outline_liveness.clear()
 
     def prepare_outline_liveness(self, functions: Iterable[Function]) -> None:
         """Cache liveness for a bounded batch of CFGs in match priority order."""
@@ -439,11 +455,13 @@ class _RISCVISA(ISA):
             if self._has_reservation(lists):
                 self._outline_liveness[id(function)] = lists, None
                 continue
-            graph = summarize_link_graph(function, self._definitely_writes_link)
+            graph = summarize_link_graph(function, self._definitely_writes_link, self._call_links)
             if graph is None:
                 continue
-            for row in graph:
-                rows.extend(row)
+            # Keep the existing single-register device format for t0.
+            for reads, passes, open_exit, left, right in graph:
+                transfer = 1 if reads & T0 else 0 if passes & T0 else 2
+                rows.extend((transfer, int(open_exit), left, right))
             offsets.append(offsets[-1] + len(graph))
             graphs.append((function, lists, graph))
         if not graphs:
@@ -454,68 +472,109 @@ class _RISCVISA(ISA):
             gpu.fail_on_fallback(exc)
             result = b""
         for index, (function, lists, graph) in enumerate(graphs):
-            verdicts: Sequence[int] = result[offsets[index]:offsets[index + 1]]
-            if not verdicts or 2 in verdicts:
+            device = result[offsets[index]:offsets[index + 1]]
+            if not device or 2 in device:
                 verdicts = solve_link_graph(graph)
-            self._outline_liveness[id(function)] = lists, self._live_exit_addresses(function, verdicts)
+            else:
+                verdicts = solve_link_graph(graph, ALL ^ T0)
+                for i, live in enumerate(device):
+                    if live:
+                        verdicts[i] |= T0
+            self._outline_liveness[id(function)] = lists, self._live_exit_masks(function, verdicts)
 
     def can_outline_region(
         self, function: Function, block: BasicBlock, instructions: list[Instruction],
         window_start: int, window_length: int,
     ) -> bool:
+        return bool(self.outline_link_mask(function, block, instructions, window_start, window_length))
+
+    def outline_link_mask(
+        self, function: Function, block: BasicBlock, instructions: list[Instruction],
+        window_start: int, window_length: int,
+    ) -> int:
+        """Return one bit per usable JAL destination at this site."""
         window_end = window_start + window_length
         if any(not self.is_outlinable(item) for item in instructions[window_start:window_end]):
-            return False
+            return 0
         cached = self._outline_liveness.get(id(function))
         if cached is not None and (
             len(cached[0]) != len(function.basic_blocks)
             or any(old is not new.instructions for old, new in zip(cached[0], function.basic_blocks))
         ):
             del self._outline_liveness[id(function)]
-        return self._can_outline_indexed_region(function, block, instructions, window_start, window_length)
+        return self._indexed_link_mask(function, block, instructions, window_start, window_length)
 
-    def indexed_outline_checker(self) -> Callable[[Function, BasicBlock, list[Instruction], int, int], bool]:
+    def indexed_outline_checker(self) -> Callable[[Function, BasicBlock, list[Instruction], int, int], int]:
         """Start a planning pass over unchanged CFGs and indexed instructions."""
         self._outline_liveness.clear()
-        return self._can_outline_indexed_region
+        return self._indexed_link_mask
 
-    def _can_outline_indexed_region(
+    def _indexed_link_mask(
         self, function: Function, block: BasicBlock, instructions: list[Instruction],
         window_start: int, window_length: int,
-    ) -> bool:
-        # The outliner's index has already verified the selected instructions.
-        # Only the suffix depends on the window produced by reordering.
+    ) -> int:
         key = id(function)
         if key not in self._outline_liveness:
             lists = tuple(block.instructions for block in function.basic_blocks)
             if self._has_reservation(lists):
                 exits = None
             else:
-                graph = summarize_link_graph(function, self._definitely_writes_link)
+                graph = summarize_link_graph(function, self._definitely_writes_link, self._call_links)
                 exits = (
-                    live_block_exits(function, self._definitely_writes_link)
-                    if graph is None else self._live_exit_addresses(function, solve_link_graph(graph))
+                    live_block_exits(function, self._definitely_writes_link, self._call_links)
+                    if graph is None else self._live_exit_masks(function, solve_link_graph(graph))
                 )
             self._outline_liveness[key] = lists, exits
         else:
             exits = self._outline_liveness[key][1]
         if exits is None:
-            return False
-        for item in instructions[window_start + window_length:]:
-            transfer = link_transfer(item, self._definitely_writes_link)
-            if transfer != KEEP:
-                return transfer != LIVE
-        return block.start_location.value not in exits
+            return 0
+
+        # The shared body must neither consume the old value nor destroy
+        # the new link. The reordered suffix must kill it before observation.
+        end = window_start + window_length
+        live = exits[block.start_location.value]
+        for index in range(len(instructions) - 1, end - 1, -1):
+            reads, passes = link_transfer(instructions[index], self._definitely_writes_link, self._call_links)
+            live = reads | (passes & live)
+        for item in instructions[window_start:end]:
+            live |= register_mask(item.depends_on) | register_mask(item.modifies)
+        return ALL & ~live
 
     def add_extra_stack_space(self, instruction: Instruction, pointer_size: int) -> Instruction:
-        # JAL sets t0 without pushing a return address.
+        # JAL writes its link without pushing a return address.
         return instruction
 
-    def make_call_instruction(self) -> Instruction:
-        return Instruction(_OUTLINE_CALL, InstructionType.OUTLINE_RESULT_CALL, 4, modifies=[self._link])
+    def make_call_instruction(self, link: int = 5) -> Instruction:
+        if link not in LINKS:
+            raise ValueError("invalid RISC-V outline link register")
+        data = (0x6F | link << 7).to_bytes(4, "little")
+        return Instruction(data, InstructionType.OUTLINE_RESULT_CALL, 4, modifies=[self._state_spaces[link]])
 
-    def make_return_instruction(self) -> Instruction:
-        return Instruction(b"\x67\x80\x02\x00", InstructionType.RET, 4, depends_on=[self._link])
+    def make_outline_skip(self, function: Function, address: int, resume: int) -> Instruction | None:
+        # A callee can observe the exact link PC even if it ignores incoming t0.
+        if self._call_links is not None:
+            if self._call_links.last_call.get(function.start_address, -1) < resume:
+                return None
+        elif not any(
+            item.address >= resume and item.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT)
+            for block in reversed(function.basic_blocks) for item in reversed(block.instructions)
+        ):
+            return None
+        if resume <= address + 4:
+            raise ValueError("no space for a RISC-V jump before the original call")
+        jump = Instruction(b"\x6f\0\0\0", InstructionType.BRANCH, 4, address)
+        return self.set_instruction_target(jump, Address.absolute(resume))
+
+    def make_return_instruction(self, link: int = 5) -> Instruction:
+        if link not in LINKS:
+            raise ValueError("invalid RISC-V outline link register")
+        data = (0x67 | link << 15).to_bytes(4, "little")
+        return Instruction(data, InstructionType.RET, 4, depends_on=[self._state_spaces[link]])
+
+    def make_return_for_call(self, call: Instruction) -> Instruction:
+        link = (int.from_bytes(call.original_data, "little") >> 7) & 31
+        return self.make_return_instruction(link)
 
     def call_instruction_length(self) -> int:
         return 4
@@ -580,14 +639,21 @@ class _RISCVISA(ISA):
                 and self._independent_encoding(data, length, instruction_type)):
             fallthrough = Address.absolute((address + length) & self.address_mask)
             return data, DecodedFlow(address, length, instruction_type, (fallthrough,))
-        if (instruction_type is InstructionType.OUTLINE_RESULT_CALL and target is not None
-                and data == _OUTLINE_CALL and length == len(_OUTLINE_CALL)):
-            word = self._patch_relative(JUMP, int.from_bytes(data, "little"), origin, address, target)
-            fallthrough = (address + length) & self.address_mask
-            flows = (Address.absolute(target),)
-            if target != fallthrough:
-                flows += (Address.absolute(fallthrough),)
+        # A nonstandard JAL destination is a branch in an input binary.
+        # Only synthesized calls carry proof of a matching return.
+        if instruction_type is InstructionType.OUTLINE_RESULT_CALL:
+            word = int.from_bytes(data, "little")
+            if length != 4 or len(data) != 4 or word & 0x7F != 0x6F or ((word >> 7) & 31) not in LINKS:
+                raise ValueError("invalid RISC-V outline call")
+            if target is None:
+                target = (origin + JUMP.decode(word)) & self.address_mask
+            word = self._patch_relative(JUMP, word, origin, address, target)
+            flows = (Address.absolute(target), Address.absolute((address + length) & self.address_mask))
             return word.to_bytes(length, "little"), DecodedFlow(address, length, InstructionType.CALL, flows)
+        if instruction_type is InstructionType.RET and length == len(data) == 4:
+            word = int.from_bytes(data, "little")
+            if word & ~(31 << 15) == 0x67 and ((word >> 15) & 31) in LINKS and target is None:
+                return data, DecodedFlow(address, length, InstructionType.RET, ())
         original = self._resolve(data, origin)
         if original.length != length:
             raise ValueError(f"invalid RISC-V instruction length at {origin:#x}. Recorded {length}, decoded {original.length}")
@@ -616,12 +682,8 @@ class _RISCVISA(ISA):
                 resolved = self._resolve(data, address)
 
         flow = self.spec.decode_flow(data, address, resolved)
-        expected_type = (
-            InstructionType.CALL if instruction_type is InstructionType.OUTLINE_RESULT_CALL
-            else instruction_type
-        )
-        if flow.type is not expected_type:
-            raise ValueError(f"re-encoding instruction at {origin:#x} for {address:#x} changed the type from {expected_type.name} to {flow.type.name}")
+        if flow.type is not instruction_type:
+            raise ValueError(f"re-encoding instruction at {origin:#x} for {address:#x} changed the type from {instruction_type.name} to {flow.type.name}")
         return data, flow
 
     def _encode(self, instruction: Instruction, address: int, target: int | None) -> Instruction:

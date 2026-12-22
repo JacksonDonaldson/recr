@@ -1,47 +1,174 @@
-"""Backward liveness for the RISC-V outliner's alternate link register."""
+"""Register liveness for RISC-V outline calls."""
 
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 
-from ir import AddressKind, Function, Instruction, InstructionType
+from ir import Address, AddressKind, Function, Instruction, InstructionType, StateSpace
+from isa.riscv.call_targets import indirect_targets
+from isa.riscv.sleigher import _GPRS
 
-_LINK = 5
-# These transfer values are also used by the CUDA block solver.
-KEEP, LIVE, DEAD = range(3)
-LinkRow = tuple[int, int, int, int]  # Transfer, open exit, and two local successors.
+# Bit n represents xn. Never borrow zero, sp, gp or tp.
+LINKS = (5, 1, 6, 7, 28, 29, 30, 31, *range(10, 18), 8, 9, *range(18, 28))
+_BITS = {_GPRS[n]: 1 << n for n in LINKS}
+ALL = sum(_BITS.values())
+T0 = _BITS["t0"]
+# Each effect describes the registers read before a definite write, and
+# those that can survive unchanged without a read.
+Effect = tuple[int, int]
+UNKNOWN: Effect = (ALL, 0)
+LinkRow = tuple[int, int, bool, int, int]  # Reads, passes through, open exit, successors.
 _CALLS = frozenset({
     InstructionType.CALL, InstructionType.CALL_INDIRECT,
     InstructionType.OUTLINE_RESULT_CALL,
 })
 
 
-def link_transfer(instruction: Instruction, definite_write: Callable[[Instruction], bool]) -> int:
-    """Describe how the instruction transfers the link's live-after bit."""
-    for state in instruction.depends_on:
-        if state.name == "t0":
-            return LIVE
+def register_mask(states: list[StateSpace]) -> int:
+    mask = 0
+    for state in states:
+        mask |= _BITS.get(state.name, 0)
+    return mask
+
+
+@dataclass
+class CallLinks:
+    """Facts about original calls in one outlining pass."""
+
+    transfers: dict[int, Effect] = field(default_factory=dict)
+    last_call: dict[int, int] = field(default_factory=dict)
+    targets: dict[int, int] = field(default_factory=dict)  # Original instruction identity to callee entry.
+
+
+def _successors(instruction: Instruction) -> list[Address]:
+    # link_transfer accounts for the callee. Only the continuation is local.
+    return instruction.flows_to[1:] if instruction.type in _CALLS else instruction.flows_to
+
+
+def _call_target(instruction: Instruction, indirect: Mapping[int, int]) -> int | None:
+    if len(instruction.flows_to) != 2:
+        return None
+    target, resume = instruction.flows_to
+    if resume.kind is not AddressKind.ABSOLUTE or resume.value != instruction.address + instruction.length:
+        return None
+    if instruction.type is InstructionType.CALL and target.kind is AddressKind.ABSOLUTE:
+        return target.value
+    if instruction.type is InstructionType.CALL_INDIRECT:
+        return indirect.get(id(instruction))
+    return None
+
+
+def link_transfer(
+    instruction: Instruction, definite_write: Callable[[Instruction], bool],
+    calls: CallLinks | None = None,
+) -> Effect:
+    """Transfer liveness backward through one instruction."""
+    if instruction.context_dependent:
+        return UNKNOWN
+    reads = register_mask(instruction.depends_on)
     if instruction.type is InstructionType.OUTLINE_RESULT_CALL:
-        return DEAD
+        return reads, ALL & ~(reads | register_mask(instruction.modifies))
     if instruction.type in _CALLS:
-        # The callee can inspect the link even if the ABI lets it clobber it.
-        # JAL and JALR with rd=x5 replace it before entering the callee.
+        # Only the explicit link write is guaranteed. JALR reads its base
+        # before writing rd, including when both operands name the same GPR.
         word = int.from_bytes(instruction.original_data, "little")
-        writes_link = instruction.length == 4 and word & 0x7F in (0x67, 0x6F) and (word >> 7) & 31 == _LINK
-        return DEAD if writes_link else LIVE
-    return DEAD if definite_write(instruction) else KEEP
+        if instruction.length == 4 and word & 0x7F in (0x67, 0x6F):
+            rd = (word >> 7) & 31
+        elif instruction.length == 2 and (word >> 13 == 1 or word & 0xF07F == 0x9002):
+            rd = 1  # C.JAL or C.JALR
+        else:
+            return UNKNOWN
+        target = calls.targets.get(id(instruction)) if calls else None
+        used, kept = calls.transfers.get(target, UNKNOWN) if calls and target is not None else UNKNOWN
+        remaining = ALL & ~(reads | (1 << rd))
+        return reads | (remaining & used), remaining & kept
+    writes = register_mask(instruction.modifies) if definite_write(instruction) else 0
+    return reads, ALL & ~(reads | writes)
 
 
-def link_live_before(
-    instruction: Instruction, live_after: bool, definite_write: Callable[[Instruction], bool],
-) -> bool:
-    transfer = link_transfer(instruction, definite_write)
-    return transfer == LIVE or (transfer == KEEP and live_after)
+def _entry_transfer(
+    function: Function, definite_write: Callable[[Instruction], bool], calls: CallLinks,
+) -> Effect:
+    """Track each incoming value until a read, overwrite or ordinary return."""
+    instructions = {i.address: i for block in function.basic_blocks for i in block.instructions}
+    pending = [(function.start_address, ALL)]
+    seen: dict[int, int] = {}
+    used = kept = 0
+    while pending:
+        address, incoming = pending.pop()
+        incoming &= ~(used | seen.get(address, 0))
+        if not incoming:
+            continue
+        seen[address] = seen.get(address, 0) | incoming
+        item = instructions.get(address)
+        if item is None:
+            used |= incoming
+            continue
+        reads, passes = link_transfer(item, definite_write, calls)
+        used |= incoming & reads
+        incoming &= passes
+        if not incoming:
+            continue
+        if item.type is InstructionType.RET:
+            if item.original_data in (b"\x67\x80\x00\x00", b"\x82\x80"):
+                kept |= incoming
+            else:
+                used |= incoming
+            continue
+        targets = _successors(item)
+        if not targets or any(target.kind is not AddressKind.ABSOLUTE for target in targets):
+            used |= incoming
+            continue
+        pending.extend((target.value, incoming) for target in targets)
+    return used, kept & ~used
+
+
+def analyze_calls(
+    functions: Sequence[Function], definite_write: Callable[[Instruction], bool], callers: Iterable[Function] | None,
+    xlen: int,
+) -> CallLinks:
+    """Prove how eligible callees use each incoming register before returning."""
+    calls = CallLinks()
+    entries = {fn.start_address: fn for fn in functions}
+    eligible = set(entries)
+    if callers is not None:
+        entries.update((fn.start_address, fn) for fn in callers)
+    indirect = {id(item): target for item, target in indirect_targets(entries.values(), xlen)}
+    parents: dict[int, set[int]] = defaultdict(set)
+    for entry, fn in entries.items():
+        for block in fn.basic_blocks:
+            for item in block.instructions:
+                if item.type not in _CALLS:
+                    continue
+                calls.last_call[entry] = item.address
+                target = _call_target(item, indirect)
+                if target is not None and target in entries:
+                    calls.targets[id(item)] = target
+                    parents[target].add(entry)
+
+    # Start with every register live. Each improvement can unblock other
+    # registers in a caller, even one with an existing partial proof.
+    candidates = eligible.intersection(parents)
+    pending = candidates.copy()
+    while pending:
+        entry = pending.pop()
+        transfer = _entry_transfer(entries[entry], definite_write, calls)
+        if transfer != calls.transfers.get(entry, UNKNOWN):
+            calls.transfers[entry] = transfer
+            pending.update(parents[entry] & candidates)
+    return calls
+
+
+def _open_exit(item: Instruction) -> bool:
+    # An unresolved caller can observe any register on return.
+    return item.type is InstructionType.RET or not item.flows_to
 
 
 def summarize_link_graph(
     function: Function, definite_write: Callable[[Instruction], bool],
+    calls: CallLinks | None = None,
 ) -> list[LinkRow] | None:
     """Collapse linear instruction chains, deferring graphs with interior edges."""
     blocks = function.basic_blocks
@@ -55,101 +182,81 @@ def summarize_link_graph(
         items = block.instructions
         terminator = items[-1]
         successors = []
-        open_exit = not terminator.flows_to and terminator.type is not InstructionType.RET
-        for target in terminator.flows_to:
+        open_exit = _open_exit(terminator)
+        for target in _successors(terminator):
             if target.kind is AddressKind.ABSOLUTE:
                 successor = starts.get(target.value)
                 if successor is not None:
                     successors.append(successor)
                     continue
                 if first <= target.value <= last:
-                    # The instruction graph can handle targets inside a block.
                     return None
-            if terminator.type not in _CALLS:
-                open_exit = True
+            open_exit = True
         if len(successors) > 2:
             return None
 
-        transfer = KEEP
+        reads, passes = 0, ALL
         for index, instruction in enumerate(items):
-            transfer = link_transfer(instruction, definite_write)
-            if transfer != KEEP:
-                break
+            used, kept = link_transfer(instruction, definite_write, calls)
+            reads |= passes & used
+            passes &= kept
             if index + 1 < len(items):
-                targets = instruction.flows_to
+                targets = _successors(instruction)
                 if (len(targets) != 1 or targets[0].kind is not AddressKind.ABSOLUTE
                         or targets[0].value != items[index + 1].address):
                     return None
         successors.extend([-1] * (2 - len(successors)))
-        rows.append((transfer, int(open_exit), *successors))
+        rows.append((reads, passes, open_exit, *successors))
     return rows
 
 
-def solve_link_graph(rows: Sequence[LinkRow]) -> list[bool]:
-    """Solve the block summaries with a reverse worklist on the CPU."""
-    live_entries = [False] * len(rows)
+def solve_link_graph(rows: Sequence[LinkRow], mask: int = ALL) -> list[int]:
+    """Propagate live bits backward until every predecessor agrees."""
+    exits = [mask if row[2] else 0 for row in rows]
+    entries = [0] * len(rows)
     predecessors = [[] for _ in rows]
-    work = deque()
-    for index, (transfer, open_exit, left, right) in enumerate(rows):
-        if transfer == LIVE or (transfer == KEEP and open_exit):
-            live_entries[index] = True
-            work.append(index)
-        elif transfer == KEEP:
-            for successor in (left, right):
-                if successor >= 0:
-                    predecessors[successor].append(index)
+    for index, (_, _, _, left, right) in enumerate(rows):
+        for successor in (left, right):
+            if successor >= 0:
+                predecessors[successor].append(index)
+    work = list(range(len(rows)))
     while work:
-        for index in predecessors[work.popleft()]:
-            if not live_entries[index]:
-                live_entries[index] = True
-                work.append(index)
-    return [
-        bool(open_exit or (left >= 0 and live_entries[left]) or (right >= 0 and live_entries[right]))
-        for _, open_exit, left, right in rows
-    ]
+        index = work.pop()
+        reads, passes, *_ = rows[index]
+        new = ((reads & mask) | (passes & exits[index])) & ~entries[index]
+        if new:
+            entries[index] |= new
+            for pred in predecessors[index]:
+                if new & ~exits[pred]:
+                    exits[pred] |= new
+                    work.append(pred)
+    return exits
 
 
 def live_block_exits(
     function: Function, definite_write: Callable[[Instruction], bool],
-) -> set[int]:
-    """Return the block addresses with a live link value at exit."""
-    instructions = {
-        instr.address: instr
-        for block in function.basic_blocks
-        for instr in block.instructions
-    }
+    calls: CallLinks | None = None,
+) -> dict[int, int]:
+    """Solve the full instruction graph when block summaries cannot represent it."""
+    instructions = {i.address: i for block in function.basic_blocks for i in block.instructions}
     predecessors: dict[int, list[int]] = defaultdict(list)
-    successors: dict[int, list[int]] = defaultdict(list)
-    open_exits: set[int] = set()
+    exits: dict[int, int] = {}
     for address, instruction in instructions.items():
-        for target in instruction.flows_to:
+        exits[address] = ALL if _open_exit(instruction) else 0
+        for target in _successors(instruction):
             if target.kind is AddressKind.ABSOLUTE and target.value in instructions:
-                successors[address].append(target.value)
                 predecessors[target.value].append(address)
-            elif instruction.type not in _CALLS:
-                open_exits.add(address)
-        # A normal ABI return leaves no live caller-saved registers. An
-        # unclassified terminal instruction has no such guarantee.
-        if not instruction.flows_to and instruction.type is not InstructionType.RET:
-            open_exits.add(address)
+            else:
+                exits[address] = ALL
 
-    live_at_entry = {
-        address for address, instruction in instructions.items()
-        if link_live_before(instruction, address in open_exits, definite_write)
-    }
-    work = deque(live_at_entry)
+    transfers = {addr: link_transfer(i, definite_write, calls) for addr, i in instructions.items()}
+    work = deque(instructions)
     while work:
         address = work.popleft()
+        reads, passes = transfers[address]
+        live = reads | (passes & exits[address])
         for predecessor in predecessors[address]:
-            if predecessor in live_at_entry:
-                continue
-            if link_live_before(instructions[predecessor], True, definite_write):
-                live_at_entry.add(predecessor)
+            if live & ~exits[predecessor]:
+                exits[predecessor] |= live
                 work.append(predecessor)
-
-    live_exits = set()
-    for block in function.basic_blocks:
-        last = block.instructions[-1].address
-        if last in open_exits or any(target in live_at_entry for target in successors[last]):
-            live_exits.add(block.start_location.value)
-    return live_exits
+    return {b.start_location.value: exits[b.instructions[-1].address] for b in function.basic_blocks}

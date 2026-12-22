@@ -28,6 +28,7 @@ from ir import (
     Reference,
     StateSpace,
 )
+from isa.riscv import RISCV32ISA, RISCV64ISA
 
 if TYPE_CHECKING:
     import gpu
@@ -180,6 +181,7 @@ class _OutlineWindow:
     start: int
     selected: list[Instruction]
     skip: Instruction | None = None
+    links: int = 0
 
 
 @dataclass(eq=False)
@@ -203,14 +205,20 @@ class _OutlineCandidate:
     match: BasicBlockMatch
     windows: list[_OutlineWindow]
     extracted_instructions: list[Instruction]
+    link: int | None = None
 
     def build_plan(self, isa: "ISA") -> _ReplacementPlan:
         shared = _placeholder_block()
-        make_transfer = isa.make_tail_branch if self.match.is_tail else isa.make_call_instruction
-        replacements = [
-            _make_replacement(block, window, shared, make_transfer())
-            for block, window in zip(self.match.blocks, self.windows, strict=True)
-        ]
+        replacements = []
+        for block, window in zip(self.match.blocks, self.windows, strict=True):
+            if self.match.is_tail:
+                transfer = isa.make_tail_branch()
+            elif isinstance(isa, (RISCV32ISA, RISCV64ISA)):
+                assert self.link is not None and window.links & (1 << self.link)
+                transfer = isa.make_call_instruction(self.link)
+            else:
+                transfer = isa.make_call_instruction()
+            replacements.append(_make_replacement(block, window, shared, transfer))
         return _ReplacementPlan(self.match, replacements, shared, self.extracted_instructions)
 
 
@@ -317,7 +325,8 @@ def extract_instruction_regions(
         LOGGER.info("outliner found no profitable basic-block matches")
         return result
 
-    selected = _select_plans(result.matches, isa, index)
+    with isa.outline_context(functions, callers=uplifter.function_map.values()):
+        selected = _select_plans(result.matches, isa, index)
     if not selected:
         LOGGER.info("outliner could not build a replacement plan")
         return result
@@ -944,6 +953,28 @@ def _best_subset(
     return best
 
 
+def _window_with_skip(
+    block: BasicBlock, window: _OutlineWindow | None, length: int, call_length: int, isa: ISA,
+) -> _OutlineWindow | None:
+    if window is None or block.containing_function is None:
+        return None
+    start = window.selected[0].address
+    resume = start + length
+    try:
+        skip = isa.make_outline_skip(block.containing_function, start + call_length, resume)
+    except ValueError:
+        return None
+    if skip is None:
+        return window
+    if (
+        skip.type is not InstructionType.BRANCH
+        or skip.flows_to != [Address.absolute(resume)]
+        or skip.length >= length - call_length
+    ):
+        return None
+    return replace(window, skip=skip)
+
+
 def _find_replacement_sites(
     match: BasicBlockMatch,
     isa: "ISA",
@@ -951,6 +982,8 @@ def _find_replacement_sites(
     find_window: Callable[[BasicBlock, tuple[bytes, ...]], _OutlineWindow | None],
 ) -> _OutlineCandidate | None:
     """Try each viable instruction order while preserving template priority."""
+    if isinstance(isa, (RISCV32ISA, RISCV64ISA)):
+        return _find_riscv_sites(match, isa, instruction_order, find_window)
     call_length = isa.call_instruction_length()
     ret_length = isa.ret_instruction_length()
     per_site_savings = match.common_length - call_length
@@ -980,24 +1013,11 @@ def _find_replacement_sites(
         jump_bytes = 0
         for position in positions:
             block = match.blocks[position]
-            window = find_window(block, order)
-            if window is None or block.containing_function is None:
+            window = _window_with_skip(block, find_window(block, order), match.common_length, call_length, isa)
+            if window is None:
                 continue
-            start = window.selected[0].address
-            resume = start + match.common_length
-            try:
-                skip = isa.make_outline_skip(block.containing_function, start + call_length, resume)
-            except ValueError:
-                continue
-            if skip is not None:
-                if (
-                    skip.type is not InstructionType.BRANCH
-                    or skip.flows_to != [Address.absolute(resume)]
-                    or skip.length >= per_site_savings
-                ):
-                    continue
-                window = replace(window, skip=skip)
-                jump_bytes += skip.length
+            if window.skip is not None:
+                jump_bytes += window.skip.length
             sites.append((position, window))
         if len(sites) < minimum_sites:
             continue
@@ -1025,31 +1045,51 @@ def _find_replacement_sites(
 
 
 def _find_riscv_sites(
-    match: BasicBlockMatch, isa: ISA,
-    find_site: Callable[[int, frozenset[bytes]], tuple[tuple[bytes, ...], _OutlineWindow] | None],
+    match: BasicBlockMatch, isa: RISCV32ISA | RISCV64ISA,
+    instruction_order: Callable[[BasicBlock, frozenset[bytes]], tuple[bytes, ...]],
+    find_window: Callable[[BasicBlock, tuple[bytes, ...]], _OutlineWindow | None],
 ) -> _OutlineCandidate | None:
-    """Group validated sites in template order for a call that leaves SP alone."""
-    call_length = isa.call_instruction_length()
-    ret_length = isa.ret_instruction_length()
-    per_site_savings = match.common_length - call_length
-    if not match.encodings or per_site_savings <= 0:
+    """Maximize savings from sites sharing both an instruction order and a link."""
+    call = isa.call_instruction_length()
+    cost = match.common_length + isa.ret_instruction_length()
+    per_site = match.common_length - call
+    if not match.encodings or per_site <= 0:
         return None
-    minimum_sites = (match.common_length + ret_length) // per_site_savings + 1
     by_order: dict[tuple[bytes, ...], list[tuple[BasicBlock, _OutlineWindow]]] = {}
     for block in match.blocks:
-        site = find_site(id(block), match.encodings)
-        if site is not None:
-            order, window = site
-            by_order.setdefault(order, []).append((block, window))
-    for sites in by_order.values():
-        if len(sites) < minimum_sites:
+        order = instruction_order(block, match.encodings)
+        if len(order) != len(match.encodings):
             continue
-        filtered = replace(
-            match, blocks=tuple(block for block, _ in sites),
-            estimated_savings=_outline_savings(match.common_length, len(sites), call_length, ret_length),
-        )
-        return _OutlineCandidate(filtered, [window for _, window in sites], sites[0][1].selected.copy())
-    return None
+        window = _window_with_skip(block, find_window(block, order), match.common_length, call, isa)
+        if window is not None:
+            by_order.setdefault(order, []).append((block, window))
+
+    best = None
+    best_savings = 0
+    for sites in by_order.values():
+        if per_site * len(sites) - cost <= best_savings:
+            continue
+        # Every retained site saves at least one byte after its skip. If
+        # all agree, the first common register is already optimal.
+        common = sites[0][1].links
+        for _, window in sites[1:]:
+            common &= window.links
+        for link in isa.outline_registers:
+            bit = 1 << link
+            if common and not common & bit:
+                continue
+            group = sites if common else [site for site in sites if site[1].links & bit]
+            savings = per_site * len(group) - cost - sum(w.skip.length for _, w in group if w.skip)
+            if savings > best_savings:
+                windows = [w for _, w in group]
+                body = windows[0].selected
+                filtered = replace(match, blocks=tuple(b for b, _ in group),
+                                   common_instructions=tuple(body), estimated_savings=savings)
+                best = _OutlineCandidate(filtered, windows, body.copy(), link)
+                best_savings = savings
+            if common:
+                break
+    return best
 
 
 def find_indices(
@@ -1167,14 +1207,13 @@ def _select_plans(
     index: _InstructionIndex,
 ) -> list[_ReplacementPlan]:
     """Choose non-overlapping matches and build their replacement plans."""
-    from isa import RISCV32ISA, RISCV64ISA, X86_64ISA
+    from isa import X86_64ISA
 
     conflicts = _prepare_window_conflicts(matches, isa, index)
     check_regions = isa.outline_region_checker() if isinstance(isa, X86_64ISA) else None
     check_region = isa.can_outline_region
-    riscv = False
-    if isinstance(isa, (RISCV32ISA, RISCV64ISA)):
-        riscv = True
+    riscv = isinstance(isa, (RISCV32ISA, RISCV64ISA))
+    if riscv:
         check_region = isa.indexed_outline_checker()
         isa.prepare_outline_liveness(
             block.containing_function for match in matches for block in match.blocks
@@ -1214,21 +1253,14 @@ def _select_plans(
     def checked_window(position: int, order: tuple[bytes, ...]) -> _OutlineWindow | None:
         window = compute_window(position, order)
         block = index.blocks[position]
-        if window is not None and check_region(
-            block.containing_function, block, window.instructions, window.start, len(window.selected),
-        ):
-            return window
-        return None
+        if window is None:
+            return None
+        result = check_region(block.containing_function, block, window.instructions, window.start, len(window.selected))
+        if not result:
+            return None
+        return replace(window, links=result) if riscv else window
 
     cached_window = lru_cache(maxsize=_OUTLINE_WINDOW_CACHE_SIZE)(checked_window)
-
-    @lru_cache(maxsize=_OUTLINE_WINDOW_CACHE_SIZE)
-    def riscv_site(block_id: int, encodings: frozenset[bytes]) -> tuple[tuple[bytes, ...], _OutlineWindow] | None:
-        order = shared_order(block_orders[block_id], encodings)
-        if len(order) != len(encodings):
-            return None
-        window = checked_window(index.positions[block_id], order)
-        return (order, window) if window is not None else None
 
     def find_window(block: BasicBlock, order: tuple[bytes, ...]) -> _OutlineWindow | None:
         position = index.positions[id(block)]
@@ -1271,10 +1303,7 @@ def _select_plans(
             if len(safety) + len(pending) > _OUTLINE_WINDOW_CACHE_SIZE:
                 safety.clear()
             safety.update(zip(pending, check_regions(tuple(pending.values())), strict=True))
-        if riscv:
-            plan = _find_riscv_sites(match, isa, riscv_site)
-        else:
-            plan = _find_replacement_sites(match, isa, instruction_order, find_window)
+        plan = _find_replacement_sites(match, isa, instruction_order, find_window)
         if plan is None:
             failed.append(match)
             continue
@@ -1414,11 +1443,13 @@ def _outline_window(
     block: BasicBlock, selected: list[Instruction], isa: "ISA",
 ) -> _OutlineWindow | None:
     window = _reordered_window(block, selected, isa)
-    if window is None or not isa.can_outline_region(
-        block.containing_function, block, window.instructions, window.start, len(selected),
-    ):
+    if window is None:
         return None
-    return window
+    args = block.containing_function, block, window.instructions, window.start, len(selected)
+    if isinstance(isa, (RISCV32ISA, RISCV64ISA)):
+        links = isa.outline_link_mask(*args)
+        return replace(window, links=links) if links else None
+    return window if isa.can_outline_region(*args) else None
 
 
 def _reordered_window(
@@ -1775,7 +1806,7 @@ def _try_place(
         if failed:
             continue
 
-        return_instruction = isa.make_return_instruction()
+        return_instruction = isa.make_return_for_call(patches[0][2])
         return_instruction.address = current
         relocated.append(return_instruction)
         current += return_instruction.length
