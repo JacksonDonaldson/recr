@@ -5,9 +5,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 import json
-import os
 from pathlib import Path
-import shutil
 import subprocess
 
 from elftools.elf.elffile import ELFFile
@@ -17,7 +15,8 @@ from codezip import _protected_interiors
 from ir import Address, FreeSpace, Function, InstructionType
 from isa import ISA, ISA_REGISTRY, RISCV32ISA, RISCV64ISA
 from optimizers import outliner
-from test.e2e.outline_corpus import LEVELS, SPACE, build, families, target_for
+from test.e2e.compactness import add_raise_minima, check_compactness
+from test.e2e.outline_corpus import LEVELS, SPACE, families, run_original, target_for
 from uplifter import Uplifter
 
 
@@ -214,10 +213,7 @@ def audit(name: str) -> list[dict]:
     directory = BUILD / name
     directory.mkdir(parents=True, exist_ok=True)
     target = target_for(name)
-    original, size = build(directory, target)
-    runner = os.environ.get(name.upper() + "_QEMU") or shutil.which(f"qemu-{target.qemu}-static") or f"qemu-{target.qemu}"
-    expected = subprocess.check_output([runner, original], timeout=15)
-    assert len(expected) == size
+    original, runner, expected = run_original(directory, name, target)
     image = Binary(original)
     local_entries = image.ppc64_local_entries if name.startswith("ppc64") else {}
     groups = [*families(target), *LEVELS]
@@ -260,14 +256,17 @@ def audit(name: str) -> list[dict]:
     return rows
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("targets", nargs="*")
-    targets = parser.parse_args().targets or list(ISA_REGISTRY)
+    add_raise_minima(parser)
+    args = parser.parse_args(argv)
+    targets = args.targets or list(ISA_REGISTRY)
     for name in targets:
         if name not in ISA_REGISTRY:
             parser.error(f"unknown target {name}")
     print("Target       Full windows   Unsafe intact   Compiled rewrites   Net bytes")
+    results = {}
     for name in targets:
         rows = audit(name)
         good = [r for r in rows if not r["unsafe"] and r["window_checks"]]
@@ -277,6 +276,8 @@ def main() -> None:
         compiled = sum(r["rewritten"] for r in rows if r["family"] in LEVELS)
         net = sum(r["net_bytes"] for r in rows)
         print(f"{name:<12} {full:>3}/{total:<3} {unsafe:>13} {compiled:>19} {net:>14}", flush=True)
+        results[f"{name}/outline"] = (BUILD / name / "original", net)
+    check_compactness(results, raise_minima=args.raise_minima)
 
 
 if __name__ == "__main__":

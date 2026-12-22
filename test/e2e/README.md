@@ -28,6 +28,38 @@ make -C test e2e-riscv32
 make -C test e2e-aarch64
 ```
 
+## Compactness minima
+
+[compactness.json](compactness.json) records the minimum verified savings in
+bytes per target, workload and input build. The codezip runners check each
+binary's freed ranges independently, including the Cortex-M3 firmware and
+PowerPC graph workloads. The outlining audit checks each ISA's net savings
+after charging for shared bodies. A gain in one binary cannot offset a loss
+in another.
+
+After the correctness checks pass, a lower result fails the run. An exact
+match passes quietly. A higher result prints a warning with the suggested
+minimum. The default run leaves the file unchanged.
+
+To accept an improvement, repeat the target with `RAISE_MINIMA=1` or pass
+`--raise-minima` directly to its Python runner. For example, to accept
+improvements across all nine outlining targets or just the RV64 PCRE2 build,
+run the corresponding command and review the diff.
+
+```sh
+make -C test e2e-outline-audit RAISE_MINIMA=1
+make -C test e2e-riscv RAISE_MINIMA=1
+git diff -- test/e2e/compactness.json
+```
+
+Each runner checks all its results before writing any changes. An update
+never lowers an existing minimum. The keys under each workload are SHA-256
+digests of the original ELF's allocated sections, including their addresses,
+sizes and flags. Debug paths and the GNU build ID are excluded. If the
+compiler or fixture produces a different image, the runner warns that it has
+no matching minimum. The update option adds a separate entry for that build.
+Confirm the input change is intentional before recording it.
+
 ## CPU outlining audit
 
 `make -C test e2e-outline-audit` compares generated function families on
@@ -284,6 +316,8 @@ running the targets.
    each RISC-V target.
 8. Installs the codezipped binaries, runs `make check` and the library corpus
    again, and restores the originals even if either check fails.
+9. Checks the freed byte count for each original build against its
+   [compactness minimum](#compactness-minima).
 
 Logs, exports, receipts, and `summary.json` are written under
 `test/build/e2e/<arch>/`. Remove that directory to force a fresh checkout,
@@ -381,6 +415,6 @@ after the rewrite:
 | `pcre2grep` | 2146 | 48 |
 | **Total** | **2661** | **111** |
 
-The exact counts depend on the compiler and glibc, so the script records them
-in `summary.json` and asserts only that the rewrite freed at least one byte and
-left the rest of each image unchanged.
+The exact counts depend on the compiler and glibc. See `summary.json` for
+the current run and [compactness.json](compactness.json) for the enforced
+minima.

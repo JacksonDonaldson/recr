@@ -121,33 +121,43 @@ check_setup() {
     [[ -f .venv/test-env ]] || die "Run ./install.sh first."
     # shellcheck disable=SC1091
     source .venv/test-env
-    local tool arch runner
-    for tool in make git gcc ld ar strip nasm zig javac autoconf automake libtoolize cmake perl \
+    local tool
+    for tool in make git gcc ld ar strip nasm zig javac autoconf automake libtoolize cmake perl pkg-config \
                 arm-none-eabi-{as,gcc,ld,objdump} riscv64-linux-gnu-{as,gcc,ld,objdump} \
                 powerpc64-linux-gnu-{as,ld} x86_64-w64-mingw32-gcc clang wine podman pasta; do
         command -v "$tool" >/dev/null || die "Missing $tool"
     done
-    for arch in i386 x86_64 arm aarch64 riscv32 riscv64 ppc ppc64 ppc64le; do
-        runner=$(command -v "qemu-$arch-static" || command -v "qemu-$arch") || die "Missing qemu-$arch"
-        if [[ $arch == riscv64 ]]; then
-            printf '#include <stdio.h>\nint main(void) { return 0; }\n' |
-                "$RISCV64_CC" -x c - -o "$tmp/rv64"
-            "$runner" -L "$RISCV64_SYSROOT" "$tmp/rv64"
-        fi
-    done
     [[ -x $GHIDRA_HOME/support/analyzeHeadless ]] || die "Missing analyzeHeadless in $GHIDRA_HOME"
     grep -qx 'application.version=12\.2' "$GHIDRA_HOME/Ghidra/application.properties" ||
         die "Expected Ghidra 12.2 in $GHIDRA_HOME"
-    [[ -x $JAVA_HOME/bin/javac ]] || die "Missing JDK 25 in $JAVA_HOME"
+    [[ -x $JAVA_HOME/bin/javac && $("$JAVA_HOME/bin/javac" -version) =~ ^javac\ 25([.+-]|$) ]] ||
+        die "Expected JDK 25 in $JAVA_HOME"
     nasm_supported || die "NASM 2.16.02 or newer is required"
     python -m pip check
     python -c 'import capstone, elftools, pytest, unicorn, yaml'
     printf 'Zig '
     zig version
-    echo 'int main(void) { return 0; }' | gcc -m32 -x c -c - -o "$tmp/i386.o"
+    echo 'Checking native ELF, i386, RV32, Cortex-M3 and PowerPC toolchains'
+    printf '#include <stdio.h>\nint main(void) { return puts("recr") < 0; }\n' > "$tmp/probe.c"
+    gcc -g -no-pie "$tmp/probe.c" -o "$tmp/probe"
+    printf '#include <stdint.h>\nuint32_t _start(void) { return 0; }\n' |
+        gcc -m32 -nostdlib -static -x c - -o "$tmp/i386"
+    echo 'int _start(void) { return 0; }' |
+        riscv64-linux-gnu-gcc -march=rv32imafdc -mabi=ilp32d -nostdlib -static -x c - -o "$tmp/rv32"
     printf '#include <string.h>\nint main(int n, char **s) { return strlen(s[0]); }\n' |
-        arm-none-eabi-gcc -mcpu=cortex-m3 -mthumb --specs=nosys.specs -nostartfiles \
+        arm-none-eabi-gcc -mcpu=cortex-m3 -mthumb -mpure-code --specs=nosys.specs -nostartfiles \
             -Wl,-e,main -fno-builtin -x c - -o "$tmp/arm"
+    printf '.text\n.globl _start\n_start: blr\n' | powerpc64-linux-gnu-as -a64 -o "$tmp/ppc.o"
+    powerpc64-linux-gnu-ld -melf64ppc -o "$tmp/ppc" "$tmp/ppc.o"
+    echo 'Checking MinGW and Windows Clang with Control Flow Guard'
+    x86_64-w64-mingw32-gcc "$tmp/probe.c" -o "$tmp/probe.exe"
+    echo 'int call(int (*fn)(void)) { return fn(); }' |
+        clang --target=x86_64-w64-windows-gnu -Xclang -cfguard -c -x c - -o "$tmp/guard.o"
+    x86_64-w64-mingw32-gcc -r -nostdlib "$tmp/guard.o" -o "$tmp/linked.o"
+    wine --version
+    echo 'Checking Podman user namespaces'
+    podman unshare true
+    python -m test.check_setup "$tmp"
     echo "Test tools verified. Run 'source .venv/test-env' in the checkout."
 }
 

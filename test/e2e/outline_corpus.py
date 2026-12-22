@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import shutil
 import subprocess
 
 
@@ -277,3 +278,16 @@ def build(directory: Path, t: Target) -> tuple[Path, int]:
         *(level + ".o" for level in LEVELS), "-o", "original",
     ], cwd=directory, check=True)
     return directory / "original", size
+
+
+def run_original(directory: Path, name: str, target: Target) -> tuple[Path, str, bytes]:
+    """Build and execute the unmodified audit workload for one target."""
+    qemu = f"qemu-{target.qemu}"
+    runner = os.environ.get(name.upper() + "_QEMU") or shutil.which(qemu + "-static") or shutil.which(qemu)
+    if not runner:
+        raise RuntimeError(f"Missing {qemu}")
+    original, size = build(directory, target)
+    output = subprocess.check_output([runner, original], timeout=15)
+    if len(output) != size:
+        raise RuntimeError(f"{name}: {runner} returned {len(output)} bytes, expected {size}")
+    return original, runner, output

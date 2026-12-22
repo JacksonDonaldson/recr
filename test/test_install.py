@@ -7,6 +7,10 @@ import subprocess
 
 import pytest
 
+from input_parser import ParseError
+from test import check_setup
+from test.e2e import outline_corpus
+
 
 INSTALLER = Path(__file__).resolve().parents[1] / "install.sh"
 
@@ -62,3 +66,62 @@ def test_bad_archive_is_rejected(tmp_path: Path) -> None:
     assert result.returncode != 0
     assert "accepted" not in result.stdout
     assert (tmp_path / "download").read_bytes() == archive.read_bytes()
+
+
+def test_check_rejects_empty_qemu_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PPC32_QEMU", "true")
+    monkeypatch.setattr(outline_corpus, "build", lambda directory, target: (directory / "original", 12))
+    with pytest.raises(RuntimeError, match="ppc32: true returned 0 bytes, expected 12"):
+        outline_corpus.run_original(tmp_path, "ppc32", outline_corpus.target_for("ppc32"))
+
+
+@pytest.mark.parametrize("output", [b"recr\n", b""])
+def test_check_rv64_libc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output: bytes,
+) -> None:
+    monkeypatch.setenv("RISCV64_CC", "gcc '--sysroot=/test sdk'")
+    monkeypatch.setenv("RISCV64_SYSROOT", "/test sdk")
+
+    def compile_probe(command: list, *, check: bool) -> None:
+        assert check
+        assert command == [
+            "gcc", "--sysroot=/test sdk", "-march=rv64gc", "-mabi=lp64d",
+            tmp_path / "probe.c", "-o", tmp_path / "rv64",
+        ]
+
+    def run_probe(command: list, *, timeout: int) -> bytes:
+        assert command == ["qemu", "-L", "/test sdk", tmp_path / "rv64"]
+        return output
+
+    monkeypatch.setattr(subprocess, "run", compile_probe)
+    monkeypatch.setattr(subprocess, "check_output", run_probe)
+    if output:
+        check_setup.check_riscv64(tmp_path, "qemu")
+    else:
+        with pytest.raises(RuntimeError, match="Unexpected RV64 libc output"):
+            check_setup.check_riscv64(tmp_path, "qemu")
+
+
+@pytest.mark.parametrize("fixture", [None, "sample_riscv64_ghidra.xml", "sample_ghidra.xml"])
+def test_check_ghidra_requires_a_usable_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], fixture: str | None,
+) -> None:
+    monkeypatch.setenv("GHIDRA_HOME", str(tmp_path))
+
+    def headless(command: list, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert command[0] == tmp_path / "support/analyzeHeadless"
+        assert command[command.index("-import") + 1] == tmp_path / "probe"
+        script = command.index("-postScript") + 1
+        assert command[script] == "ExportGhidraXml.java"
+        if fixture:
+            command[script + 1].write_bytes((INSTALLER.parent / "test/fixtures" / fixture).read_bytes())
+        return subprocess.CompletedProcess(command, 0, stdout="postscript log")
+
+    monkeypatch.setattr(subprocess, "run", headless)
+    if fixture == "sample_ghidra.xml":
+        check_setup.check_ghidra(tmp_path)
+        assert not capsys.readouterr().err
+    else:
+        with pytest.raises(ParseError if fixture is None else RuntimeError):
+            check_setup.check_ghidra(tmp_path)
+        assert "postscript log" in capsys.readouterr().err

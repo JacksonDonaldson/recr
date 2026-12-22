@@ -36,6 +36,7 @@ import grep_corpus  # noqa: E402
 from input_parser import ParseError, parse_re_file  # noqa: E402
 from ir import Address, InstructionType  # noqa: E402
 from isa.aarch64 import AArch64ISA  # noqa: E402
+from test.e2e.compactness import add_raise_minima, check_compactness  # noqa: E402
 
 BUILD_ROOT = TEST_DIR / "build" / "e2e"
 GHIDRA_SCRIPT_DIR = TEST_DIR / "ghidra_scripts"
@@ -1035,7 +1036,10 @@ def main(argv: list[str] | None = None) -> int:
             "skip codezip and the post-rewrite check"
         ),
     )
+    add_raise_minima(parser)
     args = parser.parse_args(argv)
+    if args.baseline_only and args.raise_minima:
+        parser.error("--raise-minima requires a rewrite, omit --baseline-only")
 
     target = _target(args.arch)
     layout = _layout(target.name)
@@ -1093,6 +1097,10 @@ def main(argv: list[str] | None = None) -> int:
         layout, target, stats,
         languages=languages, functions=functions, corpus=corpus,
     )
+    check_compactness({
+        f"{target.name}/{name}": (_real_binary(layout, target, name), stats[name]["freed_bytes"])
+        for name in BINARIES
+    }, raise_minima=args.raise_minima)
     return 0
 
 

@@ -112,6 +112,10 @@ Run the listed end-to-end targets with `make -C test <target>`.
 - `e2e-outline-audit` measures CPU outlining by function family on all
   registered ISAs. It needs Zig and QEMU user mode. Use `ARCH=ppc32`
   to select one target. See [the audit guide](test/e2e/outline_audit.md).
+- The outlining audit and codezip end-to-end targets check
+  [compactness minima](test/e2e/README.md#compactness-minima) per input build.
+  Regressions fail. Improvements and new builds warn. Use `RAISE_MINIMA=1`
+  to record verified gains and review the changes to `test/e2e/compactness.json`.
 - `e2e-hook-audit` reports `@` and `@@` eligibility and rejection reasons for
   Ghidra's auto-analyzed recr pcre2test builds after committing decompiler
   prototypes.
@@ -247,6 +251,9 @@ make -C test e2e-aarch64
 
 ## Tests
 
+- Run tests on the host outside the Codex sandbox by default. Request host
+  execution up front for pytest, `./install.sh --check`, and end-to-end targets.
+  The sandbox can block Wine's local sockets and Podman's user namespaces.
 - Always report test failures and setup errors to the user, including
   pre-existing failures and failures that pass on retry. Identify the
   affected tests, the known cause if available, and the outcome of any rerun.

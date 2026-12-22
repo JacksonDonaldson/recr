@@ -22,9 +22,20 @@ In each new Bash session, run `source .venv/test-env`. This activates the
 checkout's Python environment and selects the JDK, Ghidra, and matching RV64
 compiler and sysroot. Activating only `.venv/bin/activate` misses these settings.
 The installer leaves shell startup files alone. Rerun it to update the environment
-after dependency changes. Run `./install.sh --check` to repeat its local checks
-without installing packages. These check commands and Python imports, compile
-32-bit x86 code, link a newlib program, and run an RV64 Linux binary in QEMU.
+after dependency changes.
+
+Run `./install.sh --check` on the host to repeat the checks without installing
+packages or fetching test inputs. It verifies Python dependencies and JDK 25,
+links native and cross-target probes, and checks MinGW and Windows Clang with
+Control Flow Guard. It builds the original outlining workload with Zig and
+checks its output length under QEMU for each registered ISA. A separate RV64
+program checks the Linux loader and libc with the configured sysroot. Ghidra
+must export a native ELF whose XML the parser can read as x86-64 with a
+`main` function.
+
+The check runs `wine --version` and `podman unshare true`. Running Windows
+executables and starting containers remain part of the end-to-end and smoke
+tests, respectively.
 
 ## Dependencies by workload
 

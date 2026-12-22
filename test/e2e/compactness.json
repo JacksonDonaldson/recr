@@ -1,0 +1,73 @@
+{
+  "aarch64/outline": {
+    "28aa039fdbab81545ed1d70a00bd55814589fd77ab0794bc861c1b82c0b35dcc": 860
+  },
+  "aarch64/pcre2grep": {
+    "ec02ed427a1c6f8dcc301f0b5d18b1fb679eff49d9b7cabea2017303189c2cb5": 70244
+  },
+  "aarch64/pcre2test": {
+    "9bd07c0d3ddd6b9be0b6af097b91fdaec6f1520b26c906ec37f10e8c25e3fc9f": 60320
+  },
+  "cortex_m3/outline": {
+    "b3d0df78623c71cc832ec03c7094640f7f1886e4ebd48e359e4792103b927082": 746
+  },
+  "cortex_m3/pcre2-firmware": {
+    "a61ea48221100874a4cf15af160988c3d4364a1681910f19ee82c3505a0dc6e4": 2510
+  },
+  "ppc32/outline": {
+    "d8bb148f52d822150e0036379e14d10d50336c401d3256aba15e54259183706f": 732
+  },
+  "ppc32/routes": {
+    "fe2ed1183818a47aab2b80ad017c155a21bb547300a270db2abc1546c84ded3d": 300
+  },
+  "ppc64/outline": {
+    "fa598a2e23602782c85d5cf8e7b2baae2e94dca5eaf990957153fd43f773d227": 796
+  },
+  "ppc64/routes": {
+    "f0791a6be8d48db54f5a040539dbd052f728d8ec0e8dba7830f3b8919d394c44": 300
+  },
+  "ppc64le/outline": {
+    "78916108a21cae4a0000373debeedfc45e32db81b62995b3d2a8bfc1f68d4ff8": 796
+  },
+  "ppc64le/routes": {
+    "6e36ea4366a9b506d52d28bca7fb837eaa227abffd459c64cd2ab2c6572eec95": 300
+  },
+  "riscv32/outline": {
+    "0b7f9b3f4638397702461f530be2a3366e63cb18fe2fe312ff0f52278231d9df": 1876
+  },
+  "riscv32/pcre2grep": {
+    "7efe446d56e87565afa13bb795903c4bf55c38254bf3e7d4c6d59ec39d7a9974": 148942
+  },
+  "riscv32/pcre2test": {
+    "1a74b0d55e08f8493f647b1d62ba297647e0fb0c98ab8e2e45ba1436398ca2ca": 145880
+  },
+  "riscv64/outline": {
+    "7318f3fb4722a4d3843716cc256546f00be0d5fa1737f34543ebb603d10e4b0d": 1876
+  },
+  "riscv64/pcre2grep": {
+    "26a5fa9892bfdd29af39bf8f6c14a80aaf00c52bb86fa8abd7c5a3200cef3d92": 35008,
+    "ead63797b5bb45a9560ad7b4b37c829d08a16cb4f8e8bb02a18aa0cc633d8c11": 15640
+  },
+  "riscv64/pcre2test": {
+    "6ceeceb8c1d70fad61fa8b4837b26fec232d6a200a1f235af3089901ecab6a82": 21058,
+    "e0804d0480515b66687bd9f7cd4479d3ca0fadbc2cc02f9f6d9a2129c40685c1": 45912
+  },
+  "x86/outline": {
+    "69f59a53bfbf31d2a25beb7fe4c4088017e17c393015da9e8afa8f1a2f34c9f6": 474
+  },
+  "x86/pcre2grep": {
+    "7c3820b25935934d1b1f01fabeb2f63fe9197e4ac399b6cc3a23250f5231a710": 43336
+  },
+  "x86/pcre2test": {
+    "d9e4f7336c9624780a4a1f9ae5d6690fa05e55d897ec4fe345430eb50bfcb9d0": 44862
+  },
+  "x86_64/outline": {
+    "19cd41b55671a9b26a79597d6a98749403a3a5408b24bede201c576f7d3dbca0": 556
+  },
+  "x86_64/pcre2grep": {
+    "c807b08553cf57901523903c611266dc8c7946998c114b17a1fdf66b5c606001": 1348
+  },
+  "x86_64/pcre2test": {
+    "8fddb3b63dcab95f9c9f00de1cf4ac50b2b5eeb242dbbca1a51f518e094dc90c": 524
+  }
+}

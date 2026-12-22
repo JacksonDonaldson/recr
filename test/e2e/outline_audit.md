@@ -13,6 +13,9 @@ The emulator names are `qemu-i386`, `qemu-x86_64`, `qemu-arm`, `qemu-aarch64`,
 `qemu-riscv32`, `qemu-riscv64`, `qemu-ppc`, `qemu-ppc64` and `qemu-ppc64le`.
 The runner tries the static variants first. It writes sources, input and
 rewritten ELFs and `results.json` under `test/build/outline-audit/<isa>/`.
+After verifying the rewritten images, the audit checks the
+[net byte minimum](README.md#compactness-minima) for each target. Use
+`RAISE_MINIMA=1` to record gains for the selected targets.
 
 ## What counts
 

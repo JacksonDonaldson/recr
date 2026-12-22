@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 from pathlib import Path
 import struct
@@ -19,6 +20,7 @@ from run_e2e import (
 )
 from ir import Address, InstructionType
 from isa.cortex_m3 import CortexM3ISA
+from test.e2e.compactness import add_raise_minima, check_compactness
 
 
 _HERE = Path(__file__).resolve().parent
@@ -167,7 +169,10 @@ def _host_comparable(data: bytes, cases: int) -> tuple[tuple[int, ...], ...]:
     return tuple(records)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_raise_minima(parser)
+    args = parser.parse_args(argv)
     try:
         import unicorn
     except ImportError:
@@ -223,6 +228,7 @@ def main() -> int:
         "functions": functions, "freed_bytes": freed, "freed_ranges": ranges,
         "modified_ranges": modified, "result_words": len(original) // 4, "outline_sites": 3,
     })
+    check_compactness({f"{_NAME}/{firmware.name}": (firmware, freed)}, raise_minima=args.raise_minima)
     print(f"PASS: {len(cases)} pcre2 cases, {freed} bytes reclaimed in {ranges} ranges")
     return 0
 

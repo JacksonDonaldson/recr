@@ -16,6 +16,7 @@ from run_e2e import BUILD_ROOT, GHIDRA_SCRIPT_DIR, PROJECT_ROOT, _ghidra_headles
 from binary.binary import Binary
 from ir import InstructionType
 from isa import create_isa
+from test.e2e.compactness import add_raise_minima, check_compactness
 from test.powerpc_toolchain import TARGETS, compiler, emulator
 
 
@@ -58,7 +59,7 @@ def check_recr(name: str, binary: Path, expected: bytes) -> None:
     print(f"{name} verified global entry hook and two calls to the original")
 
 
-def check(name: str, *, recr: bool) -> None:
+def check(name: str, *, recr: bool) -> tuple[Path, int]:
     directory = BUILD_ROOT / name
     directory.mkdir(parents=True, exist_ok=True)
     source = Path(__file__).parent
@@ -102,11 +103,13 @@ def check(name: str, *, recr: bool) -> None:
     print(f"{name} verified {len(expected) // 4} distances, three outline calls and {free} free bytes")
     if recr:
         check_recr(name, binary, expected)
+    return binary, free
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--recr", action="store_true", help="also test callable originals with a Ghidra export")
+    add_raise_minima(parser)
     args = parser.parse_args()
-    for isa_name in TARGETS:
-        check(isa_name, recr=args.recr)
+    results = {f"{name}/routes": check(name, recr=args.recr) for name in TARGETS}
+    check_compactness(results, raise_minima=args.raise_minima)

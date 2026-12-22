@@ -9,6 +9,7 @@ LDFLAGS ?= -m64 -no-pie -Wl,-z,ibtplt,-z,relro
 LDLIBS ?=
 NASM ?= nasm
 PYTHON ?= python3
+COMPACTNESS_FLAGS := $(if $(filter 1,$(RAISE_MINIMA)),--raise-minima)
 
 BUILD_DIR := build
 TARGET := $(BUILD_DIR)/sample
@@ -53,34 +54,34 @@ ghidra-xml: $(TARGET)
 # with codezip, and re-runs pcre2's suite plus the pcre2grep library corpus.
 # See test/e2e/README.md.
 e2e:
-	$(CURDIR)/e2e/run_e2e.py
+	$(CURDIR)/e2e/run_e2e.py $(COMPACTNESS_FLAGS)
 
 # RISC-V end-to-end check. The original and codezipped executables run under
 # QEMU. Needs riscv64-linux-gnu-gcc and qemu-riscv64 on PATH.
 e2e-x86:
-	$(CURDIR)/e2e/run_e2e.py --arch x86
+	$(CURDIR)/e2e/run_e2e.py --arch x86 $(COMPACTNESS_FLAGS)
 
 e2e-riscv:
-	$(CURDIR)/e2e/run_e2e.py --arch riscv64
+	$(CURDIR)/e2e/run_e2e.py --arch riscv64 $(COMPACTNESS_FLAGS)
 
 e2e-riscv32:
-	$(CURDIR)/e2e/run_e2e.py --arch riscv32
+	$(CURDIR)/e2e/run_e2e.py --arch riscv32 $(COMPACTNESS_FLAGS)
 
 e2e-cortex-m3:
-	$(PYTHON) $(CURDIR)/e2e/run_cortex_m3.py
+	$(PYTHON) $(CURDIR)/e2e/run_cortex_m3.py $(COMPACTNESS_FLAGS)
 
 e2e-aarch64:
-	$(PYTHON) $(CURDIR)/e2e/run_e2e.py --arch aarch64
+	$(PYTHON) $(CURDIR)/e2e/run_e2e.py --arch aarch64 $(COMPACTNESS_FLAGS)
 
 e2e-powerpc:
-	$(PYTHON) $(CURDIR)/e2e/run_powerpc.py
+	$(PYTHON) $(CURDIR)/e2e/run_powerpc.py $(COMPACTNESS_FLAGS)
 
 e2e-recr-powerpc:
-	$(PYTHON) $(CURDIR)/e2e/run_powerpc.py --recr
+	$(PYTHON) $(CURDIR)/e2e/run_powerpc.py --recr $(COMPACTNESS_FLAGS)
 
 .PHONY: e2e-outline-audit
 e2e-outline-audit:
-	cd .. && $(PYTHON) -m test.e2e.audit_outlining $(ARCH)
+	cd .. && $(PYTHON) -m test.e2e.audit_outlining $(ARCH) $(COMPACTNESS_FLAGS)
 
 e2e-recr:
 	$(PYTHON) $(CURDIR)/e2e/run_recr_pcre2.py $(if $(ARCH),--arch $(ARCH)) $(if $(filter 1,$(CUDA)),--cuda)
