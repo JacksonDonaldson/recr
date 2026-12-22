@@ -23,6 +23,7 @@ from run_e2e import (
 )
 from binary.binary import Binary
 from binary.pe import GUARD_CF, GUARD_FUNCTION_TABLE, LOAD_CONFIG, GuardCF, PE
+from binary.permissions import format_permissions
 from binary.raw import RawBinary, Region
 
 HERE = Path(__file__).resolve().parent
@@ -598,6 +599,16 @@ def _check_cfg_dispatch(hooked: PE, after: GuardCF, before: GuardCF, layout: Lay
 
 
 
+def _spare_ranges(symbols: dict[str, tuple[int, int]], regions: list[Region]) -> list[dict[str, int | str]]:
+    ranges = []
+    for name in SPARES:
+        value, length = symbols[name]
+        address = value & ~1
+        region, = (r for r in regions if r.start_address <= address and address + length <= r.end_address)
+        ranges.append(dict(address=address, length=length, permissions=format_permissions(region.flags)))
+    return ranges
+
+
 def _check_raw(layout: Layout, binary: Path, compiler: list[str], extension: list[str], *, cuda: bool) -> None:
     """Feed recr a headerless Cortex image, then rewrap its segments for Unicorn."""
     symbols = _symbols(binary)
@@ -611,7 +622,7 @@ def _check_raw(layout: Layout, binary: Path, compiler: list[str], extension: lis
             address, size, memory, flags = (
                 segment[key] for key in ("p_vaddr", "p_filesz", "p_memsz", "p_flags")
             )
-            permissions = "r" + ("w" if flags & 2 else "") + ("x" if flags & 1 else "")
+            permissions = format_permissions(flags)
             if size:
                 regions.append(dict(start_address=address, length=size,
                                     file_offset=len(image), permissions=permissions))
@@ -632,17 +643,19 @@ def _check_raw(layout: Layout, binary: Path, compiler: list[str], extension: lis
         functions[name] = dict(start_address=address & ~1, length=length)
         if name in signatures:
             functions[name]["declaration"] = signatures[name]
-    manifest = raw.with_suffix(".yaml")
-    manifest.write_text(yaml.safe_dump({
+    document = {
         "binary": raw.name,
         "isa": "cortex_m3",
         "regions": regions,
         "entry_points": [symbols["cortex_entry"][0]],
         "functions": functions,
         "symbols": {PERIOD: dict(address=symbols[PERIOD][0], declaration=f"extern unsigned int {PERIOD};")},
-        "freed": [dict(address=symbols[name][0] & ~1, length=symbols[name][1], permissions="rx") for name in SPARES],
-    }))
+    }
     for mode, options in (("raw", ["--cuda"] if cuda else []), ("codezipless", ["--codezipless"])):
+        # Only newly reclaimed space is filled with 0xff during compaction.
+        manifest = raw.with_suffix(f".{mode}.input.yaml")
+        space = {"freed": _spare_ranges(symbols, file_regions)} if mode == "codezipless" else {}
+        manifest.write_text(yaml.safe_dump({**document, **space}))
         output = layout.results / f"pcre2test.{mode}.bin"
         receipt = output.with_suffix(".yaml")
         _run([

@@ -83,8 +83,10 @@ The extension imports a function by pointer and an initialized data symbol,
 uses a read-only string, and links one standalone object and one static
 archive using GCC arguments after `--`. The test compares the receipt with
 the patch-stream records and requires replay to reconstruct the patched image
-byte for byte. Cortex-M3 also runs the same hook with raw-image manifest
-metadata, both with compaction and using `--codezipless`.
+byte for byte. Cortex-M3 also runs the same hook with two raw-image
+manifests. Normal compaction must reclaim the spares itself. The
+`--codezipless` manifest declares them in `freed` with the permissions
+of their ELF segments. Only newly reclaimed space gets filled with `0xff`.
 Use `make -C test e2e-recr CUDA=1` to require CUDA during compaction.
 
 In addition to Ghidra and the JDK, this target needs CMake, GCC and binutils,

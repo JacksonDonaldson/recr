@@ -12,6 +12,7 @@ import pytest
 import run_cortex_m3
 import run_e2e
 import run_recr_pcre2
+from binary.raw import Region
 from recompiler.exports import read_ghidra_exports
 from recompiler.target import X86_64
 
@@ -74,6 +75,17 @@ def test_pcre2_library_build_flags(
     assert (flag in flags) == cortex
     assert ("-mcpu=cortex-m3" in flags) == cortex
     assert all(flag not in command for command in commands[1:])
+
+
+def test_cortex_spares_inherit_their_elf_permissions() -> None:
+    names = run_recr_pcre2.SPARES
+    addresses = (0x1000, 0x2000, 0x2010, 0x2020)
+    symbols = {name: (start | 1, 16) for name, start in zip(names, addresses, strict=True)}
+    regions = [Region(0x1000, 0, 16, 5), Region(0x2000, 16, 48, 7)]
+    assert run_recr_pcre2._spare_ranges(symbols, regions) == [
+        {"address": address, "length": 16, "permissions": "rx" if address == 0x1000 else "rwx"}
+        for address in addresses
+    ]
 
 
 def test_pe_export_resolves_get_last_error_from_the_iat(
