@@ -560,6 +560,96 @@ def test_matching_keeps_full_intersections_and_skips_impossible_orders(
     assert [item.original_data for item in plan.extracted_instructions] == [first, third, second]
 
 
+def test_subset_keeps_original_call_and_chooses_more_profitable_side(x86_64_isa):
+    binary = _MemoryBinary()
+    prefix = bytes.fromhex("b801000000 b902000000")
+    call = bytes.fromhex("ffd7")  # call rdi
+    body = bytes.fromhex("ba03000000 bb04000000 be05000000")
+    code = prefix + call + body + b"\xc3"
+    starts = [0x1000, 0x1100, 0x1200]
+    functions = [_decode_function(x86_64_isa, binary, str(start), start, code) for start in starts]
+    index = outliner._build_instruction_index(functions, x86_64_isa)
+    match, = outliner.find_basic_block_matches(index.blocks[0], index, x86_64_isa)
+    assert match.common_length == len(prefix + body)
+    for indexed in (None, index):
+        plan = outliner.try_generate_replacement_bytes(match, x86_64_isa, index=indexed)
+        assert plan is not None
+        assert plan.match.common_length == len(body) and plan.match.estimated_savings == 14
+        assert b"".join(i.original_data for i in plan.match.common_instructions) == body
+        assert plan.match.encodings == {body[i:i + 5] for i in range(0, len(body), 5)}
+
+    up = SimpleNamespace(function_map={Address.absolute(f.start_address): f for f in functions})
+    space = [FreeSpace(Address.absolute(0x3000), 100)]
+    result = outliner.run_optimizer(binary, up, x86_64_isa, space)
+    selected, = result.selected_matches
+    shared, = result.extracted_instructions
+    assert selected.common_length == len(body)
+    assert binary.read(shared.start_location.value, 16) == body + b"\xc3"
+    assert sum(slot.size for slot in space) == 114
+    for start in starts:
+        site = start + len(prefix + call)
+        assert binary.read(start, site - start) == prefix + call
+        assert x86_64_isa.decode_flows(binary, site).flows_to == (shared.start_location, Address.absolute(site + 5))
+        assert binary.read(site + 5, 1) == b"\xc3"
+
+
+def test_subset_rechecks_safety_and_profitability(x86_64_isa, monkeypatch):
+    binary = _MemoryBinary()
+    code = bytes.fromhex("b801000000 b902000000 ba03000000 bb04000000 c3")
+    functions = [_decode_function(x86_64_isa, binary, str(i), 0x1000 + i * 64, code) for i in range(3)]
+    index = outliner._build_instruction_index(functions, x86_64_isa)
+    match, = outliner.find_basic_block_matches(index.blocks[0], index, x86_64_isa)
+    unsafe = set()
+
+    def safe(function, block, instructions, start, length):
+        return id(block) not in unsafe and start == 1 and length == 2
+
+    monkeypatch.setattr(x86_64_isa, "can_outline_region", safe)
+    monkeypatch.setattr(x86_64_isa, "outline_region_checker", lambda: None)
+    plan, = outliner._select_plans([match], x86_64_isa, index)
+    assert plan.match.estimated_savings == 4
+    assert all(r.window_start == 1 and len(r.removed_addresses) == 2 for r in plan.replacements)
+    unsafe.add(id(index.blocks[-1]))
+    # Two 10-byte sites cannot pay for two calls, the body and the return.
+    assert not outliner._select_plans([match], x86_64_isa, index)
+
+
+def test_subset_requires_same_order_and_physical_adjacency(x86_64_isa):
+    binary = _MemoryBinary()
+    a, b, c, d = (bytes([0xb8 + i]) + bytes(4) for i in range(4))
+    functions = [
+        _decode_function(x86_64_isa, binary, str(i), 0x1000 + i * 64, code + b"\xc3")
+        for i, code in enumerate((a + b + c + d, d + a + b + c, d + c + b + a))
+    ]
+    index = outliner._build_instruction_index(functions, x86_64_isa)
+    match, = outliner.find_basic_block_matches(index.blocks[0], index, x86_64_isa)
+    plan, = outliner._select_plans([match], x86_64_isa, index)
+    assert plan.match.blocks == tuple(index.blocks[:2])
+    assert plan.match.estimated_savings == 4
+    assert [i.original_data for i in plan.extracted_instructions] == [a, b, c]
+
+
+def test_failed_subset_layout_retains_full_match_in_same_function():
+    binary = _MemoryBinary()
+    up = Uplifter("x86", binary)
+    # The first block has a profitable subset, but shrinking it would
+    # move the original call edx. The second block can shrink independently.
+    prefix = bytes.fromhex("89f8 83ec20 b801000000 b902000000 bb03000000 ffd2 83c420 eb00")
+    body = bytes.fromhex("be04000000 bf05000000")
+    starts = (0x1000, 0x1100, 0x1200)
+    for start in starts:
+        code = prefix + body + b"\xc3"
+        binary.write(start, code)
+        up.uplift_function(Function(str(start), -1, start, len(code)))
+    space = [FreeSpace(Address.absolute(0x3000), 64)]
+    result = outliner.run_optimizer(binary, up, up.isa, space)
+    shared, = result.extracted_instructions
+    assert binary.read(shared.start_location.value, 11) == body + b"\xc3"
+    for start in starts:
+        assert binary.read(start, len(prefix)) == prefix
+        assert up.isa.decode_flows(binary, start + len(prefix)).flows_to[0] == shared.start_location
+
+
 def test_match_cutoff_considers_ties_before_ranking_by_source_address(x86_64_isa, monkeypatch):
     binary = _MemoryBinary()
     first, second, third = map(bytes.fromhex, ("b801000000", "b902000000", "ba03000000"))

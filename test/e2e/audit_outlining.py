@@ -26,10 +26,12 @@ BUILD = Path(__file__).resolve().parents[1] / "build" / "outline-audit"
 def required_families(name: str) -> set[str]:
     """Minimum successful extractions, independent of the backend's current decisions."""
     if name in ("x86", "x86_64"):
-        return {"branch", "loop", "recursive", "bare", "varied"}
+        cases = {"branch", "loop", "recursive", "bare", "varied", "small", "large",
+                 "direct", "indirect", "returns", "stack"}
+        return cases if name == "x86" else cases | {"before", "between", "context"}
     framed = {"small", "large", "register", "branch", "returns", "loop"}
     if name.startswith("riscv"):
-        return framed | {"bare", "recursive", "stack", "varied"}
+        return framed | {"bare", "recursive", "stack", "varied", "direct", "indirect", "context"}
     if name.startswith("ppc"):
         return framed | {"direct", "indirect", "recursive"}
     return framed | {"direct", "indirect", "before", "between"}
@@ -142,6 +144,9 @@ def audit_family(
     )
     if family in required_families(isa.name):
         assert len(targets) == len(functions) and len(set(targets.values())) == 1 and net > 0, (isa.name, family)
+    if isa.name == "x86" and family in ("before", "between"):
+        # Even a safe subset would shift a later call and change its pushed EIP.
+        assert not rewrites
     return dict(
         family=family, functions=len(functions), unsafe=live, eligible=len(eligible),
         local_entries=len(local_entries & protected), interior_references=len(protected - local_entries),

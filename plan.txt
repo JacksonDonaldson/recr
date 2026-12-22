@@ -298,6 +298,13 @@ optimizers/outliner.py:
                         - add the extracted instructions block to extracted_instructions
                         - add all of the modifications to basic_blocks_to_regenerate
                 
+        After selecting full matches, revisit failed intersections using
+        only blocks that are still unclaimed. Group physically contiguous
+        sequences of indexed instructions by their canonical order. Try
+        shorter prefixes when longer ones are unsafe or lose sites. Rank
+        each subset by net savings at the sites that pass the ISA checks.
+        Keep full matches first during layout retries and target placement.
+
         if extracted_instructions or basic_blocks_to_regenerate are empty:
             return failure
         

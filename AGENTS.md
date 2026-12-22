@@ -97,6 +97,9 @@ Run the listed end-to-end targets with `make -C test <target>`.
 - Ghidra hook declarations resolve typedef chains, target-specific scalars,
   Windows typedefs, Zig pointer spellings, pointers to arrays and opaque
   types, and known Zig and C aggregates whose layouts match the export.
+- The shared outliner tries profitable contiguous subsets of failed
+  matches after assigning blocks to successful full matches. Subsets
+  pass the same ISA safety, layout and placement checks.
 - `e2e-outline-audit` measures CPU outlining by function family on all
   registered ISAs. It needs Zig and QEMU user mode. Use `ARCH=ppc32`
   to select one target. See [the audit guide](test/e2e/outline_audit.md).

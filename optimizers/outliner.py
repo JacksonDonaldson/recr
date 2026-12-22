@@ -72,6 +72,7 @@ class BasicBlockMatch:
     encodings: frozenset[bytes]
     common_length: int
     estimated_savings: int
+    is_subset: bool = False
 
     @property
     def block_count(self) -> int:
@@ -348,16 +349,19 @@ def _drop_failed_function(
             dropped.match.blocks[0].start_location.value,
         )
         return selected
-    before = len(selected)
-    remaining = [
+    affected = {
         plan
         for plan in selected
-        if not any(
+        if any(
             replacement.original.containing_function is failed_function
             for replacement in plan.replacements
         )
-    ]
-    if len(remaining) == before:
+    }
+    # A new subset in an earlier block can shift a pinned instruction.
+    # Retry the original selections before discarding them as well.
+    discard = {plan for plan in affected if plan.match.is_subset} or affected
+    remaining = [plan for plan in selected if plan not in discard]
+    if not discard:
         remaining.pop()
     LOGGER.debug(
         "dropping outline matches in %s: regeneration failed",
@@ -772,7 +776,7 @@ def try_generate_replacement_bytes(
     index: _InstructionIndex | None = None,
     find_window: Callable[[BasicBlock, tuple[bytes, ...]], _OutlineWindow | None] | None = None,
 ) -> _ReplacementPlan | None:
-    """Try each viable order and build the first encodable replacement."""
+    """Try the full intersection, then its profitable contiguous subsets."""
     encodings_by_block: dict[int, dict[bytes, Instruction]] = {}
 
     def encodings_for(block: BasicBlock) -> dict[bytes, Instruction]:
@@ -792,7 +796,91 @@ def try_generate_replacement_bytes(
 
     check_window = compute_window if find_window is None else find_window
     candidate = _find_replacement_sites(match, isa, instruction_order, check_window)
+    if candidate is None:
+        candidate = _best_subset(match, isa, encodings_for, check_window)
     return candidate.build_plan(isa) if candidate is not None else None
+
+
+def _contiguous_orders(
+    match: BasicBlockMatch, encodings_for: Callable[[BasicBlock], dict[bytes, Instruction]],
+) -> Iterator[tuple[list[bytes], int, tuple[BasicBlock, ...]]]:
+    """Yield an order, its shortest prefix for this site group, and the sites."""
+    successors: dict[int, dict[bytes, bytes]] = {}
+    for block in match.blocks:
+        indexed = {id(item): key for key, item in encodings_for(block).items() if key in match.encodings}
+        following: dict[bytes, bytes] = {}
+        successors[id(block)] = following
+        previous = None
+        for item in block.instructions:
+            key = indexed.get(id(item))
+            if previous is not None and key is not None:
+                following[previous] = key
+            previous = key
+
+    for first in encodings_for(match.blocks[0]):
+        if first not in match.encodings:
+            continue
+        pending = [([first], match.blocks)]
+        while pending:
+            order, blocks = pending.pop()
+            minimum = len(order)
+            # Coalesce lengths with the same participating sites. Try the
+            # longest first, keeping shorter prefixes for safety failures.
+            while True:
+                groups: dict[bytes, list[BasicBlock]] = {}
+                for block in blocks:
+                    key = successors[id(block)].get(order[-1])
+                    if key is not None:
+                        groups.setdefault(key, []).append(block)
+                if len(groups) == 1:
+                    (key, sites), = groups.items()
+                    if len(sites) == len(blocks):
+                        order.append(key)
+                        continue
+                for key, sites in groups.items():
+                    if len(sites) >= 2:
+                        pending.append((order + [key], tuple(sites)))
+                break
+            yield order, minimum, blocks
+
+
+def _best_subset(
+    match: BasicBlockMatch, isa: ISA,
+    encodings_for: Callable[[BasicBlock], dict[bytes, Instruction]],
+    find_window: Callable[[BasicBlock, tuple[bytes, ...]], _OutlineWindow | None],
+) -> _OutlineCandidate | None:
+    """Find a profitable contiguous part of a failed intersection."""
+    if len(match.blocks) < 2 or len(match.encodings) < 2:
+        return None
+    call, ret = isa.call_instruction_length(), isa.ret_instruction_length()
+    longest = match.common_length - min(i.length for i in match.common_instructions)
+    upper_bound = _outline_savings(longest, len(match.blocks), call, ret)
+    if upper_bound <= 0:
+        return None
+    best = None
+    for order, minimum, blocks in _contiguous_orders(match, encodings_for):
+        source = encodings_for(blocks[0])
+        length = sum(source[key].length for key in order)
+        for count in range(len(order), minimum - 1, -1):
+            if count < len(order):
+                length -= source[order[count]].length
+            if count == len(match.encodings):
+                continue
+            savings = _outline_savings(length, len(blocks), call, ret)
+            if savings <= 0 or best is not None and savings < best.match.estimated_savings:
+                break
+            keys = tuple(order[:count])
+            subset = BasicBlockMatch(
+                blocks, tuple(source[key] for key in keys), frozenset(keys), length, savings, is_subset=True,
+            )
+            candidate = _find_replacement_sites(subset, isa, lambda block, encodings: keys, find_window)
+            if candidate is None:
+                continue
+            if best is None or _match_sort_key(candidate.match) < _match_sort_key(best.match):
+                best = candidate
+                if best.match.estimated_savings == upper_bound:
+                    return best
+    return best
 
 
 def _find_replacement_sites(
@@ -846,6 +934,7 @@ def _find_replacement_sites(
     filtered_match = replace(
         match,
         blocks=tuple(match.blocks[position] for position, _ in best_sites),
+        common_instructions=tuple(best_sites[0][1].selected),
         estimated_savings=_outline_savings(match.common_length, len(best_sites), call_length, ret_length),
     )
     return _OutlineCandidate(filtered_match, [window for _, window in best_sites], best_body)
@@ -1075,6 +1164,7 @@ def _select_plans(
 
     selected: list[_OutlineCandidate] = []
     deferred: list[_OutlineCandidate] = []
+    failed: list[BasicBlockMatch] = []
     used: set[int] = set()
     for offset, match in enumerate(matches):
         if any(id(block) in used for block in match.blocks):
@@ -1098,6 +1188,7 @@ def _select_plans(
         else:
             plan = _find_replacement_sites(match, isa, instruction_order, find_window)
         if plan is None:
+            failed.append(match)
             continue
         if len(plan.match.blocks) < len(match.blocks):
             # Some source sites could not participate.  Let full matches
@@ -1113,6 +1204,22 @@ def _select_plans(
             continue
         selected.append(plan)
         used.update(id(block) for block in plan.match.blocks)
+
+    # Preserve all existing selections. Only unclaimed blocks participate
+    # in fallback, ranked by the savings after filtering unsafe sites.
+    def encodings_for(block: BasicBlock) -> dict[bytes, Instruction]:
+        return index.instructions[index.positions[id(block)]]
+
+    fallback = []
+    for match in failed:
+        remaining = tuple(block for block in match.blocks if id(block) not in used)
+        candidate = _best_subset(replace(match, blocks=remaining), isa, encodings_for, find_window)
+        if candidate is not None:
+            fallback.append(candidate)
+    for candidate in sorted(fallback, key=lambda item: _match_sort_key(item.match)):
+        if not any(id(block) in used for block in candidate.match.blocks):
+            selected.append(candidate)
+            used.update(id(block) for block in candidate.match.blocks)
     return [candidate.build_plan(isa) for candidate in selected]
 
 
@@ -1493,9 +1600,7 @@ def _place_targets(
     placements: list[_Placement] = []
     ranges = list(free_space)
 
-    for plan in sorted(
-        plans, key=lambda item: item.extracted_length, reverse=True
-    ):
+    for plan in sorted(plans, key=lambda item: (item.match.is_subset, -item.extracted_length)):
         placement = _try_place(
             plan, call_sites.get(id(plan.extracted), []), ranges, isa
         )

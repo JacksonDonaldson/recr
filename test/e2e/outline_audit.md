@@ -63,52 +63,62 @@ the marked window. Use the rejection stage and the disassembly together
 when diagnosing a miss. `required_families` guards successful assembly
 cases against regression. Extend it as additional families start passing.
 
-## Initial results
+## Results with contiguous subset selection
 
-With Zig 0.17.1, all nine rewritten images reproduced the original outputs.
-No backend meets the full [effectiveness requirement](../../isa/README.md#outlining-effectiveness-and-coverage)
-yet. The corpus found missed opportunities and covers only a subset of ABI
-and execution environments.
+Zig 0.17.1 built the same 834 functions before and after the change.
+All nine rewritten images reproduced the original outputs. The comparison
+counts complete marked windows and net bytes across all families.
 
-| Target | Positive windows extracted | Accepted | Unsafe intact | C rewrites | Net bytes |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| x86 | 15/42 | 39 | 42/42 | 0/9 | 178 |
-| x86_64 | 15/42 | 42 | 42/42 | 0/9 | 168 |
-| riscv32 | 30/45 | 39 | 45/45 | 0/9 | 704 |
-| riscv64 | 30/45 | 39 | 45/45 | 0/9 | 704 |
-| cortex_m3 | 30/39 | 30 | 42/42 | 4/9 | 536 |
-| aarch64 | 30/39 | 30 | 42/42 | 6/9 | 616 |
-| ppc32 | 27/39 | 27 | 42/42 | 6/9 | 512 |
-| ppc64 | 27/39 | 27 | 42/42 | 0/9 | 432 |
-| ppc64le | 27/39 | 27 | 42/42 | 0/9 | 432 |
+| Target | Windows before | Windows after | Accepted | Unsafe intact | C rewrites after | Bytes before | Bytes after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| x86 | 15/42 | 33/42 | 39 | 42/42 | 0/9 | 178 | 390 |
+| x86_64 | 15/42 | 42/42 | 42 | 42/42 | 9/9 | 168 | 556 |
+| riscv32 | 30/45 | 39/45 | 39 | 45/45 | 9/9 | 704 | 1,036 |
+| riscv64 | 30/45 | 39/45 | 39 | 45/45 | 9/9 | 704 | 1,036 |
+| cortex_m3 | 30/39 | 30/39 | 30 | 42/42 | 7/9 | 536 | 588 |
+| aarch64 | 30/39 | 30/39 | 30 | 42/42 | 9/9 | 616 | 696 |
+| ppc32 | 27/39 | 27/39 | 27 | 42/42 | 6/9 | 512 | 528 |
+| ppc64 | 27/39 | 27/39 | 27 | 42/42 | 0/9 | 432 | 448 |
+| ppc64le | 27/39 | 27/39 | 27 | 42/42 | 0/9 | 432 | 448 |
 
-There were 834 functions. Of those, 810 were eligible and appeared in
-matches. All 259 functions selected for rewriting passed placement. The
-91 shared bodies saved 4,282 bytes overall. Of 300 positive windows accepted
-by the ISA checks, 231 were extracted. The C scan found candidate runs in
-49 functions and the optimizer rewrote 16.
+Both runs found 810 eligible functions in profitable matches. The number
+of functions rewritten increased from 259 to 376, the number of shared
+bodies from 91 to 130, and net savings from 4,282 to 5,726 bytes. Of the
+300 positive windows that passed the ISA checks, extraction increased
+from 231 to 294. The compiler scan found candidates in 49 functions.
+Rewrites in those groups increased from 16 to 49.
 
-### Where opportunities were lost
+### What changed
 
-- **x86 and RISC-V** account for all 69 accepted positive windows left
-  unextracted. The clearest reproducer is `direct` versus `varied`.
-  With identical setup, the matcher includes instructions on both sides
-  of a call and cannot gather them into a legal window. With varied
-  argument setup on x86 or varied frame sizes on RISC-V, the same eight
-  arithmetic instructions are extracted at all three sites. The shared
-  matcher should try profitable contiguous subsets when the full match
-  fails. On RISC-V an ordinary call *after* the candidate also keeps t0
-  live because its callee might inspect it.
-- **Cortex-M3 and AArch64** handle direct and indirect calls both before
-  and after the arithmetic. They reject recursion to the fixed entry
-  under the general intra-function call rule. They also exclude functions
-  containing ADR and windows containing stack loads and stores. A memory
-  fault could expose the temporary link value. Both missed the C cases
-  at `-O2` even though the contiguous scan found candidates.
+The clearest reproducer is `direct` versus `varied`. With identical
+setup on x86 and RISC-V, the full match includes instructions on both
+sides of a call. Reordering them together would cross the call. Varying
+argument setup on x86 or frame sizes on RISC-V used to make the difference
+between success and failure. Both variants now extract the arithmetic.
+
+After the normal selection pass, the outliner tries contiguous subsets of
+failed intersections on unclaimed blocks. It uses the index's first
+occurrence of each canonical encoding in each block. A gap ends the run.
+It ranks candidates by savings after safety checks and preserves priority
+for original plans during layout retries and placement. Further layout
+or reach failures can still reject a plan.
+
+### Remaining restrictions
+
+- **x86-32** has six accepted windows in `before` and `between` that
+  fail layout. Shrinking them would move a later call and change its
+  pushed EIP. The call/pop control also fails the region check.
+- **RISC-V** keeps t0 live before an ordinary call because its callee
+  might inspect it.
+- **Cortex-M3 and AArch64** reject recursion to the fixed entry under
+  the general intra-function call rule. They exclude functions containing
+  ADR and windows containing stack loads and stores. A memory fault
+  could expose the temporary link value.
 - **PowerPC** extracts arithmetic following a direct, indirect or recursive
-  call with LR saved on the stack. A later call would move during compaction
-  and remains pinned. The SYNC case is excluded function-wide, and stack
-  traffic cannot enter the shared body. PPC32 rewrote the `-O2` and `-Os`
-  C groups. All 18 PPC64 C functions across the two byte orders had ELFv2
-  local entries, which were protected before matching. Rewriting these
-  would require preserving global and local entry behavior.
+  call with LR saved on the stack. Later calls must remain pinned.
+  SYNC excludes an entire function, and stack traffic cannot enter a
+  shared body. All 18 PPC64 C functions had ELFv2 local entries and were
+  protected before matching.
+
+See [TODO.md](../../TODO.md) for follow-up work. The corpus covers a
+subset of ABI and execution environments.
