@@ -14,11 +14,11 @@ from capstone import arm
 import gpu
 from ir import Address, AddressKind, Instruction, InstructionType, JumpRange, StateSpace, StateSpaceKind
 from isa.cortex_m3.encoding import (
-    BC16, BC32, BL, BLX_REGISTER, CB, JUMP_RANGE, branch_encoding, check_address, encode_pc_data, it_mask,
-    pc_data_offset, wide_move,
+    B16, BC16, BC32, BL, BLX_REGISTER, CB, JUMP_RANGE, adr_offset, branch_encoding, check_address,
+    encode_pc_data, it_mask, jump, pc_data_offset, wide_move,
 )
 from isa.isa import DecodedFlow, ISA
-from isa.link_liveness import link_dead_after_window
+from isa.link_liveness import arm_needs_outline_skip, link_dead_after_window
 
 if TYPE_CHECKING:
     from binary.binary import Binary
@@ -459,6 +459,20 @@ class CortexM3ISA(ISA):
     def make_return_instruction(self) -> Instruction:
         return self._instruction(self._decode(bytes.fromhex("7047"), 0))  # BX LR
 
+    def make_outline_skip(self, function: Function, address: int, resume: int) -> Instruction | None:
+        if not arm_needs_outline_skip(function, resume):
+            return None
+        check_address(address)
+        check_address(resume)
+        if resume <= address + 2:
+            raise ValueError("no room for a Thumb outline jump")
+        displacement = resume - (address + 4)
+        if displacement <= B16.displacement_range.maximum:
+            raw = B16.encode(0xE000, displacement)
+        else:
+            raw = jump(address, resume)
+        return self._instruction(self._decode(raw, address))
+
     def outline_call_target_bounds(self, first: int, last: int) -> tuple[int, int]:
         return max(0, last + JUMP_RANGE.minimum), min(_ADDRESS_MASK - 1, first + JUMP_RANGE.maximum)
 
@@ -508,21 +522,27 @@ class CortexM3ISA(ISA):
         by_address = {
             item.address: item for basic_block in function.basic_blocks for item in basic_block.instructions
         }
-        # Avoid changing IT sequences, PC-relative uses, system context, or
-        # exclusive-monitor sequences anywhere in a function being relaid out.
         low_halves: set[int] = set()
         high_halves = {0}
+        limit = function.start_address + function.length
         for item in by_address.values():
-            if (item.context_dependent or item.type is InstructionType.PC_RELATIVE
+            if (item.context_dependent
                     or _SYSTEM in item.depends_on or _SYSTEM in item.modifies
                     or _RESERVATION in item.depends_on
                     or _RESERVATION in item.modifies and item.type not in (InstructionType.CALL, InstructionType.CALL_INDIRECT)):
                 return False
-            # An intra-function BL can use its link value as a PC-relative
-            # operand instead of calling an ABI function.
-            if item.type is InstructionType.CALL and item.flows_to[0].value in by_address:
+            # A BL into the interior can materialize the link as data.
+            if item.type is InstructionType.CALL and function.start_address < item.flows_to[0].value < limit:
                 return False
-            move = wide_move(int.from_bytes(item.original_data, "little"), item.length)
+            word = int.from_bytes(item.original_data, "little")
+            if item.type is InstructionType.PC_RELATIVE:
+                offset = adr_offset(word, item.length)
+                if offset is None:
+                    return False
+                target = (((item.address + 4) & ~3) + offset) & _ADDRESS_MASK
+                if function.start_address <= target < limit:
+                    return False
+            move = wide_move(word, item.length)
             if move is not None:
                 opcode, value = move
                 if opcode == 0xF240:

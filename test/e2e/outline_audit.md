@@ -44,8 +44,9 @@ runs Thumb code in QEMU user mode.
 - **Unsafe** counts marked negative windows verified intact. A separate
   epilogue in the same function can still be outlined. Every emitted call
   must reach its assigned body and continuation. The runner checks fixed
-  instructions, including original x86-32 calls, file size, and output
-  words from three inputs under QEMU.
+  instructions, file size, and output words from three inputs under QEMU.
+  Fixed instructions include original x86-32 calls, recursive ARM calls
+  and ARM PC-relative data instructions.
 - **C rewrites** count functions with any extraction out of nine C
   functions per target. Each set of three uses `-O2`, `-Os` or `-Os -fPIC`.
   The independent `compiler_candidates` scan looks for profitable identical
@@ -63,7 +64,7 @@ the marked window. Use the rejection stage and the disassembly together
 when diagnosing a miss. `required_families` guards successful assembly
 cases against regression. Extend it as additional families start passing.
 
-## Results with subset selection and fixed x86-32 calls
+## Results with subset selection and fixed call sites
 
 Zig 0.17.1 built the same 834 functions before and after these changes.
 All nine rewritten images reproduced the original outputs. The comparison
@@ -75,16 +76,16 @@ counts complete marked windows and net bytes across all families.
 | x86_64 | 15/42 | 42/42 | 42 | 42/42 | 9/9 | 168 | 556 |
 | riscv32 | 30/45 | 39/45 | 39 | 45/45 | 9/9 | 704 | 1,036 |
 | riscv64 | 30/45 | 39/45 | 39 | 45/45 | 9/9 | 704 | 1,036 |
-| cortex_m3 | 30/39 | 30/39 | 30 | 42/42 | 7/9 | 536 | 588 |
-| aarch64 | 30/39 | 30/39 | 30 | 42/42 | 9/9 | 616 | 696 |
+| cortex_m3 | 30/39 | 36/39 | 36 | 42/42 | 7/9 | 536 | 688 |
+| aarch64 | 30/39 | 36/39 | 36 | 42/42 | 9/9 | 616 | 792 |
 | ppc32 | 27/39 | 27/39 | 27 | 42/42 | 6/9 | 512 | 528 |
 | ppc64 | 27/39 | 27/39 | 27 | 42/42 | 0/9 | 432 | 448 |
 | ppc64le | 27/39 | 27/39 | 27 | 42/42 | 0/9 | 432 | 448 |
 
 Both runs found 810 eligible functions in profitable matches. The number
-of functions rewritten increased from 259 to 385, the number of shared
-bodies from 91 to 133, and net savings from 4,282 to 5,810 bytes. Complete
-extractions increased from 231 to 303, covering all 303 positive windows
+of functions rewritten increased from 259 to 397, the number of shared
+bodies from 91 to 137, and net savings from 4,282 to 6,006 bytes. Complete
+extractions increased from 231 to 315, covering all 315 positive windows
 that now pass the ISA checks. The compiler scan found candidates in 49 functions.
 Rewrites in those groups increased from 16 to 49.
 
@@ -109,6 +110,14 @@ the later call at its original PC. These six sites saved another 52 bytes
 after paying for the jumps and shared code. Tracking the push and pop in
 `context` allowed the last three windows and saved another 32 bytes.
 
+On Cortex-M3 and AArch64, the `recursive` family calls the fixed entry
+and `context` uses ADR to form the address of another function. Keeping
+these instructions in place allowed six more windows on each target and
+saved 100 bytes on Cortex-M3 and 96 bytes on AArch64. Separate
+[CLI tests](../optimizers/test_arm_outliner.py) use the incoming link and
+ADR result in a recursive computation and check that calls into the
+interior and ADRs pointing inside the function prevent rewriting.
+
 ### Remaining restrictions
 
 - **x86-32** rejects unpaired calls to the next instruction and partial
@@ -116,10 +125,9 @@ after paying for the jumps and shared code. Tracking the push and pop in
   nine C functions.
 - **RISC-V** keeps t0 live before an ordinary call because its callee
   might inspect it.
-- **Cortex-M3 and AArch64** reject recursion to the fixed entry under
-  the general intra-function call rule. They exclude functions containing
-  ADR and windows containing stack loads and stores. A memory fault
-  could expose the temporary link value.
+- **Cortex-M3 and AArch64** still exclude stack loads and stores from
+  shared bodies. A memory fault could expose the temporary link value.
+  The ADR exception excludes literal accesses and AArch64 ADRP.
 - **PowerPC** extracts arithmetic following a direct, indirect or recursive
   call with LR saved on the stack. Later calls must remain pinned.
   SYNC excludes an entire function, and stack traffic cannot enter a

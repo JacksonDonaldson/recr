@@ -68,6 +68,13 @@ def test_thumb_shared_outline_has_fixed_calls_and_returns(tmp_path, reachable):
     ("cmp r0,#0\nit eq\nmoveq lr,r4\nbx lr", False),
     ("ldrex r2,[r3]\nstrex r1,r2,[r3]\npop {r4,pc}", False),
     ("adr r2,.+4\npop {r4,pc}", False),
+    ("adr.w r2,.+5\npop {r4,pc}", False),
+    ("adr.w r2,.+6\npop {r4,pc}", True),
+    ("adr.w r2,.+128\nmov r0,lr\npop {r4,pc}", False),
+    ("mov r2,pc\npop {r4,pc}", False),
+    ("ldr r2,[pc,#0]\npop {r4,pc}", False),
+    ("bl .+4\nmov r0,lr\npop {r4,pc}", False),
+    ("bl .+6\nnop\npop {r4,pc}", False),
     ("blx lr\npop {r4,pc}", False),
     ("b.w .+4096", False),
 ])

@@ -8,9 +8,9 @@ Measure net bytes reclaimed and keep the paired unsafe cases intact.
   identical setup and varied setup cases on x86 and RISC-V.
 - [x] **x86-32** — Outline before and between calls while keeping each
   pushed EIP fixed, including call/pop and PC thunk sequences.
-- [ ] **Cortex-M3 and AArch64** — Distinguish recursion to the fixed entry
-  from calls that use the link value as data. Investigate safe windows
-  around PC-relative instructions that can stay in place.
+- [x] **Cortex-M3 and AArch64** — Outline around recursive calls to the
+  fixed entry and ADRs targeting addresses outside the function. Preserve
+  their PCs and exclude calls into the function interior.
 - [ ] **PowerPC** — Investigate extraction before or between existing calls
   while preserving each call's PC and observable link value. Determine
   when a synchronization barrier outside the window can stay in place.

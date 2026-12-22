@@ -28,10 +28,14 @@ be relocated into a trampoline.
 
 Outlining uses a four-byte BL and a four-byte RET. It moves a subset of
 nontrapping integer instructions after proving that the old X30 value is
-dead along every continuation. Functions that form interior addresses, use
-PC-relative or context-dependent instructions, or have incoming interior
-references are excluded. ELF outlining also excludes images with GNU branch
-protection and source or placement ranges covered by runtime unwind records.
+dead along every continuation. A recursive BL to the function entry and
+an ADR targeting an address outside the function keep their original PCs.
+An outline call before either returns to a B over the reclaimed bytes.
+The outliner excludes calls into the function interior, ADRs targeting
+the function itself, ADRP, literal accesses, context-dependent instructions,
+and interior address materializations or references. ELF outlining also
+excludes images with GNU branch protection and source or placement ranges
+covered by runtime unwind records.
 
 CUDA scans pointers and direct-flow candidates and supplies batched flow
 decoding. It classifies direct branches and common integer instructions.

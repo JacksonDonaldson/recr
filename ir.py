@@ -99,6 +99,8 @@ class Instruction:
 
     An ISA can allow outlining around a context-dependent instruction when
     its context is preserved, as with a PowerPC call kept at its original PC.
+    The outliner can also pin an otherwise relocatable instruction based on
+    its target, as with a recursive ARM call to the function entry.
     """
 
     original_data: bytes

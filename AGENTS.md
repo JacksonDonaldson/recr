@@ -100,6 +100,9 @@ Run the listed end-to-end targets with `make -C test <target>`.
 - The shared outliner tries profitable contiguous subsets of failed
   matches after assigning blocks to successful full matches. Subsets
   pass the same ISA safety, layout and placement checks.
+- Cortex-M3 and AArch64 can outline around recursive BLs to the entry
+  and ADRs targeting addresses outside the function. Both stay at their
+  original PCs. Calls into the function interior exclude it from outlining.
 - `e2e-outline-audit` measures CPU outlining by function family on all
   registered ISAs. It needs Zig and QEMU user mode. Use `ARCH=ppc32`
   to select one target. See [the audit guide](test/e2e/outline_audit.md).

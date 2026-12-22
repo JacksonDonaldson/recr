@@ -319,7 +319,8 @@ optimizers/outliner.py:
             If isa.make_outline_skip supplies a jump after the outline call,
             charge its size to that site before accepting the match. Terminate
             the block with the checked jump and resume at the original end of
-            the reordered window. This keeps later x86-32 call addresses fixed.
+            the reordered window. This keeps later x86-32 calls, ARM recursive
+            calls and supported ARM ADR instructions at their original PCs.
 
             Next, work back through the list a second time to make branch targets work.
             For each branch, keep track of the instruction it used to target and call

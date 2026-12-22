@@ -38,9 +38,12 @@ members.
 The outliner emits a four-byte BL and a two-byte BX LR. It admits a subset of
 nontrapping, register-only Thumb instructions and checks every continuation
 for an LR read before a definite overwrite or an ABI return through the
-stack. Functions with PC-relative uses, local address materializations,
-intra-function calls, IT, system or exclusive-monitor instructions, or
-external references to interior instructions are excluded from outlining.
+stack. A recursive BL to the function entry and a narrow or wide ADR
+targeting an address outside the function keep their original PCs. An
+outline call before either returns to a B.N or B.W over the reclaimed
+bytes. Other PC-relative uses, local address materializations, calls into
+the function interior, IT, system or exclusive-monitor instructions, and
+external references to interior instructions exclude the function.
 Thumb ELF outlining is disabled for images carrying EHABI unwind recipes.
 
 CUDA scans Thumb pointers and direct flow candidates from the mapped image.

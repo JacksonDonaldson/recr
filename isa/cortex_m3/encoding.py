@@ -110,10 +110,20 @@ def set_mov_immediate(word: int, value: int) -> int:
     )
 
 
+def adr_offset(word: int, length: int) -> int | None:
+    """Return the displacement of a narrow or wide Thumb ADR."""
+    if length == 2 and word & 0xF800 == 0xA000:
+        return (word & 255) * 4
+    if length == 4 and word & 0xFBFF in (0xF20F, 0xF2AF):
+        offset = mov_immediate(word) & 0xFFF
+        return -offset if word & 0x80 else offset
+    return None
+
+
 def pc_data_offset(word: int, length: int) -> int | None:
     """Offset from the word-aligned Thumb PC for supported literal and ADR forms."""
     if length == 2:
-        if word & 0xF800 in (0x4800, 0xA000):
+        if word & 0xF800 == 0x4800:
             return (word & 255) * 4
     elif word & 0xFF7F in (0xF81F, 0xF83F, 0xF85F, 0xF91F, 0xF93F):
         offset = (word >> 16) & 0xFFF
@@ -121,10 +131,7 @@ def pc_data_offset(word: int, length: int) -> int | None:
     elif word & 0xFF7F == 0xE95F:  # LDRD literal encodes a scaled imm8.
         offset = ((word >> 16) & 255) * 4
         return offset if word & 0x80 else -offset
-    elif word & 0xFBFF in (0xF20F, 0xF2AF):
-        offset = mov_immediate(word) & 0xFFF
-        return -offset if word & 0x80 else offset
-    return None
+    return adr_offset(word, length)
 
 
 def pc_data_displacement_range(word: int, length: int) -> tuple[int, int]:

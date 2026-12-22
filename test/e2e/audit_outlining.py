@@ -33,7 +33,7 @@ def required_families(name: str) -> set[str]:
         return framed | {"bare", "recursive", "stack", "varied", "direct", "indirect", "context"}
     if name.startswith("ppc"):
         return framed | {"direct", "indirect", "recursive"}
-    return framed | {"direct", "indirect", "before", "between"}
+    return framed | {"direct", "indirect", "before", "between", "recursive", "context"}
 
 
 def _compiler_opportunities(functions: list[Function], isa: ISA) -> int:
@@ -94,7 +94,12 @@ def audit_family(
     windows, safety = _windows(uplifter, symbols) if family not in LEVELS else ({}, Counter())
     fixed = [
         i for fn in functions for b in fn.basic_blocks for i in b.instructions
-        if i.context_dependent or isa.name == "x86" and i.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT)
+        if i.context_dependent
+        or isa.name == "x86" and i.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT)
+        or isa.name in ("cortex_m3", "aarch64") and (
+            i.type is InstructionType.PC_RELATIVE
+            or i.type is InstructionType.CALL and i.flows_to[0].value == fn.start_address
+        )
     ]
     compiler_candidates = _compiler_opportunities(eligible, isa) if family in LEVELS else None
     space = [FreeSpace(Address.absolute(spare), SPACE)]

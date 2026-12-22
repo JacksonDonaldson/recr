@@ -14,10 +14,10 @@ import gpu
 from ir import Address, AddressKind, Instruction, InstructionType, JumpRange, StateSpace, StateSpaceKind
 from isa.aarch64.encoding import (
     ADDRESS_MASK, ADR, ADRP, BRANCH26, LITERAL, PAGE_MASK, branch_immediate, check_address,
-    data_immediate, load_store_scale,
+    data_immediate, jump, load_store_scale,
 )
 from isa.isa import DecodedFlow, ISA
-from isa.link_liveness import link_dead_after_window
+from isa.link_liveness import arm_needs_outline_skip, link_dead_after_window
 
 if TYPE_CHECKING:
     from binary.binary import Binary
@@ -409,6 +409,13 @@ class AArch64ISA(ISA):
     def make_return_instruction(self) -> Instruction:
         return self._instruction(self._decode(_RET, 0))
 
+    def make_outline_skip(self, function: Function, address: int, resume: int) -> Instruction | None:
+        if not arm_needs_outline_skip(function, resume):
+            return None
+        if resume <= address + 4:
+            raise ValueError("no room for an AArch64 outline jump")
+        return self._instruction(self._decode(jump(address, resume), address))
+
     def outline_call_target_bounds(self, first: int, last: int) -> tuple[int, int]:
         bounds = self.jump_displacement_range()
         return max(0, last + bounds.minimum), min(ADDRESS_MASK & ~3, first + bounds.maximum)
@@ -455,15 +462,22 @@ class AArch64ISA(ISA):
             item.address: item for basic_block in function.basic_blocks for item in basic_block.instructions
         }
         moves = _WideMoves()
+        limit = function.start_address + function.length
         for item in by_address.values():
-            if (item.context_dependent or item.type is InstructionType.PC_RELATIVE
+            if (item.context_dependent
                     or _SYSTEM in item.depends_on or _SYSTEM in item.modifies
                     or _RESERVATION in item.depends_on
                     or _RESERVATION in item.modifies and item.type not in _CALLS):
                 return False
-            if item.type is InstructionType.CALL and item.flows_to[0].value in by_address:
+            # A BL into the interior can materialize the link as data.
+            if item.type is InstructionType.CALL and function.start_address < item.flows_to[0].value < limit:
                 return False
-            moves.record(item.address, int.from_bytes(item.original_data, "little"))
+            word = int.from_bytes(item.original_data, "little")
+            if item.type is InstructionType.PC_RELATIVE:
+                # ADRP needs its consumers to recover the final address.
+                if data_immediate(word) is not ADR or function.start_address <= ADR.target(word, item.address) < limit:
+                    return False
+            moves.record(item.address, word)
         interior = set(by_address) - {function.start_address}
         if next(moves.references(interior), None) is not None:
             return False

@@ -1,10 +1,23 @@
-"""Check whether a link value is dead after a window in a reordered block."""
+"""Check link liveness and preserve fixed call sites during outlining."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 
-from ir import AddressKind, Instruction
+from ir import AddressKind, Function, Instruction, InstructionType
+
+
+def arm_needs_outline_skip(function: Function, resume: int) -> bool:
+    """Keep later ADRs and recursive BLs at their original PCs across blocks."""
+    for block in reversed(function.basic_blocks):
+        for item in reversed(block.instructions):
+            if item.address < resume:
+                return False
+            if item.type is InstructionType.PC_RELATIVE:
+                return True
+            if item.type is InstructionType.CALL and item.flows_to[0].value == function.start_address:
+                return True
+    return False
 
 
 def link_dead_after_window(

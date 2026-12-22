@@ -207,6 +207,13 @@ ISA contract:
         LR/SC instructions are ineligible because a new jump can change the
         reservation sequence's forward-progress guarantees.
 
+        Cortex-M3 and AArch64 preserve the PCs of recursive BLs to the
+        function entry and ADRs targeting addresses outside its extent.
+        Neither instruction can enter a window or be reordered across it.
+        An earlier window requires make_outline_skip to keep the original
+        link or address value. Calls into the function interior and other
+        PC-relative data forms exclude the function from outlining.
+
         On Cortex-M3, BL writes LR and leaves SP alone. The outlined window
         must neither read nor write LR. The reordered continuation and all
         successor paths must leave the old LR dead. An unpredicated link
