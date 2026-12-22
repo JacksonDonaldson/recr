@@ -26,9 +26,8 @@ BUILD = Path(__file__).resolve().parents[1] / "build" / "outline-audit"
 def required_families(name: str) -> set[str]:
     """Minimum successful extractions, independent of the backend's current decisions."""
     if name in ("x86", "x86_64"):
-        cases = {"branch", "loop", "recursive", "bare", "varied", "small", "large",
-                 "direct", "indirect", "returns", "stack"}
-        return cases if name == "x86" else cases | {"before", "between", "context"}
+        return {"branch", "loop", "recursive", "bare", "varied", "small", "large",
+                "direct", "indirect", "returns", "stack", "before", "between", "context"}
     framed = {"small", "large", "register", "branch", "returns", "loop"}
     if name.startswith("riscv"):
         return framed | {"bare", "recursive", "stack", "varied", "direct", "indirect", "context"}
@@ -94,7 +93,8 @@ def audit_family(
     eligible = [fn for fn in outliner._eligible_functions(uplifter, isa) if fn.start_address not in protected]
     windows, safety = _windows(uplifter, symbols) if family not in LEVELS else ({}, Counter())
     fixed = [
-        i for fn in functions for b in fn.basic_blocks for i in b.instructions if i.context_dependent
+        i for fn in functions for b in fn.basic_blocks for i in b.instructions
+        if i.context_dependent or isa.name == "x86" and i.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT)
     ]
     compiler_candidates = _compiler_opportunities(eligible, isa) if family in LEVELS else None
     space = [FreeSpace(Address.absolute(spare), SPACE)]
@@ -139,14 +139,11 @@ def audit_family(
         ret = isa.make_return_instruction()
         assert image.read(shared.instructions[-1].address, ret.length) == ret.original_data
     net = sum(slot.size for slot in space) - SPACE
-    assert net == sum(r.original_end - r.live_end for r in rewrites) - sum(
+    assert net == sum(end - start for r in rewrites for start, end in r.freed_ranges()) - sum(
         i.length for b in result.extracted_instructions for i in b.instructions
     )
     if family in required_families(isa.name):
         assert len(targets) == len(functions) and len(set(targets.values())) == 1 and net > 0, (isa.name, family)
-    if isa.name == "x86" and family in ("before", "between"):
-        # Even a safe subset would shift a later call and change its pushed EIP.
-        assert not rewrites
     return dict(
         family=family, functions=len(functions), unsafe=live, eligible=len(eligible),
         local_entries=len(local_entries & protected), interior_references=len(protected - local_entries),

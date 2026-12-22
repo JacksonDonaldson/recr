@@ -62,7 +62,7 @@ Run the listed end-to-end targets with `make -C test <target>`.
 
 | Target and formats | Codezip compaction | recr hooks and placement limits | End-to-end targets |
 | --- | --- | --- | --- |
-| x86-32 non-PIE ELF and raw | Function removal and outlining, optional CUDA. Outlining excludes functions with MOV to SS. | System V i386, checked entry trampolines, and contiguous extension sections. Dynamic ELF calls use existing absolute PLT stubs. | `e2e-x86`, `e2e-recr ARCH=x86` |
+| x86-32 non-PIE ELF and raw | Function removal and outlining, optional CUDA. Outlining preserves call addresses by jumping over reclaimed bytes and excludes functions with MOV to SS. | System V i386, checked entry trampolines, and contiguous extension sections. Dynamic ELF calls use existing absolute PLT stubs. | `e2e-x86`, `e2e-recr ARCH=x86` |
 | x86-64 ELF and raw | Function removal and outlining, optional CUDA | Fixed-width entry jumps and trampolines. Dynamic ELF calls use existing PLT entries, and verified import stubs accept `@@` hooks. | `e2e`, `e2e-recr` |
 | Little-endian RV32 ELF and raw | Function removal and outlining, optional CUDA | Fixed-width jumps must reach their targets. Compressed entry windows may span a conditional branch and its fallthrough. Raw manifests declare the ISA and ABI. | `e2e-riscv32`, `e2e-recr` |
 | Little-endian RV64 ELF and raw | Same as RV32 | Same hook and placement limits as RV32. | `e2e-riscv`, `e2e-recr` |

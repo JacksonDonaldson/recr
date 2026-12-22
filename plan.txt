@@ -314,7 +314,12 @@ optimizers/outliner.py:
             get the containing function, and if it still needs to be regenerated:
 
             first, iterate through the function's instructions, keeping track of the current base address.
-            For each, call isa.relocate_instruction(instruction, new_base_address)
+            Check isa.can_encode before calling isa.relocate_instruction.
+
+            If isa.make_outline_skip supplies a jump after the outline call,
+            charge its size to that site before accepting the match. Terminate
+            the block with the checked jump and resume at the original end of
+            the reordered window. This keeps later x86-32 call addresses fixed.
 
             Next, work back through the list a second time to make branch targets work.
             For each branch, keep track of the instruction it used to target and call
@@ -325,7 +330,9 @@ optimizers/outliner.py:
 
             If an instruction has >2 possible local targets, then the UNK_NONLOCAL flag should have been set -> so this should all work out ok.
 
-            finally, add the freed data between the new end of the function and the old end of the function to a list.
+            Record reusable ranges skipped by these jumps and any unused tail.
+            Patch streams that reuse a range must include the live spans of
+            its function and the shared blocks they call.
 
         return success, with: the free space list, the list of instructions that still need to be linked, and the set of extracted basic block regions that we still need to stitch in to the binary
 

@@ -300,6 +300,14 @@ def test_condition_code_encodings(isa: X86_32ISA) -> None:
     ("895424fc 892500200000", "8b0d00200000 8b51fc", False),  # Spill ESP, then reload it.
     ("89e5 895424fc 892d00200000", "8b0d00200000 8b51fc", False),  # Spill EBP.
     ("895424fc 89542404", "8b5424f8", True),  # Store EDX through ESP.
+    ("e800000000 5b", "", True),  # CALL next and POP EBX restore ESP.
+    ("e800000000 5b", "8b4c24fc", False),  # Saved EIP is still live below ESP.
+    ("", "e800000000 59", True),  # The original call overwrites the temporary slot.
+    ("", "8b4c24fc e800000000 59", False),  # Read before the original call.
+    ("", "e800000000 5c", False),  # POP ESP changes the stack base.
+    ("", "e800000000 6658", False),  # Partial POP.
+    ("", "e800000000 90 58", False),  # No adjacent POP.
+    ("", "66e80000 58", False),  # Partial CALL.
 ])
 def test_outlining_checks_stack_addresses_across_window(prefix: str, suffix: str, safe: bool) -> None:
     from ir import Function

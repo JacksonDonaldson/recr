@@ -28,8 +28,7 @@ def run_x86(path: Path) -> int:
 
 @pytest.fixture
 def elf32(tmp_path: Path) -> tuple[Path, Path, dict[str, tuple[int, int]]]:
-    asm = tmp_path / "fixture.S"
-    asm.write_text(r"""
+    return _build_elf32(tmp_path, r"""
         .text
         .globl _start
         .type _start,@function
@@ -79,7 +78,12 @@ def elf32(tmp_path: Path) -> tuple[Path, Path, dict[str, tuple[int, int]]]:
         ret
         .size spare, .-spare
         .section .note.GNU-stack,"",@progbits
-    """, encoding="utf-8")
+    """)
+
+
+def _build_elf32(tmp_path: Path, source: str) -> tuple[Path, Path, dict[str, tuple[int, int]]]:
+    asm = tmp_path / "fixture.S"
+    asm.write_text(source, encoding="utf-8")
     binary = tmp_path / "fixture"
     subprocess.run(["gcc", "-m32", "-nostdlib", "-static", "-no-pie", asm, "-o", binary], check=True)
     export = tmp_path / "fixture.xml"
@@ -102,6 +106,64 @@ def elf32(tmp_path: Path) -> tuple[Path, Path, dict[str, tuple[int, int]]]:
                 ET.SubElement(function, "RETURN_TYPE", DATATYPE="int")
     ET.ElementTree(root).write(export)
     return binary, export, locations
+
+
+@pytest.mark.parametrize("inline", [False, True], ids=["pc-thunk", "call-pop"])
+def test_elf32_outline_preserves_observed_eip(tmp_path: Path, inline: bool) -> None:
+    # Each function returns the pushed EIP relative to its own entry.
+    source = r"""
+        .text
+        .globl _start
+        .type _start,@function
+    _start:
+        mov $1, %ebx
+        .irp name, fn_a, fn_b, fn_c
+        call \name
+        cmp $20, %eax
+        jne 1f
+        .endr
+        xor %ebx, %ebx
+    1:  mov $1, %eax
+        int $0x80
+    2:  jmp 2b
+        .size _start, .-_start
+
+        .irp name, fn_a, fn_b, fn_c
+        .type \name,@function
+    \name:
+        mov $1, %eax
+        mov $2, %ecx
+        mov $3, %edx
+        GET_PC
+        sub $\name, %eax
+        ret
+        .size \name, .-\name
+        .endr
+    thunk:
+        mov (%esp), %eax
+        ret
+        .type spare,@function
+    spare:
+        .fill 15, 1, 0x90
+        ret
+        .size spare, .-spare
+        .section .note.GNU-stack,"",@progbits
+    """
+    get_pc = "call 1f\n1: pop %eax" if inline else "call thunk"
+    binary, export, locations = _build_elf32(tmp_path, source.replace("GET_PC", get_pc))
+    output, receipt = tmp_path / "optimized", tmp_path / "receipt.yaml"
+    assert run_x86(binary) == 0
+    assert codezip.main([str(binary), str(export), "-o", str(output), "-r", str(receipt)]) == 0
+    assert run_x86(output) == 0
+    assert binary.stat().st_size == output.stat().st_size
+    original, image = Binary(binary), Binary(output)
+    freed = {(item["address"], item["length"]) for item in yaml.safe_load(receipt.read_text())["freed"]}
+    for name in ("fn_a", "fn_b", "fn_c"):
+        start, length = locations[name]
+        assert image.read(start + 15, length - 15) == original.read(start + 15, length - 15)
+        assert (start + 7, 8) in freed
+        assert image.read(start + 7, 8) == b"\xff" * 8
+        assert image.read(start + 5, 2) == b"\xeb\x08"
 
 
 def test_elf32_outline_and_keep_absolute_lea_reference(elf32, tmp_path: Path) -> None:

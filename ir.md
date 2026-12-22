@@ -74,9 +74,9 @@ Types:
         Only the declared ranges own instructions. These functions are
         kept out of compaction, and gaps keep their original bytes.
 
-        outlining may rewrite live code and leave an unused tail inside the
-        declared extent.  The tail is reported as FreeSpace; length is not
-        reduced.
+        Outlining can free a tail or a range between blocks inside the
+        declared extent. An unconditional branch skips each interior range.
+        The optimizer reports the ranges as FreeSpace and preserves length.
 
     class Reference:
         Address from
@@ -117,6 +117,7 @@ ISA contract:
         function can_reorder_across(instruction) -> bool
         function add_extra_stack_space(instruction, pointer_size) -> Instruction
         function make_call_instruction() -> Instruction
+        function make_outline_skip(function, address, resume) -> Instruction | None
         function outline_call_target_bounds(first, last) -> (min, max) | None
         function outline_call_target_intervals(first, last) -> tuple[(min, max), ...] | None
         function jump_displacement_range() -> JumpRange
@@ -145,6 +146,14 @@ ISA contract:
         instruction's final length.  make_return_instruction returns the return
         used to end a shared block.  The outliner patches the call's target with
         set_instruction_target after placing the shared block.
+
+        make_outline_skip normally returns None so the remaining code can
+        move up. To preserve later instruction addresses, it can emit a
+        state-preserving unconditional branch from the outline call's
+        return address to resume, the end of the reordered window. The
+        branch must encode at that address and leave a positive gap. Raise
+        ValueError if a required branch cannot be emitted. The branch ends
+        a block and its length counts against the savings at this site.
 
         outline_call_target_bounds can give inclusive bounds for a destination
         reachable from both source addresses. An empty interval rejects all
@@ -187,6 +196,10 @@ ISA contract:
         accesses are at or above ESP. Functions containing MOV to SS are
         excluded from outlining to preserve the protected successor, and
         MOV to SS is a reordering barrier.
+        Original calls keep their addresses so callees and inline code
+        observe the same pushed EIP. The stack walk models an unprefixed
+        CALL rel32 with zero displacement followed in the same block by a
+        one-byte POP to a register other than ESP as a push and pop.
 
         On RISC-V the call writes the alternate link register x5 (t0) and
         leaves SP alone. The register must be dead at the reordered window's

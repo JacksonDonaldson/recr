@@ -118,19 +118,32 @@ class ExtractionResult:
                 (target.start_location.value, target.instructions[-1].address + target.instructions[-1].length)
                 for target in targets
             }))
-            start = layout.function.start_address
-            rewrites.append(FunctionRewrite(start, layout.new_end, start + layout.function.length, shared_blocks))
+            rewrites.append(replace(layout.rewrite, shared_blocks=shared_blocks))
         return rewrites
 
 
 @dataclass(frozen=True)
 class FunctionRewrite:
-    """A rewritten function, its freed tail, and the shared blocks it calls."""
+    """A rewritten function, its freed ranges, and the shared blocks it calls."""
 
     start: int
     live_end: int
     original_end: int
-    shared_blocks: tuple[tuple[int, int], ...]
+    shared_blocks: tuple[tuple[int, int], ...] = ()
+    gaps: tuple[tuple[int, int], ...] = ()
+
+    def freed_ranges(self) -> Iterator[tuple[int, int]]:
+        yield from self.gaps
+        if self.live_end < self.original_end:
+            yield self.live_end, self.original_end
+
+    def live_ranges(self) -> Iterator[tuple[int, int]]:
+        start = self.start
+        for lo, hi in self.gaps:
+            yield start, lo
+            start = hi
+        if start < self.live_end:
+            yield start, self.live_end
 
 
 @dataclass
@@ -157,6 +170,7 @@ class _BlockReplacement:
     window_start: int
     removed_addresses: tuple[int, ...]
     replaced_first_address: int
+    skip: Instruction | None
 
 
 @dataclass(frozen=True)
@@ -164,6 +178,7 @@ class _OutlineWindow:
     instructions: list[Instruction]
     start: int
     selected: list[Instruction]
+    skip: Instruction | None = None
 
 
 @dataclass(eq=False)
@@ -212,7 +227,7 @@ class _FunctionLayout:
 
     function: Function
     blocks: list[_BlockLayout]
-    new_end: int
+    rewrite: FunctionRewrite
     old_to_new: dict[int, Instruction]
     replacements: tuple[_BlockReplacement, ...]
     call_sites: list[tuple[_BlockLayout, int]]
@@ -397,7 +412,7 @@ def relink_in_instructions(
 
     @lru_cache(maxsize=1)
     def potential_space() -> tuple[list[int], list[int]]:
-        # Every tail from a retry is contained in an original function extent.
+        # Every freed range from a retry is inside an original function extent.
         ranges = {(free.start.value, free.start.value + free.size) for free in free_space}
         for plan in result.plans:
             for replacement in plan.replacements:
@@ -907,6 +922,7 @@ def _find_replacement_sites(
     # selected instructions. Each block can therefore participate in only
     # one order, regardless of which site supplies the shared body.
     best_position = len(match.blocks)
+    best_savings = 0
     best_sites: list[tuple[int, _OutlineWindow]] = []
     best_body: list[Instruction] = []
     for order, positions in by_order.items():
@@ -915,11 +931,32 @@ def _find_replacement_sites(
         if len(positions) < minimum_sites:
             continue
         sites = []
+        jump_bytes = 0
         for position in positions:
-            window = find_window(match.blocks[position], order)
-            if window is not None:
-                sites.append((position, window))
+            block = match.blocks[position]
+            window = find_window(block, order)
+            if window is None or block.containing_function is None:
+                continue
+            start = window.selected[0].address
+            resume = start + match.common_length
+            try:
+                skip = isa.make_outline_skip(block.containing_function, start + call_length, resume)
+            except ValueError:
+                continue
+            if skip is not None:
+                if (
+                    skip.type is not InstructionType.BRANCH
+                    or skip.flows_to != [Address.absolute(resume)]
+                    or skip.length >= per_site_savings
+                ):
+                    continue
+                window = replace(window, skip=skip)
+                jump_bytes += skip.length
+            sites.append((position, window))
         if len(sites) < minimum_sites:
+            continue
+        savings = _outline_savings(match.common_length, len(sites), call_length, ret_length) - jump_bytes
+        if savings <= 0:
             continue
         for site_index, (position, window) in enumerate(sites):
             if position >= best_position:
@@ -928,6 +965,7 @@ def _find_replacement_sites(
             if adjusted is not None:
                 sites.insert(0, sites.pop(site_index))
                 best_position, best_sites, best_body = position, sites, adjusted
+                best_savings = savings
                 break
     if not best_sites:
         return None
@@ -935,7 +973,7 @@ def _find_replacement_sites(
         match,
         blocks=tuple(match.blocks[position] for position, _ in best_sites),
         common_instructions=tuple(best_sites[0][1].selected),
-        estimated_savings=_outline_savings(match.common_length, len(best_sites), call_length, ret_length),
+        estimated_savings=best_savings,
     )
     return _OutlineCandidate(filtered_match, [window for _, window in best_sites], best_body)
 
@@ -1366,6 +1404,7 @@ def _make_replacement(
         window_start=start,
         removed_addresses=tuple(instruction.address for instruction in selected),
         replaced_first_address=selected[0].address,
+        skip=window.skip,
     )
 
 
@@ -1429,6 +1468,7 @@ def _layout_function(
     old_to_new: dict[int, Instruction] = {}
     branches: list[tuple[Instruction, _BlockLayout, int]] = []
     call_sites: list[tuple[_BlockLayout, int]] = []
+    gaps: list[tuple[int, int]] = []
     removed: set[int] = set()
     address = function.start_address
 
@@ -1483,6 +1523,21 @@ def _layout_function(
                         branches.append((instruction, block_layout, len(instructions)))
             instructions.append(new_instruction)
             address += new_instruction.length
+            if replacement is not None and instruction is replacement.call and replacement.skip is not None:
+                skip = replacement.skip
+                if skip.address != address or not isa.can_encode(skip, address):
+                    return None
+                instructions.append(skip)
+                resume = skip.flows_to[0].value
+                gaps.append((address + skip.length, resume))
+                address = resume
+                # The jump ends this block. A window at the block's end
+                # already has a separate successor in the original CFG.
+                if instruction is not items[-1]:
+                    instructions = []
+                    suffix = BasicBlock(Address.absolute(resume), function)
+                    block_layout = _BlockLayout(suffix, instructions, resume)
+                    layouts.append(block_layout)
 
         if replacement is not None:
             removed.update(replacement.removed_addresses)
@@ -1530,7 +1585,9 @@ def _layout_function(
     return _FunctionLayout(
         function=function,
         blocks=layouts,
-        new_end=new_end,
+        rewrite=FunctionRewrite(
+            function.start_address, new_end, function.start_address + function.length, gaps=tuple(gaps),
+        ),
         old_to_new=old_to_new,
         replacements=tuple(replacements.values()),
         call_sites=call_sites,
@@ -1544,15 +1601,8 @@ def _modified_ranges(
     """Return the live code ranges rewritten by outlining."""
     ranges: list[FreeSpace] = []
     for layout in layouts.values():
-        size = layout.new_end - layout.function.start_address
-        if size > 0:
-            ranges.append(
-                FreeSpace(
-                    Address.absolute(layout.function.start_address),
-                    size,
-                    f"outlined function {layout.function.name}",
-                )
-            )
+        for start, end in layout.rewrite.live_ranges():
+            ranges.append(FreeSpace(Address.absolute(start), end - start, f"outlined function {layout.function.name}"))
     for placement in placements:
         size = sum(
             instruction.length
@@ -1573,21 +1623,12 @@ def _modified_ranges(
 def _collect_free_space(
     layouts: dict[int, _FunctionLayout],
 ) -> list[FreeSpace]:
-    """Return the tails freed by regenerating the laid-out functions."""
-    ranges: list[FreeSpace] = []
-    for layout in layouts.values():
-        old_end = layout.function.start_address + layout.function.length
-        if layout.new_end < old_end:
-            ranges.append(
-                FreeSpace(
-                    start=Address.absolute(layout.new_end),
-                    size=old_end - layout.new_end,
-                    diagnostic=(
-                        f"outlined function {layout.function.name}"
-                    ),
-                )
-            )
-    return ranges
+    """Return unused tails and ranges skipped by unconditional jumps."""
+    return [
+        FreeSpace(Address.absolute(start), end - start, f"outlined function {layout.function.name}")
+        for layout in layouts.values()
+        for start, end in layout.rewrite.freed_ranges()
+    ]
 
 
 def _place_targets(
@@ -1857,6 +1898,7 @@ def _commit_layouts(
     plans: list[_ReplacementPlan],
 ) -> None:
     for layout in layouts.values():
+        layout.function.basic_blocks = [block.block for block in layout.blocks]
         for block_layout in layout.blocks:
             block_layout.block.instructions = block_layout.instructions
             block_layout.block.start_location = Address.absolute(

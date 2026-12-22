@@ -6,8 +6,8 @@ Measure net bytes reclaimed and keep the paired unsafe cases intact.
 - [x] **Shared matcher** — When a full match cannot be extracted, try
   profitable contiguous subsets without crossing barriers. Cover the
   identical setup and varied setup cases on x86 and RISC-V.
-- [ ] **x86-32** — Investigate opportunities before later calls without
-  changing the EIP that a call/pop sequence or a PC thunk can observe.
+- [x] **x86-32** — Outline before and between calls while keeping each
+  pushed EIP fixed, including call/pop and PC thunk sequences.
 - [ ] **Cortex-M3 and AArch64** — Distinguish recursion to the fixed entry
   from calls that use the link value as data. Investigate safe windows
   around PC-relative instructions that can stay in place.

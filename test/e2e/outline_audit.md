@@ -44,7 +44,8 @@ runs Thumb code in QEMU user mode.
 - **Unsafe** counts marked negative windows verified intact. A separate
   epilogue in the same function can still be outlined. Every emitted call
   must reach its assigned body and continuation. The runner checks fixed
-  instructions, file size, and output words from three inputs under QEMU.
+  instructions, including original x86-32 calls, file size, and output
+  words from three inputs under QEMU.
 - **C rewrites** count functions with any extraction out of nine C
   functions per target. Each set of three uses `-O2`, `-Os` or `-Os -fPIC`.
   The independent `compiler_candidates` scan looks for profitable identical
@@ -52,9 +53,8 @@ runs Thumb code in QEMU user mode.
   Compiler output can change with the toolchain.
 - **Net bytes** equal the increase in free space across all families,
   including compiled cases and independent extractions in negative controls.
-  The runner cross-checks this against the sum of shortened tails minus
-  shared bodies and returns. The cost of each new call is already in the
-  regenerated function length.
+  The runner adds unused tails and skipped ranges, then subtracts shared
+  bodies and returns. New calls and jumps occupy live bytes.
 
 The JSON records protection reasons, eligible functions, functions in
 profitable matches, window checks, pre-placement plans, actual rewrites,
@@ -63,15 +63,15 @@ the marked window. Use the rejection stage and the disassembly together
 when diagnosing a miss. `required_families` guards successful assembly
 cases against regression. Extend it as additional families start passing.
 
-## Results with contiguous subset selection
+## Results with subset selection and fixed x86-32 calls
 
-Zig 0.17.1 built the same 834 functions before and after the change.
+Zig 0.17.1 built the same 834 functions before and after these changes.
 All nine rewritten images reproduced the original outputs. The comparison
 counts complete marked windows and net bytes across all families.
 
 | Target | Windows before | Windows after | Accepted | Unsafe intact | C rewrites after | Bytes before | Bytes after |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| x86 | 15/42 | 33/42 | 39 | 42/42 | 0/9 | 178 | 390 |
+| x86 | 15/42 | 42/42 | 42 | 42/42 | 0/9 | 178 | 474 |
 | x86_64 | 15/42 | 42/42 | 42 | 42/42 | 9/9 | 168 | 556 |
 | riscv32 | 30/45 | 39/45 | 39 | 45/45 | 9/9 | 704 | 1,036 |
 | riscv64 | 30/45 | 39/45 | 39 | 45/45 | 9/9 | 704 | 1,036 |
@@ -82,10 +82,10 @@ counts complete marked windows and net bytes across all families.
 | ppc64le | 27/39 | 27/39 | 27 | 42/42 | 0/9 | 432 | 448 |
 
 Both runs found 810 eligible functions in profitable matches. The number
-of functions rewritten increased from 259 to 376, the number of shared
-bodies from 91 to 130, and net savings from 4,282 to 5,726 bytes. Of the
-300 positive windows that passed the ISA checks, extraction increased
-from 231 to 294. The compiler scan found candidates in 49 functions.
+of functions rewritten increased from 259 to 385, the number of shared
+bodies from 91 to 133, and net savings from 4,282 to 5,810 bytes. Complete
+extractions increased from 231 to 303, covering all 303 positive windows
+that now pass the ISA checks. The compiler scan found candidates in 49 functions.
 Rewrites in those groups increased from 16 to 49.
 
 ### What changed
@@ -103,11 +103,17 @@ It ranks candidates by savings after safety checks and preserves priority
 for original plans during layout retries and placement. Further layout
 or reach failures can still reject a plan.
 
+On x86-32, subset selection alone extracted 33 of 42 windows and saved
+390 bytes. In `before` and `between`, a jump over reclaimed bytes keeps
+the later call at its original PC. These six sites saved another 52 bytes
+after paying for the jumps and shared code. Tracking the push and pop in
+`context` allowed the last three windows and saved another 32 bytes.
+
 ### Remaining restrictions
 
-- **x86-32** has six accepted windows in `before` and `between` that
-  fail layout. Shrinking them would move a later call and change its
-  pushed EIP. The call/pop control also fails the region check.
+- **x86-32** rejects unpaired calls to the next instruction and partial
+  stack operations. The compiler scan found no qualifying runs in its
+  nine C functions.
 - **RISC-V** keeps t0 live before an ordinary call because its callee
   might inspect it.
 - **Cortex-M3 and AArch64** reject recursion to the fixed entry under

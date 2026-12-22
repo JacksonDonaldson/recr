@@ -24,13 +24,15 @@ def select_patch_ranges(
     while pending:
         start, end = pending.pop()
         for rewrite in rewrites:
-            if rewrite.start in retained or max(start, rewrite.live_end) >= min(end, rewrite.original_end):
+            if rewrite.start in retained or end <= rewrite.start or start >= rewrite.original_end:
+                continue
+            if not any(max(start, lo) < min(end, hi) for lo, hi in rewrite.freed_ranges()):
                 continue
             retained.add(rewrite.start)
             new_blocks = set(rewrite.shared_blocks) - ranges
             pending.extend(new_blocks)
             ranges.update(new_blocks)
-            ranges.add((rewrite.start, rewrite.live_end))
+            ranges.update(rewrite.live_ranges())
     return ranges
 
 

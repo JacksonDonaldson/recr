@@ -914,17 +914,17 @@ class X86ISA(ISA):
         }
         pending: deque[
             tuple[list[Instruction], int, int, int | None, bool]
-        ] = deque(
-            [
-                (
-                    start_instructions,
-                    walk.window_end,
-                    site_rsp,
-                    walk.rbp,
-                    True,
-                )
-            ]
-        )
+        ] = deque()
+        if walk.window_end == len(start_instructions):
+            # A fallthrough can end a block when another edge targets the
+            # following instruction. The temporary slot is still live there.
+            if not self._enqueue_successors(
+                pending, start_instructions[-1], site_rsp, walk.rbp,
+                start_block, start_instructions, by_start,
+            ):
+                return False
+        else:
+            pending.append((start_instructions, walk.window_end, site_rsp, walk.rbp, True))
         visited: set[tuple[int, int, int, int | None]] = set()
 
         while pending:

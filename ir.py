@@ -135,6 +135,8 @@ class Function:
 
     For split Ghidra hooks, the extent bounds the body ranges. Only the
     declared ranges own instructions, and the function is kept out of compaction.
+    After outlining, blocks may be separated by reclaimed space. The declared
+    start and length still describe the original extent.
     """
 
     name: str

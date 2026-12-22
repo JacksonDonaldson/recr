@@ -17,6 +17,14 @@ if TYPE_CHECKING:
     from ir import Function
 
 
+_CALL_NEXT = b"\xe8\x00\x00\x00\x00"
+
+
+def _is_pc_pop(opcode: int) -> bool:
+    """A full-width, unprefixed POP to a register other than ESP."""
+    return 0x58 <= opcode <= 0x5F and opcode != 0x5C
+
+
 class X86_32ISA(X86ISA):
     """IA-32 with 32-bit code and stack segments."""
 
@@ -36,6 +44,22 @@ class X86_32ISA(X86ISA):
         # rel32 can reach every 32-bit destination by wrapping EIP.
         maximum = (1 << 32) - 1
         return JumpRange(-maximum, maximum)
+
+    def make_outline_skip(self, function: "Function", address: int, resume: int) -> Instruction | None:
+        # Layout is linear across blocks. Even a call on another path can
+        # observe its pushed EIP, so leave every later call in place.
+        if not any(
+            item.address >= resume and item.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT)
+            for block in reversed(function.basic_blocks) for item in reversed(block.instructions)
+        ):
+            return None
+        if not 0 <= address < address + 2 < resume < 1 << 32:
+            raise ValueError("no room for an x86-32 outline jump")
+        template = b"\xeb\x00" if resume - (address + 2) <= 127 else b"\xe9\x00\x00\x00\x00"
+        jump = self._sleigher.parse(template, address)
+        if jump is None:
+            raise ValueError("cannot decode the x86-32 outline jump")
+        return self.set_instruction_target(jump, Address.absolute(resume))
 
     def iter_address_references(
         self, binary: "Binary", start: int, end: int, targets: AbstractSet[int],
@@ -104,7 +128,7 @@ class X86_32ISA(X86ISA):
         displacement = int.from_bytes(data[following - 4:following], "little", signed=True)
         if displacement == 0:
             pop = data[following]
-            if 0x58 <= pop <= 0x5F and pop != 0x5C:
+            if _is_pc_pop(pop):
                 return pop - 0x58, following + 1
             return None
 
@@ -197,13 +221,17 @@ class X86_32ISA(X86ISA):
 
     def _stack_operation(self, instruction: Instruction) -> tuple[_StackOp, int]:
         if instruction.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT):
+            if instruction.original_data == _CALL_NEXT:
+                # _block_entry_states requires the matching POP. There is
+                # no callee to restore ESP before that instruction executes.
+                return _StackOp.PUSH, -self.pointer_size
             info = self._opcode_info(instruction.original_data)
             if (
                 info is None or info[3] or self._mnemonic(instruction) == "CALLF"
                 or self._is_fallthrough(instruction)
             ):
-                # Far and 16-bit calls have different return slots. A call to
-                # the next instruction may push EIP and never execute a RET.
+                # Far and 16-bit calls have different return slots. Other
+                # calls to the next instruction have no proven stack effect.
                 return _StackOp.UNKNOWN, 0
         return super()._stack_operation(instruction)
 
@@ -240,8 +268,15 @@ class X86_32ISA(X86ISA):
             return None
         # An inserted CALL or a reordered instruction must not become the
         # successor of MOV SS, even when the successor starts another block.
-        if any(self._loads_ss(inst) for block in function.basic_blocks for inst in block.instructions):
-            return None
+        for block in function.basic_blocks:
+            items = block.instructions
+            for index, item in enumerate(items):
+                if self._loads_ss(item):
+                    return None
+                if item.original_data == _CALL_NEXT and (
+                    index + 1 == len(items) or not _is_pc_pop(items[index + 1].original_data[0])
+                ):
+                    return None
         return super()._block_entry_states(function)
 
     def can_reorder_across(self, instruction: Instruction) -> bool:

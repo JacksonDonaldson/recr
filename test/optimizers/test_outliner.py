@@ -629,11 +629,91 @@ def test_subset_requires_same_order_and_physical_adjacency(x86_64_isa):
     assert [i.original_data for i in plan.extracted_instructions] == [a, b, c]
 
 
-def test_failed_subset_layout_retains_full_match_in_same_function():
+@pytest.mark.parametrize("size,jump", [
+    (11, None),  # Three sites only break even with a two-byte jump.
+    (12, "eb05"),
+    (134, "eb7f"),
+    (135, "e97d000000"),
+])
+def test_x86_outline_before_indirect_call_accounts_for_jump(size, jump):
     binary = _MemoryBinary()
     up = Uplifter("x86", binary)
-    # The first block has a profitable subset, but shrinking it would
-    # move the original call edx. The second block can shrink independently.
+    body = b"".join(b"\xb8" + n.to_bytes(4, "little") for n in range(size // 5))
+    body += {0: b"", 1: b"\x40", 2: b"\x89\xf9", 4: b"\x89\xf9\x89\xf3"}[size % 5]
+    code = body + bytes.fromhex("ffd2 c3")
+    for start in (0x1000, 0x1100, 0x1200):
+        binary.write(start, code)
+        up.uplift_function(Function(str(start), -1, start, len(code)))
+    before = bytes(binary.data)
+    space = [FreeSpace(Address.absolute(0x3000), 256)]
+    result = outliner.run_optimizer(binary, up, up.isa, space)
+    if jump is None:
+        assert not result.selected_matches and bytes(binary.data) == before
+        return
+    match, = result.selected_matches
+    gap_size = size - 5 - len(bytes.fromhex(jump))
+    assert match.estimated_savings == sum(s.size for s in space) - 256 == gap_size * 3 - size - 1
+    assert binary.read(0x3000, size + 1) == body + b"\xc3"
+    for function in up.function_map.values():
+        start = function.start_address
+        prefix, suffix = function.basic_blocks
+        call, skip = prefix.instructions
+        assert suffix.containing_function is function
+        assert call.flows_to == [Address.absolute(0x3000), Address.absolute(start + 5)]
+        assert skip.original_data == bytes.fromhex(jump)
+        assert skip.flows_from == [Address.absolute(start)]
+        assert skip.flows_to == [suffix.start_location] == [Address.absolute(start + size)]
+        assert suffix.instructions[0].flows_from == [Address.absolute(start + 5)]
+        assert binary.read(start + size, 3) == code[-3:]
+        assert (start + size - gap_size, gap_size) in {(s.start.value, s.size) for s in space}
+        assert all(s.start.value + s.size <= start + size - gap_size or s.start.value >= start + size
+                   for s in result.modified_ranges)
+
+
+@pytest.mark.parametrize("isa,read_slot", [("x86", False), ("x86", True), ("x86_64", True)])
+def test_x86_skip_to_existing_block_checks_stack_and_preserves_branch(isa, read_slot):
+    binary = _MemoryBinary()
+    up = Uplifter(isa, binary)
+    body = bytes.fromhex("b801000000 b902000000 bb03000000")
+    # JZ and the fallthrough path both reach the same block containing CALL EDX.
+    load = bytes.fromhex("8b4424fc" if isa == "x86" else "8b4424f8")
+    suffix = (load if read_slot else b"") + bytes.fromhex("ffd2 c3")
+    code = b"\x74\x0f" + body + suffix
+    for start in (0x1000, 0x1100, 0x1200):
+        binary.write(start, code)
+        up.uplift_function(Function(str(start), -1, start, len(code)))
+    before = bytes(binary.data)
+    result = outliner.run_optimizer(binary, up, up.isa, [FreeSpace(Address.absolute(0x3000), 100)])
+    if read_slot:
+        assert not result.selected_matches and bytes(binary.data) == before
+        return
+    assert len(result.selected_matches) == 1
+    for fn in up.function_map.values():
+        start = fn.start_address
+        branch, outlined, target = fn.basic_blocks
+        assert binary.read(start, 2) == code[:2]
+        assert binary.read(start + 17, len(suffix)) == suffix
+        assert branch.instructions[0].flows_to == [target.start_location, outlined.start_location]
+        assert outlined.instructions[-1].flows_to == [target.start_location]
+        assert target.instructions[0].flows_from == [Address.absolute(start), Address.absolute(start + 7)]
+
+
+@pytest.mark.parametrize("reject_jump", [False, True])
+def test_x86_subset_before_call_and_independent_tail(monkeypatch, reject_jump):
+    binary = _MemoryBinary()
+    up = Uplifter("x86", binary)
+    # If the skip cannot be encoded the second block can still shrink.
+    can_encode = up.isa.can_encode
+    checked = set()
+
+    def check_jump(instruction, address):
+        if instruction.original_data == b"\xeb\x08":
+            checked.add(address)
+            if reject_jump:
+                return False
+        return can_encode(instruction, address)
+
+    monkeypatch.setattr(up.isa, "can_encode", check_jump)
     prefix = bytes.fromhex("89f8 83ec20 b801000000 b902000000 bb03000000 ffd2 83c420 eb00")
     body = bytes.fromhex("be04000000 bf05000000")
     starts = (0x1000, 0x1100, 0x1200)
@@ -643,10 +723,16 @@ def test_failed_subset_layout_retains_full_match_in_same_function():
         up.uplift_function(Function(str(start), -1, start, len(code)))
     space = [FreeSpace(Address.absolute(0x3000), 64)]
     result = outliner.run_optimizer(binary, up, up.isa, space)
-    shared, = result.extracted_instructions
+    assert starts[0] + 10 in checked
+    assert len(result.selected_matches) == (1 if reject_jump else 2)
+    shared = result.extracted_instructions[0]
     assert binary.read(shared.start_location.value, 11) == body + b"\xc3"
     for start in starts:
-        assert binary.read(start, len(prefix)) == prefix
+        if reject_jump:
+            assert binary.read(start, len(prefix)) == prefix
+        else:
+            assert binary.read(start + 10, 2) == b"\xeb\x08"
+            assert binary.read(start + 20, len(prefix) - 20) == prefix[20:]
         assert up.isa.decode_flows(binary, start + len(prefix)).flows_to[0] == shared.start_location
 
 

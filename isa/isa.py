@@ -188,6 +188,14 @@ class ISA(ABC):
         """Return a return instruction for the end of a shared block."""
         raise ValueError(f"outlining is disabled for {self.name}")
 
+    def make_outline_skip(self, function: "Function", address: int, resume: int) -> Instruction | None:
+        """Optionally jump from the outline call's return PC to the unshifted suffix.
+
+        Return None for ordinary compaction. Raise ValueError if a required
+        jump cannot leave any reusable space before the suffix.
+        """
+        return None
+
     def uses_red_zone(self, function: "Function") -> bool:
         """Return whether ``function`` accesses memory below the stack pointer."""
         return False

@@ -498,9 +498,9 @@ def test_recr_classifies_uplift_failures(
     assert receipt.read_bytes() == previous_receipt
 
 
-@pytest.mark.parametrize("uses_tail", [False, True], ids=["unused-tail", "used-tail"])
+@pytest.mark.parametrize("case", ["unused-tail", "used-tail", "used-gap"])
 def test_recr_reuses_raw_compaction_across_hook_edits(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], uses_tail: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str,
 ) -> None:
     _isolate_compaction_cache(tmp_path, monkeypatch)
     image, manifest, hook = (tmp_path / name for name in ("image.bin", "image.yaml", "hook.re.c"))
@@ -513,7 +513,15 @@ def test_recr_reuses_raw_compaction_across_hook_edits(
         "transform": dict(start_address=base, length=6, declaration="int transform(void);"),
         "spare": dict(start_address=base + 0x100, length=0x80),
     }
-    sequence = bytes.fromhex("8b07 0306 0fafc0 8902 31c9 c3" if uses_tail else "8b07 0306 0fafc0 8902 c3")
+    uses_space = case != "unused-tail"
+    if case == "used-gap":
+        # The six-byte extension fits exactly between the JMP and CALL EDX.
+        body = bytes.fromhex("b801000000 b902000000 83c002")
+        sequence = body + bytes.fromhex("ffd2 c3")
+        shared = body + b"\xc3"
+    else:
+        sequence = bytes.fromhex("8b07 0306 0fafc0 8902 31c9 c3" if uses_space else "8b07 0306 0fafc0 8902 c3")
+        shared = sequence
     for index in range(3):
         start = 0x20 + 0x20 * index
         data[start:start + len(sequence)] = sequence
@@ -522,7 +530,7 @@ def test_recr_reuses_raw_compaction_across_hook_edits(
         data[0x200 + 4 * index:0x204 + 4 * index] = (base + start).to_bytes(4, "little")
     image.write_bytes(data)
     layout = {
-        "binary": image.name, "isa": "x86_64", "functions": functions,
+        "binary": image.name, "isa": "x86" if case == "used-gap" else "x86_64", "functions": functions,
         "regions": [dict(start_address=base, file_offset=0, length=len(data), permissions="rwx")],
     }
     manifest.write_text(yaml.safe_dump(layout))
@@ -548,19 +556,21 @@ def test_recr_reuses_raw_compaction_across_hook_edits(
     assert set(full_summary) == {"rwx"}
     assert patch_summary == full_summary  # Neither build needs an original trampoline.
     assert compactions == 1
-    replay = _apply_patchstream(read_raw_input(manifest).binary, patch.read_bytes(), "Q")
+    replay = _apply_patchstream(read_raw_input(manifest).binary, patch.read_bytes(), "I" if case == "used-gap" else "Q")
     assert output.read_bytes() == replay
     minimal_receipt = yaml.safe_load(receipt.read_text())
     assert minimal_receipt["freed"] == []
     modified = {item["address"] for item in minimal_receipt["modified"]}
-    assert (base + 0x20 in modified) == uses_tail
+    assert (base + 0x20 in modified) == uses_space
     assert base + 0x40 not in modified
     assert base + 0x60 not in modified
     assert replay[0] == 0xe9
     for start in (0x20, 0x40, 0x60):
-        expected = initial_output[start:start + len(sequence)] if uses_tail and start == 0x20 else sequence
+        expected = initial_output[start:start + len(sequence)] if uses_space and start == 0x20 else sequence
         assert replay[start:start + len(sequence)] == expected
-    assert replay[0x100:0x100 + len(sequence)] == (sequence if uses_tail else data[0x100:0x100 + len(sequence)])
+    assert replay[0x100:0x100 + len(shared)] == (shared if uses_space else data[0x100:0x100 + len(shared)])
+    if case == "used-gap":
+        assert replay[0x25:0x30] == bytes.fromhex("eb06 b811000000 c3 ffd2 c3")
 
     hook.write_text("int @transform(void) { return 18; }\n")
     assert main(args) == 0

@@ -277,6 +277,18 @@ def test_patchstream_follows_shared_blocks_in_reclaimed_tails() -> None:
     }
 
 
+def test_patchstream_follows_shared_blocks_in_skipped_ranges() -> None:
+    rewrites = [
+        FunctionRewrite(0x10, 0x20, 0x30, ((0x44, 0x48),)),
+        FunctionRewrite(0x30, 0x60, 0x60, ((0x27, 0x2A),), ((0x40, 0x50), (0x54, 0x58))),
+    ]
+    assert select_patch_ranges([(0x50, 0x54)], rewrites) == {(0x50, 0x54)}
+    assert select_patch_ranges([(0x55, 0x56)], rewrites) == {
+        (0x55, 0x56), (0x30, 0x40), (0x50, 0x54), (0x58, 0x60),
+        (0x27, 0x2A), (0x10, 0x20), (0x44, 0x48),
+    }
+
+
 def test_fragmented_hook_executes_calls_and_jumps_with_a_static_library(input_image, tmp_path):
     binary, export = input_image
     source = tmp_path / "library.c"

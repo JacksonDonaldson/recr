@@ -104,6 +104,7 @@ def load(path: Path) -> Compaction | None:
             FunctionRewrite(
                 item["start"], item["live_end"], item["original_end"],
                 tuple((start, end) for start, end in item["shared_blocks"]),
+                tuple((start, end) for start, end in item.get("gaps", ())),
             )
             for item in entry["rewrites"]
         ],
