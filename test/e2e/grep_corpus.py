@@ -28,7 +28,7 @@ MATCH_LIMIT = 1_000_000
 DEPTH_LIMIT = 100_000
 FILTER_TIMEOUT = 5.0
 SLOW_PATTERN = 0.5
-RUN_TIMEOUT = 120.0
+RUN_TIMEOUT = 240.0
 
 # pcre2test accepts these one-letter modifiers.  Only i, m, s, and x are
 # pattern options; the rest keep a token from being mistaken for a long name.

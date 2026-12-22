@@ -308,8 +308,10 @@ can also supply raw `subjects_hex` bytes. The result is
 cached under `test/build/e2e/<arch>/grep-corpus/<digest>/`, keyed by the testdata,
 the reference binary, the curated cases, and the filter limits, so the build
 happens once per checkout. The bulk corpus has roughly 3,000 plain and 1,800
-UTF patterns over about 4,000 subject lines; running both modes takes roughly
-10-15 seconds, and the special cases add a few seconds.
+UTF patterns over about 4,000 subject lines. Running both modes natively takes
+roughly 10–15 seconds. Under QEMU, a single mode can take several minutes.
+`run_e2e.py` allows 240 seconds per `pcre2grep` invocation when capturing
+the baseline and comparing the rewritten binary.
 
 `run_e2e.py` captures the corpus output before codezip and requires the
 codezipped `pcre2grep` to produce identical stdout, stderr, and exit status.
