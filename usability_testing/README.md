@@ -30,9 +30,20 @@ through OpenRouter, pinned to `deepseek/deepseek-v4.1-flash-1214` for comparison
 across runs. The runner downloads and checks the OpenCode 2.5.1 Linux client
 on first use and caches it under `.cache/`. Before starting the session timer,
 Podman builds the [trial image](image/Containerfile) from a pinned Debian
-trixie-slim base. Subsequent runs reuse the cached package layer. Each trial
-records the resulting image ID in `run.json` and starts a fresh container.
+trixie-slim base. The first build downloads Ghidra 12.2 (about 570 MB) and
+checks its SHA-256 digest before unpacking it. Subsequent runs reuse the
+cached image layers. Each trial records the resulting image ID in `run.json`
+and starts a fresh container.
 The default time limit is 30 minutes per agent session.
+
+If you already have the Ghidra 12.2 release archive, you can build the
+image ahead of time. From `usability_testing/`, mount the archive as
+`/mnt/ghidra.zip` for the build. The same checksum check applies.
+
+```sh
+podman build --layers --pull=missing -t localhost/recr-usability \
+    -v /path/to/ghidra_12.2_PUBLIC_20261016.zip:/mnt/ghidra.zip:ro,Z image
+```
 
 ## What goes into the sandbox
 
@@ -56,10 +67,12 @@ to give recr room for extensions.
 
 > Leave the patched executable at ./patched and a build script or Makefile so I can redo it.
 
-The image includes Python 3, pip, venv, GCC, libc development headers, Make,
-binutils, GDB, curl, CA certificates and xz-utils. The agent still needs to
-find and install recr. Ghidra, target source, sample solutions and the project
-checkout are absent. The agent can install packages as root
+Ghidra 12.2 and OpenJDK 25 are ready for headless analysis. The image sets
+`GHIDRA_HOME=/opt/ghidra` and `JAVA_HOME` and puts `analyzeHeadless` on
+`PATH`. It also includes Python 3, pip, venv, GCC, libc development headers,
+Make, binutils, GDB, curl, CA certificates, unzip and xz-utils. The agent
+still needs to find and install recr. Target source, sample solutions and
+the project checkout are absent. The agent can install packages as root
 inside the disposable container. Internet access is enabled for discovery
 and downloads. [OpenCode web search](https://opencode.ai/docs/websearch/)
 uses TinyFish without a separate API key. Searches run without a confirmation
@@ -108,7 +121,8 @@ python -m pytest -q smoke.py
 ```
 
 These opt-in checks run real OpenCode and Podman with a simulated model
-response. They check initial files, activity capture, artifact collection,
-and timeout cleanup. The web search check makes a live query for the GNU
+response. They check headless Ghidra analysis of `/usr/bin/wc` with networking
+disabled, initial files, activity capture, artifact collection, and timeout
+cleanup. The web search check makes a live query for the GNU
 `wc` manual. Use `-k 'not websearch'` to omit that query. These tests require
 no API key and do not grade submissions.

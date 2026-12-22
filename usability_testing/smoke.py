@@ -87,7 +87,7 @@ def test_trial_image() -> None:
     assert image == run.trial_image()
     packages = (
         "binutils", "ca-certificates", "curl", "gcc", "gdb", "libc6-dev",
-        "make", "python3", "python3-pip", "python3-venv", "xz-utils",
+        "make", "openjdk-25-jdk-headless", "python3", "python3-pip", "python3-venv", "unzip", "xz-utils",
     )
     status = run.podman(
         "run", "--rm", "--network=none", image, "sh", "-ec",
@@ -95,6 +95,16 @@ def test_trial_image() -> None:
         'dpkg-query -W -f=\'${Status}\\n\' "$@"', "sh", *packages,
     )
     assert status.splitlines() == ["install ok installed"] * len(packages)
+
+
+def test_headless_ghidra() -> None:
+    log = run.podman(
+        "run", "--rm", "--network=none", "--memory=6g", "--cpus=2", run.trial_image(), "sh", "-ec",
+        'test -x "$JAVA_HOME/bin/javac"\n'
+        'grep -Fxq "application.version=12.2" "$GHIDRA_HOME/Ghidra/application.properties"\n'
+        'analyzeHeadless /tmp smoke -import /usr/bin/wc -deleteProject 2>&1',
+    )
+    assert "REPORT: Analysis succeeded for file:" in log, log
 
 
 def test_activity_includes_display_events(tmp_path: Path) -> None:
