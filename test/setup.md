@@ -84,7 +84,7 @@ from the same export. Only parser tests use the committed sample metadata.
 Run `python test/uplift_sample.py --no-pretty` to check the local x86-64
 sample in a fresh temporary Ghidra project.
 
-PCRE2's upstream `RunTest` selects its optional French locale test using
-`locale -a` on the host. If that lists `fr_FR`, the x86-32, RV32 and AArch64
-musl builds can fail baseline test 3 on accented characters. The target libc
-uses different character classes. This failure occurs before codezip runs.
+PCRE2's upstream `RunTest` selects its French locale case using `locale -a`
+on the host. The x86-32, RV32 and AArch64 musl builds skip that case because
+musl classifies accented bytes differently from the single-byte French locale
+the case expects. The glibc builds run it when the locale is available.

@@ -262,9 +262,11 @@ running the targets.
    rebuilding. A cross build keeps the real ELF as `<name>.<arch>` and puts a
    small qemu wrapper at `<name>`, so `make check` runs the target binaries
    without binfmt registration.
-3. Runs `make check` as a baseline. For RV32 the runner uses musl's
-   no-match result for the unknown-locale case in `RunGrepTest` and restores
-   the upstream expectation after each run.
+3. Runs `make check` as a baseline. On musl targets the runner passes `~3`
+   to `RunTest` to skip the French locale case, which assumes single-byte
+   French character classes. It uses musl's no-match result for the
+   unknown-locale case in `RunGrepTest` and restores the upstream expectation
+   after each run. The same selection applies after rewriting.
 4. Builds the `pcre2grep` library corpus (see below) and captures its output.
    Cross builds include the real target ELF in the corpus cache key.
 5. Exports `pcre2test` and `pcre2grep` with the repository's

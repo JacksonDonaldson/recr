@@ -1,4 +1,4 @@
-"""Check the compiler options and Windows import for the PCRE2 workloads."""
+"""Check PCRE2 build options, upstream test selection and the Windows import."""
 
 from __future__ import annotations
 
@@ -14,6 +14,35 @@ import run_e2e
 import run_recr_pcre2
 from recompiler.exports import read_ghidra_exports
 from recompiler.target import X86_64
+
+
+@pytest.mark.parametrize(("arch", "selector"), [
+    ("x86", "~3"), ("riscv32", "~3"), ("aarch64", "~3"),
+    ("x86_64", ""), ("riscv64", ""),
+])
+def test_only_musl_skips_run_test_french_locale(
+    arch: str, selector: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AARCH64_CC", raising=False)
+    monkeypatch.setattr(run_e2e, "BUILD_ROOT", tmp_path)
+    layout = run_e2e._layout(arch)
+    (layout.source / "testdata").mkdir(parents=True)
+    expected = layout.source / "testdata" / "grepoutput"
+    original = b"pcre2grep: Failed to set locale locale.bad (obtained from LC_CTYPE)\nRC=2\n"
+    expected.write_bytes(original)
+    # Automake appends this variable to every test invocation.
+    (layout.source / "Makefile").write_text(
+        "check: RunTest.log RunGrepTest.log pcre2posix_test.log\n"
+        "\t@echo 'Testsuite summary for PCRE2'\n"
+        "\t@printf '%s\\n' '# PASS: 3' '# FAIL: 0' '# ERROR: 0' '# XPASS: 0'\n"
+        "%.log:\n"
+        "\t@printf '%s' $(AM_TESTS_FD_REDIRECT) > $@\n"
+    )
+    run_e2e._run_check(layout, run_e2e._target(arch), "check.log")
+    assert (layout.source / "RunTest.log").read_text() == selector
+    assert (layout.source / "RunGrepTest.log").read_bytes() == b""
+    assert (layout.source / "pcre2posix_test.log").read_bytes() == b""
+    assert expected.read_bytes() == original
 
 
 @pytest.mark.parametrize(("runner", "arch"), [
