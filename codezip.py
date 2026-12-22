@@ -38,6 +38,7 @@ from isa import ISA_REGISTRY
 from isa.powerpc import PPC64ISA
 from isa.powerpc.encoding import toc_prologue
 from optimizers import function_remover, outliner
+from parsers.alignment import join_alignment_gaps
 from parsers.base import ParseResult
 from recompiler.aarch64 import has_branch_protection
 from recompiler.target import (
@@ -239,13 +240,7 @@ def run_pipeline(
             diagnostics.error("cannot parse %s: %s", args.re_file, detail)
             return 1
 
-    for warning in parsed.warnings:
-        warn(*warning)
-
     isa_name = args.isa or parsed.isa
-    LOGGER.info(
-        "parsed %d function(s) using ISA %s", len(parsed.functions), isa_name
-    )
 
     LOGGER.info("opening binary %s", args.binary)
     if binary is None:
@@ -265,7 +260,7 @@ def run_pipeline(
                 binary.require_rewritable()
                 if isa_name != "x86_64":
                     raise ValueError(f"the PE image uses x86_64, but the export selects {isa_name!r}")
-            parsed = binary.normalize_export(parsed)
+            parsed = join_alignment_gaps(binary.normalize_export(parsed), binary)
             metadata = binary.loader_metadata
             executable = binary.executable_file_ranges()
             for function in parsed.functions:
@@ -289,6 +284,9 @@ def run_pipeline(
             diagnostics.error("cannot use %s %s. %s", type(binary).__name__, args.binary, exc)
             return 1
 
+    for warning in parsed.warnings:
+        warn(*warning)
+    LOGGER.info("parsed %d function(s) using ISA %s", len(parsed.functions), isa_name)
     local_entries: dict[int, int] = {}
     thumb_entries = set(parsed.thumb_entry_points)
     fixed_target = None

@@ -7,7 +7,7 @@ import io
 import json
 from pathlib import Path
 import time
-from urllib.request import Request
+from urllib.request import Request, urlopen
 
 import pytest
 
@@ -41,6 +41,12 @@ def fake_model(request: Request, timeout: int, *, search: bool = False) -> Reply
             "id": "chatcmpl-123", "object": "chat.completion.chunk", "model": data["model"], "created": 1,
             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
         }
+        if finish:
+            payload["usage"] = {
+                "prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120,
+                "prompt_tokens_details": {"cached_tokens": 40},
+                "completion_tokens_details": {"reasoning_tokens": 5},
+            }
         return "data: " + json.dumps(payload) + "\n\n"
 
     return Reply((
@@ -50,6 +56,45 @@ def fake_model(request: Request, timeout: int, *, search: bool = False) -> Reply
         + chunk({}, "tool_calls" if call else "stop")
         + "data: [DONE]\n\n"
     ).encode())
+
+
+def test_gateway_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+    stream = (
+        b'data: {"usage": null}\n\n'
+        b'data: {"usage": {"total_tokens": 12}}\n\n'
+        b'data: {"usage": {"total_tokens": 18}}\n\n'
+        b'data: [DONE]\n\n'
+    )
+    body = b'{"usage": {"total_tokens": 7}}'
+    plain = Reply(body)
+    plain.headers = {"Content-Type": "application/json"}
+    replies = iter([Reply(stream), plain, Reply(b"data: [DONE]\n\n")])
+    monkeypatch.setattr(gateway, "urlopen", lambda request, timeout: next(replies))
+    requests = []
+    with gateway.gateway("model", "test-only", requests) as (port, token):
+        for expected in (stream, body, b"data: [DONE]\n\n"):
+            request = Request(
+                f"http://127.0.0.1:{port}/api/v1/chat/completions", b'{"model":"model"}',
+                {"Authorization": f"Bearer {token}"},
+            )
+            with urlopen(request) as response:
+                assert response.read() == expected
+    assert [request.total_tokens for request in requests] == [18, 7, None]
+
+
+def test_trial_image() -> None:
+    image = run.trial_image()
+    assert image == run.trial_image()
+    packages = (
+        "binutils", "ca-certificates", "curl", "gcc", "gdb", "libc6-dev",
+        "make", "python3", "python3-pip", "python3-venv", "xz-utils",
+    )
+    status = run.podman(
+        "run", "--rm", "--network=none", image, "sh", "-ec",
+        'if command -v recr; then exit 1; fi\n'
+        'dpkg-query -W -f=\'${Status}\\n\' "$@"', "sh", *packages,
+    )
+    assert status.splitlines() == ["install ok installed"] * len(packages)
 
 
 def test_activity_includes_display_events(tmp_path: Path) -> None:
@@ -74,7 +119,11 @@ def test_sandbox(task: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(gateway, "urlopen", fake_model)
     monkeypatch.setattr(run, "RUNS", tmp_path)
     result = run.trial("deepseek-flash", run.TESTS / task, 60, "test-only")
-    assert json.loads((result / "run.json").read_text())["status"] == "finished"
+    record = json.loads((result / "run.json").read_text())
+    assert record["status"] == "finished"
+    assert record["total_tokens"] == 360  # Conversation title, tool call and final response.
+    assert record["requests_without_usage"] == 0
+    assert record["duration_seconds"] > 0
     workspace = result / "workspace"
     assert not (result / "workspace.tar").exists()
     names = (workspace / "initial").read_text().splitlines()
@@ -96,7 +145,10 @@ def test_timeout_keeps_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(gateway, "urlopen", slow_model)
     monkeypatch.setattr(run, "RUNS", tmp_path)
     result = run.trial("deepseek-flash", run.TESTS / "wordcount", 1, "test-only")
-    assert json.loads((result / "run.json").read_text())["status"] == "timeout"
+    record = json.loads((result / "run.json").read_text())
+    assert record["status"] == "timeout"
+    assert record["duration_seconds"] >= 1
+    assert record["total_tokens"] == 0
     assert (result / "workspace").is_dir()
 
 

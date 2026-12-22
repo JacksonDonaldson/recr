@@ -17,6 +17,7 @@ from binary.pe import PE
 from binary.permissions import PermissionRange
 from diagnostics import Diagnostics, Warning
 from ir import Function
+from parsers.alignment import join_alignment_gaps
 from parsers.ghidra_xml import _parse_hex, parse_with_program
 from recr import (
     Hook, HookError, _hook, _hook_declaration, _hook_reference_errors, _select_hook_function,
@@ -89,7 +90,7 @@ def _audit(binary: Path, xml: Path) -> list[Entry]:
     if isinstance(image, PE):
         image.require_rewritable()
     bias = image.export_bias(parsed.image_base)
-    parsed = image.normalize_export(parsed)
+    parsed = join_alignment_gaps(image.normalize_export(parsed), image)
     exports = read_exports(
         binary, xml, parsed.functions, bias=bias, pe=image if isinstance(image, PE) else None,
         split_functions=parsed.split_functions,

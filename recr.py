@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from bisect import bisect_right
+from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
@@ -41,7 +42,9 @@ from isa.cortex_m3.encoding import (
 from isa.isa import ISA
 from isa.powerpc.encoding import displacement_range as ppc_displacement_range
 from isa.riscv.encoding import UPPER, relative_immediate
+from isa.x86_64 import X86_64ISA
 from optimizers.outliner import FunctionRewrite
+from parsers.alignment import join_alignment_gaps
 from parsers.yaml import EXTENSIONS as YAML_EXTENSIONS
 from recompiler import compaction_cache, pe as pe_link, powerpc
 from recompiler.compiler import CompilerError, HOOK_PREFIX, compile_rec, rewrite_hooks
@@ -57,12 +60,16 @@ __version__ = "10"
 
 IGNORING_THUNK_FUNCTION = "ignoring-thunk-function"
 UNDEFINED_TYPE = "undefined-type"
+RAW_PIE = "raw-pie"
+REPLACEMENT_REFERENCE = "replacement-reference"
 RECR_WARNINGS = {
     **CODEZIP_WARNINGS,
     FUNCTION_OUTSIDE_EXECUTABLE_RANGE: "a raw function falls outside executable regions",
     SKIP_SHORT_FUNCTIONS: "a raw function is shorter than the target instruction alignment",
     IGNORING_THUNK_FUNCTION: "a short hook candidate is ignored as a presumed thunk",
     UNDEFINED_TYPE: "a Ghidra undefined type is treated as an unsigned integer (enabled by default)",
+    RAW_PIE: "a raw ELF extension requires a load-time relocation (enabled by default)",
+    REPLACEMENT_REFERENCE: "a possible reference into a reclaimed hook body (enabled by default)",
 }
 
 
@@ -684,31 +691,75 @@ def _freed_overlaps(
     return frozenset(overlapping_entries)
 
 
+def _instruction_starts(
+    sources: set[int], parsed: ParseResult, image: Binary, isa: ISA,
+) -> set[int]:
+    """Locate scan sources by decoding from exported boundaries, never from a hit."""
+    if not sources:
+        return set()
+    spans = [(f.start_address, f.start_address + f.length) for f in parsed.functions]
+    spans.extend(r for s in parsed.split_functions for r in s.ranges)
+    ordered = sorted(sources)
+    starts = set()
+    for start, end in spans:
+        last = bisect_right(ordered, end - 1) - 1
+        if last < 0 or ordered[last] < start:
+            continue
+        address = start
+        while address <= ordered[last]:
+            try:
+                flow = isa.decode_flows(image, address)
+            except (ValueError, NotImplementedError):
+                break
+            if address + flow.length > end:
+                break
+            if address in sources:
+                starts.add(address)
+            address += flow.length
+    return starts
+
+
 def _replacement_tails(
     hooks: Sequence[Hook], selected: Mapping[str, Function], imports: Mapping[str, int],
-    parsed: ParseResult, exports: Exports, image: Binary, isa: ISA,
+    parsed: ParseResult, exports: Exports, image: Binary, isa: ISA, diagnostics: Diagnostics, *, verbose: bool,
 ) -> dict[str, tuple[int, int]]:
-    """Find replaced bodies that cannot be entered independently of their hook."""
+    """Reclaim replacements, rejecting confirmed references and reporting uncertain ones."""
     target = exports.target
     candidates = {}
     reserved = list(parsed.switch_case_ranges)
-    reserved.extend((s.ranges[0][0], s.ranges[-1][1]) for s in parsed.split_functions)
-    addresses = exports.references.union(imports.values(), chain.from_iterable(exports.addresses.values()))
+    selected_ids = {id(f) for f in selected.values()}
+    for split in parsed.split_functions:
+        if id(split.function) in selected_ids:
+            reserved.append((split.ranges[0][0], split.ranges[-1][1]))
+        else:
+            reserved.extend(split.ranges)
+    addresses = exports.references.union(imports.values())
+    if isinstance(image, (ELF, PE)):
+        addresses.update(image.loader_metadata.targets)
+    possible: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
     for hook in hooks:
         if hook.name in imports or hook.body_ranges or hook.plt_slot is not None:
             continue
         function = selected[hook.name]
         start = hook.start + target.jump_size
         end = function.start_address + function.length
-        if start >= end or any(start <= address < end for address in addresses):
-            continue
-        if isinstance(image, (ELF, PE)) and image.loader_metadata.protects(start, end):
+        if start >= end:
             continue
         if any(lo < end and start < hi for lo, hi in reserved):
             continue
         if any(other is not function and other.start_address < end and start < other.start_address + other.length
                for other in parsed.functions):
             continue
+        reference = min((a for a in addresses if start <= a < end), default=None)
+        if reference is not None:
+            raise ValueError(f"reference into replacement body of {hook.name!r} at {reference:#x}")
+        if isinstance(image, (ELF, PE)) and image.loader_metadata.protects(start, end):
+            continue
+        # An unused exported label (for example a switch case) need not be
+        # referenced from outside the function.
+        labels = sorted({a for values in exports.addresses.values() for a in values if start <= a < end})
+        if labels:
+            possible[hook.name]["symbol"].extend(f"{a:#x}" for a in labels)
         candidates[hook.name] = (start, end)
 
     # Scan the original image once for all hooks, including locations absent
@@ -720,16 +771,35 @@ def _replacement_tails(
     if not owners:
         return {}
     targets = frozenset(owners)
+    scanned = []
+    # Fixed-address x86-64 images can also take a local label's address with LEA.
+    scan_addresses = isa.iter_rip_references if isinstance(isa, X86_64ISA) else isa.iter_address_references
     for base, size in image.mapped_ranges():
-        for source, destination in chain(
-            isa.iter_pointer_references(image, base, base + size, targets),
-            isa.iter_address_references(image, base, base + size, targets),
-            isa.iter_control_flow_references(image, base, base + size, targets),
+        for kind, scan in (
+            ("pointer", isa.iter_pointer_references),
+            ("address", scan_addresses),
+            ("control flow", isa.iter_control_flow_references),
         ):
-            name = owners[destination]
-            function = selected[name]
-            if not function.start_address <= source < function.start_address + function.length:
-                candidates.pop(name, None)
+            for source, destination in scan(image, base, base + size, targets):
+                name = owners[destination]
+                function = selected[name]
+                if not function.start_address <= source < function.start_address + function.length:
+                    scanned.append((name, kind, source, destination))
+    starts = _instruction_starts({s for _, k, s, _ in scanned if k != "pointer"}, parsed, image, isa)
+    for name, kind, source, destination in scanned:
+        detail = f"{kind} from {source:#x} to {destination:#x}"
+        if kind != "pointer" and source in starts:
+            raise ValueError(f"reference into replacement body of {name!r}: {detail}")
+        possible[name][kind].append(f"{source:#x} -> {destination:#x}")
+    for name, groups in possible.items():
+        details = []
+        for kind, hits in groups.items():
+            summary = ", ".join(hits) if verbose or len(hits) == 1 else f"{hits[0]} and {len(hits)-1} more"
+            details.append(f"{kind} ({summary})")
+        diagnostics.warn(
+            f"reclaiming replacement body of {name!r} despite possible references: " + ", ".join(details),
+            REPLACEMENT_REFERENCE,
+        )
     return candidates
 
 
@@ -877,7 +947,7 @@ def _build(
         if isinstance(image, PE):
             image.require_rewritable()
         bias = image.export_bias(parsed.image_base)
-        parsed = image.normalize_export(parsed)
+        parsed = join_alignment_gaps(image.normalize_export(parsed), image)
         exports = read_exports(
             args.binary, args.re_file, parsed.functions, bias=bias, pe=image if isinstance(image, PE) else None,
             split_functions=parsed.split_functions,
@@ -1021,6 +1091,18 @@ def _build(
     errors.extend(validate_relocations(extension, fixed_imports, target))
     if errors:
         raise ValueError("\n  ".join(errors))
+    if raw is not None and target.machine in ("EM_X86_64", "EM_AARCH64", "EM_RISCV") and raw.is_dynamic_elf():
+        # Raw mappings use fixed addresses. Check what the compiler actually emitted,
+        # including any objects and libraries, against the ELF loader's requirements.
+        fixups = validate_relocations(extension, fixed_imports, replace(target, position_independent=True))
+        if fixups:
+            flag = "-mcmodel=medany" if target.machine == "EM_RISCV" else "-fPIE"
+            diagnostics.warn(
+                f"{args.binary} is a PIE or shared object used as raw input. {fixups[0]}. "
+                f"Raw mode cannot apply this fixup at runtime. Use the ELF input directly with a Ghidra "
+                f"export or try compiling with -- {flag}",
+                RAW_PIE,
+            )
     protected = frozenset((
         *imports.values(), *(f.start_address for name in names for f in exports.functions[name]),
         *(f.start_address for f in selected.values()),
@@ -1059,7 +1141,7 @@ def _build(
     originals = [hook for hook in hooks if hook.name in imports]
     tails = {}
     if not args.codezipless:
-        tails = _replacement_tails(hooks, selected, imports, parsed, exports, image, isa)
+        tails = _replacement_tails(hooks, selected, imports, parsed, exports, image, isa, diagnostics, verbose=args.verbose)
         reclaimed = image.permissions_for(tails.values())
         free.extend(reclaimed)
         # Keep accepted fallthrough extents out of compaction's strict uplift.
@@ -1275,7 +1357,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("-v", "--verbose", action="store_true")
     args, interspersed = parser.parse_known_intermixed_args(argv)
-    diagnostics = Diagnostics(parser.prog, overrides={UNDEFINED_TYPE: True})
+    diagnostics = Diagnostics(parser.prog, overrides={UNDEFINED_TYPE: True, RAW_PIE: True, REPLACEMENT_REFERENCE: True})
     compiler_flags = diagnostics.configure(interspersed, RECR_WARNINGS, forward_groups=True) + flags
     if diagnostics.warnings_as_errors:
         compiler_flags.append("-Wl,--fatal-warnings")

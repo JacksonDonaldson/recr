@@ -425,9 +425,18 @@ class X86ISA(ISA):
     ) -> Iterator[tuple[int, int]]:
         if not targets or not (isinstance(binary, PE) or isinstance(binary, ELF) and binary.position_independent):
             return
+        yield from self.iter_rip_references(binary, start, end, targets)
+
+    def iter_rip_references(
+        self, binary: "Binary", start: int, end: int, targets: AbstractSet[int],
+    ) -> Iterator[tuple[int, int]]:
+        """Find RIP-relative operands in executable bytes, including fixed-address images."""
         spec = self._sleigher.spec
-        for lo, hi in binary.executable_file_ranges():
-            base = max(lo, start)
+        for region in binary.file_backed_permissions():
+            if not region.flags & 1:
+                continue
+            base = max(region.start, start)
+            hi = region.end
             limit = min(hi, end)
             if base >= limit:
                 continue

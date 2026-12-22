@@ -12,6 +12,10 @@ import recr
 @pytest.mark.parametrize(("option", "expected"), [
     ("--help", "--docs"),
     ("--docs", "int @min_int"),
+    ("--docs", "Use only the actual XML exported by Ghidra"),
+    ("--docs", "No manual freed range is needed"),
+    ("--docs", "-Werror=replacement-reference"),
+    ("--docs", "-Werror=raw-pie"),
 ])
 def test_recr_docs(option: str, expected: str, capsys: pytest.CaptureFixture[str],
                    monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

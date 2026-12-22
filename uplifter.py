@@ -70,7 +70,8 @@ class Uplifter:
         recovered by walking ``flows_to`` from the entry point.  A function is
         rejected if an instruction does not decode, an instruction crosses the
         declared end, a flow target lands in the middle of an instruction, or
-        decoded bytes are unreachable from the entry.
+        decoded bytes other than verified alignment padding are unreachable
+        from the entry.
 
         With ``require_terminator``, reject an extent whose final instruction
         can fall through to code outside the extent.
@@ -111,6 +112,23 @@ class Uplifter:
         function.basic_blocks = basic_blocks
         function.outgoing_references = outgoing_references
         self.function_map[Address.absolute(start)] = function
+
+    def _alignment_padding(self, function: Function, instructions: dict[int, Instruction]) -> set[int]:
+        """Check gaps against the complete decode, including any Thumb IT context."""
+        preceding = {i.address + i.length: i for i in instructions.values()}
+        padding = set()
+        for start, end in function.alignment_gaps:
+            before = preceding.get(start)
+            if before is None or end not in instructions or self.isa.fallthrough_target(before) is not None:
+                raise ValueError(f"invalid alignment boundary at {start:#x} in {function.name}")
+            address = start
+            while address < end:
+                insn = instructions[address]
+                if insn.type is not InstructionType.NOP or insn.context_dependent:
+                    raise ValueError(f"invalid alignment instruction at {address:#x} in {function.name}")
+                padding.add(address)
+                address += insn.length
+        return padding
 
     def entries_to_preserve(
         self, preserved_ranges: Sequence[tuple[int, int]], *,
@@ -352,6 +370,13 @@ class Uplifter:
                 if target_address not in visited:
                     pending.append(target_address)
 
+        # Only connect skipped NOPs after walking the actual control flow.
+        # Starting the walk at a gap could hide unreachable code after it.
+        if function.alignment_gaps:
+            for address in self._alignment_padding(function, instructions) - visited:
+                successor = instructions[address + instructions[address].length]
+                successor.flows_from.append(Address.absolute(address))
+                visited.add(address)
         if len(visited) != len(instructions):
             unreachable = set(instructions) - visited
             raise FunctionExtentError(

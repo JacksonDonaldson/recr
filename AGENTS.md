@@ -74,8 +74,9 @@ Run the listed end-to-end targets with `make -C test <target>`.
 - x86-64, RISC-V, and AArch64 support dynamic ELF executables, PIE, and shared
   objects. Extension fixups requiring new loader relocations are rejected.
 - Recr allocates trampolines only for originals imported by the extension.
-  With compaction enabled, safe contiguous replacement bodies are available
-  for placement after the landing pad and entry jump.
+  With compaction enabled, recr reuses contiguous replacement bodies
+  after the landing pad and entry jump. Confirmed interior references
+  stop reclamation with an error. Uncertain matches warn by default.
 - Raw writes and placement use file-backed regions. Raw manifests can declare
   free ranges with explicit permissions. Normal builds combine them with
   reclaimed space and protect overlapping functions from compaction.
@@ -86,8 +87,9 @@ Run the listed end-to-end targets with `make -C test <target>`.
   format and can be used alongside `--patchstream`.
 - PE rejects CLR images and load configuration features outside classic CFG.
 - `.re.c` hooks marked `@@` can override fallthrough past the declared function
-  extent, unresolved local flow, and heuristic pointer matches. Split Ghidra
-  functions require `@@` and a complete entry patch in the first range. Their
+  extent, unresolved local flow, and heuristic pointer matches. After
+  rejoining verified alignment gaps, any remaining split Ghidra functions
+  require `@@` and a complete entry patch in the first range. Their
   body ranges and gaps are preserved during compaction. Hooks using `@@`
   can select an exact exported entry with `--hook-entry`. On x86 they can
   discard entry-reference scan hits verified to start inside another instruction.
@@ -121,7 +123,10 @@ Run the listed end-to-end targets with `make -C test <target>`.
   prototypes.
 - Codezip and recr warnings have individual `-W` switches. Recr enables
   `-Wundefined-type` by default when a hook or import uses an unsigned integer
-  for a Ghidra undefined type. Other tool warnings are opt-in.
+  for a Ghidra undefined type. It also enables `-Wraw-pie` for load-time
+  fixups in raw builds of x86-64, AArch64 and RISC-V PIEs and shared
+  objects and `-Wreplacement-reference` for uncertain matches in reclaimed
+  hook bodies. Other tool warnings are opt-in.
   Recr forwards compiler and linker diagnostics and supports `-Werror`.
 - Parsed SLEIGH tables are reused within a process and cached on disk across
   runs. `--cold-cache` starts a fresh process and bypasses the saved caches.
@@ -225,8 +230,9 @@ make -C test e2e-aarch64
   entries fall in those ranges. Preserve entries outside them even when named
   `<EXTERNAL>::...`, since real PLT stubs can have that prefix. When the export
   supplies no artificial ranges, use the prefix to identify entries to skip.
-- Keep split Ghidra functions in hook metadata with their original ranges.
-  They are excluded from the compaction function list.
+- Rejoin Ghidra ranges separated only by verified alignment NOPs as soon
+  as image mappings and addresses are available. Keep remaining split
+  functions in hook metadata with their original ranges and out of compaction.
 - Parsers return `ParseResult`; they do not print or modify the binary.
 - Raise `ParseError` for invalid input. `is_supported` must return `False`
   instead of raising.

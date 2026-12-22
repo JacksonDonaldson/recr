@@ -64,11 +64,17 @@ Types:
         list[BasicBlock] basic_blocks
         list[Reference] incoming_references
         list[Reference] outgoing_references
+        alignment_gaps      # half-open absolute ranges of alignment NOPs
 
         function has_unk_local_reference:
             return any(ref.to.kind == UNK_LOCAL for ref in outgoing_references)
 
         a function owns its basic blocks, not its instructions
+
+        Rejoined Ghidra functions include the alignment NOPs in their
+        original extent. Only these verified gaps can contain unreachable
+        padding. Each begins after a terminator and ends on an instruction
+        boundary. The padding does not establish reachability of later code.
 
         For split Ghidra hooks, length bounds the declared body ranges.
         Only the declared ranges own instructions. These functions are

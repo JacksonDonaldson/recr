@@ -28,8 +28,11 @@ python run.py --agent deepseek-flash --test wordcount --timeout 1800
 The default and currently only agent is [DeepSeek Flash](https://openrouter.ai/deepseek/deepseek-flash)
 through OpenRouter, pinned to `deepseek/deepseek-v4.1-flash-1214` for comparison
 across runs. The runner downloads and checks the OpenCode 2.5.1 Linux client
-on first use and caches it under `.cache/`. Podman pulls the pinned Debian
-trixie-slim image. The default time limit is 30 minutes per agent session.
+on first use and caches it under `.cache/`. Before starting the session timer,
+Podman builds the [trial image](image/Containerfile) from a pinned Debian
+trixie-slim base. Subsequent runs reuse the cached package layer. Each trial
+records the resulting image ID in `run.json` and starts a fresh container.
+The default time limit is 30 minutes per agent session.
 
 ## What goes into the sandbox
 
@@ -53,8 +56,10 @@ to give recr room for extensions.
 
 > Leave the patched executable at ./patched and a build script or Makefile so I can redo it.
 
-There is no preinstalled recr, compiler, analysis toolkit, target source,
-sample solution, or project checkout. The agent can install packages as root
+The image includes Python 3, pip, venv, GCC, libc development headers, Make,
+binutils, GDB, curl, CA certificates and xz-utils. The agent still needs to
+find and install recr. Ghidra, target source, sample solutions and the project
+checkout are absent. The agent can install packages as root
 inside the disposable container. Internet access is enabled for discovery
 and downloads. [OpenCode web search](https://opencode.ai/docs/websearch/)
 uses TinyFish without a separate API key. Searches run without a confirmation
@@ -76,12 +81,18 @@ below without executing untrusted output on the host.
 
 | Path | Contents |
 | --- | --- |
-| `run.json` | Exact prompt, input hashes, model, image, timing, runner status and output presence |
+| `run.json` | Exact prompt, input hashes, model, image, timing, token usage, runner status and output presence |
 | `activity.log` | Timestamped OpenCode thinking blocks, summaries, progress messages, tool descriptions, search queries, commands, errors and final response |
 | `events.jsonl` | Timestamped OpenCode events including tool results, step usage and displayed thinking blocks |
 | `stderr.log` | OpenCode and container execution diagnostics |
 | `workspace/` | Final contents of `/work`, including agent-created sources, build files and binaries |
 | `patched` | Separate byte copy when the agent leaves a regular file at `/work/patched` |
+
+When the run ends, `run.json` records `duration_seconds` from `started` to
+`ended`, including container setup, workspace collection and cleanup.
+`total_tokens` sums OpenRouter's reported totals across all model requests,
+including OpenCode's conversation title request. If `requests_without_usage`
+is nonzero, the total excludes those requests. This can happen on timeout.
 
 Treat workspace files and links as untrusted. The separate copy is for inspection. Work
 outside `/work` disappears with the container. The runner uses OpenCode's

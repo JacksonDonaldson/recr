@@ -16,6 +16,7 @@ from binary.permissions import PermissionRange
 from codezip import _render_receipt, build_arg_parser, main, run_pipeline
 from input_parser import parse_re_file
 from ir import Address, FreeSpace
+from parsers.alignment import join_alignment_gaps
 
 SHARED_BLOCK = bytes.fromhex("897dfc8b45fc01c083c00389c7c3")
 MIX_CALLERS = ("mix_a", "mix_b", "mix_c")
@@ -116,9 +117,9 @@ def test_pipeline_writes_binary_with_free_space_filled(
 
     assert result == 0
     freed, modified = sample_ranges
-    functions = parse_re_file(str(sample_xml)).functions
-    unused = next(f for f in functions if f.name == "unreferenced_function")
     binary = Binary(sample_elf)
+    functions = join_alignment_gaps(parse_re_file(str(sample_xml)), binary).functions
+    unused = next(f for f in functions if f.name == "unreferenced_function")
     assert f"function main @ {binary.symbol_address('main'):#x}" in capsys.readouterr().out
 
     # The startup stub falls through its declared extent and is skipped.

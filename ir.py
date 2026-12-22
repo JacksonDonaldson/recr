@@ -142,6 +142,7 @@ class BasicBlock:
 class Function:
     """A function recovered from the input description.
 
+    Rejoined Ghidra functions retain half-open ranges of alignment NOPs.
     For split Ghidra hooks, the extent bounds the body ranges. Only the
     declared ranges own instructions, and the function is kept out of compaction.
     After outlining, blocks may be separated by reclaimed space. The declared
@@ -156,6 +157,7 @@ class Function:
     basic_blocks: list[BasicBlock] = field(default_factory=list)
     incoming_references: list["Reference"] = field(default_factory=list)
     outgoing_references: list["Reference"] = field(default_factory=list)
+    alignment_gaps: tuple[tuple[int, int], ...] = ()
 
     def has_unk_local_reference(self) -> bool:
         """Return whether any outgoing reference is :attr:`AddressKind.UNK_LOCAL`."""

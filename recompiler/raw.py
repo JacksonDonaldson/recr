@@ -7,11 +7,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from elftools.common.exceptions import ELFError
+from elftools.elf.elffile import ELFFile
+
 from binary.permissions import PermissionRange, format_permissions, parse_permissions
 from binary.raw import RawBinary, Region
 from input_parser import parse_re_file
 from ir import Function
 from parsers import ghidra_xml
+from parsers.alignment import join_alignment_gaps
 from parsers.base import UNKNOWN_FILE_OFFSET, ParseResult
 from parsers.yaml import load_document, parse_functions
 from recompiler.exports import IDENTIFIER, Exports, Segment, read_ghidra_exports
@@ -30,6 +34,21 @@ class RawInput:
     protected_entries: frozenset[int]
     symbols: dict[str, int]
     freed: list[PermissionRange] | None = None
+
+    def is_dynamic_elf(self) -> bool:
+        """Recognize an ELF PIE or shared object even when its header is unmapped."""
+        target = self.exports.target
+        with self.binary.path.open("rb") as stream:
+            if stream.read(4) != b"\x7fELF":
+                return False
+            try:
+                elf = ELFFile(stream)
+            except ELFError:
+                return False
+            return (
+                elf.header.e_type == "ET_DYN" and elf.header.e_machine == target.machine
+                and elf.elfclass == target.bits and elf.little_endian == (target.byteorder == "little")
+            )
 
 
 def _integer(value: object, label: str, minimum: int = 0) -> int:
@@ -231,6 +250,7 @@ def read_raw_input(
     symbol_records = document.get("symbols", {})
     symbols = _symbols(symbol_records, address_limit)
     binary = RawBinary(manifest.parent / path, file_regions, symbols)
+    parsed = join_alignment_gaps(parsed, binary)
     parsed.functions = _check_functions(binary, parsed.functions, target.alignment, warn)
     entries = _entry_points(binary, document.get("entry_points", []), thumb=target.machine == "EM_ARM")
     declared_references = entries | set(symbols.values())

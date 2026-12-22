@@ -127,19 +127,24 @@ recr selects the longer entry. Use `-Wignoring-thunk-function` to report the
 presumed thunk. Calling the hook name
 normally from the extension invokes the selected original through a trampoline.
 If the compiled extension never references the original, recr skips the
-trampoline. With compaction enabled, recr can reuse the bytes after the
-entry jump while keeping any landing pad. Split bodies, loader-protected
-bytes, and bodies with known external references into their interior stay
-reserved.
+trampoline. With compaction enabled, recr automatically checks whether it
+can reuse the body after the entry jump while keeping any landing pad.
+Keep the full function extent. No manual `freed` range is needed.
+Confirmed references into space being reclaimed stop the build. Uncertain
+matches produce a `-Wreplacement-reference` warning and recr reuses the
+whole body after the jump. Use `-v` to see every match or
+`-Werror=replacement-reference` to stop on uncertain matches too.
+See the [replacement FAQ](recompiler/faq.md#can-my-replacement-use-the-original-functions-space).
 C definitions in the extension take precedence over other imported names.
 
 Use `@@AppVprintf` to override fallthrough past the declared function extent,
 unresolved local control flow, or a possible pointer found by scanning the
 image. Verify that the overwritten entry bytes are safe to replace first.
 The patched program can misbehave if a jump or pointer needs those bytes.
-If Ghidra exports a function in multiple ranges, use `@@` and leave enough
-room for the entry patch entirely within the first range. Recr preserves
-the other ranges and all intervening bytes during compaction.
+Recr and codezip automatically rejoin Ghidra ranges separated only by
+verified alignment NOPs. If a function still has multiple ranges, use
+`@@` and leave enough room for the entry patch entirely within the first
+range. Recr preserves the other ranges and intervening bytes during compaction.
 When several records share a hook name, use `@@` with
 `--hook-entry NAME=ADDRESS` to select the exact exported entry. Use the
 link-time address for ELF PIE and the preferred virtual address for PE.
@@ -193,8 +198,9 @@ targets and 8 bytes on 64-bit targets, including big-endian PowerPC images. Reco
 changed bytes within a file-backed mapping. An all-`0xff` address word terminates
 each section.
 
-Codezip and recr report diagnostics in GCC style. Their warnings are off by
-default. Use `-WNAME` to enable a warning, `-Wno-NAME` to disable it, and
+Codezip and recr report diagnostics in GCC style. Recr enables
+`-Wundefined-type`, `-Wraw-pie` and `-Wreplacement-reference` by default.
+Use `-WNAME` to enable a warning, `-Wno-NAME` to disable it, and
 `-Wall` to enable the warning group. Individual settings override the group.
 `-Werror` makes enabled warnings fatal. See each command's `--help` for the
 warning names and promotion options.
@@ -217,7 +223,9 @@ Each hook must match the original function's prototype. Recr uses the
 prototype on the selected Ghidra function entry to declare the original for
 calls from the extension. Ghidra does not always include function prototypes
 in exports. If the prototype is missing, select **Commit Params/Return** in
-Ghidra's Decompiler and export the XML again. Supply a C
+Ghidra's Decompiler and export the XML again. Use only actual Ghidra exports.
+Never write or modify Ghidra XML by hand or synthesize it with a script.
+Make corrections in Ghidra and re-export. Supply a C
 declaration for other imports with missing or unsupported type metadata.
 Recr treats Ghidra's 1-, 2-, 4-, and 8-byte undefined types as the
 corresponding fixed-width unsigned C integers. It warns when a selected hook
@@ -351,6 +359,12 @@ from the manifest. `symbols` binds additional names to fixed virtual addresses.
 An optional `declaration` supplies the C declaration implicitly visible in
 the `.re.c` file. Raw RISC-V manifests must include the original architecture
 and ABI, for example `riscv: {march: rv64gc, abi: lp64d}` with `isa: riscv64`.
+
+Pass PIE executables and shared objects directly as ELF inputs. Raw mode
+assumes fixed addresses. For x86-64, AArch64 and RISC-V ELF files supplied
+through raw manifests, `-Wraw-pie` warns by default if a compiled extension
+needs a load-time relocation. Use `-Werror=raw-pie` to reject the build or
+`-Wno-raw-pie` to silence the warning.
 
 #### Using existing free space
 

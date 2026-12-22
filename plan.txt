@@ -39,7 +39,8 @@ recr.py and recompiler/:
     - combine declared raw-image free ranges with compaction output, preserving overlapping function extents
     - map linked sections into cleared ranges and install function hooks
     - retain callable originals using relocated entry instructions and a return jump
-    - retain Ghidra's split body ranges for forced hook checks and reserve their spans during compaction
+    - reuse replacement bodies after the entry jump, rejecting confirmed references and warning on possible matches
+    - rejoin verified alignment gaps when mapping Ghidra exports, preserving remaining split hooks during compaction
     - hook verified AMD64 ELF import stubs while preserving the original GOT slots and resolver paths
 
 codezip.py:

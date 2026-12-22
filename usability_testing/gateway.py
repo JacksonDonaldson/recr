@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import secrets
@@ -12,8 +13,26 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
+@dataclass
+class RequestUsage:
+    """Keep the latest cumulative usage report for one model request."""
+
+    total_tokens: int | None = None
+
+    def observe(self, payload: bytes) -> None:
+        if b'"usage"' not in payload:
+            return
+        try:
+            data = json.loads(payload)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return
+        usage = data.get("usage") if isinstance(data, dict) else None
+        if isinstance(usage, dict) and isinstance(usage.get("total_tokens"), int):
+            self.total_tokens = usage["total_tokens"]
+
+
 @contextmanager
-def gateway(model: str, key: str) -> Iterator[tuple[int, str]]:
+def gateway(model: str, key: str, requests: list[RequestUsage]) -> Iterator[tuple[int, str]]:
     token = secrets.token_urlsafe(32)
 
     class Handler(BaseHTTPRequestHandler):
@@ -43,6 +62,8 @@ def gateway(model: str, key: str) -> Iterator[tuple[int, str]]:
                 "https://openrouter.ai/api/v1/chat/completions", json.dumps(data).encode(),
                 {"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
             )
+            usage = RequestUsage()
+            requests.append(usage)
             try:
                 response = urlopen(request, timeout=180)
             except HTTPError as exc:
@@ -54,8 +75,15 @@ def gateway(model: str, key: str) -> Iterator[tuple[int, str]]:
                 self.send_response(response.status)
                 self.send_header("Content-Type", response.headers["Content-Type"])
                 self.end_headers()
-                while chunk := response.read1(65536):
-                    self.wfile.write(chunk)
+                if response.headers["Content-Type"].startswith("text/event-stream"):
+                    for line in response:
+                        if line.startswith(b"data:"):
+                            usage.observe(line[5:])
+                        self.wfile.write(line)
+                else:
+                    body = response.read()
+                    usage.observe(body)
+                    self.wfile.write(body)
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)

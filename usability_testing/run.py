@@ -14,17 +14,17 @@ import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
 from threading import Timer
+from time import monotonic
 from typing import TextIO
 from urllib.request import urlretrieve
 import uuid
 
-from gateway import gateway
+from gateway import RequestUsage, gateway
 
 ROOT = Path(__file__).resolve().parent
 RUNS = ROOT / "runs"
 TESTS = ROOT / "tests"
 AGENTS = {"deepseek-flash": "deepseek/deepseek-v4.1-flash-1214"}
-IMAGE = "docker.io/library/debian@sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d"
 VERSION = "2.5.1"
 DIGEST = "44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def"
 HANDOFF = "Leave the patched executable at ./patched and a build script or Makefile so I can redo it."
@@ -51,6 +51,14 @@ def client() -> Path:
 
 def podman(*args: str) -> str:
     return subprocess.check_output(["podman", *args], text=True).strip()
+
+
+def trial_image() -> str:
+    """Reuse cached tool layers and pin this trial to the resulting image ID."""
+    return podman(
+        "build", "--quiet", "--layers", "--pull=missing", "--tag", "localhost/recr-usability",
+        str(ROOT / "image"),
+    )
 
 
 def build(task: Path) -> list[Path]:
@@ -158,27 +166,30 @@ def trial(agent: str, task: Path, timeout: int, key: str) -> Path:
         raise RuntimeError("Use rootless Podman")
     inputs = build(task)
     executable = client()
+    image = trial_image()
     model = AGENTS[agent]
     prompt = (task / "prompt.txt").read_text().strip() + "\n" + HANDOFF
     now = datetime.now(timezone.utc)
+    started = monotonic()
     name = f"{now:%Y%m%dT%H%M%SZ}-{agent}-{task.name}-{uuid.uuid4().hex[:8]}"
     run = RUNS / name
     run.mkdir(parents=True, mode=0o700)
     print(run, flush=True)
     record = {
-        "test": task.name, "agent": agent, "model": model, "opencode": VERSION, "image": IMAGE,
+        "test": task.name, "agent": agent, "model": model, "opencode": VERSION, "image": image,
         "prompt": prompt, "started": now.isoformat(), "timeout_seconds": timeout,
         "inputs": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs},
         "status": "setup_error",
     }
     manifest = run / "run.json"
     manifest.write_text(json.dumps(record, indent=2))
+    requests: list[RequestUsage] = []
     try:
-        with gateway(model, key) as (port, token):
+        with gateway(model, key, requests) as (port, token):
             container = podman(
                 "create", "--name", name, "--security-opt=no-new-privileges",
                 "--network", f"pasta:-T,{port}", "--memory=6g", "--cpus=2", "--pids-limit=512",
-                IMAGE, "sleep", "infinity",
+                image, "sleep", "infinity",
             )
             try:
                 podman("start", container)
@@ -196,6 +207,10 @@ def trial(agent: str, task: Path, timeout: int, key: str) -> Path:
                 podman("rm", "-f", container)
     finally:
         record["ended"] = datetime.now(timezone.utc).isoformat()
+        record["duration_seconds"] = monotonic() - started
+        counts = [request.total_tokens for request in requests]
+        record["total_tokens"] = sum(count for count in counts if count is not None)
+        record["requests_without_usage"] = counts.count(None)
         record["output_saved"] = (run / "patched").is_file()
         manifest.write_text(json.dumps(record, indent=2) + "\n")
     return run

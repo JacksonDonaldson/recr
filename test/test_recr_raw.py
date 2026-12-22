@@ -1407,7 +1407,56 @@ def test_recr_treats_ghidra_warning_as_error(
     assert "missing_range" not in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("keep", ["none", "import", "symbol", "pointer"])
+@pytest.mark.parametrize("link", ["-pie", "-no-pie"])
+def test_raw_elf_pie_relocations(tmp_path: Path, capsys: pytest.CaptureFixture[str], link: str) -> None:
+    image = tmp_path / "program"
+    subprocess.run([
+        "gcc", "-nostdlib", link, "-x", "assembler", "-", "-o", image,
+    ], input=".text\n.globl _start\n_start: .fill 7,1,0x90\nret\n.space 512\n", text=True, check=True)
+    with image.open("rb") as stream:
+        elf = ELFFile(stream)
+        assert elf.header.e_type == ("ET_DYN" if link == "-pie" else "ET_EXEC")
+        text = elf.get_section_by_name(".text")
+        base = text["sh_addr"]
+        region = dict(start_address=base, file_offset=text["sh_offset"], length=text["sh_size"])
+    manifest, source = tmp_path / "raw.yaml", tmp_path / "hook.re.c"
+    manifest.write_text(yaml.safe_dump({
+        "binary": image.name, "isa": "x86_64", "regions": [region],
+        "functions": {"message": dict(start_address=base, length=8, declaration="const char *message(void);")},
+        "freed": [dict(address=base + 8, length=512, permissions="rx")],
+    }))
+    source.write_text('const char *@message(void) { return "hello"; }')
+    output, receipt = tmp_path / "output", tmp_path / "receipt"
+    args = [str(manifest), str(source), "--codezipless", "-o", str(output), "-r", str(receipt)]
+    assert main(args) == 0
+    diagnostic = capsys.readouterr().err
+    if link == "-no-pie":
+        assert "raw-pie" not in diagnostic
+        return
+    assert "[-Wraw-pie]" in diagnostic
+    assert "load-time relocation" in diagnostic and "-fPIE" in diagnostic
+    output.write_bytes(b"old image")
+    receipt.write_bytes(b"old receipt")
+    assert main([*args, "-Werror=raw-pie"]) == 1
+    assert "[-Werror=raw-pie]" in capsys.readouterr().err
+    assert output.read_bytes() == b"old image"
+    assert receipt.read_bytes() == b"old receipt"
+    assert main([*args, "-Wno-raw-pie"]) == 0
+    assert "raw-pie" not in capsys.readouterr().err
+    assert main([*args, "-Werror", "--", "-fPIE"]) == 0
+    assert "raw-pie" not in capsys.readouterr().err
+    assert main([*args, "--", "-fPIE", "-fno-pie"]) == 0
+    assert "[-Wraw-pie]" in capsys.readouterr().err
+    # A pointer initializer still needs a load-time fixup even with -fPIE.
+    source.write_text('static const char *volatile text = "hello"; const char *@message(void) { return text; }')
+    assert main([*args, "-Werror=raw-pie", "--", "-fPIE"]) == 1
+    assert "[-Werror=raw-pie]" in capsys.readouterr().err
+    source.write_text("const char *@message(void) { return 0; }")
+    assert main([*args, "-Werror"]) == 0
+    assert "raw-pie" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("keep", ["none", "import", "symbol", "pointer", "branch", "address", "unaligned", "entry"])
 def test_replacement_can_use_its_own_body(tmp_path: Path, capsys: pytest.CaptureFixture[str], keep: str) -> None:
     image, manifest, source = (tmp_path / name for name in ("image.bin", "image.yaml", "hook.re.c"))
     output, receipt = tmp_path / "output", tmp_path / "receipt"
@@ -1415,25 +1464,52 @@ def test_replacement_can_use_its_own_body(tmp_path: Path, capsys: pytest.Capture
     # ENDBR64 and a ten-byte movabs. Only five bytes of the mov are needed for the jump.
     body = bytes.fromhex("f30f1efa 48b8 0100000000000000") + b"\x90" * 49 + b"\xc3"
     pointer = base + 14 if keep == "pointer" else base
-    image.write_bytes(body + pointer.to_bytes(8, "little"))
+    extra = pointer.to_bytes(8, "little")
+    functions = {"original": dict(start_address=base, length=len(body), declaration="int original(void);")}
+    if keep == "address":
+        extra = b"\x48\x8d\x05" + (14 - len(body) - 7).to_bytes(4, "little", signed=True) + b"\xc3"
+        functions["caller"] = dict(start_address=base + len(body), length=len(extra))
+    if keep in ("branch", "unaligned", "entry"):
+        # 0xeb is either a real JMP or part of MOV EAX,imm32. Both scan as a jump into the body.
+        prefix = b"\xb8" if keep == "unaligned" else b""
+        target = 0 if keep == "entry" else 14
+        extra = prefix + bytes([0xeb, (target - len(body) - len(prefix) - 2) & 255])
+        if prefix:
+            extra += b"\x00\x00\xc3"
+        functions["caller"] = dict(start_address=base + len(body), length=len(extra))
+    image.write_bytes(body + extra)
     manifest.write_text(yaml.safe_dump({
         "binary": image.name, "isa": "x86_64",
         "regions": [dict(start_address=base, file_offset=0, length=image.stat().st_size, permissions="rx")],
-        "functions": {"original": dict(start_address=base, length=len(body), declaration="int original(void);")},
+        "functions": functions, "entry_points": [base + len(body)] if "caller" in functions else [],
         "symbols": {"other": dict(address=base + 14)} if keep == "symbol" else {},
     }))
     expr = "original() + 1" if keep == "import" else "17"
     source.write_text(f"int @original(void) {{ return {expr}; }}")
     output.write_bytes(b"old image")
     receipt.write_bytes(b"old receipt")
-    result = main([str(manifest), str(source), "-o", str(output), "-r", str(receipt), "-fcf-protection=none"])
-    if keep != "none":
+    args = [str(manifest), str(source), "-o", str(output), "-r", str(receipt), "-fcf-protection=none"]
+    uncertain = keep in ("pointer", "unaligned")
+    if uncertain:
+        assert main([*args, "-Werror=replacement-reference"]) == 1
+        assert "[-Werror=replacement-reference]" in capsys.readouterr().err
+        assert (output.read_bytes(), receipt.read_bytes()) == (b"old image", b"old receipt")
+    result = main(args)
+    diagnostic = capsys.readouterr().err
+    if keep in ("import", "symbol", "branch", "address"):
         assert result == 1
-        assert ("no possible trampoline" if keep == "import" else "insufficient cleared") in capsys.readouterr().err
+        assert ("no possible trampoline" if keep == "import" else "reference into replacement body") in diagnostic
+        if keep != "import":
+            assert "0x40000e" in diagnostic
         assert output.read_bytes() == b"old image"
         assert receipt.read_bytes() == b"old receipt"
         return
     assert result == 0
+    assert ("[-Wreplacement-reference]" in diagnostic) == uncertain
+    if uncertain:
+        assert "0x40000e" in diagnostic
+        assert main([*args, "-Wno-replacement-reference", "-Werror"]) == 0
+        assert "replacement-reference" not in capsys.readouterr().err
     patched = output.read_bytes()
     assert patched[:5] == body[:4] + b"\xe9"
     assert patched[9:15] == bytes.fromhex("b811000000c3")
