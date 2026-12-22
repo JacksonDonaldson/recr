@@ -34,6 +34,8 @@ from gpu import BackendError, fail_on_fallback, prepare as prepare_cuda
 from input_parser import ParseError, parse_re_file
 from ir import Address, FreeSpace, Function
 from isa import ISA_REGISTRY
+from isa.powerpc import PPC64ISA
+from isa.powerpc.encoding import toc_prologue
 from optimizers import function_remover, outliner
 from parsers.base import ParseResult
 from recompiler.aarch64 import has_branch_protection
@@ -43,6 +45,26 @@ from recompiler.target import (
 from uplifter import FunctionExtentError, FunctionFallthroughError, Uplifter
 
 LOGGER = logging.getLogger("codezip")
+
+
+def _protected_interiors(uplifter: Uplifter, local_entries: dict[int, int]) -> set[int]:
+    """Allow only ELFv2 local entries immediately after a fixed TOC setup."""
+    protected = set()
+    isa = uplifter.isa
+    for function in uplifter.function_map.values():
+        start = function.start_address
+        if start in local_entries:
+            # Both instructions use r2, so neither can be extracted or
+            # reordered. The first operation of the body stays at start+8.
+            if (not isinstance(isa, PPC64ISA) or local_entries[start] != 8
+                    or start % 4 or function.length < 12
+                    or not toc_prologue(uplifter.binary.read(start, 8), isa.byteorder)):
+                protected.add(start)
+                continue
+        local = start + local_entries.get(start, 0)
+        if any(ref.to.value not in (start, local) for ref in function.incoming_references):
+            protected.add(start)
+    return protected
 
 
 def _has_arm_unwind(elf: ELFFile) -> bool:
@@ -266,7 +288,7 @@ def run_pipeline(
             diagnostics.error("cannot use %s %s. %s", type(binary).__name__, args.binary, exc)
             return 1
 
-    local_entries: frozenset[int] = frozenset()
+    local_entries: dict[int, int] = {}
     fixed_target = None
     if isa_name in PPC_TARGETS or isinstance(binary, ELF) and binary.machine in PPC_MACHINES:
         fixed_target = PPC_TARGETS.get(isa_name)
@@ -289,7 +311,10 @@ def run_pipeline(
                 if actual.isa != fixed_target.isa or isa_name != fixed_target.isa:
                     raise ValueError(f"expected an ELF and function export for {fixed_target.isa}, got ISA {isa_name!r}")
                 if binary.machine == "EM_PPC64":
-                    local_entries = frozenset(binary.ppc64_local_entries)
+                    if elf.header.e_flags == 2:
+                        local_entries = binary.ppc64_local_entries
+                    else:
+                        protected_entries |= frozenset(binary.ppc64_local_entries)
                 entry = elf.header.e_entry & (~1 if fixed_target == CORTEX_M3 else -1)
                 if fixed_target == CORTEX_M3 and _has_arm_unwind(elf):
                     outline_image = False
@@ -408,10 +433,7 @@ def run_pipeline(
         diagnostics.error("failed to recover cross-references in %s using %s. %s", args.binary, isa_name, exc)
         return 1
     if scan_interior or uplifter.isa.track_interior_references:
-        protected_entries |= {
-            function.start_address for function in uplifter.function_map.values()
-            if any(ref.to.value != function.start_address for ref in function.incoming_references)
-        }
+        protected_entries |= _protected_interiors(uplifter, local_entries)
     ranges_to_preserve.extend(rejected_ranges)
     if parsed.switch_case_ranges:
         mapped_ranges = binary.mapped_ranges()
@@ -451,7 +473,7 @@ def run_pipeline(
             space.size,
             space.diagnostic,
         )
-    outline_entries = protected_entries | local_entries
+    outline_entries = protected_entries
     outline_space = free_space
     unwind_space = []
     if unwind_ranges:

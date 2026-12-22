@@ -235,6 +235,82 @@ def test_raw_hook_reach_boundary(firmware, tmp_path, capsys):
 
 
 @pytest.mark.parametrize("name", ["ppc64", "ppc64le"])
+def test_outline_elfv2_global_and_local_entries(name, tmp_path):
+    # Enter once with r12 naming the global entry, then directly with
+    # a different r2. Both paths must see the caller's expected TOC.
+    source = _PROGRAM.split("begin _start")[0] + """
+        begin _start
+        li 3,0
+        li 10,0
+    """
+    sites = ["first", "second", "third", "other_ref", "bad_prefix", "bad_offset"]
+    for site in sites:
+        source += f"""
+            lis 12,{site}@ha
+            addi 12,12,{site}@l
+            addis 8,12,1
+            addi 8,8,-8
+            mtctr 12
+            bctrl
+            li 12,0
+            li 2,{131 if site == 'bad_offset' else 123}
+            li 8,123
+            bl .L{site}{'-4' if site == 'bad_offset' else ''}
+        """
+    source += """
+        cmpdi 10,0
+        beq 1f
+        li 3,255
+    1:  li 0,1
+        sc
+        b .
+        end _start
+    """
+    for site in sites:
+        prefix = "addis 2,12,1\naddi 2,2,-8" if site != "bad_prefix" else "mr 2,8\nnop"
+        source += f"""
+            begin {site}
+            {prefix}
+            .localentry {site},{4 if site == 'bad_offset' else 8}
+        .L{site}:
+            mflr 0
+            subf 9,8,2
+            or 10,10,9
+            addi 3,3,1
+            addi 3,3,2
+            addi 3,3,3
+            addi 3,3,4
+            addi 3,3,5
+            addi 3,3,6
+            mtlr 0
+            blr
+            end {site}
+        """
+    source += _PROGRAM[_PROGRAM.index(".p2align"):] + "\n.data\n.quad other_ref+12\n"
+    elf = build(tmp_path, name, source, "dual.elf")
+    before = Binary(elf)
+    assert run(name, elf) == 252
+    with elf.open("rb") as stream:
+        symbols = ELFFile(stream).get_section_by_name(".symtab")
+        records = {
+            s.name: dict(start_address=s["st_value"], length=s["st_size"], file_offset=-1)
+            for s in symbols.iter_symbols() if s.name in [*sites, "spare", "_start"]
+        }
+    manifest, output = tmp_path / "input.yaml", tmp_path / "out"
+    manifest.write_text(yaml.safe_dump({"isa": name, "functions": records}))
+    assert codezip.main([str(elf), str(manifest), "-o", str(output)]) == 0
+    after = Binary(output)
+    assert after.ppc64_local_entries == before.ppc64_local_entries
+    for site in sites:
+        start, size = records[site]["start_address"], records[site]["length"]
+        assert before.ppc64_local_entries[start] == (4 if site == "bad_offset" else 8)
+        assert after.read(start, 12) == before.read(start, 12)
+        assert (after.read(start, size) != before.read(start, size)) == (site in sites[:3])
+    assert output.stat().st_size == elf.stat().st_size
+    assert run(name, output) == 252
+
+
+@pytest.mark.parametrize("name", ["ppc64", "ppc64le"])
 @pytest.mark.parametrize("separate", [False, True])
 def test_local_and_global_entries_share_hook(name, tmp_path, separate):
     source = _PROGRAM.replace("bl transform", """

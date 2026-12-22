@@ -44,8 +44,8 @@ def test_audit_distinguishes_protection_and_profitability(tmp_path, count, profi
         functions.append(fn)
     assert _compiler_opportunities(functions, up.isa) == 3
     protected = functions[-1].start_address
-    row = audit_family(up, "O2", {}, base, {protected})
-    assert row["eligible"] == 2 and row["local_entries"] == 1
+    row = audit_family(up, "O2", {}, base, {protected: 8})
+    assert row["eligible"] == 2 and row["local_entries"] == row["protected_local_entries"] == 1
     assert row["compiler_candidates"] == row["rewritten"] == (2 if profitable else 0)
     assert row["net_bytes"] == (4 if profitable else 0)
     assert image.read(protected, len(site)) == site

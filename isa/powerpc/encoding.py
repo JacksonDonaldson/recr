@@ -11,6 +11,12 @@ NOP = 0x60000000
 BLR = 0x4E800020
 
 
+def toc_prologue(data: bytes, order: str) -> bool:
+    """Recognize the ELFv2 addis r2,r12,ha / addi r2,r2,lo pair."""
+    return (len(data) == 8 and int.from_bytes(data[:4], order) >> 16 == 0x3C4C
+            and int.from_bytes(data[4:], order) >> 16 == 0x3842)
+
+
 def signed(value: int, bits: int) -> int:
     sign = 1 << (bits - 1)
     return (value & (sign - 1)) - (value & sign)

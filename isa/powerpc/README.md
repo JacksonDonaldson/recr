@@ -81,8 +81,11 @@ accesses through r1. The shared ending may include the r0 reload,
 positive stack adjustment and MTLR r0. Every access retains its original
 offset, order and register state, including LR on a fault.
 
-Known interior references, ELFv2 local entries and runtime unwind
-coverage also restrict outlining.
+Codezip accepts an ELFv2 local entry at +8 when the two global entry
+words are `addis r2,r12,...` and `addi r2,r2,...`. Both instructions
+stay in place. Local callers keep their own r2. Other local offsets,
+unrecognized prologues, additional interior references and runtime
+unwind coverage prevent outlining.
 
 ## Extensions
 

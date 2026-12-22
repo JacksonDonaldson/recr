@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Callable
 
 from binary.elf import ELF
 from isa.powerpc import encoding
+from isa.powerpc.encoding import toc_prologue
 
 if TYPE_CHECKING:
     from binary.binary import Binary
@@ -29,11 +30,6 @@ def relocation_name(kind: int, bits: int) -> str:
     if suffix is None:
         return f"PowerPC relocation type {kind}"
     return f"R_PPC64_{suffix}" if bits == 64 else f"R_PPC_{suffix}"
-
-
-def toc_prologue(data: bytes, order: str) -> bool:
-    return (len(data) == 8 and int.from_bytes(data[:4], order) >> 16 == 0x3C4C
-            and int.from_bytes(data[4:], order) >> 16 == 0x3842)
 
 
 def hook_body(image: Binary, entry: Function, functions: list[Function], order: str) -> Function:

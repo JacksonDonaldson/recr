@@ -47,7 +47,7 @@ runs Thumb code in QEMU user mode.
   a single target containing the exact original suffix. The runner checks fixed
   instructions, file size, and output words from three inputs under QEMU.
   Fixed instructions include original x86-32 and PowerPC calls, PowerPC
-  barriers, recursive ARM calls and ARM PC-relative data.
+  barriers and TOC setup, recursive ARM calls and ARM PC-relative data.
 - **C rewrites** count functions with any extraction out of nine C
   functions per target. Each set of three uses `-O2`, `-Os` or `-Os -fPIC`.
   The independent `compiler_candidates` scan looks for profitable identical
@@ -65,7 +65,7 @@ the marked window. Use the rejection stage and the disassembly together
 when diagnosing a miss. `required_families` guards successful assembly
 cases against regression. Extend it as additional families start passing.
 
-## Results with PowerPC call preservation and shared endings
+## Results with PowerPC call preservation, shared endings and ELFv2 entries
 
 Zig 0.17.1 built the same 834 functions before and after these changes.
 All nine rewritten images reproduced the original outputs. The baseline
@@ -80,14 +80,14 @@ includes subset selection and fixed call sites on x86-32 and ARM.
 | cortex_m3 | 36/39 | 39/39 | 39 | 42/42 | 7/9 | 688 | 746 |
 | aarch64 | 36/39 | 39/39 | 39 | 42/42 | 9/9 | 792 | 860 |
 | ppc32 | 27/39 | 39/39 | 39 | 42/42 | 6/9 | 528 | 732 |
-| ppc64 | 27/39 | 39/39 | 39 | 42/42 | 0/9 | 448 | 652 |
-| ppc64le | 27/39 | 39/39 | 39 | 42/42 | 0/9 | 448 | 652 |
+| ppc64 | 27/39 | 39/39 | 39 | 42/42 | 9/9 | 448 | 796 |
+| ppc64le | 27/39 | 39/39 | 39 | 42/42 | 9/9 | 448 | 796 |
 
-Both runs found 810 functions in profitable matches. Actual rewrites
-rose from 397 to 424, shared bodies from 137 to 146, and net savings
-from 6,006 to 6,744 bytes. Complete extractions rose from 315 to
-357 of 369 positive windows. All 384 unsafe windows stayed intact.
-The compiler scan found 49 candidates. All 49 were rewritten.
+The number of functions in profitable matches increased from 810 to 828,
+actual rewrites from 397 to 442, shared bodies from 137 to 152, and net
+savings from 6,006 to 7,032 bytes. Complete extractions rose from 315 to
+357 of 369 positive windows. All 384 unsafe windows stayed intact. The
+compiler scan identified 67 candidates, up from 49. All 67 were rewritten.
 
 ### What changed
 
@@ -100,6 +100,11 @@ sequence of arithmetic, stack accesses, frame restore and return. This
 preserves the stack pointer and link register at each access. The
 [stack tests](../optimizers/test_stack_tails.py) also check mismatched
 offsets, reach, encoding failures and competition with a larger subset.
+
+All 18 PPC64 C functions have a local entry eight bytes past a verified
+TOC setup. Allowing those entries saved 144 bytes per byte order. The
+[ELFv2 CLI test](../test_recr_powerpc.py) exercises global and local
+calls with distinct TOC values and checks three protected variants.
 
 ### Earlier improvements
 
@@ -140,7 +145,7 @@ interior and ADRs pointing inside the function prevent rewriting.
 - **ARM and PowerPC** share stack accesses only in identical endings of
   single-block functions with a supported return. ARM still excludes
   literal accesses and AArch64 ADRP. PowerPC still excludes traps,
-  reservations and functions with ELFv2 local entries.
+  reservations and unrecognized ELFv2 entry layouts.
 
 See [TODO.md](../../TODO.md) for follow-up work. The corpus covers a
 subset of ABI and execution environments.

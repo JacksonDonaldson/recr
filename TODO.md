@@ -16,8 +16,8 @@ Measure net bytes reclaimed and keep the paired unsafe cases intact.
 - [x] **ARM and PowerPC stack accesses** — Use non-linking branches to
   identical endings in single-block functions. Preserve effective
   addresses and the link register even if a load or store faults.
-- [ ] **PPC64 ELFv2** — Preserve both global and local entry behavior,
-  including TOC setup, when compacting functions with local entries.
+- [x] **PPC64 ELFv2** — Preserve both entries when the local offset is
+  eight bytes and the global entry sets up the TOC with ADDIS and ADDI.
 - [ ] **RISC-V** — Investigate pre-call windows where the callee can be
   proved independent of the incoming t0 value.
 - [ ] **Coverage** — Expand the generated audit to additional ABIs and

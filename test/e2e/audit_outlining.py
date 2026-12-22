@@ -13,6 +13,7 @@ import subprocess
 from elftools.elf.elffile import ELFFile
 
 from binary.binary import Binary
+from codezip import _protected_interiors
 from ir import Address, FreeSpace, Function, InstructionType
 from isa import ISA, ISA_REGISTRY
 from optimizers import outliner
@@ -90,15 +91,11 @@ def _windows(uplifter: Uplifter, symbols: dict[str, int]) -> tuple[dict[int, set
 
 
 def audit_family(
-    uplifter: Uplifter, family: str, symbols: dict[str, int], spare: int, local_entries: set[int],
+    uplifter: Uplifter, family: str, symbols: dict[str, int], spare: int, local_entries: dict[int, int],
 ) -> dict:
     isa, image = uplifter.isa, uplifter.binary
     functions = list(uplifter.function_map.values())
-    protected = {
-        fn.start_address for fn in functions
-        if fn.start_address in local_entries
-        or any(r.to.value != fn.start_address for r in fn.incoming_references)
-    }
+    protected = _protected_interiors(uplifter, local_entries)
     eligible = [fn for fn in outliner._eligible_functions(uplifter, isa) if fn.start_address not in protected]
     windows, safety = _windows(uplifter, symbols) if family not in LEVELS else ({}, Counter())
     fixed = [
@@ -151,6 +148,8 @@ def audit_family(
                 assert flow.type is InstructionType.CALL
                 assert flow.flows_to == (call.outline_target.start_location, Address.absolute(call.address + call.length))
     for start, data in baseline.items():
+        if start in local_entries:
+            assert image.read(start, 8) == data[:8]
         if not any(r.start == start for r in rewrites):
             assert image.read(start, len(data)) == data
     for item in fixed:
@@ -166,7 +165,9 @@ def audit_family(
         assert len(targets) == len(functions) and len(set(targets.values())) == 1 and net > 0, (isa.name, family)
     return dict(
         family=family, functions=len(functions), unsafe=live, eligible=len(eligible),
-        local_entries=len(local_entries & protected), interior_references=len(protected - local_entries),
+        local_entries=len(local_entries.keys() & baseline.keys()),
+        protected_local_entries=len(local_entries.keys() & protected),
+        interior_references=len(protected - local_entries.keys()),
         matched=len(matched), window_checks=dict(safety), compiler_candidates=compiler_candidates,
         planned=planned, rewritten=len(rewrites), full=len(targets),
         bodies=len(result.extracted_instructions), net_bytes=net,
@@ -182,7 +183,7 @@ def audit(name: str) -> list[dict]:
     expected = subprocess.check_output([runner, original], timeout=15)
     assert len(expected) == size
     image = Binary(original)
-    local_entries = set(image.ppc64_local_entries) if name.startswith("ppc64") else set()
+    local_entries = image.ppc64_local_entries if name.startswith("ppc64") else {}
     groups = [*families(target), *LEVELS]
     with original.open("rb") as stream:
         symbols = list(ELFFile(stream).get_section_by_name(".symtab").iter_symbols())
