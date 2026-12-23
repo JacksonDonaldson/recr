@@ -119,6 +119,14 @@ def _optional_import(declaration: str) -> str:
     return declaration
 
 
+def import_header(declarations: dict[str, str]) -> str:
+    """Render the same import declarations for standalone and compiler headers."""
+    return (
+        "#include <stddef.h>\n#include <stdint.h>\ntypedef __PTRDIFF_TYPE__ ssize_t;\n"
+        + "\n".join(_optional_import(declaration) for declaration in declarations.values()) + "\n"
+    )
+
+
 def compile_rec(
     source: Path, rewritten: str, hooks: tuple[str, ...],
     declarations: dict[str, str], flags: list[str], compiler: str, directory: Path,
@@ -181,8 +189,7 @@ def compile_rec(
     )
     while True:
         header.write_text(
-            "#include <stddef.h>\n#include <stdint.h>\ntypedef __PTRDIFF_TYPE__ ssize_t;\n"
-            + "\n".join(_optional_import(declaration) for declaration in imported.values()) + "\n"
+            import_header(imported)
             + '#pragma GCC diagnostic push\n#pragma GCC diagnostic error "-Wstrict-prototypes"\n'
             + hook_declarations + "\n#pragma GCC diagnostic pop\n",
             encoding="utf-8",

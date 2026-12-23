@@ -9,6 +9,7 @@ from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
+from fnmatch import fnmatchcase
 from importlib.resources import files
 from itertools import chain
 import json
@@ -47,7 +48,7 @@ from optimizers.outliner import FunctionRewrite
 from parsers.alignment import join_alignment_gaps
 from parsers.yaml import EXTENSIONS as YAML_EXTENSIONS
 from recompiler import compaction_cache, pe as pe_link, powerpc
-from recompiler.compiler import CompilerError, HOOK_PREFIX, compile_rec, rewrite_hooks
+from recompiler.compiler import CompilerError, HOOK_PREFIX, compile_rec, import_header, rewrite_hooks
 from recompiler.exports import IDENTIFIER, Exports, read_exports
 from recompiler.patchstream import build_patch_output, select_patch_ranges
 from recompiler.placement import Fragment, Object, Space, place, validate_relocations
@@ -935,6 +936,28 @@ def _compact(
     return receipt, rewrites
 
 
+def _write_template(args: argparse.Namespace, exports: Exports, diagnostics: Diagnostics) -> None:
+    available = exports.declarations
+    selected = set()
+    for pattern in args.symbols or ["*"]:
+        matches = {name for name in available if fnmatchcase(name, pattern)}
+        if not matches:
+            raise ValueError(f"no usable import declaration matches {pattern!r}. Check the symbol and its prototype")
+        selected.update(matches)
+    declarations = {}
+    assumptions = exports.import_type_assumptions
+    for name in sorted(selected):
+        _warn_type_assumptions(
+            f"import {name!r}", assumptions.get(name, assumptions.get(f"__imp_{name}", frozenset())), diagnostics,
+        )
+        declarations[name] = available[name]
+    header = "#pragma once\n\n" + import_header(declarations)
+    with TemporaryDirectory(prefix=".recr-", dir=args.output.parent) as directory:
+        pending = Path(directory) / "imports.h"
+        pending.write_text(header, encoding="utf-8")
+        pending.replace(args.output)
+
+
 def _build(
     args: argparse.Namespace, flags: list[str], directory: Path, raw: RawInput | None,
     diagnostics: Diagnostics,
@@ -961,6 +984,9 @@ def _build(
     if isa_name != target.isa:
         selection = "--isa" if args.isa else str(args.re_file)
         raise ValueError(f"{selection} selects {isa_name!r}, but {args.binary} uses {target.isa!r}")
+    if args.template:
+        _write_template(args, exports, diagnostics)
+        return
     try:
         source = args.rec.read_text(encoding="utf-8")
     except UnicodeDecodeError as exc:
@@ -1323,15 +1349,23 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="recr", description="Place compiled .re.c hooks into free space in a binary.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=warning_help(RECR_WARNINGS) + "\n\nPass additional GCC flags, objects, and static archives after --.",
+        epilog="Header usage: recr --template INPUT [EXPORT] [SYMBOL ...] [-o api.h]\n\n"
+        + warning_help(RECR_WARNINGS) + "\n\nPass additional GCC flags, objects, and static archives after --.",
     )
-    parser.add_argument("input", type=Path, metavar="INPUT", help="ELF or PE image, or raw-image YAML manifest")
-    parser.add_argument("re_file", type=Path, nargs="?", metavar="EXPORT", help="Ghidra XML function export")
-    parser.add_argument("rec", type=Path, metavar="REC", help=".re.c source file")
     parser.add_argument(
         "--docs", action=_ShowDocs, nargs=0,
         help="print the offline FAQ with hook examples, input formats and troubleshooting",
     )
+    parser.add_argument("input", type=Path, metavar="INPUT", help="ELF or PE image, or raw-image YAML manifest")
+    parser.add_argument(
+        "--template", action="store_true",
+        help="generate a C header, optionally filtering by symbol names or glob patterns",
+    )
+    parser.add_argument("re_file", type=Path, nargs="?", metavar="EXPORT", help="Ghidra XML function export")
+    if "--template" in argv:
+        parser.add_argument("symbols", nargs="*", metavar="SYMBOL")
+    else:
+        parser.add_argument("rec", type=Path, metavar="REC", help=".re.c source file")
     parser.add_argument("-o", "--output", type=Path)
     parser.add_argument(
         "-p", "--patchstream", type=Path, metavar="FILE",
@@ -1357,11 +1391,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("-v", "--verbose", action="store_true")
     args, interspersed = parser.parse_known_intermixed_args(argv)
+    if args.template and not hasattr(args, "symbols"):
+        parser.error("spell out --template to generate a header")
     diagnostics = Diagnostics(parser.prog, overrides={UNDEFINED_TYPE: True, RAW_PIE: True, REPLACEMENT_REFERENCE: True})
-    compiler_flags = diagnostics.configure(interspersed, RECR_WARNINGS, forward_groups=True) + flags
+    compiler_flags = diagnostics.configure(interspersed, RECR_WARNINGS, forward_groups=not args.template) + flags
+    if args.template and compiler_flags:
+        parser.error(f"--template does not accept compiler arguments or unknown options: {' '.join(compiler_flags)}")
     if diagnostics.warnings_as_errors:
         compiler_flags.append("-Wl,--fatal-warnings")
     try:
+        if args.template:
+            if args.receipt or args.patchstream or args.yolopatchstream or args.hook_entry:
+                raise ValueError("--template only writes a C header. Omit receipt, patch stream and hook entry options")
+            if (args.input.suffix.lower() in YAML_EXTENSIONS and args.re_file is not None
+                    and args.re_file.suffix.lower() != ".xml"):
+                args.symbols.insert(0, str(args.re_file))
+                args.re_file = None
         if args.codezipless and args.cuda:
             raise ValueError("--codezipless cannot be combined with --cuda")
         if args.codezipless and args.input.suffix.lower() not in YAML_EXTENSIONS:
@@ -1390,10 +1435,13 @@ def main(argv: list[str] | None = None) -> int:
             args.binary = raw.binary.path
         else:
             if args.re_file is None:
-                raise ValueError(f"an ELF or PE input requires a typed Ghidra XML export. Use recr {args.input} EXPORT.xml {args.rec}")
+                raise ValueError("an ELF or PE input requires a typed Ghidra XML export")
             args.binary = args.input
-        args.output = args.output or args.binary.with_name(args.binary.name + ".recr")
-        inputs = {path.resolve() for path in (args.input, args.binary, args.re_file, args.rec)}
+        suffix = ".h" if args.template else ".recr"
+        args.output = args.output or args.binary.with_name(args.binary.name + suffix)
+        inputs = {path.resolve() for path in (args.input, args.binary, args.re_file)}
+        if not args.template:
+            inputs.add(args.rec.resolve())
         output = args.output.resolve()
         receipt = args.receipt.resolve() if args.receipt is not None else None
         if output in inputs:

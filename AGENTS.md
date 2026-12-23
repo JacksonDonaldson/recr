@@ -131,6 +131,8 @@ Run the listed end-to-end targets with `make -C test <target>`.
 - Parsed SLEIGH tables are reused within a process and cached on disk across
   runs. `--cold-cache` starts a fresh process and bypasses the saved caches.
 - `recr --docs` prints the packaged offline FAQ and hook examples.
+- `recr --template` writes reusable C declarations with optional name or glob
+  filters.
 - Verification passes remain stubs.
 
 ## Setup and checks
