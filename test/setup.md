@@ -95,6 +95,23 @@ from the same export. Only parser tests use the committed sample metadata.
 Run `python test/uplift_sample.py --no-pretty` to check the local x86-64
 sample in a fresh temporary Ghidra project.
 
+### Saved program compatibility
+
+Run the project tests against a specific Ghidra installation by setting
+`GHIDRA_HOME` and `JAVA_HOME` after sourcing `.venv/test-env`.
+The release checks used JDK 17 for 11.0 and 11.1, JDK 21 for 11.2 through
+12.1, and JDK 25 for 12.2.
+
+```sh
+PATH="$JAVA_HOME/bin:$PATH" python -m pytest -q test/test_recr_project.py
+```
+
+The fixture builds an x86-64 ELF with DWARF 4 and uses headless Ghidra to
+save a project and export reference XML. Reading an existing project with
+recr requires neither Ghidra nor Java.
+
+### Locale differences
+
 PCRE2's upstream `RunTest` selects its French locale case using `locale -a`
 on the host. The x86-32, RV32 and AArch64 musl builds skip that case because
 musl classifies accented bytes differently from the single-byte French locale

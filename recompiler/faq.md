@@ -7,11 +7,14 @@ Build a patched copy from a binary, its metadata and a .re.c file.
 ### Choose your inputs
 
 For an ELF executable, shared object, Windows EXE or DLL, start with the
-exact file you want to modify and its typed Ghidra XML export. For a raw
-image, start with a YAML manifest. See `recr --docs raw`.
+exact file you want to modify and a saved Ghidra program or typed XML
+export. For a raw image, start with a YAML manifest. See `recr --docs raw`.
 
-Use `recr --template` to generate a header and `recr --plan` to check
-placement before building. See `recr --docs template` and `recr --docs plan`.
+If the analysis is already saved, try `recr --template ./program program@analysis.gpr
+min_int -o api.h`. Review the declaration, write a hook and check placement
+with `recr --plan ./program program@analysis.gpr hooks.re.c`. See
+`recr --docs project`, `recr --docs template` and `recr --docs plan`.
+Reading saved projects and XML requires neither Java nor a running Ghidra.
 
 Install recr in a Python 3.10+ environment and make a target C compiler
 available. Check the installed version and its options with
@@ -55,6 +58,9 @@ Review function signatures in Ghidra and export the analysis as XML.
 
 Use only the actual XML exported by Ghidra. Once you have the export,
 recr reads it without Java or a running Ghidra.
+
+If you already have a saved local project, you can skip export altogether.
+See `recr --docs project`.
 
 ### Review or correct a project
 
@@ -267,7 +273,7 @@ after the loader rebases it. Use `-Werror=raw-pie` to reject such builds.
 
 Build AMD64 EXE and DLL extensions with MinGW or CFG-aware Clang.
 
-Use an unsigned native AMD64 PE32+ image and its typed XML export.
+Use an unsigned native AMD64 PE32+ image and its saved program or typed XML export.
 
 ```sh
 recr app.exe app.xml hooks.re.c -o app-patched.exe -r app.yaml
@@ -345,7 +351,7 @@ alignment. Use `-Wfunction-outside-executable-range` and
 `-Wskip-short-functions` to see skips. For RISC-V, include the original
 architecture and ABI, for example `riscv: {march: rv64gc, abi: lp64d}`.
 
-With a matching Ghidra XML export, omit isa and functions from the
+With a saved program or matching Ghidra XML export, omit isa and functions from the
 manifest. The export supplies the architecture, functions and types.
 Keep the mappings and target-specific ABI information.
 
@@ -565,12 +571,71 @@ Rebuild from the saved inputs in a clean directory. Repeat the checks
 against that result. A successful build and a matching file size leave
 behavior unverified.
 
+## Saved projects and databases
+
+Read a local Ghidra program directly, select a saved version and check the input build.
+
+### Choose a program
+
+Use the name shown in Ghidra's project window. The part after the first
+`@` names the project on disk. The following forms all work when the
+program named `program` lives under `bin` and has a unique basename.
+
+```sh
+recr ./program program@analysis.gpr hooks.re.c
+recr ./program bin/program@analysis.rep hooks.re.c
+recr ./program "/bin/program@/work/My Project/analysis" hooks.re.c
+```
+
+Names are case-sensitive. For duplicate basenames, use the exact project
+path. A leading slash selects from the root, so `/program@analysis.gpr`
+selects only the root entry. For a program name containing `@`, use XML.
+With a raw manifest, keep the binary and mappings in YAML and omit its
+function records. For example, run
+`recr firmware.yaml firmware.bin@analysis.gpr hooks.re.c`.
+
+### What gets read
+
+Save the program first. Recr reads the local version 1 project index and
+journal under `.rep/idata`, checks the selected item's properties and opens
+the highest numbered `db.N.gbf`. Timestamps, undo files and recovery files
+do not select a version. Recr never starts Ghidra or Java for this input,
+locks the project or saves changes. Avoid saving concurrently with a build.
+Unsaved edits and a remote server's newer versions are invisible.
+
+The input file must match the executable SHA-256 recorded at import. If
+the check fails, find the exact original file or analyze the intended build.
+The digest identifies the input file. It cannot detect manual edits to
+program memory inside Ghidra. Check the memory map and any edits yourself.
+
+### If a declaration or hook is missing
+
+Inspect the function and callers in Ghidra or through a trusted Ghidra
+MCP server. Check the ABI and use **Commit Params/Return** for inferred
+signatures, then save. Recr can only read types already stored on disk.
+Use `--template` with an exact name to check the available C declaration.
+
+The reader supports local programs saved by Ghidra 11.0 through 12.2.
+It expects ordinary RAM addresses and checks table versions before use.
+Newer releases may work if they retain the same formats. Recr skips
+unsupported declarations, including custom parameter storage, by-value
+aggregates and unsupported calling conventions. Database references can
+include destinations absent from XML. Ordinary direct jumps within one
+function still protect its entry, but disappear on full replacement. Other
+references can prevent reclaiming a body.
+Review the diagnostic and the references in Ghidra before changing a hook.
+
+For unsupported schemas, packed projects, server-only programs or missing
+digest metadata, export XML from the reviewed project as described in
+`recr --docs ghidra`. Keep the XML if a build needs an immutable snapshot.
+A project selector follows later saves automatically.
+
 ## Template headers
 
 Generate a reusable C header for all imports or a selection of functions and data.
 
 ```sh
-recr --template ./program functions.xml -o api.h
+recr --template ./program program@analysis.gpr -o api.h
 recr --template ./program functions.xml min_int 'global_*' -o selected.h
 recr --template firmware.yaml original counter -o firmware.h
 ```
@@ -607,7 +672,7 @@ at build time. Refresh headers when the binary or saved signatures change.
 Check real compilation and placement, including space limits, before writing outputs.
 
 ```sh
-recr --plan ./program functions.xml hooks.re.c > plan.json
+recr --plan ./program program@analysis.gpr hooks.re.c > plan.json
 recr --plan ./program functions.xml hooks.re.c -- -Os
 recr --plan firmware.yaml hooks.re.c --codezipless
 ```

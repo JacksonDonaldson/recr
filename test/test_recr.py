@@ -428,6 +428,9 @@ def test_recr_hooks_multiple_elf_plt_imports(
         entry, = imports["free"]
         interior = {verified["free", entry].jump + 2}
         assert _verified_instruction_interiors(original, X86_64ISA(), parsed, exports, interior) == interior
+        exports.local_jumps.update(interior)
+        assert not _verified_instruction_interiors(original, X86_64ISA(), parsed, exports, interior)
+        exports.local_jumps.clear()
         exports.references.update(interior)
         assert not _verified_instruction_interiors(original, X86_64ISA(), parsed, exports, interior)
 

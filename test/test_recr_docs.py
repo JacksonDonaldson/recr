@@ -59,6 +59,8 @@ def test_page_lookup(words: list[str], capsys: pytest.CaptureFixture[str]) -> No
 @pytest.mark.parametrize(("query", "title"), [
     ("plan", "Build plans"),
     ("template", "Template headers"),
+    ("project", "Saved projects and databases"),
+    ("ghidra project", "Saved projects and databases"),
     ("tramp", "Space and trampolines"),
     ("quickstart", "Getting started"),
     ("patchstream", "Receipts and patch streams"),

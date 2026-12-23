@@ -15,7 +15,8 @@ from elftools.elf.elffile import ELFFile
 
 from binary.pe import PE
 from ir import Function
-from parsers.base import UNKNOWN_FILE_OFFSET, SplitFunction
+from parsers.base import UNKNOWN_FILE_OFFSET, ParseError, SplitFunction
+from parsers.ghidra_db import SavedProgram
 from parsers.ghidra_xml import _parse_hex, is_switch_case
 from recompiler import aarch64, riscv, x86
 from recompiler.ghidra_types import CType, GhidraTypes, IDENTIFIER
@@ -58,6 +59,25 @@ class Exports:
     hook_type_assumptions: dict[tuple[str, int], frozenset[tuple[str, str]]] = field(default_factory=dict)
     import_type_assumptions: dict[str, frozenset[tuple[str, str]]] = field(default_factory=dict)
     plt_hooks: dict[tuple[str, int], x86.PltHook] = field(default_factory=dict)
+
+    # A direct jump within one body disappears on full replacement, but
+    # its destination must still be checked when patching the entry.
+    local_jumps: set[int] = field(default_factory=set)
+
+    def add_plt_hooks(self, external_types: dict[str, set[CType | None]]) -> None:
+        """Bind verified stubs when Ghidra has no named thunk at the entry."""
+        for (name, entry), stub in self.plt_hooks.items():
+            choices = external_types.get(name, ())
+            if len(choices) != 1 or any(function.start_address == entry for function in self.functions[name]):
+                continue
+            declaration, = choices
+            if declaration is None:
+                continue
+            self.functions[name].append(Function(f"<EXTERNAL>::{name}", UNKNOWN_FILE_OFFSET, entry, stub.end - entry))
+            key = name, entry
+            self.function_declarations[key] = _declare(name, declaration)
+            if declaration.assumptions:
+                self.hook_type_assumptions[key] = declaration.assumptions
 
     def address(self, name: str, *, ignored_entry: int | None = None) -> int:
         values = self.addresses.get(name, set())
@@ -200,7 +220,7 @@ def _signature(
 
 def read_exports(
     binary: Path, xml: Path, functions: list[Function], *, bias: int = 0,
-    pe: PE | None = None, split_functions: Sequence[SplitFunction] = (),
+    pe: PE | None = None, split_functions: Sequence[SplitFunction] = (), saved: SavedProgram | None = None,
 ) -> Exports:
     if pe is not None:
         target = replace(
@@ -209,7 +229,7 @@ def read_exports(
         )
         segments = [Segment(s.address, s.file_size, s.size, s.flags) for s in pe.sections]
         return read_ghidra_exports(
-            xml, functions, segments, target, bias=bias, dll_imports=pe.imports[0], split_functions=split_functions,
+            xml, functions, segments, target, bias=bias, saved=saved, dll_imports=pe.imports[0], split_functions=split_functions,
         )
     with binary.open("rb") as stream:
         try:
@@ -236,14 +256,14 @@ def read_exports(
                 segments.append(Segment(start, segment["p_filesz"], segment["p_memsz"], segment["p_flags"]))
     return read_ghidra_exports(
         xml, functions, segments, target, imports=imports, bias=bias,
-        split_functions=split_functions, plt_hooks=plt_hooks,
+        split_functions=split_functions, plt_hooks=plt_hooks, saved=saved,
     )
 
 
 def read_ghidra_exports(
     xml: Path, functions: list[Function], segments: list[Segment], target: Target,
     *, imports: dict[str, set[int]] | None = None,
-    program: ET.Element | None = None,
+    program: ET.Element | None = None, saved: SavedProgram | None = None,
     bias: int = 0, dll_imports: dict[str, set[int]] | None = None,
     split_functions: Sequence[SplitFunction] = (),
     plt_hooks: dict[tuple[str, int], x86.PltHook] | None = None,
@@ -251,6 +271,16 @@ def read_ghidra_exports(
     imports = imports or {}
     dll_imports = dll_imports or {}
     plt_hooks = plt_hooks or {}
+    if saved is not None:
+        from recompiler.database_exports import database_exports
+
+        try:
+            return database_exports(
+                saved, functions, segments, target, bias=bias, split_functions=split_functions,
+                imports=imports, plt_hooks=plt_hooks, dll_imports=dll_imports,
+            )
+        except (KeyError, TypeError, AttributeError, IndexError) as exc:
+            raise ParseError(f"invalid saved Ghidra declaration in {xml}. {exc}") from exc
     root = ET.parse(xml).getroot() if program is None else program
     types = GhidraTypes(root, target)
     structures: dict[str, set[str]] = defaultdict(set)
@@ -341,19 +371,6 @@ def read_ghidra_exports(
         if name in plt_names:
             external_types[name].add(_signature(name, node, definitions.get(name), types, for_hook=True))
 
-    for (name, entry), stub in plt_hooks.items():
-        choices = external_types.get(name, ())
-        if len(choices) != 1 or any(function.start_address == entry for function in by_name[name]):
-            continue
-        declaration, = choices
-        if declaration is None:
-            continue
-        by_name[name].append(Function(f"<EXTERNAL>::{name}", UNKNOWN_FILE_OFFSET, entry, stub.end - entry))
-        key = name, entry
-        function_declarations[key] = _declare(name, declaration)
-        if declaration.assumptions:
-            hook_type_assumptions[key] = declaration.assumptions
-
     data_types = {node.get("ADDRESS"): node for node in root.findall("DATA/DEFINED_DATA")}
     thumb_markers = {split.function.start_address + 1 for split in split_functions if split.thumb_entry_marker}
     for node in root.findall("SYMBOL_TABLE/SYMBOL"):
@@ -411,7 +428,7 @@ def read_ghidra_exports(
             except ValueError as exc:
                 source = node.get("ADDRESS", "<unknown>")
                 raise ValueError(f"invalid TO_ADDRESS {to_address!r} for the MEMORY_REFERENCE at {source!r} in {xml}") from exc
-    return Exports(
+    result = Exports(
         by_name, addresses, declarations, segments, reference_addresses, target,
         function_declarations=function_declarations,
         unsupported_hook_conventions=unsupported_hook_conventions,
@@ -420,3 +437,5 @@ def read_ghidra_exports(
         import_type_assumptions=import_type_assumptions,
         plt_hooks=plt_hooks,
     )
+    result.add_plt_hooks(external_types)
+    return result

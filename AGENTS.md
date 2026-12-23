@@ -45,7 +45,7 @@ When in doubt, be conservative: reject an optimization rather than risk changing
 | `codezip.py` | CLI and pipeline orchestration |
 | `recr.py`, `recompiler/` | Compile and place .re.c extensions and function hooks |
 | `input_parser.py` | Select and run an input parser |
-| `parsers/` | YAML and Ghidra XML exports |
+| `parsers/` | YAML, Ghidra XML and saved Ghidra programs |
 | `ir.py` | IR data model |
 | `cache.py` | Shared on-disk cache root for the CUDA build and SLA parse |
 | `uplifter.py` | Bytes → instructions → basic blocks → CFG |
@@ -131,6 +131,9 @@ Run the listed end-to-end targets with `make -C test <target>`.
 - Parsed SLEIGH tables are reused within a process and cached on disk across
   runs. `--cold-cache` starts a fresh process and bypasses the saved caches.
 - `recr --docs` lists offline pages. Select a number, approximate name or `all`.
+- Recr accepts `PROGRAM@PROJECT.gpr` for local programs saved by Ghidra
+  11.0 through 12.2 with a matching executable SHA-256. It reads the project
+  index, journal and latest numbered GBF directly in Python.
 - `recr --template` writes reusable C declarations with optional name or glob
   filters. `--plan` reports actual placement as JSON without writing build outputs.
 - Verification passes remain stubs.

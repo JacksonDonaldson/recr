@@ -70,9 +70,11 @@ class CType:
 
 
 class GhidraTypes:
-    def __init__(self, program: ET.Element, target: Target) -> None:
+    def __init__(self, program: ET.Element | None, target: Target) -> None:
         self.target = target
         self.nodes: dict[str, list[ET.Element]] = defaultdict(list)
+        if program is None:
+            return
         for node in program.findall("DATATYPES/*"):
             if node.tag in ("TYPE_DEF", "STRUCTURE", "UNION", "FUNCTION_DEF", "ENUM"):
                 self.nodes[node.get("NAME", "")].append(node)

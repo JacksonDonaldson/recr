@@ -1,0 +1,83 @@
+"""Bind saved Ghidra database declarations to an input image."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Sequence
+from itertools import chain
+
+from ir import Function
+from parsers.base import SplitFunction
+from parsers.ghidra_db import SavedProgram
+from recompiler import x86
+from recompiler.database_types import DatabaseTypes
+from recompiler.exports import Exports, Segment, _declare
+from recompiler.ghidra_types import CType, IDENTIFIER
+from recompiler.target import Target
+
+
+def database_exports(
+    saved: SavedProgram, functions: list[Function], segments: list[Segment], target: Target,
+    *, bias: int, split_functions: Sequence[SplitFunction], imports: dict[str, set[int]],
+    plt_hooks: dict[tuple[str, int], x86.PltHook], dll_imports: dict[str, set[int]],
+) -> Exports:
+    types = DatabaseTypes(saved.database, target, saved.symbols, saved.functions)
+    references = {address - bias for address in saved.references - saved.local_jumps}
+    references.update(split.function.start_address for split in split_functions)
+    result = Exports(defaultdict(list), defaultdict(set), {}, segments, references, target, plt_hooks=plt_hooks)
+    result.local_jumps = {address - bias for address in saved.local_jumps}
+    prototypes: dict[str, set[CType]] = defaultdict(set)
+    split_entries = {id(split.function) for split in split_functions}
+    for fn in chain(functions, (split.function for split in split_functions)):
+        name = fn.name.rpartition("::")[2]
+        if not IDENTIFIER.fullmatch(name):
+            continue
+        result.functions[name].append(fn)
+        key = saved.signatures[fn.name, fn.start_address + bias]
+        hook = types.function(key, name)
+        if hook:
+            entry = name, fn.start_address
+            result.function_declarations[entry] = _declare(name, hook)
+            if hook.assumptions:
+                result.hook_type_assumptions[entry] = hook.assumptions
+        if id(fn) not in split_entries:
+            result.addresses[name].add(fn.start_address)
+            if declaration := types.function(key, name, for_hook=False):
+                prototypes[name].add(declaration)
+
+    for name, address, data_type in saved.labels:
+        address -= bias
+        if not IDENTIFIER.fullmatch(name) or not any(s.start <= address < s.start + s.memory_size for s in segments):
+            continue
+        result.addresses[name].add(address)
+        if data_type is not None and (data := types.data(data_type)):
+            prototypes[name].add(data)
+    for name, addresses in imports.items():
+        result.addresses[name].update(addresses)
+    external_types: dict[str, set[CType | None]] = defaultdict(set)
+    plt_names = {name for name, _ in plt_hooks}
+    for name, keys in saved.externals.items():
+        if not IDENTIFIER.fullmatch(name) or name not in imports and name not in dll_imports:
+            continue
+        for key in keys:
+            if name in plt_names:
+                external_types[name].add(types.function(key, name))
+            if declaration := types.function(key, name, for_hook=False):
+                prototypes[name].add(declaration)
+    result.add_plt_hooks(external_types)
+    for name, choices in prototypes.items():
+        if len(choices) != 1:
+            continue
+        declaration, = choices
+        text = _declare(name, declaration)
+        imported = name
+        if not result.addresses[name] and len(dll_imports.get(name, ())) == 1:
+            imported = f"__imp_{name}"
+            result.addresses[imported].update(dll_imports[name])
+            text = text.replace("extern ", "extern __attribute__((dllimport)) ", 1)
+        elif len(result.addresses[name]) != 1:
+            continue
+        result.declarations[name] = text
+        if declaration.assumptions:
+            result.import_type_assumptions[imported] = declaration.assumptions
+    return result

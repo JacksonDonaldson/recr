@@ -16,7 +16,10 @@ Basic idea:
 Overview:
     1. Disassemble the binary and recover function-level information
         - Recover a list of function entry points, locations in the binary, and lengths.
-        - This is just an export from some arbitrary reverse-engineering tool - define a common format and expect it as input
+        - Use a common representation for reverse-engineering metadata.
+        - Recr also accepts a local saved Ghidra program. Resolve the latest saved database
+          through the project index and decode it read-only, without launching Ghidra.
+          Feed the same function and import metadata to header generation, planning and builds.
         
     2. Uplift each function into a series of instructions
         - Extract code flow and dependency graphs

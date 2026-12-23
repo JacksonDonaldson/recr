@@ -10,6 +10,7 @@ import re
 _ALIASES = {
     "Getting started": ("quickstart", "setup"),
     "Ghidra XML": ("export",),
+    "Saved projects and databases": ("gbf", "repository", "gpr", "ghidra project", "ghidra database"),
     "Build plans": ("plan", "dry run"),
     "Template headers": ("template", "declarations"),
     "Writing hooks": ("examples",),

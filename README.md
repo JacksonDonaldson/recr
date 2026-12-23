@@ -117,10 +117,39 @@ recr --docs ghidra
 recr --docs all
 ```
 
+### Build from a saved Ghidra project
+
+Pass a program name or its project path followed by `@` and the local
+project location. Recr reads the latest saved database directly in Python.
+The reader supports local projects from Ghidra 11.0 through 12.2.
+It checks the input file against Ghidra's recorded SHA-256. See
+`recr --docs project` for supported formats and limitations.
+
+```sh
+recr --template ./program bin/program@analysis.gpr min_int 'global_*' -o api.h
+recr --plan ./program bin/program@analysis.gpr hooks.re.c
+recr ./program bin/program@analysis.gpr hooks.re.c -o ./patched
+```
+
+The optional header contains reusable C declarations. Omit the filters for
+all usable imports. The plan runs placement and prints JSON without writing
+build outputs. Both modes also accept XML and raw manifests.
+
+### Build from XML
+
+Export the matching binary from Ghidra using **File → Export Program → XML**.
+See `recr --docs ghidra` for instructions on reviewing function signatures.
+
+```sh
+recr ./program functions.xml hooks.re.c -o ./patched
+```
+
+Reuse the XML when only the hook source changes.
+
 ### Writing hooks
 
 `recr` compiles a C extension for an x86-32, x86-64, RV32, RV64, Cortex-M3, AArch64, or PowerPC ELF using a
-typed Ghidra XML export. On x86-64, RISC-V, and AArch64, both `codezip` and `recr` accept
+saved Ghidra program or typed XML export. On x86-64, RISC-V, and AArch64, both `codezip` and `recr` accept
 statically and dynamically linked executables, including PIE, and shared objects.
 They translate Ghidra's PIE image base to ELF link-time addresses, which are
 also the addresses printed in receipts and written to patch streams.
@@ -228,7 +257,7 @@ Each hook must match the original function's prototype. Recr uses the
 prototype on the selected Ghidra function entry to declare the original for
 calls from the extension. Ghidra does not always include function prototypes
 in exports. If the prototype is missing, select **Commit Params/Return** in
-Ghidra's Decompiler and export the XML again. Use only actual Ghidra exports.
+Ghidra's Decompiler and save the program. When using XML, export again.
 Never write or modify Ghidra XML by hand or synthesize it with a script.
 Make corrections in Ghidra and re-export. Supply a C
 declaration for other imports with missing or unsupported type metadata.
@@ -358,7 +387,7 @@ functions whose full extent falls outside a single file-backed executable
 region. Enable `-Wfunction-outside-executable-range` to report these skips.
 Recr also skips functions shorter than the target's instruction alignment.
 Enable `-Wskip-short-functions` to report these skips. Recr derives the file
-offset of each retained function from the mapping. If you pass a Ghidra XML export,
+offset of each retained function from the mapping. If you pass a saved program or XML export,
 it supplies the ISA, functions, and C types, so omit `isa` and `functions`
 from the manifest. `symbols` binds additional names to fixed virtual addresses.
 An optional `declaration` supplies the C declaration implicitly visible in
@@ -400,7 +429,7 @@ removal and outlining for every function whose extent overlaps a declared
 range. Recr can use the declared bytes within those extents and preserves
 any unused bytes in the declared ranges. Use `--codezipless` to skip
 compaction and place the extension using only the declared ranges. Hook
-metadata can come from a separate Ghidra XML export in either mode. The
+metadata can come from a saved program or XML in either mode. The
 `--cuda` option requires compaction and is incompatible with `--codezipless`.
 
 ### Cortex-M3 firmware

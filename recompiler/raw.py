@@ -17,6 +17,7 @@ from ir import Function
 from parsers import ghidra_xml
 from parsers.alignment import join_alignment_gaps
 from parsers.base import UNKNOWN_FILE_OFFSET, ParseResult
+from parsers.ghidra_db import SavedProgram
 from parsers.yaml import load_document, parse_functions
 from recompiler.exports import IDENTIFIER, Exports, Segment, read_ghidra_exports
 from recompiler.target import raw_target
@@ -226,7 +227,7 @@ def _check_functions(
 
 def read_raw_input(
     manifest: Path, xml: Path | None = None, *, warn: Callable[[str, str], None] | None = None,
-    codezipless: bool = False,
+    codezipless: bool = False, saved: SavedProgram | None = None,
 ) -> RawInput:
     document = {"functions": {}, **load_document(manifest)}
     path = document.get("binary")
@@ -238,7 +239,10 @@ def read_raw_input(
     else:
         if document["functions"] != {}:
             raise ValueError("supply function records in either the manifest or the Ghidra XML export")
-        if xml.suffix.lower() == ".xml" and xml.is_file():
+        if saved is not None:
+            saved.check_binary(manifest.parent / path)
+            parsed = saved.parsed
+        elif xml.suffix.lower() == ".xml" and xml.is_file():
             parsed, program = ghidra_xml.parse_with_program(str(xml))
         else:
             parsed = parse_re_file(str(xml))
@@ -274,7 +278,7 @@ def read_raw_input(
         )
     else:
         exports = read_ghidra_exports(
-            xml, parsed.functions, segments, target, program=program, split_functions=parsed.split_functions,
+            xml, parsed.functions, segments, target, program=program, saved=saved, split_functions=parsed.split_functions,
         )
     split_entries = {id(split.function) for split in parsed.split_functions}
     for name, address in symbols.items():

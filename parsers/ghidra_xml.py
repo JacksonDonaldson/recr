@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 import re
@@ -175,6 +176,11 @@ def _detect_isa(root: ET.Element) -> str:
     if processor is None:
         raise ParseError("Ghidra XML is missing the PROCESSOR element")
 
+    return processor_isa(processor.attrib)
+
+
+def processor_isa(processor: Mapping[str, str]) -> str:
+    """Map Ghidra language and processor attributes to the decoder name."""
     language = processor.get("LANGUAGE_PROVIDER", "")
     parts = [part.strip().upper() for part in language.split(":")] if language.strip() else []
     if parts and parts[0] == "X86":

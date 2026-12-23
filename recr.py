@@ -45,6 +45,8 @@ from isa.riscv.encoding import UPPER, relative_immediate
 from isa.x86_64 import X86_64ISA
 from optimizers.outliner import FunctionRewrite
 from parsers.alignment import join_alignment_gaps
+from parsers.ghidra_db import read_program
+from parsers.ghidra_project import locate_database, project_directory
 from parsers.yaml import EXTENSIONS as YAML_EXTENSIONS
 from recompiler import compaction_cache, pe as pe_link, powerpc
 from recompiler.compiler import CompilerError, HOOK_PREFIX, compile_rec, import_header, rewrite_hooks
@@ -148,7 +150,7 @@ def _select_hook_function(
     )
 
 
-def _hook_declaration(name: str, function: Function, exports: Exports, *, manifest: bool) -> str:
+def _hook_declaration(name: str, function: Function, exports: Exports, *, manifest: bool, saved: bool = False) -> str:
     key = name, function.start_address
     convention = exports.unsupported_hook_conventions.get(key)
     if convention is not None:
@@ -165,6 +167,12 @@ def _hook_declaration(name: str, function: Function, exports: Exports, *, manife
             "missing-prototype",
             f"raw manifest has no declaration for hook {name!r}. "
             "Add a C function prototype to its 'declaration' field.",
+        )
+    if saved:
+        raise HookError(
+            "missing-prototype",
+            f"Saved Ghidra program has no usable prototype for {function.name!r} at {function.start_address:#x}. "
+            "Check the calling convention, use 'Commit Params/Return' and save the program. See recr --docs project.",
         )
     signature = exports.unsupported_hook_prototypes.get(key)
     if signature is not None:
@@ -315,7 +323,8 @@ def _hook(
             "short-entry-window",
             f"{label} has no {target.jump_size}-byte entry window. Only {end - start} usable bytes from {start:#x}",
         )
-    reference = min((address for address in exports.references if start < address < end), default=None)
+    targets = chain(exports.references, exports.local_jumps)
+    reference = min((address for address in targets if start < address < end), default=None)
     window = f"[{start:#x}, {end:#x})"
     plt_slot = None
     plt = exports.plt_hooks.get((name, entry)) if force and isinstance(binary, ELF) else None
@@ -383,7 +392,7 @@ def _verified_instruction_interiors(
     image: Binary, isa: ISA, parsed: ParseResult, exports: Exports, sources: set[int],
 ) -> set[int]:
     """Check whether scanner hits begin inside uniquely decoded x86 instructions."""
-    known = set(exports.references)
+    known = exports.references | exports.local_jumps
     for addresses in exports.addresses.values():
         known.update(addresses)
     metadata = image.patch_metadata if isinstance(image, PE) else image.loader_metadata if isinstance(image, ELF) else None
@@ -964,7 +973,7 @@ def _build(
     diagnostics: Diagnostics, plan: BuildPlan | None,
 ) -> None:
     if raw is None:
-        parsed = parse_re_file(str(args.re_file))
+        parsed = args.saved.parsed if args.saved else parse_re_file(str(args.re_file))
         image = Binary(args.binary)
         if not isinstance(image, (ELF, PE)):
             raise ValueError(f"expected ELF or PE input at {args.binary}")
@@ -974,7 +983,7 @@ def _build(
         parsed = join_alignment_gaps(image.normalize_export(parsed), image)
         exports = read_exports(
             args.binary, args.re_file, parsed.functions, bias=bias, pe=image if isinstance(image, PE) else None,
-            split_functions=parsed.split_functions,
+            split_functions=parsed.split_functions, saved=args.saved,
         )
     else:
         parsed, exports, image = raw.parsed, raw.exports, raw.binary
@@ -1011,7 +1020,7 @@ def _build(
             if id(function) in split_functions and name not in forced:
                 raise _split_hook_error(name)
             declarations[name] = _hook_declaration(
-                name, function, exports, manifest=args.re_file.suffix.lower() in YAML_EXTENSIONS,
+                name, function, exports, manifest=args.re_file.suffix.lower() in YAML_EXTENSIONS, saved=args.saved is not None,
             )
             _warn_type_assumptions(
                 f"hook {function.name!r} at {function.start_address:#x}",
@@ -1382,7 +1391,7 @@ def main(argv: list[str] | None = None) -> int:
         "--template", action="store_true",
         help="generate a C header, optionally filtering by symbol names or glob patterns",
     )
-    parser.add_argument("re_file", type=Path, nargs="?", metavar="EXPORT", help="Ghidra XML function export")
+    parser.add_argument("re_file", type=Path, nargs="?", metavar="EXPORT", help="Ghidra XML or PROGRAM@PROJECT.gpr")
     if "--template" in argv:
         parser.add_argument("symbols", nargs="*", metavar="SYMBOL")
     else:
@@ -1425,7 +1434,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.receipt or args.patchstream or args.yolopatchstream or args.hook_entry:
                 raise ValueError("--template only writes a C header. Omit receipt, patch stream and hook entry options")
             if (args.input.suffix.lower() in YAML_EXTENSIONS and args.re_file is not None
-                    and args.re_file.suffix.lower() != ".xml"):
+                    and args.re_file.suffix.lower() != ".xml" and "@" not in str(args.re_file)):
                 args.symbols.insert(0, str(args.re_file))
                 args.re_file = None
         if args.codezipless and args.cuda:
@@ -1445,11 +1454,20 @@ def main(argv: list[str] | None = None) -> int:
         if args.cold_cache:
             cache.PERSISTENT = False
         raw = None
+        args.saved = None
+        project = None
         if args.re_file is not None and args.re_file.suffix.lower() != ".xml":
-            raise ValueError(f"the separate function export must be Ghidra XML. Received {args.re_file}")
+            selector = str(args.re_file)
+            if "@" not in selector:
+                raise ValueError(f"the separate function export must be Ghidra XML or PROGRAM@PROJECT.gpr. Received {selector}")
+            project = project_directory(selector.partition("@")[2])
+            args.re_file = locate_database(selector)
+            args.saved = read_program(args.re_file)
         if args.input.suffix.lower() in YAML_EXTENSIONS:
             try:
-                raw = read_raw_input(args.input, args.re_file, warn=diagnostics.warn, codezipless=args.codezipless)
+                raw = read_raw_input(
+                    args.input, args.re_file, warn=diagnostics.warn, codezipless=args.codezipless, saved=args.saved,
+                )
             except (OSError, ValueError) as exc:
                 raise ValueError(f"cannot use raw manifest {args.input}. {exc}") from exc
             args.re_file = args.re_file or args.input
@@ -1457,10 +1475,12 @@ def main(argv: list[str] | None = None) -> int:
         else:
             if args.re_file is None:
                 raise ValueError(
-                    "an ELF or PE input requires a typed Ghidra XML export. "
+                    "an ELF or PE input requires a typed Ghidra XML export or PROGRAM@PROJECT.gpr. "
                     "See recr --docs ghidra for export instructions."
                 )
             args.binary = args.input
+            if args.saved:
+                args.saved.check_binary(args.binary)
         suffix = ".h" if args.template else ".recr"
         args.output = args.output or args.binary.with_name(args.binary.name + suffix)
         inputs = {path.resolve() for path in (args.input, args.binary, args.re_file)}
@@ -1483,6 +1503,10 @@ def main(argv: list[str] | None = None) -> int:
                     f"{patch_file} aliases one of them"
                 )
             destinations.add(resolved)
+        if project is not None:
+            for path in (args.output, args.receipt, args.patchstream, args.yolopatchstream):
+                if path and (path.resolve().is_relative_to(project) or path.resolve() == project.with_suffix(".gpr")):
+                    raise ValueError(f"recr output must be separate from the Ghidra project. Received {path}")
         with TemporaryDirectory(prefix="recr-") as directory:
             if args.plan:
                 plan = BuildPlan()

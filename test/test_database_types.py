@@ -1,0 +1,173 @@
+"""Check C declarations derived from saved Ghidra database records."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+
+from ir import Function
+from parsers.base import ParseResult, SplitFunction
+from parsers.ghidra_db import SavedProgram
+from recompiler.database_exports import database_exports
+from recompiler.database_types import DatabaseTypes
+from recompiler.exports import Segment
+from recompiler.target import X86_32, X86_64, Target
+from recompiler.x86 import PltHook
+
+
+class _Tables:
+    def rows(self, table: str, versions: tuple[int, ...]) -> dict:
+        return {
+            "Calling Conventions": {2: {"Name": "__stdcall"}, 3: {"Name": "__fastcall"}},
+            "Built-in datatypes": {
+                1: {"Name": "int"}, 2: {"Name": "void"}, 3: {"Name": "char"},
+                4: {"Name": "string"}, 5: {"Name": "undefined4"},
+            },
+            "Pointers": {
+                10: {"Data Type ID": 3, "Length": -1},
+                11: {"Data Type ID": 1, "Length": 8},
+                12: {"Data Type ID": 30, "Length": -1},
+                13: {"Data Type ID": 40, "Length": -1},
+                14: {"Data Type ID": -1, "Length": -1},
+                15: {"Data Type ID": 41, "Length": -1},
+                16: {"Data Type ID": 42, "Length": -1},
+                17: {"Data Type ID": 43, "Length": -1},
+            },
+            "Typedefs": {20: {"Data Type ID": 21}, 21: {"Data Type ID": 10}, 22: {"Data Type ID": 22}},
+            "Arrays": {
+                30: {"Data Type ID": 3, "Dimension": 14, "Length": -1},
+                31: {"Data Type ID": 1, "Dimension": 0, "Length": -1},
+                32: {"Data Type ID": 1, "Dimension": 4, "Length": 8},
+                33: {"Data Type ID": 2, "Dimension": 4, "Length": -1},
+            },
+            "Composite Data Types": {
+                40: {"Name": "Record", "Is Union": 0}, 41: {"Name": "Variant", "Is Union": 1},
+                42: {"Name": "Record *", "Is Union": 0},
+            },
+            "Function Definitions": {43: {"Name": "Callback"}},
+        }[table]
+
+
+def _signature(
+    *params: tuple[int | None, int | None], target: Target = X86_64,
+    result: int = 1, flags: int = 0x30, convention: int = 0,
+) -> DatabaseTypes:
+    symbols = {
+        key: {"Symbol Type": 6, "Namespace": 7, "Variable Offset": ordinal, "Datatype": type_id}
+        for key, (ordinal, type_id) in enumerate(params)
+    }
+    symbols[100] = {"Symbol Type": 7, "Namespace": 7}
+    symbols[101] = {"Symbol Type": 6, "Namespace": 8, "Variable Offset": 0, "Datatype": 1}
+    functions = {7: {"Return DataType ID": result, "Flags": flags, "Calling Convention ID": convention}}
+    return DatabaseTypes(_Tables(), target, symbols, functions)
+
+
+def test_database_declarators() -> None:
+    types = _signature((1, 1), (0, 20), result=2, convention=2)
+    assert types.function(7, "f").render("f") == "void f(char *, int)"
+    assert types.function(8, "f") is None
+    for key, expected in {
+        4: "char x[]", 11: "int * x", 12: "char (* x)[14]", 13: "struct Record * x", 14: "void * x",
+        15: "union Variant * x", 17: "struct Callback * x", 30: "char x[14]",
+    }.items():
+        assert types.data(key).render("x") == expected
+    assert types.data(13).tags == {"struct Record"}
+    assert types.data(5).assumptions == {("undefined4", "uint32_t")}
+    assert types.data(0).assumptions == {("undefined", "uint8_t")}
+    assert _signature(target=X86_32).data(11) is None
+    for key in (2, 16, 22, 31, 32, 33, 40, 43, 99):
+        assert types.data(key) is None, key
+    for key in range(100, 164):
+        types.typedefs[key] = {"Data Type ID": key - 1 if key > 100 else 1}
+    assert types.data(162).render() == "int"
+    assert types.data(163) is None
+
+
+@pytest.mark.parametrize("flags", [0, 0x10, 0x30, 0x40])
+def test_database_committed_signatures(flags: int) -> None:
+    assert _signature(flags=flags).function(7, "f").render("f") == "int f(void)"
+    varargs = _signature((0, 10), flags=flags | 1)
+    assert varargs.function(7, "printf").render("printf") == "int printf(char *, ...)"
+    assert varargs.function(7, "printf", for_hook=False).render("printf") == "int printf(const char *, ...)"
+
+
+@pytest.mark.parametrize("flags", [0x20, 0x50, 0x38, 0x31])
+def test_database_rejects_unknown_custom_or_empty_varargs(flags: int) -> None:
+    assert _signature(flags=flags).function(7, "f") is None
+
+
+@pytest.mark.parametrize("params", [
+    [(0, 1), (0, 1)], [(1, 1)], [(None, 1)], [(0, None)], [(0, 2)], [(0, 30)], [(0, 40)],
+])
+def test_database_rejects_incomplete_parameters(params: list[tuple[int | None, int | None]]) -> None:
+    assert _signature(*params).function(7, "f") is None
+
+
+def test_database_rejects_unsupported_abi() -> None:
+    assert _signature(target=X86_32, convention=2).function(7, "f") is None
+    assert _signature(convention=3).function(7, "f") is None
+    windows = replace(X86_64, pe_image_base=0x140000000)
+    assert _signature(target=windows, convention=3).function(7, "f") is not None
+    assert _signature(convention=99).function(7, "f") is None
+    assert _signature(target=X86_32).function(7, "__atomic_load_16") is None
+    assert _signature(result=2).function(7, "__addtf3") is None
+    for result in (30, 40, 99):
+        assert _signature(result=result).function(7, "f") is None
+
+
+@pytest.mark.parametrize("pe", [False, True])
+def test_saved_import_bindings(pe: bool) -> None:
+    target = replace(X86_64, position_independent=True, pe_image_base=0x400000 if pe else None)
+    fn = Function("ns::compute", -1, 0x100, 16)
+    split = SplitFunction(Function("split", -1, 0x120, 8), ((0x120, 0x122), (0x124, 0x128)))
+    types = _signature(result=5, target=target)
+    saved = SavedProgram(
+        database=_Tables(), parsed=ParseResult("x86_64"), symbols={}, functions=types.functions,
+        signatures={("ns::compute", 0x1100): 7, ("split", 0x1120): 7},
+        externals={"imported": [7], "many": [7], "unbound": [7], "bad-name": [7]},
+        labels=[("data", 0x11ff, 1), ("outside", 0x1200, 1), ("bad-name", 0x1101, 1),
+                ("ambiguous", 0x1190, 1), ("ambiguous", 0x1191, 1),
+                ("conflict", 0x1180, 1), ("conflict", 0x1180, 3), ("unbound", 0x1192, None)],
+        references={0x1102, 0x1103}, local_jumps={0x1103}, digest="",
+    )
+    bindings = {"imported": {0x170}, "many": {0x178, 0x180}, "bad-name": {0x188}}
+    result = database_exports(
+        saved, [fn, Function("invalid-name", -1, 0x130, 4)], [Segment(0x100, 256, 256, 5)], target,
+        bias=0x1000, split_functions=[split], imports={} if pe else bindings, plt_hooks={},
+        dll_imports=bindings if pe else {},
+    )
+    assert result.references == {0x102, 0x120} and result.local_jumps == {0x103}
+    assert set(result.declarations) == {"compute", "data", "imported"}
+    assert result.address("compute") == 0x100 and result.address("data") == 0x1ff
+    assert ("split", 0x120) in result.function_declarations and "split" not in result.addresses
+    assert result.hook_type_assumptions["compute", 0x100] == {("undefined4", "uint32_t")}
+    name = "__imp_imported" if pe else "imported"
+    assert result.address(name) == 0x170
+    assert result.import_type_assumptions[name] == {("undefined4", "uint32_t")}
+    assert ("dllimport" in result.declarations["imported"]) == pe
+
+
+def test_saved_plt_hooks() -> None:
+    # 11.x may leave a verified PLT stub unnamed and store its signature
+    # only on the external symbol. A named thunk already has an entry.
+    functions = _signature(result=5).functions
+    functions[8] = {**functions[7], "Return DataType ID": 1}
+    named = Function("<EXTERNAL>::named", -1, 0x120, 16)
+    saved = SavedProgram(
+        database=_Tables(), parsed=ParseResult("x86_64"), symbols={}, functions=functions,
+        signatures={(named.name, 0x120): 8},
+        externals={"stub": [7], "named": [8], "conflict": [7, 8], "missing": [9], "unverified": [7]},
+        labels=[], references=set(), local_jumps=set(), digest="",
+    )
+    imports = {name: {0x110 + 16 * i} for i, name in enumerate(saved.externals)}
+    verified = {(name, addr): PltHook(addr + 4, addr + 0x100) for name, (addr,) in imports.items()
+                if name != "unverified"}
+    result = database_exports(
+        saved, [named], [], X86_64, bias=0, split_functions=[], imports=imports, plt_hooks=verified, dll_imports={},
+    )
+    assert set(result.function_declarations) == {("stub", 0x110), ("named", 0x120)}
+    assert result.functions["named"] == [named]
+    stub, = result.functions["stub"]
+    assert (stub.name, stub.start_address, stub.length) == ("<EXTERNAL>::stub", 0x110, 10)
+    assert result.hook_type_assumptions["stub", 0x110] == {("undefined4", "uint32_t")}

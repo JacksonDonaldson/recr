@@ -1,0 +1,244 @@
+"""Compare saved program metadata with an independent Ghidra XML export."""
+
+from __future__ import annotations
+
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+from shutil import copyfile
+import subprocess
+
+import pytest
+import yaml
+
+import recr
+from binary.binary import Binary
+from parsers import ghidra_xml
+from parsers.gbf import Database
+from parsers.ghidra_db import read_program
+from parsers.ghidra_project import locate_database
+from recompiler.exports import read_exports
+
+
+@pytest.fixture(scope="module")
+def sample_elf(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    # Ghidra 11.0 cannot import DWARF 5. Keep the common test build unchanged.
+    binary = tmp_path_factory.mktemp("project-input") / "sample"
+    subprocess.run([
+        "gcc", "-m64", "-O0", "-gdwarf-4", "-fno-pie", "-no-pie", "-fcf-protection=branch",
+        "-Wl,-z,ibtplt,-z,relro", Path(__file__).with_name("sample.c"), "-o", binary,
+    ], check=True)
+    return binary
+
+
+@pytest.fixture(scope="module")
+def project(tmp_path_factory: pytest.TempPathFactory, sample_elf: Path) -> tuple[str, Path]:
+    root = tmp_path_factory.mktemp("ghidra-project")
+    xml = root / "sample.xml"
+    # Headless compiles the entire script directory. The prototype script
+    # uses a decompiler API unavailable in 11.0.
+    scripts = root / "scripts"
+    scripts.mkdir()
+    copyfile(Path(__file__).parent / "ghidra_scripts/ExportGhidraXml.java", scripts / "ExportGhidraXml.java")
+    headless = Path(os.environ.get("GHIDRA_HOME", "~/opt/ghidra")).expanduser() / "support/analyzeHeadless"
+    subprocess.run([
+        headless, root, "saved/bin", "-import", sample_elf,
+        "-scriptPath", scripts,
+        "-postScript", "ExportGhidraXml.java", xml,
+    ], check=True)
+    assert xml.is_file(), "Ghidra failed to export the reference XML. Check the headless script log."
+    return f"bin/sample@{root}/saved.gpr", xml
+
+
+def test_saved_build(project, sample_elf: Path, tmp_path: Path, monkeypatch, capsys) -> None:
+    selector, xml = project
+    db = locate_database(selector)
+    before = sha256(db.read_bytes()).hexdigest()
+    monkeypatch.delenv("GHIDRA_HOME", raising=False)
+    monkeypatch.delenv("JAVA_HOME", raising=False)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+
+    def no_java(command, *args, **kwargs):
+        assert Path(command[0]).name not in ("java", "analyzeHeadless")
+        return run(command, *args, **kwargs)
+
+    run = subprocess.run
+    monkeypatch.setattr(subprocess, "run", no_java)
+    binary = str(sample_elf)
+    header = tmp_path / "api.h"
+    names = ["min_int", "global_string"]
+    assert recr.main(["--template", binary, selector, *names, "-o", str(header)]) == 0
+    contents = header.read_text()
+    assert "extern int min_int(int, int);" in contents and "global_string" in contents
+    assert "main(" not in contents
+    xml_header = tmp_path / "xml.h"
+    assert recr.main(["--template", binary, str(xml), *names, "-o", str(xml_header)]) == 0
+    assert xml_header.read_text() == contents
+    source = tmp_path / "hooks.re.c"
+    source.write_text('#include "api.h"\nint @min_int(int a, int b) { return a; }')
+    patched = tmp_path / "out"
+    args = [binary, selector, str(source), "-o", str(patched)]
+    capsys.readouterr()
+    assert recr.main(["--plan", *args]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["success"] and "min_int" in report["replacements"]
+    assert not patched.exists()
+    assert recr.main(args) == 0
+    reference = tmp_path / "xml.out"
+    assert recr.main([binary, str(xml), str(source), "-o", str(reference)]) == 0
+    assert patched.read_bytes() == reference.read_bytes()
+    assert sha256(db.read_bytes()).hexdigest() == before
+
+
+def test_project_identity(project, sample_elf: Path, tmp_path: Path, capsys) -> None:
+    selector, _ = project
+    source, output, receipt = [tmp_path / name for name in ("hook.re.c", "out", "receipt")]
+    source.write_text("int @min_int(int a, int b) { return a; }")
+    binary = tmp_path / "sample"
+    original = sample_elf.read_bytes()
+    binary.write_bytes(original)
+    args = [str(binary), selector, str(source), "-o", str(output), "-r", str(receipt)]
+    assert recr.main(args) == 0
+    output.write_bytes(b"previous")
+    receipt.write_bytes(b"receipt")
+    binary.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+    assert recr.main(args) == 1
+    assert "SHA-256" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == (b"previous", b"receipt")
+
+
+def test_saved_metadata(project, sample_elf: Path) -> None:
+    selector, xml = project
+    db = locate_database(selector)
+    saved = read_program(db)
+    expected = ghidra_xml.parse(str(xml))
+    parsed = saved.parsed
+    assert parsed.isa == expected.isa == "x86_64"
+    assert parsed.image_base == expected.image_base
+
+    def functions(records):
+        return sorted((f.name, f.start_address, f.length) for f in records)
+
+    assert functions(parsed.functions) == functions(expected.functions)
+    assert sorted((s.function.name, s.ranges) for s in parsed.split_functions) == sorted(
+        (s.function.name, s.ranges) for s in expected.split_functions
+    )
+    actual = read_exports(sample_elf, db, parsed.functions, saved=saved, split_functions=parsed.split_functions)
+    exported = read_exports(sample_elf, xml, expected.functions, split_functions=expected.split_functions)
+    # 11.x records explicit return storage for main, which XML omits.
+    # On this LP64 fixture the database resolves size_t to its underlying type.
+    declarations = {}
+    for entry, text in exported.function_declarations.items():
+        if entry[0] == "main" and saved.functions[saved.signatures[entry]]["Flags"] & 0x08:
+            assert entry not in actual.function_declarations
+            continue
+        declarations[entry] = text.replace("size_t", "unsigned long")
+    assert actual.function_declarations == declarations
+    assert actual.addresses["min_int"] <= actual.references
+    assert actual.local_jumps == saved.local_jumps
+    assert actual.local_jumps.isdisjoint(actual.references)
+    assert actual.local_jumps | actual.references >= saved.references
+    assert actual.target == exported.target
+
+
+def test_saved_external_boundary(project, sample_elf: Path, tmp_path: Path, monkeypatch, capsys) -> None:
+    selector, _ = project
+    saved = read_program(locate_database(selector))
+    key = next(k for (name, _), k in saved.signatures.items() if name == "min_int")
+    entry = saved.symbols[key]["Address"]
+    rows = Database.rows
+    length = 1
+
+    def with_external(db, table, versions):
+        records = rows(db, table, versions)
+        if table == "Memory Blocks":
+            records[-1] = {"Name": "EXTERNAL", "Permissions": 6, "Start Address": entry - 1, "Length": length}
+        return records
+
+    monkeypatch.setattr(Database, "rows", with_external)
+    hook, binary, receipt = [tmp_path / name for name in ("hook.re.c", "out", "receipt")]
+    hook.write_text("int @min_int(int a, int b) { return a; }")
+    args = [str(sample_elf), selector, str(hook), "-o", str(binary), "-r", str(receipt)]
+    assert recr.main(args) == 0
+    before = binary.read_bytes(), receipt.read_bytes()
+    length = 2
+    assert recr.main(args) == 1
+    assert "hook 'min_int' must match exactly one original function, found 0" in capsys.readouterr().err
+    assert (binary.read_bytes(), receipt.read_bytes()) == before
+
+
+def test_saved_raw(project, sample_elf: Path, tmp_path: Path, capsys) -> None:
+    selector, _ = project
+    image = tmp_path / "raw"
+    image.write_bytes(sample_elf.read_bytes())
+    manifest = tmp_path / "raw.yaml"
+    manifest.write_text(yaml.safe_dump({
+        "binary": image.name, "isa": "x86_64",
+        "regions": [dict(start_address=0x400000, file_offset=0, length=image.stat().st_size)],
+    }))
+    args = ["--template", str(manifest), selector, "min_*"]
+    assert recr.main(args) == 0
+    header = (tmp_path / "raw.h").read_text()
+    assert "min_int(" in header and "main(" not in header
+    image.write_bytes(image.read_bytes() + b"x")
+    assert recr.main(args) == 1
+    assert "SHA-256" in capsys.readouterr().err
+    assert (tmp_path / "raw.h").read_text() == header
+
+
+def test_saved_outputs(project, sample_elf: Path, capsys) -> None:
+    selector, _ = project
+    marker = Path(selector.partition("@")[2])
+    for path in (marker, marker.with_suffix(".rep") / "recr.h"):
+        assert recr.main(["--template", str(sample_elf), selector, "-o", str(path)]) == 1
+        assert "separate from the Ghidra project" in capsys.readouterr().err
+
+
+def test_branching_replacement(project, sample_elf: Path, tmp_path: Path, capsys) -> None:
+    selector, xml = project
+    source = tmp_path / "hook.re.c"
+    source.write_text("int @divide_safe(int a, int b) { return a; }")
+    binary = tmp_path / "out"
+    receipt = tmp_path / "receipt"
+    args = [str(source), "-o", str(binary), "-r", str(receipt)]
+    assert recr.main([str(sample_elf), str(xml), *args]) == 0
+    expected = binary.read_bytes()
+    assert recr.main([str(sample_elf), selector, *args]) == 0
+    assert binary.read_bytes() == expected
+
+    # An explicit manifest entry at the same destination must still protect the body.
+    saved = read_program(locate_database(selector))
+    f = next(f for f in saved.parsed.functions if f.name == "divide_safe")
+    dest = min(a for a in saved.references if f.start_address + 5 <= a < f.start_address + f.length)
+    manifest = tmp_path / "raw.yaml"
+    manifest.write_text(yaml.safe_dump({
+        "binary": str(sample_elf), "isa": "x86_64", "entry_points": [dest],
+        "regions": [dict(start_address=0x400000, file_offset=0, length=sample_elf.stat().st_size)],
+    }))
+    before = receipt.read_bytes()
+    assert recr.main([str(manifest), selector, *args]) == 1
+    assert f"reference into replacement body of 'divide_safe' at {dest:#x}" in capsys.readouterr().err
+    assert binary.read_bytes() == expected and receipt.read_bytes() == before
+
+
+def test_saved_entry_target(project, sample_elf: Path, tmp_path: Path, monkeypatch, capsys) -> None:
+    selector, _ = project
+    saved = read_program(locate_database(selector))
+    fn = next(f for f in saved.parsed.functions if f.name == "min_int")
+    monkeypatch.setattr(recr, "read_program", lambda path: saved)
+    hook, binary, receipt = [tmp_path / name for name in ("hook.re.c", "out", "receipt")]
+    hook.write_text("int @@min_int(int a, int b) { return a; }")
+    args = [str(sample_elf), selector, str(hook), "-o", str(binary), "-r", str(receipt)]
+    start = fn.start_address
+    if Binary(sample_elf).read(start, 4) == bytes.fromhex("f3 0f 1e fa"):
+        start += 4
+    saved.local_jumps.add(start)
+    assert recr.main(args) == 0
+    binary.write_bytes(b"original")
+    receipt.write_bytes(b"old")
+    saved = read_program(locate_database(selector))
+    saved.local_jumps.add(start + 1)
+    assert recr.main(args) == 1
+    assert "reference into its entry window" in capsys.readouterr().err
+    assert (binary.read_bytes(), receipt.read_bytes()) == (b"original", b"old")
