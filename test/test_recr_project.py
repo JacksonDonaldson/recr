@@ -51,6 +51,14 @@ def project(tmp_path_factory: pytest.TempPathFactory, sample_elf: Path) -> tuple
     return f"bin/sample@{root}/saved.gpr", xml
 
 
+def _expected_output(sample: Path, delta: int) -> bytes:
+    # GBF-only references can change compaction and placement. Compare the
+    # effect of the hook on the sample's total and all other printed fields.
+    first, rest = subprocess.check_output([sample], timeout=5).split(b" ", 1)
+    total = int(first.removeprefix(b"total="))
+    return f"total={total + delta} ".encode() + rest
+
+
 def test_saved_build(project, sample_elf: Path, tmp_path: Path, monkeypatch, capsys) -> None:
     selector, xml = project
     db = locate_database(selector)
@@ -76,7 +84,7 @@ def test_saved_build(project, sample_elf: Path, tmp_path: Path, monkeypatch, cap
     assert recr.main(["--template", binary, str(xml), *names, "-o", str(xml_header)]) == 0
     assert xml_header.read_text() == contents
     source = tmp_path / "hooks.re.c"
-    source.write_text('#include "api.h"\nint @min_int(int a, int b) { return a; }')
+    source.write_text('#include "api.h"\nint @min_int(int a, int b) { return b; }')
     patched = tmp_path / "out"
     args = [binary, selector, str(source), "-o", str(patched)]
     capsys.readouterr()
@@ -87,7 +95,8 @@ def test_saved_build(project, sample_elf: Path, tmp_path: Path, monkeypatch, cap
     assert recr.main(args) == 0
     reference = tmp_path / "xml.out"
     assert recr.main([binary, str(xml), str(source), "-o", str(reference)]) == 0
-    assert patched.read_bytes() == reference.read_bytes()
+    expected = _expected_output(sample_elf, 9 - 4)
+    assert subprocess.check_output([patched], timeout=5) == subprocess.check_output([reference], timeout=5) == expected
     assert sha256(db.read_bytes()).hexdigest() == before
 
 
@@ -203,9 +212,12 @@ def test_branching_replacement(project, sample_elf: Path, tmp_path: Path, capsys
     receipt = tmp_path / "receipt"
     args = [str(source), "-o", str(binary), "-r", str(receipt)]
     assert recr.main([str(sample_elf), str(xml), *args]) == 0
-    expected = binary.read_bytes()
+    # divide_safe(42, 6) and divide_safe(1, 0) now contribute 42 + 1.
+    expected = _expected_output(sample_elf, 42 + 1 - 7)
+    assert subprocess.check_output([binary], timeout=5) == expected
     assert recr.main([str(sample_elf), selector, *args]) == 0
-    assert binary.read_bytes() == expected
+    assert subprocess.check_output([binary], timeout=5) == expected
+    patched = binary.read_bytes()
 
     # An explicit manifest entry at the same destination must still protect the body.
     saved = read_program(locate_database(selector))
@@ -219,7 +231,7 @@ def test_branching_replacement(project, sample_elf: Path, tmp_path: Path, capsys
     before = receipt.read_bytes()
     assert recr.main([str(manifest), selector, *args]) == 1
     assert f"reference into replacement body of 'divide_safe' at {dest:#x}" in capsys.readouterr().err
-    assert binary.read_bytes() == expected and receipt.read_bytes() == before
+    assert binary.read_bytes() == patched and receipt.read_bytes() == before
 
 
 def test_saved_entry_target(project, sample_elf: Path, tmp_path: Path, monkeypatch, capsys) -> None:

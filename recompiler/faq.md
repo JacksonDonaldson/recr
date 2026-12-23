@@ -134,14 +134,17 @@ to the original entry still reach the hook. See `recr --docs space`.
 ### Select the intended function
 
 Use the last part of a qualified name, for example `@transform` for
-`codec::transform`. When exactly two entries match and the shorter one
-is under eight bytes, recr selects the longer one. Enable
+`codec::transform`. With saved projects, recr follows explicit local
+thunk chains and hooks the underlying function. Entries that converge on
+one body count as one target. For XML, when exactly two entries match
+and the shorter one is under eight bytes, recr selects the longer one. Enable
 `-Wignoring-thunk-function` to see that choice.
 
 If several entries match, inspect the addresses. With an independently
 verified entry you can use an @@ definition together with
 `--hook-entry transform=0x401000`. The address must match an exported
-entry. Calls from the extension use that selected original.
+entry. With saved projects, recr selects the named entry first, then
+follows its thunk chain. Calls from the extension use the selected original.
 
 ### Understand forced hooks
 
@@ -463,10 +466,13 @@ binary, XML, source and exact command when comparing attempts.
 
 Control diagnostics and distinguish uncertain matches from hard errors.
 
-Recr enables three warnings by default.
+Recr enables four warnings by default.
 
 - `-Wundefined-type` indicates an unsigned integer assumption for a
   Ghidra undefined type used by a hook or import. Check the actual ABI.
+- `-Wparameter-storage` reports a known difference between a saved
+  parameter location and the compiler ABI for a hook. See
+  `recr --docs project` for the checks and their limits.
 - `-Wraw-pie` identifies load-time fixups in raw builds of x86-64,
   AArch64 or RISC-V PIEs and shared objects. Prefer direct ELF input.
 - `-Wreplacement-reference` identifies possible references into a
@@ -608,6 +614,39 @@ the check fails, find the exact original file or analyze the intended build.
 The digest identifies the input file. It cannot detect manual edits to
 program memory inside Ghidra. Check the memory map and any edits yourself.
 
+### Thunks and parameter locations
+
+If `alias` forwards through a second thunk to `body`, a hook on `alias`
+patches `body`. Calls that enter `body` directly also reach the hook.
+Calling the original through an unambiguous alias from the extension uses
+the same trampoline. Two hooks on the same body conflict. External symbols
+have no local body, so import hooks still require a suitable local stub.
+
+When Ghidra saves an explicit register or stack slot for a scalar or pointer
+parameter, recr compares it with the expected location for the compiler's
+target ABI. For example, a first integer parameter in RSI instead of RDI
+on System V AMD64 triggers `-Wparameter-storage`. Check the prototype,
+calling convention and compiler flags. Use `-Werror=parameter-storage` to
+stop on a mismatch.
+
+Ghidra often leaves dynamic storage unassigned. Recr skips unknown
+locations and layouts it cannot model, including compound storage.
+Silencing the warning does not enable unsupported custom storage.
+
+### Cross-references and free space
+
+Recr combines the saved database's incoming references with its binary
+scan. Either can keep a function live. A saved reference to an interior
+address also protects the function from outlining. A destination whose
+source is unavailable stays protected. The database can therefore leave
+less free space than an XML export of the same program.
+
+Local direct jumps still protect the hook entry window. They disappear
+with a fully replaced body when all references to that destination are
+proven local jumps. Other references can prevent reclaiming the body.
+Raw manifest free ranges must avoid saved reference destinations and
+referenced functions.
+
 ### If a declaration or hook is missing
 
 Inspect the function and callers in Ghidra or through a trusted Ghidra
@@ -619,10 +658,7 @@ The reader supports local programs saved by Ghidra 11.0 through 12.2.
 It expects ordinary RAM addresses and checks table versions before use.
 Newer releases may work if they retain the same formats. Recr skips
 unsupported declarations, including custom parameter storage, by-value
-aggregates and unsupported calling conventions. Database references can
-include destinations absent from XML. Ordinary direct jumps within one
-function still protect its entry, but disappear on full replacement. Other
-references can prevent reclaiming a body.
+aggregates and unsupported calling conventions.
 Review the diagnostic and the references in Ghidra before changing a hook.
 
 For unsupported schemas, packed projects, server-only programs or missing

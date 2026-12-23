@@ -13,6 +13,7 @@ from recompiler import x86
 from recompiler.database_types import DatabaseTypes
 from recompiler.exports import Exports, Segment, _declare
 from recompiler.ghidra_types import CType, IDENTIFIER
+from recompiler.parameter_storage import ParameterStorage
 from recompiler.target import Target
 
 
@@ -26,23 +27,30 @@ def database_exports(
     references.update(split.function.start_address for split in split_functions)
     result = Exports(defaultdict(list), defaultdict(set), {}, segments, references, target, plt_hooks=plt_hooks)
     result.local_jumps = {address - bias for address in saved.local_jumps}
+    result.parameter_storage = ParameterStorage(saved, types, bias)
     prototypes: dict[str, set[CType]] = defaultdict(set)
     split_entries = {id(split.function) for split in split_functions}
-    for fn in chain(functions, (split.function for split in split_functions)):
+    by_entry = {f.start_address: f for f in chain(functions, (s.function for s in split_functions))}
+    result.thunk_targets = {
+        entry - bias: by_entry.get(destination - bias) for entry, destination in saved.thunk_targets.items()
+    }
+    for fn in by_entry.values():
         name = fn.name.rpartition("::")[2]
         if not IDENTIFIER.fullmatch(name):
             continue
         result.functions[name].append(fn)
         key = saved.signatures[fn.name, fn.start_address + bias]
-        hook = types.function(key, name)
-        if hook:
-            entry = name, fn.start_address
+        body = result.thunk_targets.get(fn.start_address, fn)
+        # Runtime helpers have additional ABI checks based on the real name.
+        target_name = body.name.rpartition("::")[2] if body is not None else name
+        if body is not None and (hook := types.function(key, target_name)):
+            entry = name, body.start_address
             result.function_declarations[entry] = _declare(name, hook)
             if hook.assumptions:
                 result.hook_type_assumptions[entry] = hook.assumptions
         if id(fn) not in split_entries:
             result.addresses[name].add(fn.start_address)
-            if declaration := types.function(key, name, for_hook=False):
+            if declaration := types.function(key, target_name, for_hook=False):
                 prototypes[name].add(declaration)
 
     for name, address, data_type in saved.labels:

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 
-from ir import Function
+from ir import Address, Function, Reference
 from parsers.base import UNKNOWN_FILE_OFFSET, ParseError, ParseResult, SplitFunction
 from parsers.gbf import Database
 from parsers.ghidra_xml import is_switch_case, processor_isa
@@ -26,10 +26,36 @@ class SavedProgram:
     references: set[int]
     local_jumps: set[int]
     digest: str
+    reference_sources: dict[int, set[int | None]] = field(default_factory=dict)
+    thunk_targets: dict[int, int] = field(default_factory=dict)
+    language: str = ""
 
     def check_binary(self, binary: Path) -> None:
         if sha256(binary.read_bytes()).hexdigest() != self.digest:
             raise ParseError(f"Ghidra saved program SHA-256 does not match {binary}. Select the original input build")
+
+    def seed_references(self, functions: list[Function], bias: int) -> frozenset[int]:
+        """Seed the uplifter's incoming edges and protect interior destinations from outlining."""
+        targets = sorted(self.references - self.local_jumps)
+        interiors = set()
+        for function in functions:
+            start = function.start_address + bias
+            lo = bisect_left(targets, start)
+            hi = bisect_left(targets, start + function.length, lo)
+            if lo == hi:
+                continue
+            known = set(function.incoming_references)
+            for destination in targets[lo:hi]:
+                if destination != start:
+                    interiors.add(function.start_address)
+                to = Address.absolute(destination - bias)
+                for source in self.reference_sources.get(destination) or (None,):
+                    origin = Address.unknown_nonlocal() if source is None else Address.absolute(source - bias)
+                    ref = Reference(origin, to)
+                    if ref not in known:
+                        function.incoming_references.append(ref)
+                        known.add(ref)
+        return frozenset(interiors)
 
 
 class _Addresses:
@@ -66,35 +92,63 @@ def _qualified_name(symbols: dict, key: int) -> str:
     return "::".join(reversed(parts))
 
 
-def _local_jumps(record: dict, addresses: _Addresses, function: Function) -> bool:
-    # A plain RefListV0 record has an eight-byte source, flags, type and
-    # operand index. Only default primary direct jumps have this exact form.
-    # Keep extended, user-defined, out-of-line and mixed lists protected.
+def _incoming(db: Database, key: int, record: dict, addresses: _Addresses) -> tuple[set[int | None], bool]:
+    """Return sources and whether every record describes a plain primary direct jump."""
     data = record.get("Ref Data")
-    if not data or len(data) != 11 * record["Number of Refs"]:
-        return False
-    for offset in range(0, len(data), 11):
-        if data[offset + 8:offset + 10] not in (b"\x02\x01", b"\x02\x02"):
-            return False
-        source = addresses.decode(int.from_bytes(data[offset:offset + 8], "big", signed=True))
-        if source is None or not function.start_address <= source < function.start_address + function.length:
-            return False
-    return True
+    count = record.get("Number of Refs", 0)
+    if data is None:
+        table = f"BigRefList_{key:x}"
+        if not db.has_table(table):
+            return {None}, False
+        rows = db.rows(table, (1,))
+        sources = {addresses.decode(row["Address"]) for row in rows.values()}
+        if not rows or len(rows) != count:
+            sources.add(None)
+        # Keep out-of-line lists protected even when the sources are local.
+        return sources, False
+
+    sources = set()
+    jumps = True
+    offset = 0
+    for _ in range(count):
+        if offset + 11 > len(data):
+            return sources | {None}, False
+        source = int.from_bytes(data[offset:offset + 8], "big", signed=True)
+        flags, kind = data[offset + 8:offset + 10]
+        sources.add(addresses.decode(source))
+        jumps &= flags == 2 and kind in (1, 2)
+        # RefListV0 appends a symbol ID, then one offset or shift value.
+        offset += 11
+        if flags & 0x08:
+            offset += 8
+        if flags & 0x14:
+            offset += 8
+    if not sources or offset != len(data):
+        return sources | {None}, False
+    return sources, jumps
 
 
-def _references(db: Database, addresses: _Addresses, functions: list[Function]) -> tuple[set[int], set[int]]:
-    targets, protected = set(), set()
+def _references(
+    db: Database, addresses: _Addresses, functions: list[Function],
+) -> tuple[dict[int, set[int | None]], set[int]]:
+    incoming = defaultdict(set)
+    protected = set()
     starts = [f.start_address for f in functions]
     for key, record in db.rows("TO REFS", (1,)).items():
         target = addresses.decode(key)
         if target is None:
             continue
-        targets.add(target)
+        sources, jumps = _incoming(db, key, record, addresses)
+        incoming[target].update(sources)
         index = bisect_right(starts, target) - 1
-        if (index < 0 or target >= starts[index] + functions[index].length
-                or not _local_jumps(record, addresses, functions[index])):
+        if not jumps or index < 0:
             protected.add(target)
-    return targets, targets - protected
+            continue
+        start = starts[index]
+        end = start + functions[index].length
+        if target >= end or any(source is None or not start <= source < end for source in sources):
+            protected.add(target)
+    return dict(incoming), incoming.keys() - protected
 
 
 def _program(db: Database) -> SavedProgram:
@@ -132,6 +186,8 @@ def _program(db: Database) -> SavedProgram:
     symbols = db.rows("Symbols", (3, 4, 5))
     functions = db.rows("Function Data", (3,))
     thunks = db.rows("Thunk Functions", (0,))
+    thunk_targets = {}
+    thunk_edges = {}
     signatures = {}
     externals = defaultdict(list)
     entries = set()
@@ -154,6 +210,19 @@ def _program(db: Database) -> SavedProgram:
                 raise ParseError(f"circular Ghidra thunk chain at {entry:#x}")
             seen.add(target)
             target = thunks[target]["Linked Function ID"]
+            if target not in functions:
+                raise ParseError(f"missing Ghidra thunk target {target} at {entry:#x}")
+            if len(seen) == 1:
+                direct = addresses.decode(symbols[target]["Address"])
+                if direct is not None:
+                    thunk_edges[entry] = direct
+        # An external symbol supplies a prototype but has no patchable
+        # address. Keep such calls on their local import stub.
+        if target != key and symbols[target]["Address"] >> 60 != 5:
+            destination = addresses.decode(symbols[target]["Address"])
+            if destination is None:
+                raise ParseError(f"unsupported Ghidra thunk target address space at {entry:#x}")
+            thunk_targets[entry] = destination
         if symbol["Name"]:
             name = _qualified_name(symbols, key)
         elif symbols[target]["Address"] >> 60 == 5:
@@ -188,11 +257,20 @@ def _program(db: Database) -> SavedProgram:
         address = addresses.decode(record["Address"])
         if address is not None:
             labels.append((record["Name"], address, data.get(record["Address"], {}).get("Data Type ID")))
-    references, local_jumps = _references(db, addresses, parsed.functions)
+    sources, local_jumps = _references(db, addresses, parsed.functions)
+    # The binary scan may miss an indirect jump to an intermediate thunk.
+    # Preserve each local hop, including chains ending at an external symbol.
+    for entry, direct in thunk_edges.items():
+        sources.setdefault(direct, set()).add(entry)
+        local_jumps.discard(direct)
+    references = set(sources)
     if isa == "cortex_m3":
         entries.update(address for _, address, _ in labels)
         parsed.thumb_entry_points = frozenset(address & ~1 for address in entries | references)
-    return SavedProgram(db, parsed, symbols, functions, signatures, externals, labels, references, local_jumps, digest.lower())
+    return SavedProgram(
+        db, parsed, symbols, functions, signatures, externals, labels, references, local_jumps, digest.lower(),
+        reference_sources=sources, thunk_targets=thunk_targets, language=language,
+    )
 
 
 def read_program(path: Path) -> SavedProgram:

@@ -25,6 +25,11 @@ suite against a clean checkout of the index when a change spans several files.
 Update “Current state” when a listed capability, restriction, test target,
 or stub changes.
 
+At the end of every feature implementation, request an independent review
+from a new subagent with clean context (`fork_turns="none"`). Give the reviewer
+the requirements and the changes to inspect. Evaluate the findings, fix
+confirmed issues and rerun affected tests before reporting completion.
+
 ## Non-negotiable constraints
 
 - Binary semantics must not change.
@@ -126,14 +131,18 @@ Run the listed end-to-end targets with `make -C test <target>`.
   for a Ghidra undefined type. It also enables `-Wraw-pie` for load-time
   fixups in raw builds of x86-64, AArch64 and RISC-V PIEs and shared
   objects and `-Wreplacement-reference` for uncertain matches in reclaimed
-  hook bodies. Other tool warnings are opt-in.
+  hook bodies. With saved programs, `-Wparameter-storage` warns by default
+  about known differences between hook parameter locations and the compiler ABI.
+  Other tool warnings are opt-in.
   Recr forwards compiler and linker diagnostics and supports `-Werror`.
 - Parsed SLEIGH tables are reused within a process and cached on disk across
   runs. `--cold-cache` starts a fresh process and bypasses the saved caches.
 - `recr --docs` lists offline pages. Select a number, approximate name or `all`.
 - Recr accepts `PROGRAM@PROJECT.gpr` for local programs saved by Ghidra
   11.0 through 12.2 with a matching executable SHA-256. It reads the project
-  index, journal and latest numbered GBF directly in Python.
+  index, journal and latest numbered GBF directly in Python. Compaction merges
+  saved references with scanned references. Hooks follow explicit local thunk
+  chains to their terminal functions.
 - `recr --template` writes reusable C declarations with optional name or glob
   filters. `--plan` reports actual placement as JSON without writing build outputs.
 - Verification passes remain stubs.
@@ -310,6 +319,7 @@ make -C test e2e-aarch64
 ## Definition of done
 
 - [ ] Relevant tests added or updated
+- [ ] Independent clean-context review completed for feature implementations
 - [ ] No change to binary semantics or layout constraints
 - [ ] Encoding/relocation failures are rejected, not assumed safe
 - [ ] IR and ISA docs updated if their contract changed

@@ -64,6 +64,7 @@ __version__ = "11"
 
 IGNORING_THUNK_FUNCTION = "ignoring-thunk-function"
 UNDEFINED_TYPE = "undefined-type"
+PARAMETER_STORAGE = "parameter-storage"
 RAW_PIE = "raw-pie"
 REPLACEMENT_REFERENCE = "replacement-reference"
 RECR_WARNINGS = {
@@ -72,6 +73,7 @@ RECR_WARNINGS = {
     SKIP_SHORT_FUNCTIONS: "a raw function is shorter than the target instruction alignment",
     IGNORING_THUNK_FUNCTION: "a short hook candidate is ignored as a presumed thunk",
     UNDEFINED_TYPE: "a Ghidra undefined type is treated as an unsigned integer (enabled by default)",
+    PARAMETER_STORAGE: "a saved hook parameter location differs from the compiler ABI (enabled by default)",
     RAW_PIE: "a raw ELF extension requires a load-time relocation (enabled by default)",
     REPLACEMENT_REFERENCE: "a possible reference into a reclaimed hook body (enabled by default)",
 }
@@ -117,19 +119,31 @@ class HookError(ValueError):
 
 def _select_hook_function(
     name: str, functions: list[Function], diagnostics: Diagnostics,
-    *, at: int | None = None,
+    *, at: int | None = None, thunk_targets: dict[int, Function | None] | None = None,
 ) -> tuple[Function, Function | None]:
     if at is not None:
         matches = [function for function in functions if function.start_address == at]
-        if len(matches) == 1:
-            return matches[0], None
-        raise HookError(
-            "ambiguous-name" if matches else "unmatched-name",
-            f"hook {name!r} must match exactly one original function at {at:#x}, found {len(matches)}",
-        )
-    if len(functions) == 1:
+        if len(matches) != 1:
+            raise HookError(
+                "ambiguous-name" if matches else "unmatched-name",
+                f"hook {name!r} must match exactly one original function at {at:#x}, found {len(matches)}",
+            )
+        functions = matches
+    if thunk_targets is not None:
+        bodies = {}
+        for function in functions:
+            body = thunk_targets.get(function.start_address, function)
+            if body is None:
+                raise HookError(
+                    "missing-thunk-target",
+                    f"hook {name!r} at {function.start_address:#x} has no mapped Ghidra thunk target",
+                )
+            bodies[body.start_address] = body
+        if len(bodies) == 1:
+            return next(iter(bodies.values())), None
+    elif len(functions) == 1:
         return functions[0], None
-    if len(functions) == 2:
+    elif len(functions) == 2:
         shorter, longer = sorted(functions, key=lambda function: function.length)
         if shorter.length < 8 and shorter.length < longer.length and shorter.start_address != longer.start_address:
             diagnostics.warn(
@@ -148,6 +162,25 @@ def _select_hook_function(
         "ambiguous-name" if functions else "unmatched-name",
         f"hook {name!r} must match exactly one original function, found {len(functions)}. {detail}",
     )
+
+
+def _thunk_imports(exports: Exports, selected: Mapping[str, Function], names: set[str]) -> dict[str, str]:
+    """Route imports of a hooked body and its explicit aliases through one trampoline."""
+    if not exports.thunk_targets:
+        return {}
+    hooks = {function.start_address: name for name, function in selected.items()}
+    originals = {}
+    for entry, body in exports.thunk_targets.items():
+        if body is not None and body.start_address in hooks:
+            originals[entry] = originals[body.start_address] = hooks[body.start_address]
+    aliases = {}
+    for name in names & exports.functions.keys():
+        choices = {originals.get(entry) for entry in exports.addresses.get(name, ())}
+        if len(choices) == 1 and None not in choices:
+            hook, = choices
+            if name not in selected or name == hook:
+                aliases[name] = hook
+    return aliases
 
 
 def _hook_declaration(name: str, function: Function, exports: Exports, *, manifest: bool, saved: bool = False) -> str:
@@ -987,6 +1020,7 @@ def _build(
         )
     else:
         parsed, exports, image = raw.parsed, raw.exports, raw.binary
+        bias = 0
     target = exports.target
     if target.machine in PPC_MACHINES and args.cuda:
         raise ValueError("PowerPC compaction does not support --cuda")
@@ -1009,16 +1043,24 @@ def _build(
         raise ValueError(f"--hook-entry requires @@ for each selected hook. Found {', '.join(sorted(reserved))}")
     split_functions = {id(split.function): split for split in parsed.split_functions}
     selected: dict[str, Function] = {}
+    exported_entries: dict[str, Function] = {}
     hook_errors: dict[str, str] = {}
     ignored_entries: dict[str, int] = {}
     declarations = dict(exports.declarations)
+    compiler = args.cc or (
+        os.environ.get("RECR_CFG_CC", "clang --target=x86_64-w64-windows-gnu") if target.guard_cf else target.compiler
+    )
     for name in names:
         try:
             function, ignored = _select_hook_function(
                 name, exports.functions.get(name, []), diagnostics, at=hook_entries.get(name),
+                thunk_targets=exports.thunk_targets,
             )
             if id(function) in split_functions and name not in forced:
                 raise _split_hook_error(name)
+            if exports.parameter_storage:
+                for mismatch in exports.parameter_storage.mismatches(function, compiler, flags):
+                    diagnostics.warn(f"hook {name!r} at {function.start_address:#x} {mismatch}", PARAMETER_STORAGE)
             declarations[name] = _hook_declaration(
                 name, function, exports, manifest=args.re_file.suffix.lower() in YAML_EXTENSIONS, saved=args.saved is not None,
             )
@@ -1027,6 +1069,9 @@ def _build(
                 exports.hook_type_assumptions.get((name, function.start_address), frozenset()),
                 diagnostics,
             )
+            # Ghidra's aliases refer to the global entry even when the
+            # PowerPC64 hook must be installed at a separate local entry.
+            exported_entries[name] = function
             if target.machine == "EM_PPC64" and id(function) not in split_functions:
                 function = powerpc.hook_body(image, function, parsed.functions, target.byteorder)
         except ValueError as exc:
@@ -1066,9 +1111,6 @@ def _build(
     if reference_error is not None:
         raise reference_error[1]
 
-    compiler = args.cc or (
-        os.environ.get("RECR_CFG_CC", "clang --target=x86_64-w64-windows-gnu") if target.guard_cf else target.compiler
-    )
     if isinstance(image, PE) and image.guard_cf is not None:
         guard = image.guard_cf
         if guard.dispatch:
@@ -1091,14 +1133,18 @@ def _build(
             marker = "@@" if name in forced else "@"
             errors.append(f"{args.rec} must define a function body for hook {name!r} using {marker}{name}")
 
+    import_names = extension.imports()
+    original_aliases = _thunk_imports(exports, exported_entries, import_names)
     imports = {}
-    for name in sorted(extension.imports()):
+    for name in sorted(import_names):
         try:
             if target.guard_cf and name == "__guard_dispatch_icall_fptr" and name not in exports.addresses:
                 raise ValueError("the CFG image has no dispatch slot for extension indirect calls")
-            function = selected.get(name)
+            function = selected.get(original_aliases.get(name, name))
             imports[name] = (
-                function.start_address if function is not None and (name in hook_entries or id(function) in split_functions)
+                function.start_address if function is not None and (
+                    name in hook_entries or name in original_aliases or id(function) in split_functions
+                )
                 else exports.address(name, ignored_entry=ignored_entries.get(name))
             )
             if name not in selected and name not in shadowed_imports:
@@ -1115,7 +1161,7 @@ def _build(
             errors.append(f"cannot resolve {site} using {args.re_file}. {exc}")
     if target.machine == "EM_PPC64":
         for name, address in imports.items():
-            if name in selected:
+            if name in selected or name in original_aliases:
                 continue
             # A REL24 call does not supply the global entry address in r12.
             # Without a proven common TOC we cannot bypass the setup either.
@@ -1125,7 +1171,11 @@ def _build(
                         or int.from_bytes(image.read(address, 4), target.byteorder) >> 16 == 0x3C4C):
                     errors.append(f"PowerPC64 import {name!r} requires a global entry and TOC setup")
     # Imports of hooked functions resolve to trampolines placed after compaction.
-    fixed_imports = {name: address for name, address in imports.items() if name not in selected}
+    for hook_name in original_aliases.values():
+        imports[hook_name] = selected[hook_name].start_address
+    fixed_imports = {
+        name: address for name, address in imports.items() if name not in selected and name not in original_aliases
+    }
     errors.extend(validate_relocations(extension, fixed_imports, target))
     if errors:
         raise ValueError("\n  ".join(errors))
@@ -1143,10 +1193,13 @@ def _build(
             )
     protected = frozenset((
         *imports.values(), *(f.start_address for name in names for f in exports.functions[name]),
+        *(f.start_address for f in exported_entries.values()),
         *(f.start_address for f in selected.values()),
     ))
     if raw is not None:
         protected |= raw.protected_entries
+    if args.saved:
+        protected |= args.saved.seed_references(parsed.functions, bias)
     splits = [split_functions[id(function)] for function in selected.values() if id(function) in split_functions]
     split_spans = [(split.ranges[0][0], split.ranges[-1][1]) for split in splits]
     if splits:
@@ -1232,6 +1285,8 @@ def _build(
         trampolines.append(trampoline)
     if trampoline_errors:
         raise ValueError("\n  ".join(trampoline_errors))
+    for alias, hook_name in original_aliases.items():
+        imports[alias] = imports[hook_name]
     entries = {extension.symbols[HOOK_PREFIX + hook.name]: hook.start for hook in hooks}
     placed = place(
         extension, space, imports, isa, target, hook_entries=entries,
@@ -1423,7 +1478,9 @@ def main(argv: list[str] | None = None) -> int:
     args, interspersed = parser.parse_known_intermixed_args(argv)
     if args.template and not hasattr(args, "symbols"):
         parser.error("spell out --template to generate a header")
-    diagnostics = Diagnostics(parser.prog, overrides={UNDEFINED_TYPE: True, RAW_PIE: True, REPLACEMENT_REFERENCE: True})
+    diagnostics = Diagnostics(parser.prog, overrides={
+        UNDEFINED_TYPE: True, PARAMETER_STORAGE: True, RAW_PIE: True, REPLACEMENT_REFERENCE: True,
+    })
     compiler_flags = diagnostics.configure(interspersed, RECR_WARNINGS, forward_groups=not args.template) + flags
     if args.template and compiler_flags:
         parser.error(f"--template does not accept compiler arguments or unknown options: {' '.join(compiler_flags)}")

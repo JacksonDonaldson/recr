@@ -1,0 +1,248 @@
+"""Check saved Ghidra thunk selection, patch sites and callable originals."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path
+import shlex
+import subprocess
+
+import pytest
+
+import recr
+from binary.binary import Binary
+from diagnostics import Diagnostics
+from ir import Function
+from parsers import ghidra_db
+from parsers.base import ParseError, ParseResult, SplitFunction
+from recompiler.database_exports import database_exports
+from recompiler.target import X86_64
+from test.powerpc_toolchain import build, compiler, run
+from test.test_database_types import _Tables
+from test.test_recr_powerpc import _PROGRAM
+
+
+class _Program(_Tables):
+    def __init__(self, binary: Path) -> None:
+        image = Binary(binary)
+        entries = [image.symbol_address(name) for name in ("alias", "middle", "body", "other", "spare", "end")]
+        self.alias, self.middle, self.body, self.other, _, _ = entries
+        self.thunks = {1: {"Linked Function ID": 2}, 2: {"Linked Function ID": 3}}
+        self.symbols = {}
+        self.functions = {}
+        self.ranges = {}
+        names = ("alias", "middle", "body", "other", "spare")
+        for key, (start, end, name) in enumerate(zip(entries, entries[1:], names), 1):
+            self.symbols[key] = {"Name": name, "Namespace": 0, "Symbol Type": 5, "Address": (1 << 60) + start}
+            self.functions[key] = {
+                "Flags": 0x20 if key < 3 else 0x30, "Return DataType ID": 1, "Calling Convention ID": 0,
+            }
+            self.ranges[(1 << 60) + start] = {"To": (1 << 60) + end - 1, "Value": key}
+        self.tables = {
+            "Program": {"Language ID": {"Value": "x86:LE:64:default"}, "Image Offset": {"Value": "400000"}},
+            "Property Table": {"Program Information.Executable SHA256": {"Value": sha256(binary.read_bytes()).hexdigest()}},
+            "ADDRESS MAP": {0: {"Space Name": "ram", "Segment": 0, "Deleted": False}},
+            "Memory Blocks": {}, "Function Data": self.functions, "Symbols": self.symbols,
+            "Thunk Functions": self.thunks, "Range Map - SCOPE ADDRESSES": self.ranges,
+            "Data": {}, "TO REFS": {},
+        }
+
+    def rows(self, table: str, versions: tuple[int, ...]) -> dict:
+        return self.tables[table] if table in self.tables else super().rows(table, versions)
+
+
+@pytest.fixture
+def program(tmp_path: Path, monkeypatch, request) -> _Program:
+    assembly, binary = tmp_path / "input.s", tmp_path / "input"
+    indirect = getattr(request, "param", False)
+    source = """
+        .text
+        .global _start
+    _start:
+        call alias
+        mov %eax, %ebx
+        call middle
+        add %eax, %ebx
+        call body
+        lea (%rbx,%rax), %edi
+        mov $60, %eax
+        syscall
+    alias:
+        jmp middle
+    middle:
+        jmp body
+    body:
+        mov $3, %eax
+        ret
+    other:
+        .fill 10, 1, 0x90
+        mov $9, %eax
+        ret
+    spare:
+        .fill 128, 1, 0x90
+        ret
+    end:
+    """
+    if indirect:
+        source = source.replace("call middle", "call alias").replace(
+            "jmp middle", "mov $middle-1, %eax; inc %eax; jmp *%rax",
+        )
+    assembly.write_text(source)
+    subprocess.run(["gcc", "-nostdlib", "-no-pie", assembly, "-o", binary], check=True)
+    program = _Program(binary)
+    monkeypatch.setattr(ghidra_db, "Database", lambda path: program)
+    monkeypatch.setattr(recr, "locate_database", lambda selector: tmp_path / "db.1.gbf")
+    return program
+
+
+def _build(tmp_path: Path, text: str, *options: str) -> int:
+    source = tmp_path / "hooks.re.c"
+    source.write_text(text)
+    return recr.main([str(tmp_path / "input"), "input@saved.gpr", str(source), "-o", str(tmp_path / "out"),
+                      "-r", str(tmp_path / "receipt"), *options])
+
+
+@pytest.mark.parametrize(("hook", "original", "same_name"), [
+    ("alias", "alias", False), ("alias", "body", False), ("body", "middle", False),
+    ("body", "body", True), ("alias", None, False),
+])
+def test_thunk_build(program, tmp_path: Path, hook: str, original: str | None, same_name: bool) -> None:
+    if same_name:
+        program.symbols[1]["Name"] = program.symbols[2]["Name"] = "body"
+    result = f"{original}() + 1" if original else "4"
+    assert _build(tmp_path, f"int @{hook}(void) {{ return {result}; }}", "-Werror=ignoring-thunk-function") == 0
+    before, after = tmp_path / "input", tmp_path / "out"
+    assert Binary(after).read(program.alias, 4) == Binary(before).read(program.alias, 4)
+    assert Binary(after).read(program.body, 1) == b"\xe9"
+    assert subprocess.run([before]).returncode == 9
+    assert subprocess.run([after], timeout=5).returncode == 12
+
+
+def test_thunk_entry_selection(program, tmp_path: Path, capsys) -> None:
+    # Unrelated long function vs a short thunk. Size cannot disambiguate.
+    program.symbols[4]["Name"] = "alias"
+    hook = "int @@alias(void) { return alias() + 1; }"
+    assert _build(tmp_path, hook) == 1
+    assert "must match exactly one original function, found 2" in capsys.readouterr().err
+    assert _build(tmp_path, hook, "--hook-entry", f"alias={program.alias:#x}") == 0
+    out, receipt = tmp_path / "out", tmp_path / "receipt"
+    assert subprocess.run([out], timeout=5).returncode == 12
+    before = out.read_bytes(), receipt.read_bytes()
+    assert _build(tmp_path, hook, "--hook-entry", f"alias={program.alias + 1:#x}") == 1
+    assert "must match exactly one original function at" in capsys.readouterr().err
+    assert (out.read_bytes(), receipt.read_bytes()) == before
+    assert _build(tmp_path, hook, "--hook-entry", f"alias={program.other:#x}") == 0
+    assert subprocess.run([out], timeout=5).returncode == 9
+    assert out.read_bytes() != before[0]
+
+
+def test_thunk_refuses_duplicate_hooks_and_interior_reference(program, tmp_path: Path, capsys) -> None:
+    hook = "int @alias(void) { return 4; }"
+    program.tables["TO REFS"][(1 << 60) + program.body] = {"Ref Data": b""}
+    assert _build(tmp_path, hook) == 0
+    out, receipt = tmp_path / "out", tmp_path / "receipt"
+    before = out.read_bytes(), receipt.read_bytes()
+    assert _build(tmp_path, hook + "int @body(void) { return 5; }") == 1
+    assert "multiple hooks alias the same function entry" in capsys.readouterr().err
+    program.tables["TO REFS"][(1 << 60) + program.body + 1] = {"Ref Data": b""}
+    assert _build(tmp_path, hook) == 1
+    assert "reference into its entry window" in capsys.readouterr().err
+    assert (out.read_bytes(), receipt.read_bytes()) == before
+
+
+def test_thunk_chain(program, tmp_path: Path) -> None:
+    saved = ghidra_db.read_program(tmp_path)
+    assert saved.thunk_targets == {program.alias: program.body, program.middle: program.body}
+    assert saved.signatures["alias", program.alias] == 3
+    program.symbols[3]["Address"] = 6 << 60
+    with pytest.raises(ParseError, match="unsupported Ghidra thunk target address space"):
+        ghidra_db.read_program(tmp_path)
+    program.symbols[3]["Address"] = 5 << 60
+    saved = ghidra_db.read_program(tmp_path)
+    assert not saved.thunk_targets
+    assert saved.signatures["alias", program.alias] == 3
+
+
+@pytest.mark.parametrize("program", [True], indirect=True)
+def test_indirect_intermediate_thunk(program, tmp_path: Path) -> None:
+    assert _build(tmp_path, "int @alias(void) { return 4; }") == 0
+    before, after = tmp_path / "input", tmp_path / "out"
+    assert Binary(after).read(program.middle, 2) == Binary(before).read(program.middle, 2)
+    assert subprocess.run([after], timeout=5).returncode == 12
+    saved = ghidra_db.read_program(before)
+    assert saved.reference_sources == {program.middle: {program.alias}, program.body: {program.middle}}
+    program.symbols[3]["Address"] = 5 << 60
+    assert ghidra_db.read_program(before).reference_sources == {program.middle: {program.alias}}
+
+
+@pytest.mark.parametrize("isa", ["ppc64", "ppc64le"])
+def test_ppc_thunk_original(tmp_path: Path, monkeypatch, isa: str) -> None:
+    source = _PROGRAM.replace("begin transform", """
+        begin alias
+        b transform
+        end alias
+        begin transform
+        addis 2,12,1
+        addi 2,2,-8
+        .localentry transform,.-transform
+    """)
+    path = build(tmp_path, isa, source, "input")
+    image = Binary(path)
+    entry, alias, spare = (image.symbol_address(n) for n in ("transform", "alias", "spare"))
+    functions = [
+        Function("alias", -1, alias, 4), Function("transform", -1, entry, 8),
+        Function(".transform", -1, entry + 8, 12), Function("spare", -1, spare, 516),
+    ]
+    saved = ghidra_db.SavedProgram(
+        database=_Tables(), parsed=ParseResult(isa, functions),
+        symbols={5: {"Symbol Type": 6, "Namespace": 1, "Variable Offset": 0, "Datatype": 1}},
+        functions={1: {"Return DataType ID": 1, "Flags": 48, "Calling Convention ID": 0}},
+        signatures={(f.name, f.start_address): 1 for f in functions}, externals={}, labels=[],
+        references=set(), local_jumps=set(), digest=sha256(path.read_bytes()).hexdigest(),
+        thunk_targets={alias: entry},
+    )
+    monkeypatch.setattr(recr, "read_program", lambda _: saved)
+    monkeypatch.setattr(recr, "locate_database", lambda _: tmp_path / "db.1.gbf")
+    text = "int @alias(int value) { return transform(value) + 7; }"
+    assert _build(tmp_path, text, "--cc", shlex.join(compiler(isa))) == 0
+    assert Binary(tmp_path / "out").read(entry, 8) == image.read(entry, 8)
+    assert run(isa, tmp_path / "out") == run(isa, path) + 7
+
+
+def test_thunk_uses_target_abi_checks(program, tmp_path: Path, capsys) -> None:
+    program.symbols[3]["Name"] = "__addtf3"
+    program.functions[3]["Return DataType ID"] = 2  # A void result for this helper is unsafe.
+    assert _build(tmp_path, "void @alias(void) {}") == 1
+    assert "no usable prototype for '__addtf3'" in capsys.readouterr().err
+
+
+def test_thunk_import_preserves_unrelated_duplicates(program, tmp_path: Path, capsys) -> None:
+    program.symbols[4]["Name"] = "middle"
+    assert _build(tmp_path, "int middle(void); int @body(void) { return middle(); }") == 1
+    assert "ambiguous exported symbol 'middle'" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("target", "message"), [(1, "circular"), (6, "missing Ghidra thunk target")])
+def test_invalid_thunk_chain(program, tmp_path: Path, target: int, message: str) -> None:
+    program.thunks[2]["Linked Function ID"] = target
+    with pytest.raises(ParseError, match=message):
+        ghidra_db.read_program(tmp_path)
+
+
+def test_thunk_split_target_and_bias(program, tmp_path: Path) -> None:
+    saved = ghidra_db.read_program(tmp_path)
+    bias = 0x400000
+    alias, middle, body, *_ = [replace(f, start_address=f.start_address - bias) for f in saved.parsed.functions]
+    split = SplitFunction(body, ((body.start_address, body.start_address + 5), (0x2000, 0x2001)))
+    for splits in ([split], []):
+        exports = database_exports(saved, [alias, middle], [], X86_64, bias=bias, split_functions=splits,
+                                   imports={}, plt_hooks={}, dll_imports={})
+        options = dict(thunk_targets=exports.thunk_targets)
+        if splits:
+            selected, _ = recr._select_hook_function("alias", exports.functions["alias"], Diagnostics("recr"), **options)
+            assert selected is body
+            assert exports.function_declarations["alias", body.start_address] == "extern int alias(void);"
+        else:
+            with pytest.raises(recr.HookError, match="no mapped Ghidra thunk target"):
+                recr._select_hook_function("alias", exports.functions["alias"], Diagnostics("recr"), **options)

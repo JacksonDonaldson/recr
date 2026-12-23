@@ -75,6 +75,19 @@ class DatabaseTypes:
         result = self._type(type_id)
         return result if result and result.render() != "void" else None
 
+    def arguments(self, key: int) -> list[tuple[dict, CType]] | None:
+        params = self.parameters.get(key, ())
+        # "Variable Offset" stores the ordinal for a parameter, not a stack address.
+        if {p["Variable Offset"] for p in params} != set(range(len(params))):
+            return None
+        args = []
+        for param in sorted(params, key=lambda p: p["Variable Offset"]):
+            arg = self._type(param["Datatype"])
+            if arg is None or arg.postfix or arg.render() == "void":
+                return None
+            args.append((param, arg))
+        return args
+
     def function(self, key: int, name: str, *, for_hook: bool = True) -> CType | None:
         record = self.functions.get(key)
         if not record:
@@ -101,16 +114,10 @@ class DatabaseTypes:
             return None
         if result.render() == "void" and _RUNTIME_VALUE_RESULT.fullmatch(name):
             return None
-        params = self.parameters.get(key, ())
-        # "Variable Offset" stores the ordinal for a parameter, not a stack address.
-        if {p["Variable Offset"] for p in params} != set(range(len(params))):
+        params = self.arguments(key)
+        if params is None:
             return None
-        args = []
-        for param in sorted(params, key=lambda p: p["Variable Offset"]):
-            arg = self._type(param["Datatype"])
-            if arg is None or arg.postfix or arg.render() == "void":
-                return None
-            args.append(arg)
+        args = [arg for _, arg in params]
         if flags & _VARARGS:
             if not args:
                 return None

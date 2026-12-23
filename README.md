@@ -156,9 +156,10 @@ also the addresses printed in receipts and written to patch streams.
 Prefix a function definition with `@` to hook the
 original function. Use the final component of a qualified Ghidra name, such as
 `@AppVprintf` for `main_app::AppVprintf`. A hook name usually identifies one
-function. When exactly two entries match and the shorter is under 8 bytes,
-recr selects the longer entry. Use `-Wignoring-thunk-function` to report the
-presumed thunk. Calling the hook name
+function. For saved Ghidra programs, recr follows explicit local thunk chains
+and hooks the underlying function. With XML, when exactly two entries match
+and the shorter is under 8 bytes, recr selects the longer entry. Use
+`-Wignoring-thunk-function` to report the presumed thunk. Calling the hook name
 normally from the extension invokes the selected original through a trampoline.
 If the compiled extension never references the original, recr skips the
 trampoline. With compaction enabled, recr automatically checks whether it
@@ -233,7 +234,9 @@ changed bytes within a file-backed mapping. An all-`0xff` address word terminate
 each section.
 
 Codezip and recr report diagnostics in GCC style. Recr enables
-`-Wundefined-type`, `-Wraw-pie` and `-Wreplacement-reference` by default.
+`-Wundefined-type`, `-Wraw-pie`, `-Wreplacement-reference` and
+`-Wparameter-storage` by default. The last warns when a saved Ghidra
+parameter location differs from the hook's compiler ABI.
 Use `-WNAME` to enable a warning, `-Wno-NAME` to disable it, and
 `-Wall` to enable the warning group. Individual settings override the group.
 `-Werror` makes enabled warnings fatal. See each command's `--help` for the

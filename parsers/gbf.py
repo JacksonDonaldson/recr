@@ -205,6 +205,9 @@ class Database:
                     raise ParseError("invalid GBF primary key")
                 yield key, row
 
+    def has_table(self, name: str) -> bool:
+        return name in self._tables
+
     def rows(self, table: str, versions: tuple[int, ...]) -> dict[int | str, dict[str, object]]:
         schema = self._tables.get(table)
         if schema is None:

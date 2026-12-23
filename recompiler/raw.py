@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -174,6 +174,38 @@ def _freed_ranges(
     return ranges
 
 
+def _check_saved_free(freed: list[PermissionRange], saved: SavedProgram, parsed: ParseResult) -> None:
+    targets = sorted(saved.references)
+
+    def first_target(start: int, end: int) -> int | None:
+        index = bisect_left(targets, start)
+        return targets[index] if index < len(targets) and targets[index] < end else None
+
+    def overlaps(start: int, end: int) -> bool:
+        index = bisect_right(freed, start, key=lambda region: region.end)
+        return index < len(freed) and freed[index].start < end
+
+    for region in freed:
+        if (target := first_target(region.start, region.end)) is not None:
+            raise ValueError(f"freed range overlaps a saved Ghidra reference at {target:#x}")
+
+    for function in parsed.functions:
+        start = function.start_address
+        end = start + function.length
+        if overlaps(start, end) and first_target(start, end) is not None:
+            raise ValueError(f"freed range overlaps protected function {function.name!r} at {start:#x}")
+
+    # A reference into one fragment keeps every fragment live. An unrelated
+    # function or a free range may still occupy the gap between them.
+    for split in parsed.split_functions:
+        if any(first_target(lo, hi) is not None for lo, hi in split.ranges):
+            for lo, hi in split.ranges:
+                if overlaps(lo, hi):
+                    raise ValueError(
+                        f"freed range overlaps referenced split function {split.function.name!r} at {lo:#x}"
+                    )
+
+
 def _check_functions(
     binary: RawBinary, functions: list[Function], alignment: int, warn: Callable[[str, str], None] | None,
 ) -> list[Function]:
@@ -255,7 +287,6 @@ def read_raw_input(
     symbols = _symbols(symbol_records, address_limit)
     binary = RawBinary(manifest.parent / path, file_regions, symbols)
     parsed = join_alignment_gaps(parsed, binary)
-    parsed.functions = _check_functions(binary, parsed.functions, target.alignment, warn)
     entries = _entry_points(binary, document.get("entry_points", []), thumb=target.machine == "EM_ARM")
     declared_references = entries | set(symbols.values())
     if target.machine == "EM_ARM":
@@ -264,6 +295,9 @@ def read_raw_input(
     if codezipless and "freed" not in document:
         raise ValueError("--codezipless requires a 'freed' list of address, length, and permissions mappings")
     freed = _freed_ranges(binary, document["freed"], points) if "freed" in document else None
+    if freed and saved is not None:
+        _check_saved_free(freed, saved, parsed)
+    parsed.functions = _check_functions(binary, parsed.functions, target.alignment, warn)
     protected = set()
     if xml is None:
         functions = {f.name: [f] for f in parsed.functions}

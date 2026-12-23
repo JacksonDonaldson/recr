@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from itertools import chain
 from pathlib import Path
 import re
+from typing import TYPE_CHECKING
 import xml.etree.ElementTree as ET
 
 from elftools.common.exceptions import ELFError
@@ -21,6 +22,9 @@ from parsers.ghidra_xml import _parse_hex, is_switch_case
 from recompiler import aarch64, riscv, x86
 from recompiler.ghidra_types import CType, GhidraTypes, IDENTIFIER
 from recompiler.target import X86_64, X86_MACHINES, Target, executable_target
+
+if TYPE_CHECKING:
+    from recompiler.parameter_storage import ParameterStorage
 
 
 _I386_UNSUPPORTED_CONVENTIONS = {
@@ -59,10 +63,14 @@ class Exports:
     hook_type_assumptions: dict[tuple[str, int], frozenset[tuple[str, str]]] = field(default_factory=dict)
     import_type_assumptions: dict[str, frozenset[tuple[str, str]]] = field(default_factory=dict)
     plt_hooks: dict[tuple[str, int], x86.PltHook] = field(default_factory=dict)
+    # Only saved programs provide an explicit thunk table. A target can
+    # be absent after filtering the program against the input mappings.
+    thunk_targets: dict[int, Function | None] | None = None
 
     # A direct jump within one body disappears on full replacement, but
     # its destination must still be checked when patching the entry.
     local_jumps: set[int] = field(default_factory=set)
+    parameter_storage: ParameterStorage | None = None
 
     def add_plt_hooks(self, external_types: dict[str, set[CType | None]]) -> None:
         """Bind verified stubs when Ghidra has no named thunk at the entry."""

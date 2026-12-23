@@ -20,6 +20,9 @@ BODY = "Range Map - SCOPE ADDRESSES"
 
 
 class Tables(dict):
+    def has_table(self, name):
+        return name in self
+
     def rows(self, name, versions):
         return self[name]
 
@@ -51,6 +54,7 @@ def tables(monkeypatch):
 def test_addresses(tables, tmp_path: Path) -> None:
     image = tmp_path / "image"
     saved = ghidra_db.read_program(image)
+    assert saved.language == "x86:LE:64:default"
     assert saved.parsed.isa == "x86_64" and saved.parsed.image_base == 0x100000
     fn, = saved.parsed.functions
     assert (fn.name, fn.start_address, fn.length, fn.file_offset) == ("ns::f", 0x100024, 4, UNKNOWN_FILE_OFFSET)
@@ -191,3 +195,34 @@ def test_mixed_references(tables, tmp_path: Path) -> None:
     record = {"Ref Data": _jump(REL + 0x24), "Number of Refs": 1}
     tables["TO REFS"] = {ABS + 0x100027: {"Ref Data": None}, REL + 0x27: record}
     assert not ghidra_db.read_program(tmp_path).local_jumps
+
+
+@pytest.mark.parametrize("flag", [0x04, 0x08, 0x10, 0x0c, 0x18])
+def test_extended_references(tables, tmp_path: Path, flag: int) -> None:
+    extra = b"\0" * (16 if flag in (0x0c, 0x18) else 8)
+    data = _jump(REL + 0x24, 2 | flag) + extra + _jump(ABS + 0x40)
+    tables["TO REFS"] = {
+        REL + 0x26: {"Ref Data": data, "Number of Refs": 2},
+        ABS + 0x100026: {"Ref Data": _jump(REL + 0x44), "Number of Refs": 1},
+    }
+    saved = ghidra_db.read_program(tmp_path)
+    assert saved.reference_sources == {0x100026: {0x100024, 0x40, 0x100044}}
+    assert not saved.local_jumps
+
+
+def test_out_of_line_and_incomplete_sources(tables, tmp_path: Path) -> None:
+    tables["TO REFS"] = {
+        REL + 0x24: {"Ref Data": None, "Number of Refs": 2},
+        REL + 0x25: {"Ref Data": None, "Number of Refs": 1},
+        REL + 0x26: {"Ref Data": _jump(REL + 0x24) + b"x", "Number of Refs": 1},
+        REL + 0x27: {"Ref Data": _jump(REL + 0x25), "Number of Refs": 2},
+    }
+    tables[f"BigRefList_{REL + 0x24:x}"] = {1: {"Address": ABS + 0x41}, 2: {"Address": REL + 0x35}}
+    saved = ghidra_db.read_program(tmp_path)
+    assert saved.reference_sources == {
+        0x100024: {0x41, 0x100035}, 0x100025: {None},
+        0x100026: {0x100024, None}, 0x100027: {0x100025, None},
+    }
+    assert not saved.local_jumps
+    tables[f"BigRefList_{REL + 0x24:x}"].pop(2)
+    assert ghidra_db.read_program(tmp_path).reference_sources[0x100024] == {0x41, None}
