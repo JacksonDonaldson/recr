@@ -7,7 +7,7 @@ import argparse
 from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stdout
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from importlib.resources import files
@@ -52,6 +52,7 @@ from recompiler.compiler import CompilerError, HOOK_PREFIX, compile_rec, import_
 from recompiler.exports import IDENTIFIER, Exports, read_exports
 from recompiler.patchstream import build_patch_output, select_patch_ranges
 from recompiler.placement import Fragment, Object, Space, place, validate_relocations
+from recompiler.plan import BuildPlan
 from recompiler.raw import FUNCTION_OUTSIDE_EXECUTABLE_RANGE, SKIP_SHORT_FUNCTIONS, RawInput, read_raw_input
 from recompiler.target import PPC_MACHINES, Target, X86_MACHINES
 from uplifter import FunctionExtentError, FunctionFallthroughError, Uplifter
@@ -960,7 +961,7 @@ def _write_template(args: argparse.Namespace, exports: Exports, diagnostics: Dia
 
 def _build(
     args: argparse.Namespace, flags: list[str], directory: Path, raw: RawInput | None,
-    diagnostics: Diagnostics,
+    diagnostics: Diagnostics, plan: BuildPlan | None,
 ) -> None:
     if raw is None:
         parsed = parse_re_file(str(args.re_file))
@@ -1072,6 +1073,8 @@ def _build(
         extension = Object.read(compiled, target)
     except (ELFError, OSError, ValueError) as exc:
         raise ValueError(f"cannot load compiled extension for {args.rec}. {exc}") from exc
+    if plan is not None:
+        plan.compiled(extension)
     errors = []
     for name in names:
         hook = extension.symbols.get(HOOK_PREFIX + name)
@@ -1165,9 +1168,14 @@ def _build(
     functions = [*parsed.functions, *(split.function for split in splits)]
     preserved = _freed_overlaps(free, functions, protected, imports) if free else frozenset()
     originals = [hook for hook in hooks if hook.name in imports]
+    if plan is not None:
+        for hook in originals:
+            plan.trampolines[hook.name] = {"size": _trampoline_window(hook, isa, target).size}
     tails = {}
     if not args.codezipless:
         tails = _replacement_tails(hooks, selected, imports, parsed, exports, image, isa, diagnostics, verbose=args.verbose)
+        if plan is not None:
+            plan.replacements = {name: dict(address=lo, size=hi - lo) for name, (lo, hi) in tails.items()}
         reclaimed = image.permissions_for(tails.values())
         free.extend(reclaimed)
         # Keep accepted fallthrough extents out of compaction's strict uplift.
@@ -1198,6 +1206,8 @@ def _build(
             image = Binary(compacted)
         for region in reclaimed:
             image.write(region.start, b"\xff" * region.size)
+    if plan is not None:
+        plan.available(free)
     space = Space(free)
     trampolines = []
     trampoline_errors: list[str] = []
@@ -1207,6 +1217,8 @@ def _build(
         except ValueError as exc:
             trampoline_errors.append(str(exc))
             continue
+        if plan is not None:
+            plan.trampolines[hook.name]["address"] = trampoline.address
         imports[hook.name] = trampoline.address
         trampolines.append(trampoline)
     if trampoline_errors:
@@ -1263,6 +1275,10 @@ def _build(
             ranges.add((image.checksum_address, image.checksum_address + 4))
             patch_output = build_patch_output(original_bytes, image, isa.pointer_size, ranges,
                                               include_checksums=include_checksums)
+
+    if plan is not None:
+        plan.placed(space, extension)
+        return
 
     destination = args.output
     try:
@@ -1357,7 +1373,9 @@ def main(argv: list[str] | None = None) -> int:
         help="print the offline FAQ with hook examples, input formats and troubleshooting",
     )
     parser.add_argument("input", type=Path, metavar="INPUT", help="ELF or PE image, or raw-image YAML manifest")
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--plan", action="store_true", help="check a build and print a JSON placement plan without writing outputs")
+    modes.add_argument(
         "--template", action="store_true",
         help="generate a C header, optionally filtering by symbol names or glob patterns",
     )
@@ -1460,10 +1478,19 @@ def main(argv: list[str] | None = None) -> int:
                 )
             destinations.add(resolved)
         with TemporaryDirectory(prefix="recr-") as directory:
-            _build(args, compiler_flags, Path(directory), raw, diagnostics)
+            if args.plan:
+                plan = BuildPlan()
+                try:
+                    with redirect_stdout(sys.stderr):
+                        _build(args, compiler_flags, Path(directory), raw, diagnostics, plan)
+                finally:
+                    print(plan.render())
+            else:
+                _build(args, compiler_flags, Path(directory), raw, diagnostics, None)
     except CompilerError as exc:
         diagnostics.error(exc.summary)
-        exc.report_output()
+        with redirect_stdout(sys.stderr if args.plan else sys.stdout):
+            exc.report_output()
         return 1
     except (ValueError, OSError, ParseError, ELFError, ET.ParseError, WarningError, gpu.BackendError) as exc:
         diagnostics.error(str(exc))
