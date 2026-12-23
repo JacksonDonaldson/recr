@@ -10,7 +10,6 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, redirect_stdout
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
-from importlib.resources import files
 from itertools import chain
 import json
 import os
@@ -49,6 +48,7 @@ from parsers.alignment import join_alignment_gaps
 from parsers.yaml import EXTENSIONS as YAML_EXTENSIONS
 from recompiler import compaction_cache, pe as pe_link, powerpc
 from recompiler.compiler import CompilerError, HOOK_PREFIX, compile_rec, import_header, rewrite_hooks
+from recompiler.docs import documentation
 from recompiler.exports import IDENTIFIER, Exports, read_exports
 from recompiler.patchstream import build_patch_output, select_patch_ranges
 from recompiler.placement import Fragment, Object, Space, place, validate_relocations
@@ -176,7 +176,7 @@ def _hook_declaration(name: str, function: Function, exports: Exports, *, manife
     raise HookError(
         "missing-prototype",
         f"Ghidra XML export has no usable prototype for {function.name!r} at {function.start_address:#x}. "
-        "Use 'Commit Params/Return' in Ghidra's Decompiler and export the XML again.",
+        "Use 'Commit Params/Return' in Ghidra's Decompiler and export the XML again. See recr --docs ghidra.",
     )
 
 
@@ -1349,9 +1349,12 @@ def _hook_entry_argument(value: str) -> tuple[str, int]:
 class _ShowDocs(argparse.Action):
     def __call__(
         self, parser: argparse.ArgumentParser, namespace: argparse.Namespace,
-        values: object, option_string: str | None = None,
+        values: list[str], option_string: str | None = None,
     ) -> None:
-        sys.stdout.write(files("recompiler").joinpath("faq.md").read_text(encoding="utf-8"))
+        try:
+            sys.stdout.write(documentation(values))
+        except ValueError as exc:
+            parser.error(str(exc))
         parser.exit()
 
 
@@ -1369,8 +1372,8 @@ def main(argv: list[str] | None = None) -> int:
         + warning_help(RECR_WARNINGS) + "\n\nPass additional GCC flags, objects, and static archives after --.",
     )
     parser.add_argument(
-        "--docs", action=_ShowDocs, nargs=0,
-        help="print the offline FAQ with hook examples, input formats and troubleshooting",
+        "--docs", action=_ShowDocs, nargs="*", metavar="PAGE",
+        help="list offline pages, or show a page by number, fuzzy name or 'all'",
     )
     parser.add_argument("input", type=Path, metavar="INPUT", help="ELF or PE image, or raw-image YAML manifest")
     modes = parser.add_mutually_exclusive_group()
@@ -1453,7 +1456,10 @@ def main(argv: list[str] | None = None) -> int:
             args.binary = raw.binary.path
         else:
             if args.re_file is None:
-                raise ValueError("an ELF or PE input requires a typed Ghidra XML export")
+                raise ValueError(
+                    "an ELF or PE input requires a typed Ghidra XML export. "
+                    "See recr --docs ghidra for export instructions."
+                )
             args.binary = args.input
         suffix = ".h" if args.template else ".recr"
         args.output = args.output or args.binary.with_name(args.binary.name + suffix)

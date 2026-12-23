@@ -1,16 +1,114 @@
-# recr FAQ
+# recr offline guide
 
-## How do I add a feature and keep the existing behavior?
+## Getting started
+
+Build a patched copy from a binary, its metadata and a .re.c file.
+
+### Choose your inputs
+
+For an ELF executable, shared object, Windows EXE or DLL, start with the
+exact file you want to modify and its typed Ghidra XML export. For a raw
+image, start with a YAML manifest. See `recr --docs raw`.
+
+Use `recr --template` to generate a header and `recr --plan` to check
+placement before building. See `recr --docs template` and `recr --docs plan`.
+
+Install recr in a Python 3.10+ environment and make a target C compiler
+available. Check the installed version and its options with
+`recr --version` and `recr --help`. The guide works offline.
+
+### First build
+
+Suppose your program has an ordinary C function `int min_int(int, int)`.
+Export the XML once as described in `recr --docs ghidra`, or reuse the
+export for this exact build.
+
+Check that Ghidra found the function and recovered the correct signature.
+Save this replacement as `hooks.re.c` to return zero for equal arguments
+and the smaller value otherwise.
+
+```c
+int @min_int(int a, int b)
+{
+    if (a == b)
+        return 0;
+    return a < b ? a : b;
+}
+```
+
+```sh
+recr ./program functions.xml hooks.re.c -o ./patched -r receipt.yaml
+```
+
+The original file stays in place. Without `-o`, the default is the
+binary's name with `.recr` appended. Use distinct paths for every input,
+output, receipt and patch stream. Check that the new behavior works with
+equal arguments and that both orders of unequal arguments still work.
+
+When you change only the C file, rerun the build command. When you change
+the original binary, regenerate the export. To call the original instead
+of reproducing its computation, see `recr --docs hooks`.
+
+## Ghidra XML
+
+Review function signatures in Ghidra and export the analysis as XML.
+
+Use only the actual XML exported by Ghidra. Once you have the export,
+recr reads it without Java or a running Ghidra.
+
+### Review or correct a project
+
+1. Import the same binary in Ghidra with its correct processor, byte order
+   and compiler settings. For firmware, set up the memory map and load
+   addresses yourself. Allow analysis to finish.
+2. Locate the target in the listing. On a stripped build the symbol may
+   have a generated name, or the function may be missing. Verify the
+   entry against its callers and check the body ranges before defining
+   or renaming it. Keep separate ranges when the intervening bytes
+   belong to something else.
+3. Check the return type, parameter order, pointer widths and calling
+   convention. In the Decompiler, use **Commit Params/Return** to save an
+   inferred prototype. Correct wrong guesses in the function signature.
+   Review functions that the extension calls as well as those it hooks.
+4. Export the whole program using **File → Export Program** and select
+   **XML**. Keep functions, symbols, data types, memory blocks, references
+   and relocation information. Save the project for later corrections.
+5. Pass the exported XML directly to recr.
+
+### Verify the analysis
+
+Use the Ghidra listing and decompiler to check callers, function boundaries
+and signatures. Agents with access to a trusted Ghidra MCP server can use
+that for inspection. One third-party option is
+[GhidraMCP](https://github.com/LaurieWired/GhidraMCP). It is independent
+of recr. Keep access local and review edits before saving.
+
+Addresses in the export are virtual addresses in Ghidra's image. Recr
+translates the image base for ELF PIE and PE. Use link-time ELF addresses
+or preferred PE addresses when reading a receipt or selecting an entry.
+
+If the name, type or extent is wrong, fix it in Ghidra and export again.
+Never hand-edit or synthesize the XML. For missing prototypes and split
+functions, see `recr --docs troubleshooting`.
+
+## Writing hooks
+
+Choose a function, call the original or replace it entirely.
+
+### Keep the change local
 
 Find the smallest function that handles the behavior you want to change.
-For a new command-line option, look for the option parser and the function
-that computes the result. Keep the existing file handling and formatting
-where possible.
+For a new command-line option, trace option parsing and the computation
+separately. Check how the program passes the selected mode to the worker.
+Aim to keep existing handling of input files, formats, errors and exit
+codes. Replacing main makes the extension responsible for every path
+through main, including runs without the new option.
 
-In a C source file named hooks.re.c, prefix the function name with @ and
-match the exported prototype. Call the ordinary name to run the original
-through a trampoline. For example, if the program exports min_int and you
-want to change only the result for equal arguments, use this hook.
+### Call through to the original
+
+Prefix the definition with @ in a file named `hooks.re.c`. Match the
+exported prototype. The plain name inside the extension reaches the
+original through a trampoline. Here only the equal-argument case changes.
 
 ```c
 int @min_int(int a, int b)
@@ -21,89 +119,518 @@ int @min_int(int a, int b)
 }
 ```
 
-Replacing main makes your extension responsible for every path it handles,
-including old options, errors, and exit codes.
+A trampoline runs the instructions displaced by the entry jump and
+resumes the original body. Calling the original or taking its address
+can require one. If the compiled extension never references the original,
+recr skips that trampoline and considers reusing the body. Existing calls
+to the original entry still reach the hook. See `recr --docs space`.
 
-## Can my replacement use the original function's space?
+### Select the intended function
 
-Yes. If the compiled extension never references the original, recr skips
-its trampoline and automatically checks whether it can reuse the body.
-Calling the original or taking its address keeps it available. Calls from
-the existing program to the function entry still reach your hook.
+Use the last part of a qualified name, for example `@transform` for
+`codec::transform`. When exactly two entries match and the shorter one
+is under eight bytes, recr selects the longer one. Enable
+`-Wignoring-thunk-function` to see that choice.
 
-Leave compaction enabled and keep the full function extent. Recr keeps any
-landing pad and the entry jump. It can place code or data in the remaining
-bytes when permissions allow. No manual freed range is needed.
+If several entries match, inspect the addresses. With an independently
+verified entry you can use an @@ definition together with
+`--hook-entry transform=0x401000`. The address must match an exported
+entry. Calls from the extension use that selected original.
 
-Recr checks the binary for alignment NOPs between Ghidra ranges. When
-it can verify every gap and decode the whole function, you can use @
-and reclaim the padding along with the body. Recr preserves functions
-that remain split, import stubs, and overlapping or loader-protected
-ranges. The --codezipless option disables automatic reclamation.
+### Understand forced hooks
 
-Confirmed references into the reclaimed bytes stop the build, even with
-@@. Examples include a branch from a known instruction in another
-function, a Ghidra memory reference, and a loader relocation target.
+@@ can override specific objections about fallthrough, unresolved local
+control flow or a possible pointer to entry bytes. It also permits
+certain split functions and verified x86-64 ELF import stubs. First check
+every route into the bytes that the entry jump will replace. An indirect
+jump or another entry can still depend on them. Leave @ in place while
+investigating a diagnostic. @@ cannot make a short entry longer, create
+space or encode a relocation that is out of reach.
 
-An apparent pointer, an instruction match at an unverified boundary,
-or a label alone can be a false positive. Recr warns by default and
-reclaims the full space after the jump. Use -v to review every match.
-If a real outside reference still needs those bytes, the patched program
-can break. Use -Werror=replacement-reference to stop on these warnings
-or -Wno-replacement-reference to silence them.
+## Prototypes and imports
 
-## What inputs do I need?
+Match C types and call functions already available in the image.
 
-For an ELF or PE file, analyze that exact build in Ghidra. Check the names
-and types of the functions you use, commit their prototypes, and export
-Ghidra XML. Use only the actual XML exported by Ghidra. Never write or
-modify Ghidra XML by hand or synthesize it with a script. Correct names,
-types and function boundaries in Ghidra and export again.
-Use a compiler for the target architecture.
+### Hooks and other names
+
+Each hook needs a usable prototype on the selected function record.
+A declaration in the extension cannot repair a missing hook prototype.
+For a different function you only call, provide a matching C declaration
+if the export lacks a usable one. Recr still needs an address for it.
+A C definition in your extension takes precedence over an imported name.
+
+On dynamic ELF, check whether the binary already imports the function
+through a supported PLT entry. On PE, check the import address table.
+A header alone cannot add a new dynamic dependency. Additional object
+files and static archives must match the target and fit in the image.
+
+### Check the ABI
+
+Recr follows Ghidra typedefs and translates pointer types, including
+Zig pointer spellings. Pointers to named structures or unions can use
+forward declarations. By-value aggregates require a supported layout.
+A Ghidra string datum is declared as a C char array. Callback pointers
+may use an incomplete struct tag named after the exported function data
+type. Cast to the correct function pointer type before calling.
+
+Ghidra's undefined types of size 1, 2, 4 or 8 bytes become unsigned
+integers of that width. Verify signedness, pointer semantics and register
+use before relying on a guessed type. Use `-Werror=undefined-type` to
+stop when a selected hook or referenced import depends on this assumption.
+
+For a variadic hook, read arguments with stdarg.h. To call the original,
+pass its arguments explicitly. A va_list works with a function that
+expects one. For RISC-V __thiscall, the export must place this in a0 as
+a pointer to a named structure. Make it the first C parameter.
+
+## Space and trampolines
+
+Estimate what fits and diagnose placement or relocation failures.
+
+### What space can recr use?
+
+Normal builds compact the image automatically. If a hook completely
+replaces a function, recr can also reuse its remaining bytes after the
+landing pad and entry jump. Keep the full function extent in the export.
+No manual freed range is needed.
+
+Recr checks alignment NOPs between Ghidra ranges. When it can verify
+every gap and decode the whole function, it can rejoin the ranges.
+It preserves remaining split bodies and their gaps, import stubs and
+protected or overlapping extents. A startup routine, interrupt handler
+or callback may run without any call from main. Never replace one with
+an empty hook merely to make room.
+
+### Read a space diagnostic
+
+A trampoline that needs 18 contiguous bytes cannot fit in two ranges
+of six and three bytes. Check the **largest usable range**, required
+permissions, alignment and jump reach. Even a large range elsewhere
+may be out of reach. A call to the original also requires that the
+displaced instructions can be relocated. Consider another entry point
+in the program's normal call path if the prologue cannot be relocated.
+
+Executable code and trampolines require rx, mutable objects require rw,
+and constants require readable storage. Some targets can split code into
+fragments. Each data section and each PE COFF section needs a contiguous
+range. A large help string, lookup table or writable buffer can dominate
+the size even when the hook itself is tiny.
+
+First remove unused dependencies and share behavior with existing
+functions. Compare the compiled section sizes and the reported limits.
+A complete replacement can save a trampoline but must implement the
+original behavior for all unmodified paths. See `recr --docs raw` for
+declaring independently verified free space in raw firmware.
+
+### Before reusing a body
+
+A confirmed branch from another function, Ghidra memory reference or
+loader relocation into reclaimed bytes stops the build even with @@.
+A possible pointer, label or unconfirmed instruction boundary can be
+a false positive. Recr warns and proceeds by default. Inspect all hits
+with `-v` or use `-Werror=replacement-reference` to stop until you
+resolve the uncertainty. A real reference can break the patched program.
+
+## ELF and PIE
+
+Use link-time addresses, existing imports and position-independent code.
+
+Pass an ELF executable or shared object directly to recr. For PIE and
+shared objects, Ghidra may display a different image base from the
+linker. Recr translates the exported addresses. Receipts, patch streams
+and `--hook-entry` use link-time virtual addresses. File offsets and
+addresses observed after loading at a randomized base can differ.
 
 ```sh
-recr ./program functions.xml hooks.re.c -o ./patched -r receipt.yaml
+recr ./program functions.xml hooks.re.c -o ./patched
+recr ./libexample.so library.xml hooks.re.c -o ./libpatched.so
 ```
 
-Use --cc to choose the compiler. Pass extra compiler flags after --.
-Use separate paths for the original, the patched copy, and the receipt.
+Dynamic executables, PIE and shared objects are supported on x86-64,
+AArch64 and RISC-V. Recr chooses the position-independent compilation
+model for the target. Extension references must stay valid at every
+load address. Static pointer initializers containing addresses of image
+functions or data can require new loader relocations. Recr rejects those
+fixups. Where semantics permit, compute the address when the code runs.
 
-Pass a PIE or shared object directly as ELF input so recr selects the
-target's position-independent code model and checks load-time relocations.
-For x86-64 and AArch64 this includes -fPIE. A raw manifest assumes fixed
-addresses. If -Wraw-pie reports a fixup, the program may crash when loaded
-at another address. Prefer ELF input. Use -Werror=raw-pie to stop the build.
+On x86-64 ELF, @@ can select a verified import PLT entry with a usable
+prototype. Calling the original from that hook uses its original GOT
+slot through a trampoline. This preserves lazy and eager binding. Calls
+that bypass the executable's PLT also bypass the hook. Check how the
+callers actually reach the function before selecting the stub.
 
-For a raw image, describe the binary, ISA, memory regions, entry points,
-and functions in YAML. Supply declarations in the manifest or provide
-a matching Ghidra XML export.
+Raw manifests assume fixed addresses. If you see `-Wraw-pie`, check
+whether the original ELF can be used directly. A raw patch may fail
+after the loader rebases it. Use `-Werror=raw-pie` to reject such builds.
+
+## Windows PE
+
+Build AMD64 EXE and DLL extensions with MinGW or CFG-aware Clang.
+
+Use an unsigned native AMD64 PE32+ image and its typed XML export.
+
+```sh
+recr app.exe app.xml hooks.re.c -o app-patched.exe -r app.yaml
+```
+
+Fixed and relocatable image bases are supported. Use preferred virtual
+addresses for receipts, patch streams and entry selection. PE32, signed
+images, CLR programs and load configurations beyond classic Control
+Flow Guard (CFG) are unsupported.
+
+The default compiler is x86_64-w64-mingw32-gcc. Pass matching COFF objects
+and static archives after `--`. Calls can use Windows APIs present in the
+import address table (IAT). Leaf thunks that jump through an existing
+IAT slot can serve as hooks.
+
+Recr installs unwind records and adds base relocations for linked
+absolute pointers in relocatable images. Compaction protects loader and
+unwind ranges. PE outlining is disabled. Each COFF section and rebuilt
+table needs contiguous space with appropriate permissions.
+
+For CFG images, use Windows-targeted Clang and the MinGW-w64 linker.
+Select Clang with `--cc` or RECR_CFG_CC. Indirect calls and jumps must
+use the existing CFG dispatch slot or IAT via RIP-relative addressing.
+The same check applies to linked objects and archives. New guard tables
+need contiguous read-only space. Check available space for those tables
+as well as code when diagnosing a placement failure.
+
+## Raw firmware
+
+Map file regions, declare external entries and supply known free ranges.
+
+Use a .yaml or .yml manifest for a fixed-address raw image. Relative
+binary paths are resolved from the manifest directory. This example
+assumes the stated addresses, sizes and free space have been verified
+for a particular image. Replace them with your own measurements.
+
+```yaml
+binary: firmware.bin
+isa: x86_64
+regions:
+  - {start_address: 0x400000, file_offset: 0, length: 0x1000, permissions: rx}
+  - {start_address: 0x410000, file_offset: 0x1000, length: 0x100, permissions: rw}
+  - {start_address: 0x420000, length: 0x100, permissions: rw}
+entry_points: [0x400000]
+functions:
+  _start: {start_address: 0x400000, length: 0x20}
+  transform:
+    start_address: 0x400020
+    length: 0x10
+    declaration: "extern int transform(int value);"
+symbols:
+  counter: {address: 0x420000, declaration: "extern int counter;"}
+freed:
+  - {address: 0x400e00, length: 0x200, permissions: rx}
+```
 
 ```sh
 recr firmware.yaml hooks.re.c -o patched.bin
+recr --codezipless firmware.yaml hooks.re.c -o patched.bin
+```
+
+### Describe the entire mapping
+
+Regions must be disjoint in virtual memory and in the file. Omit
+file_offset for runtime-only memory such as BSS. Recr can resolve
+symbols there, but scans, placement and binary writes require file
+backing. Permissions default to rx. Include data regions containing
+pointers and interrupt vectors. List reset, interrupt and other entry
+addresses reached externally so compaction can preserve those functions.
+
+Provide original C declarations for hooks. Additional symbols may
+provide declarations for use in the extension. A function must fit in a
+single executable file-backed region and meet the target's instruction
+alignment. Use `-Wfunction-outside-executable-range` and
+`-Wskip-short-functions` to see skips. For RISC-V, include the original
+architecture and ABI, for example `riscv: {march: rv64gc, abi: lp64d}`.
+
+With a matching Ghidra XML export, omit isa and functions from the
+manifest. The export supplies the architecture, functions and types.
+Keep the mappings and target-specific ABI information.
+
+```sh
 recr firmware.yaml functions.xml hooks.re.c -o patched.bin
 ```
 
-## Can I skip compaction?
+### Decide whether to compact
 
-Normal builds look for space automatically. For raw images with known
-unused space, --codezipless uses only the manifest's freed ranges.
-Each must fit in a file-backed region with compatible permissions.
-Only declare space you have verified is unused. A function that seems
-unreachable from main may still run during startup or through a callback.
+The optional freed list declares existing unused bytes. Each range
+must fit in one file-backed region, have compatible permissions and
+be disjoint from other free ranges. Specify permissions in rwx order.
+They can restrict what fits within a region.
 
-## Why was my hook rejected?
+Normal builds combine those ranges with recovered space. Compaction
+preserves functions overlapping declared ranges, and placement can use
+the declared bytes. With `--codezipless`, only the declared ranges are
+available. This option requires a raw manifest and excludes `--cuda`.
+Verify that nothing uses those bytes before declaring them free.
 
-Check the exported name, prototype, and function extent against the input.
-A hook needs room for an entry jump. Calling the original also requires
-that recr can relocate the displaced instructions. If the entry is too
-short, look for another function that handles the same operation.
-The @@ syntax overrides specific checks and can change program behavior
-if other code depends on the overwritten bytes.
+## Compilers and targets
 
-## How do I check the result?
+Select a compiler, target ABI, extra objects and compiler flags.
 
-The last line on stderr after a successful build reports available and
-used bytes by permission. Inspect the receipt for modified ranges.
-Compare stdout, stderr, and exit status between the original and patched
-program on existing inputs. Test the new behavior separately, including
-empty input and error cases. A successful build does not verify behavior.
+Use `--cc` to choose a compiler command. CC can also set the default.
+Pass compiler-only flags, object files and static archives after `--`.
+Use a toolchain and libraries built for the target ABI.
+
+```sh
+recr ./program functions.xml hooks.re.c -o ./patched -- -Iinclude helper.o
+recr --cc aarch64-linux-gnu-gcc ./program functions.xml hooks.re.c -o ./patched
+```
+
+### Target checklist
+
+- **x86-64** uses the native System V toolchain for ELF. For PE see
+  `recr --docs windows`. Entry jumps and trampoline relocations have
+  limited reach.
+- **x86-32** uses System V i386 and GCC with -m32. Use a non-PIE
+  executable or a fixed raw image. The YAML ISA name is x86.
+- **RV32 and RV64** use little-endian RISC-V. The default compiler is
+  riscv64-linux-gnu-gcc. Hook and fragment jumps must reach with a
+  single JAL. Check the architecture extensions and floating-point ABI.
+- **Cortex-M3** uses arm-none-eabi-gcc for little-endian Thumb-2 with
+  soft float. Function records use even code addresses. Raw entry_points
+  can also use Thumb pointers. Keep literal pools out of code extents.
+  B.W must reach the hook. Calls, indirect branches and IT blocks in the
+  entry window can prevent relocation.
+- **AArch64** uses little-endian LP64 and aarch64-linux-gnu-gcc. A single
+  B must reach the entry target and trampoline return. ELF branch
+  protection properties and context-dependent instructions can prevent
+  patching.
+- **PowerPC** uses static non-PIE ELF or raw images. Use ppc32 for
+  big-endian System V, ppc64 or ppc64le for ELFv2 hooks. Recr needs
+  four-byte branches and cannot create a new TOC.
+
+On Cortex-M3, AArch64 and PowerPC, budget one contiguous range per
+extension section. An ISA override cannot change the input binary's ABI.
+
+## Troubleshooting
+
+Trace rejection messages back to the export, entry, compiler or layout.
+
+### No matching function or ambiguous name
+
+Check the exact binary and the XML's function records. Use the final
+component of a qualified name. A stripped binary may have a generated
+name. A data label or an external record in an artificial block may
+have no code at that address. Check the actual caller, then correct
+the Ghidra project and re-export. For duplicate names, see
+`recr --docs hooks`.
+
+### No usable prototype
+
+Check the prototype on the selected entry itself. Use **Commit
+Params/Return** in the Decompiler, review the types and export again.
+For unsupported signatures, check the convention, argument types and
+aggregate layouts. Declaring a function as extern in the C file can
+help with a separate import. The hook still needs its own metadata.
+
+### Non-contiguous body, unresolved flow or short entry
+
+Recr first attempts to rejoin verified alignment gaps. Check the
+remaining ranges in Ghidra. If a split is genuine, a forced hook needs
+a complete entry patch within the first range. The remaining body and
+gaps stay protected. Do not widen the function to claim unrelated bytes.
+
+For unresolved branches, inspect indirect transfers and possible
+alternate entries before considering @@. If there is too little room
+for the entry jump, choose another function. If only relocation fails,
+check whether the extension actually needs a callable original.
+
+### Insufficient cleared space
+
+Identify what failed to fit. A trampoline requires reachable executable
+bytes. A string needs contiguous readable storage. Writable globals
+need writable space. Check the largest range after alignment and reach
+constraints. Total bytes freed can be misleading. See `recr --docs space`.
+
+### Compiler or linker error
+
+Check the first source diagnostic and verify target flags and library
+formats. A missing declaration, unresolved address and unsupported
+relocation are different failures. Check the type, symbol availability
+and target's addressing rules in that order. Preserve the original
+binary, XML, source and exact command when comparing attempts.
+
+## Warnings
+
+Control diagnostics and distinguish uncertain matches from hard errors.
+
+Recr enables three warnings by default.
+
+- `-Wundefined-type` indicates an unsigned integer assumption for a
+  Ghidra undefined type used by a hook or import. Check the actual ABI.
+- `-Wraw-pie` identifies load-time fixups in raw builds of x86-64,
+  AArch64 or RISC-V PIEs and shared objects. Prefer direct ELF input.
+- `-Wreplacement-reference` identifies possible references into a
+  body being reused. Recr can still use those bytes. Review each hit
+  with `-v` before relying on the result.
+
+Use `-WNAME` to enable a warning, `-Wno-NAME` to silence one and
+`-Werror=NAME` to promote a specific warning. Individual settings
+override group settings. See `recr --help` for the full list.
+
+```sh
+recr -v -Werror=replacement-reference ./program functions.xml hooks.re.c -o ./patched
+```
+
+`-Wall` enables the warning group. Recr forwards group flags such as
+`-Wall` and `-Werror` to the compiler. A recr-level `-Werror` also makes
+linker warnings fatal. Put compiler-only flags after `--`. Silencing a
+warning changes the report, leaving any underlying uncertainty in place.
+Confirmed references into reclaimed bytes still stop the build.
+
+## Receipts and patch streams
+
+Read space totals, inspect modified ranges and save replayable patches.
+
+On success, the last line of stderr summarizes space by permission.
+For example, this build placed 180 bytes in 1,024 available executable
+bytes and four bytes in 64 available writable bytes.
+
+```json
+{"rw":{"freed":64,"used":4},"rx":{"freed":1024,"used":180}}
+```
+
+The JSON freed count measures available space **before** placement.
+Use `-r receipt.yaml` for the remaining free ranges and modifications.
+Addresses are virtual and lengths are in bytes. Free ranges include
+permissions. Receipts describe the layout. They contain no patch bytes.
+
+```sh
+recr ./program functions.xml hooks.re.c -o ./patched -r receipt.yaml -p changes.bin
+```
+
+`-p` or `--patchstream` saves changes to the original, including the
+compaction rewrites needed for placement. The output binary is still
+written. When a stream is requested the receipt records changed ranges
+under modified and leaves freed empty.
+
+### Stream layout
+
+The first section contains checksums and the second contains diffs.
+Each record starts with a virtual address and byte count. These fields
+are unsigned little-endian words, four bytes on 32-bit targets and
+eight on 64-bit targets, even for big-endian images. An all-0xff address
+word ends each section.
+
+A checksum record then contains a four-byte little-endian CRC32 of the
+original range. A diff record contains the replacement bytes. Before
+writing anything, check both sections cover identical file-backed ranges
+and verify every checksum against the original. Compare the replayed
+file byte for byte with the patched output.
+
+`--yolopatchstream FILE` writes only the legacy diff section and omits
+the input checks. You can request both formats with different paths.
+
+## Testing and reproducible builds
+
+Reuse exports, rebuild from source and compare behavior.
+
+### Keep the original and the export together
+
+Record which binary produced the XML, the versions of recr, Ghidra
+and the compiler, and any flags. A file name or version string alone
+may identify several builds. Keep a checksum of the original and
+preserve any manual Ghidra work. Regenerate the export when the original
+binary changes. Reuse it for edits to the hook source.
+
+```make
+RECR ?= recr
+PROGRAM ?= ./program
+
+patched: $(PROGRAM) functions.xml hooks.re.c
+	$(RECR) $(PROGRAM) functions.xml hooks.re.c -o $@ -r receipt.yaml
+```
+
+Use `--cold-cache` to rebuild in a fresh process
+without saved compaction, SLEIGH or CUDA caches. It does not regenerate
+the XML. Use `--cuda` to require GPU support. Combine the two flags when
+a fresh GPU scan matters. PowerPC uses the CPU backend.
+
+### Exercise both old and new paths
+
+Compare stdout, stderr and exit codes of the original and patched
+program with the same inputs, environment and locale. For tools that
+modify files, compare those files in isolated directories too.
+Test the requested behavior separately against known results.
+
+For a line counter, include empty input, blank lines, tabs, final lines
+without a newline, pipes, files, multiple operands and invalid options.
+Check option combinations, non-ASCII text and locale changes. Exercise
+startup and shutdown as well as the code path that calls the hook.
+
+Rebuild from the saved inputs in a clean directory. Repeat the checks
+against that result. A successful build and a matching file size leave
+behavior unverified.
+
+## Template headers
+
+Generate a reusable C header for all imports or a selection of functions and data.
+
+```sh
+recr --template ./program functions.xml -o api.h
+recr --template ./program functions.xml min_int 'global_*' -o selected.h
+recr --template firmware.yaml original counter -o firmware.h
+```
+
+Omit `-o` to append `.h` to the binary's filename. For a raw manifest
+this uses the referenced binary. No hook source or compiler is needed.
+The output has a single-inclusion guard and declarations for use in C.
+For example, the filtered header above might contain
+`extern int min_int(int, int);`. Include it in multiple translation units
+or use it with your editor.
+
+```c
+#include "selected.h"
+
+int @min_int(int a, int b)
+{
+    return min_int(a, b) + 1;
+}
+```
+
+Supply zero or more case-sensitive names or shell patterns after the
+inputs. Quote patterns so the shell leaves them intact. Use the final
+component of a qualified symbol. Each filter must match a usable declaration.
+Overlapping matches appear once. A failed selection leaves an existing
+header untouched. Omit filters for the full set of unambiguous imports.
+
+A declaration describes an import. It does not guarantee the entry has
+enough room for a hook. Some split or overloaded functions can only be
+selected as hooks and do not appear here. Recr still reads the metadata
+at build time. Refresh headers when the binary or saved signatures change.
+
+## Build plans
+
+Check real compilation and placement, including space limits, before writing outputs.
+
+```sh
+recr --plan ./program functions.xml hooks.re.c > plan.json
+recr --plan ./program functions.xml hooks.re.c -- -Os
+recr --plan firmware.yaml hooks.re.c --codezipless
+```
+
+Pass the same inputs, compiler flags and placement options you will use
+for the build. Recr runs the compiler and the normal checks, including
+compaction when enabled. It uses temporary files and normal caches. It
+leaves the destination binary, receipt and patch streams untouched.
+Remove `--plan` to run the build and write those files.
+
+Read JSON from stdout and diagnostics from stderr. Addresses and sizes
+are integers in bytes. Check the exit status before using the result.
+
+- `success` indicates that placement and the requested build checks passed.
+- `sections` lists compiled sizes, alignments, permissions and, on success,
+  the addresses and sizes of the fragments placed.
+- `space` groups available bytes by permission. Compare each section with
+  `largest`, the largest individual free range before placement. A large
+  total can still fail because of alignment or branch reach.
+- `trampolines` gives sizes and assigned addresses for originals referenced
+  by the compiled extension.
+- `replacements` lists the reusable portions of fully replaced functions.
+
+On failure a partial plan shows how far the build reached. Input and
+option errors can occur before a plan exists. A successful plan cannot
+verify runtime behavior. Test the finished program separately.

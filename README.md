@@ -108,9 +108,14 @@ modified:
 
 ### Offline documentation
 
-Run `recr --docs` for the [recr FAQ](recompiler/faq.md) included with your
-installed version. It covers calling the original function, choosing an input
-format, and checking the result. Run `recr --help` for the full option list.
+Run `recr --docs` for a numbered overview of the [offline guide](recompiler/faq.md).
+Select a page by number or approximate name, or print the entire guide.
+
+```sh
+recr --docs 1
+recr --docs ghidra
+recr --docs all
+```
 
 ### Writing hooks
 
@@ -134,7 +139,7 @@ Confirmed references into space being reclaimed stop the build. Uncertain
 matches produce a `-Wreplacement-reference` warning and recr reuses the
 whole body after the jump. Use `-v` to see every match or
 `-Werror=replacement-reference` to stop on uncertain matches too.
-See the [replacement FAQ](recompiler/faq.md#can-my-replacement-use-the-original-functions-space).
+See [space and trampolines](recompiler/faq.md#space-and-trampolines).
 C definitions in the extension take precedence over other imported names.
 
 Use `@@AppVprintf` to override fallthrough past the declared function extent,
