@@ -10,7 +10,9 @@ import re
 _ALIASES = {
     "Getting started": ("quickstart", "setup"),
     "Ghidra XML": ("export",),
-    "Saved projects and databases": ("gbf", "repository", "gpr", "ghidra project", "ghidra database"),
+    "Saved projects and databases": (
+        "gbf", "extract gbf", "snapshot", "repository", "gpr", "ghidra project", "ghidra database",
+    ),
     "Build plans": ("plan", "dry run"),
     "Template headers": ("template", "declarations"),
     "Writing hooks": ("examples",),
@@ -43,7 +45,7 @@ def documentation(words: list[str]) -> str:
     if not words:
         lines = [
             heading.strip(), "",
-            "Use recr --docs NUMBER or recr --docs NAME (for example, recr --docs ghidra).",
+            "Use recr --docs NUMBER or recr --docs NAME (for example, recr --docs project).",
             "Use recr --docs all for the complete guide.", "",
         ]
         for number, page in enumerate(pages, 1):

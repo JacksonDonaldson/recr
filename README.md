@@ -106,6 +106,12 @@ modified:
 
 ## Recompilation with recr
 
+**Prefer a pinned `.gbf` snapshot for reproducible builds.** Track it
+alongside your hook source so each revision identifies the exact analysis
+it used. During active analysis, use `PROGRAM@PROJECT.gpr` to follow the
+latest save. Both inputs provide the same cross-references, thunk links
+and recorded parameter locations for a given save.
+
 ### Offline documentation
 
 Run `recr --docs` for a numbered overview of the [offline guide](recompiler/faq.md).
@@ -113,31 +119,46 @@ Select a page by number or approximate name, or print the entire guide.
 
 ```sh
 recr --docs 1
-recr --docs ghidra
+recr --docs project
 recr --docs all
 ```
 
-### Build from a saved Ghidra project
+### Pin a Ghidra database for reproducible builds
 
-Pass a program name or its project path followed by `@` and the local
-project location. Recr reads the latest saved database directly in Python.
-The reader supports local projects from Ghidra 11.0 through 12.2.
-It checks the input file against Ghidra's recorded SHA-256. See
-`recr --docs project` for supported formats and limitations.
+Save the program in Ghidra, then extract the database once. Keep the
+snapshot in version control or archive it and record its SHA-256 with
+the build. Extract again only when you want to adopt a new save.
 
 ```sh
-recr --template ./program bin/program@analysis.gpr min_int 'global_*' -o api.h
-recr --plan ./program bin/program@analysis.gpr hooks.re.c
-recr ./program bin/program@analysis.gpr hooks.re.c -o ./patched
+recr --extract-gbf bin/program@analysis.gpr program.gbf
+recr --template ./program program.gbf min_int 'global_*' -o api.h
+recr --plan ./program program.gbf hooks.re.c
+recr ./program program.gbf hooks.re.c -o ./patched
 ```
 
 The optional header contains reusable C declarations. Omit the filters for
 all usable imports. The plan runs placement and prints JSON without writing
 build outputs. Both modes also accept XML and raw manifests.
+Recr reads the snapshot without the project, Ghidra or Java.
+
+### Follow the latest save during analysis
+
+Replace the snapshot with a program name or its project path followed
+by `@` and the local project location. Each run reads the latest save.
+
+```sh
+recr ./program bin/program@analysis.gpr hooks.re.c -o ./patched
+```
+
+The reader supports local databases from Ghidra 11.0 through 12.2.
+For both inputs, recr checks the original binary against Ghidra's
+recorded SHA-256. See `recr --docs project` for details.
 
 ### Build from XML
 
-Export the matching binary from Ghidra using **File → Export Program → XML**.
+Use XML when a saved database is unavailable or unsupported.
+Export the matching binary from Ghidra using
+**File → Export Program → XML**.
 See `recr --docs ghidra` for instructions on reviewing function signatures.
 
 ```sh
@@ -188,12 +209,13 @@ For `@@` on x86, recr can discard a scanner match that starts inside a
 verified instruction and has no evidence of an alternate entry there.
 
 On x86-64 ELF, `@@` can hook calls through a verified import PLT entry.
-Give the import a usable prototype in the Ghidra export. Calling the import
+Give the import a usable prototype in Ghidra and save it before extracting
+the snapshot. Calling the import
 from its hook uses the original GOT slot through a trampoline, preserving
 lazy and eager binding. Calls that bypass the executable's PLT bypass the hook.
 
 ```sh
-recr ./a.out ./functions.xml ./hooks.re.c -o ./a.out.recr -- -Iinclude -Llib -lexample
+recr ./a.out a.out.gbf ./hooks.re.c -o ./a.out.recr -- -Iinclude -Llib -lexample
 ```
 
 On success, the final line on stderr is a JSON object keyed by permissions.
@@ -260,7 +282,8 @@ Each hook must match the original function's prototype. Recr uses the
 prototype on the selected Ghidra function entry to declare the original for
 calls from the extension. Ghidra does not always include function prototypes
 in exports. If the prototype is missing, select **Commit Params/Return** in
-Ghidra's Decompiler and save the program. When using XML, export again.
+Ghidra's Decompiler and save the program. Refresh your snapshot with
+`--extract-gbf` or export the XML again.
 Never write or modify Ghidra XML by hand or synthesize it with a script.
 Make corrections in Ghidra and re-export. Supply a C
 declaration for other imports with missing or unsupported type metadata.
@@ -309,7 +332,7 @@ preferred image base, even when Ghidra analyzed the binary at a different base.
 
 ```sh
 codezip app.exe functions.xml -o app.compacted.exe --receipt app.yaml
-recr app.exe functions.xml hooks.re.c -o app.recr.exe -r app.recr.yaml
+recr app.exe app.gbf hooks.re.c -o app.recr.exe -r app.recr.yaml
 make -C test e2e-recr-pe
 ```
 
@@ -346,11 +369,17 @@ make -C test e2e-recr-pe-cfg
 
 Pass a `.yaml` or `.yml` manifest and the `.re.c` file for a statically linked
 raw image. Relative binary paths are resolved from the manifest directory.
-The default output is `<binary>.recr`.
+The default output is `<binary>.recr`. With a snapshot or project, omit
+`isa` and `functions` from the manifest and keep the memory mappings.
+
+```sh
+recr ./firmware.yaml firmware.gbf ./hooks.re.c -o ./firmware.patched.bin
+```
+
+For a standalone manifest, include the function records as shown below.
 
 ```sh
 recr ./firmware.yaml ./hooks.re.c -o ./firmware.patched.bin
-recr ./firmware.yaml ./functions.xml ./hooks.re.c -o ./firmware.patched.bin
 ```
 
 ```yaml

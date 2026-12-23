@@ -81,6 +81,32 @@ def test_unknown_page(page: str, capsys: pytest.CaptureFixture[str]) -> None:
     assert "recr --docs" in output.err
 
 
+def test_reproducible_build_workflow(capsys: pytest.CaptureFixture[str]) -> None:
+    help_text = " ".join(_show(capsys, "--help").split())
+    assert ".gbf for reproducible builds" in help_text
+    assert "PROGRAM@PROJECT.gpr for the latest save" in help_text
+    assert ".gbf for reproducible builds" in _show(capsys, "--docs")
+    quickstart = _show(capsys, "--docs", "quickstart")
+    assert "recr --extract-gbf program@analysis.gpr program.gbf" in quickstart
+    for prefix in ("recr --template", "recr --plan", "recr"):
+        assert f"{prefix} ./program program.gbf" in quickstart
+    tracking = _show(capsys, "--docs", "makefile")
+    assert "version control" in tracking and "SHA-256" in tracking
+    assert "recr --docs project" in _show(capsys, "--docs", "xml")
+
+
+def test_snapshot_workflow(capsys: pytest.CaptureFixture[str]) -> None:
+    assert "--extract-gbf" in _show(capsys, "--help")
+    assert "OUTPUT.gbf" in _show(capsys, "--extract-gbf", "--help")
+    assert "--extract-gbf" in _show(capsys, "--docs")
+    page = _show(capsys, "--docs", "gbf")
+    assert page == _show(capsys, "--docs", "extract-gbf") == _show(capsys, "--docs", "snapshot")
+    assert "recr --extract-gbf bin/program@analysis.gpr program.gbf" in page
+    assert "recr ./program program.gbf hooks.re.c" in page
+
+
 def test_missing_export_points_to_guide(capsys: pytest.CaptureFixture[str]) -> None:
     assert recr.main(["foo", "hooks.re.c"]) == 1
-    assert "recr --docs ghidra" in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert ".gbf" in error and "(preferred)" not in error
+    assert "recr --docs project" in error and "recr --docs ghidra" in error

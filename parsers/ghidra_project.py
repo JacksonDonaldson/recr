@@ -23,7 +23,8 @@ def project_directory(location: str) -> Path:
         path = path.with_suffix(".rep")
     elif path.suffix != ".rep":
         path = Path(f"{path}.rep")
-    return path.resolve()
+    # Keep the marker's sibling name even when the repository is a symlink.
+    return path.parent.resolve() / path.name
 
 
 def _add(items: dict[str, _Item], name: str, item: _Item) -> None:

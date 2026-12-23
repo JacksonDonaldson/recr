@@ -2,19 +2,24 @@
 
 ## Getting started
 
-Build a patched copy from a binary, its metadata and a .re.c file.
+Use .gbf for reproducible builds or PROGRAM@PROJECT.gpr for the latest save.
 
 ### Choose your inputs
 
-For an ELF executable, shared object, Windows EXE or DLL, start with the
-exact file you want to modify and a saved Ghidra program or typed XML
-export. For a raw image, start with a YAML manifest. See `recr --docs raw`.
+**Prefer a pinned `.gbf` snapshot for reproducible builds.** Extract it
+once with `--extract-gbf` and track it with your hook source. Later saves
+in Ghidra won't change the analysis used by that build.
 
-If the analysis is already saved, try `recr --template ./program program@analysis.gpr
-min_int -o api.h`. Review the declaration, write a hook and check placement
-with `recr --plan ./program program@analysis.gpr hooks.re.c`. See
-`recr --docs project`, `recr --docs template` and `recr --docs plan`.
-Reading saved projects and XML requires neither Java nor a running Ghidra.
+When you want each run to pick up the latest save, pass
+`PROGRAM@PROJECT.gpr` in place of the snapshot. Both inputs check the
+original binary's SHA-256 and provide the same cross-references, thunk
+links and recorded parameter locations for a given save. See
+`recr --docs project`.
+
+Use a typed XML export if the database is unavailable or unsupported.
+See `recr --docs xml`. Recr reads all three formats without Java or a
+running Ghidra. For a raw image, also supply a YAML manifest for the
+memory map. See `recr --docs raw`.
 
 Install recr in a Python 3.10+ environment and make a target C compiler
 available. Check the installed version and its options with
@@ -22,11 +27,16 @@ available. Check the installed version and its options with
 
 ### First build
 
-Suppose your program has an ordinary C function `int min_int(int, int)`.
-Export the XML once as described in `recr --docs ghidra`, or reuse the
-export for this exact build.
+Suppose you imported `./program` as `program` in `analysis.gpr`. Check
+that Ghidra found `int min_int(int, int)` and recovered the right
+signature. Save the program in Ghidra, extract the snapshot and
+generate a header to review the C declaration.
 
-Check that Ghidra found the function and recovered the correct signature.
+```sh
+recr --extract-gbf program@analysis.gpr program.gbf
+recr --template ./program program.gbf min_int -o api.h
+```
+
 Save this replacement as `hooks.re.c` to return zero for equal arguments
 and the smaller value otherwise.
 
@@ -40,27 +50,31 @@ int @min_int(int a, int b)
 ```
 
 ```sh
-recr ./program functions.xml hooks.re.c -o ./patched -r receipt.yaml
+recr --plan ./program program.gbf hooks.re.c
+recr ./program program.gbf hooks.re.c -o ./patched -r receipt.yaml
 ```
 
-The original file stays in place. Without `-o`, the default is the
+The first command checks placement without writing build outputs.
+The second writes a patched copy and a receipt. Without `-o`, the default is the
 binary's name with `.recr` appended. Use distinct paths for every input,
 output, receipt and patch stream. Check that the new behavior works with
 equal arguments and that both orders of unequal arguments still work.
 
-When you change only the C file, rerun the build command. When you change
-the original binary, regenerate the export. To call the original instead
-of reproducing its computation, see `recr --docs hooks`.
+After editing the C file, rerun the build with the same snapshot.
+To adopt corrections from Ghidra, save the program and rerun
+`--extract-gbf` before rebuilding. If the original binary changes,
+analyze the new binary and extract a matching snapshot. To call the
+original function, see `recr --docs hooks`.
 
 ## Ghidra XML
 
-Review function signatures in Ghidra and export the analysis as XML.
+Use XML when a saved Ghidra database is unavailable or unsupported.
+
+See `recr --docs project` to pin a `.gbf` for reproducible builds or
+follow the latest save with `PROGRAM@PROJECT.gpr`.
 
 Use only the actual XML exported by Ghidra. Once you have the export,
 recr reads it without Java or a running Ghidra.
-
-If you already have a saved local project, you can skip export altogether.
-See `recr --docs project`.
 
 ### Review or correct a project
 
@@ -81,6 +95,10 @@ See `recr --docs project`.
    and relocation information. Save the project for later corrections.
 5. Pass the exported XML directly to recr.
 
+```sh
+recr ./program functions.xml hooks.re.c -o ./patched
+```
+
 ### Verify the analysis
 
 Use the Ghidra listing and decompiler to check callers, function boundaries
@@ -99,7 +117,7 @@ functions, see `recr --docs troubleshooting`.
 
 ## Writing hooks
 
-Choose a function, call the original or replace it entirely.
+Write a .re.c hook that calls the original function or replaces it entirely.
 
 ### Keep the change local
 
@@ -134,7 +152,7 @@ to the original entry still reach the hook. See `recr --docs space`.
 ### Select the intended function
 
 Use the last part of a qualified name, for example `@transform` for
-`codec::transform`. With saved projects, recr follows explicit local
+`codec::transform`. With a project or snapshot, recr follows explicit local
 thunk chains and hooks the underlying function. Entries that converge on
 one body count as one target. For XML, when exactly two entries match
 and the shorter one is under eight bytes, recr selects the longer one. Enable
@@ -143,7 +161,7 @@ and the shorter one is under eight bytes, recr selects the longer one. Enable
 If several entries match, inspect the addresses. With an independently
 verified entry you can use an @@ definition together with
 `--hook-entry transform=0x401000`. The address must match an exported
-entry. With saved projects, recr selects the named entry first, then
+entry. With a project or snapshot, recr selects the named entry first, then
 follows its thunk chain. Calls from the extension use the selected original.
 
 ### Understand forced hooks
@@ -251,8 +269,8 @@ and `--hook-entry` use link-time virtual addresses. File offsets and
 addresses observed after loading at a randomized base can differ.
 
 ```sh
-recr ./program functions.xml hooks.re.c -o ./patched
-recr ./libexample.so library.xml hooks.re.c -o ./libpatched.so
+recr ./program program.gbf hooks.re.c -o ./patched
+recr ./libexample.so libexample.gbf hooks.re.c -o ./libpatched.so
 ```
 
 Dynamic executables, PIE and shared objects are supported on x86-64,
@@ -276,10 +294,10 @@ after the loader rebases it. Use `-Werror=raw-pie` to reject such builds.
 
 Build AMD64 EXE and DLL extensions with MinGW or CFG-aware Clang.
 
-Use an unsigned native AMD64 PE32+ image and its saved program or typed XML export.
+Use an unsigned native AMD64 PE32+ image and its saved program, GBF snapshot or typed XML export.
 
 ```sh
-recr app.exe app.xml hooks.re.c -o app-patched.exe -r app.yaml
+recr app.exe app.gbf hooks.re.c -o app-patched.exe -r app.yaml
 ```
 
 Fixed and relocatable image bases are supported. Use preferred virtual
@@ -354,12 +372,13 @@ alignment. Use `-Wfunction-outside-executable-range` and
 `-Wskip-short-functions` to see skips. For RISC-V, include the original
 architecture and ABI, for example `riscv: {march: rv64gc, abi: lp64d}`.
 
-With a saved program or matching Ghidra XML export, omit isa and functions from the
-manifest. The export supplies the architecture, functions and types.
+With a saved program, GBF snapshot or matching Ghidra XML export, omit
+isa and functions from the manifest. Ghidra supplies the architecture,
+functions and types.
 Keep the mappings and target-specific ABI information.
 
 ```sh
-recr firmware.yaml functions.xml hooks.re.c -o patched.bin
+recr firmware.yaml firmware.gbf hooks.re.c -o patched.bin
 ```
 
 ### Decide whether to compact
@@ -384,8 +403,8 @@ Pass compiler-only flags, object files and static archives after `--`.
 Use a toolchain and libraries built for the target ABI.
 
 ```sh
-recr ./program functions.xml hooks.re.c -o ./patched -- -Iinclude helper.o
-recr --cc aarch64-linux-gnu-gcc ./program functions.xml hooks.re.c -o ./patched
+recr ./program program.gbf hooks.re.c -o ./patched -- -Iinclude helper.o
+recr --cc aarch64-linux-gnu-gcc ./program program.gbf hooks.re.c -o ./patched
 ```
 
 ### Target checklist
@@ -416,21 +435,22 @@ extension section. An ISA override cannot change the input binary's ABI.
 
 ## Troubleshooting
 
-Trace rejection messages back to the export, entry, compiler or layout.
+Trace rejection messages back to the analysis, entry, compiler or layout.
 
 ### No matching function or ambiguous name
 
-Check the exact binary and the XML's function records. Use the final
+Check the exact binary and the function records in Ghidra. Use the final
 component of a qualified name. A stripped binary may have a generated
 name. A data label or an external record in an artificial block may
 have no code at that address. Check the actual caller, then correct
-the Ghidra project and re-export. For duplicate names, see
-`recr --docs hooks`.
+the Ghidra project and save it. Refresh your snapshot with
+`--extract-gbf` or export the XML again. For duplicate names, see `recr --docs hooks`.
 
 ### No usable prototype
 
 Check the prototype on the selected entry itself. Use **Commit
-Params/Return** in the Decompiler, review the types and export again.
+Params/Return** in the Decompiler, review the types and save the program.
+Refresh your snapshot with `--extract-gbf` or export the XML again.
 For unsupported signatures, check the convention, argument types and
 aggregate layouts. Declaring a function as extern in the C file can
 help with a separate import. The hook still needs its own metadata.
@@ -459,8 +479,8 @@ constraints. Total bytes freed can be misleading. See `recr --docs space`.
 Check the first source diagnostic and verify target flags and library
 formats. A missing declaration, unresolved address and unsupported
 relocation are different failures. Check the type, symbol availability
-and target's addressing rules in that order. Preserve the original
-binary, XML, source and exact command when comparing attempts.
+and target's addressing rules in that order. When comparing attempts,
+keep the original binary, exact `.gbf` or XML, source and command.
 
 ## Warnings
 
@@ -484,7 +504,7 @@ Use `-WNAME` to enable a warning, `-Wno-NAME` to silence one and
 override group settings. See `recr --help` for the full list.
 
 ```sh
-recr -v -Werror=replacement-reference ./program functions.xml hooks.re.c -o ./patched
+recr -v -Werror=replacement-reference ./program program.gbf hooks.re.c -o ./patched
 ```
 
 `-Wall` enables the warning group. Recr forwards group flags such as
@@ -511,7 +531,7 @@ Addresses are virtual and lengths are in bytes. Free ranges include
 permissions. Receipts describe the layout. They contain no patch bytes.
 
 ```sh
-recr ./program functions.xml hooks.re.c -o ./patched -r receipt.yaml -p changes.bin
+recr ./program program.gbf hooks.re.c -o ./patched -r receipt.yaml -p changes.bin
 ```
 
 `-p` or `--patchstream` saves changes to the original, including the
@@ -538,27 +558,33 @@ the input checks. You can request both formats with different paths.
 
 ## Testing and reproducible builds
 
-Reuse exports, rebuild from source and compare behavior.
+Track the exact .gbf used by each build, rebuild from source and compare behavior.
 
-### Keep the original and the export together
+### Keep the original and the analysis together
 
-Record which binary produced the XML, the versions of recr, Ghidra
-and the compiler, and any flags. A file name or version string alone
-may identify several builds. Keep a checksum of the original and
-preserve any manual Ghidra work. Regenerate the export when the original
-binary changes. Reuse it for edits to the hook source.
+Prefer a pinned `.gbf` for builds you need to reproduce or audit. Run
+`recr --extract-gbf program@analysis.gpr program.gbf` once. Keep
+`program.gbf` in version control with the hook source, or archive it
+and record its location and SHA-256 with the build. A project selector
+follows later saves. Keep extraction out of the build rule and refresh
+the snapshot only when adopting a new save.
+
+Keep the original binary and its checksum. Record the versions of recr,
+Ghidra and the compiler, along with any flags. If the original binary
+changes, analyze the new build and extract a matching snapshot.
+If you use XML, preserve the exact export for each build.
 
 ```make
 RECR ?= recr
 PROGRAM ?= ./program
 
-patched: $(PROGRAM) functions.xml hooks.re.c
-	$(RECR) $(PROGRAM) functions.xml hooks.re.c -o $@ -r receipt.yaml
+patched: $(PROGRAM) program.gbf hooks.re.c
+	$(RECR) $(PROGRAM) program.gbf hooks.re.c -o $@ -r receipt.yaml
 ```
 
 Use `--cold-cache` to rebuild in a fresh process
-without saved compaction, SLEIGH or CUDA caches. It does not regenerate
-the XML. Use `--cuda` to require GPU support. Combine the two flags when
+without saved compaction, SLEIGH or CUDA caches. It leaves the snapshot
+unchanged. Use `--cuda` to require GPU support. Combine the two flags when
 a fresh GPU scan matters. PowerPC uses the CPU backend.
 
 ### Exercise both old and new paths
@@ -579,7 +605,7 @@ behavior unverified.
 
 ## Saved projects and databases
 
-Read a local Ghidra program directly, select a saved version and check the input build.
+Pin a .gbf with --extract-gbf for reproducible builds or follow the latest save.
 
 ### Choose a program
 
@@ -608,6 +634,29 @@ the highest numbered `db.N.gbf`. Timestamps, undo files and recovery files
 do not select a version. Recr never starts Ghidra or Java for this input,
 locks the project or saves changes. Avoid saving concurrently with a build.
 Unsaved edits and a remote server's newer versions are invisible.
+
+### Extract a standalone database
+
+Save the program in Ghidra and wait for the save to finish. Choose a
+destination outside the project. The following commands copy the latest
+saved database and use that exact file for each build step.
+
+```sh
+recr --extract-gbf bin/program@analysis.gpr program.gbf
+recr --template ./program program.gbf min_int -o api.h
+recr --plan ./program program.gbf hooks.re.c
+recr ./program program.gbf hooks.re.c -o ./patched
+```
+
+You can also specify the destination with `-o program.gbf`. Extraction
+copies the database byte for byte and replaces an existing destination
+only after the copy completes. It needs no original binary or hook
+source. Keep the `.gbf` extension so recr recognizes the file as input.
+
+Recr reads a standalone `.gbf` without consulting the project. It uses
+the same cross-references, thunk links and parameter locations as the
+saved program. For raw firmware, use
+`recr firmware.yaml firmware.gbf hooks.re.c -o patched.bin`.
 
 The input file must match the executable SHA-256 recorded at import. If
 the check fails, find the exact original file or analyze the intended build.
@@ -651,7 +700,8 @@ referenced functions.
 
 Inspect the function and callers in Ghidra or through a trusted Ghidra
 MCP server. Check the ABI and use **Commit Params/Return** for inferred
-signatures, then save. Recr can only read types already stored on disk.
+signatures, then save. If you use a snapshot, rerun `--extract-gbf`
+to include the corrections. Recr can only read types already stored on disk.
 Use `--template` with an exact name to check the available C declaration.
 
 The reader supports local programs saved by Ghidra 11.0 through 12.2.
@@ -663,16 +713,15 @@ Review the diagnostic and the references in Ghidra before changing a hook.
 
 For unsupported schemas, packed projects, server-only programs or missing
 digest metadata, export XML from the reviewed project as described in
-`recr --docs ghidra`. Keep the XML if a build needs an immutable snapshot.
-A project selector follows later saves automatically.
+`recr --docs ghidra`. Keep the exact XML used for the build.
 
 ## Template headers
 
 Generate a reusable C header for all imports or a selection of functions and data.
 
 ```sh
-recr --template ./program program@analysis.gpr -o api.h
-recr --template ./program functions.xml min_int 'global_*' -o selected.h
+recr --template ./program program.gbf -o api.h
+recr --template ./program program.gbf min_int 'global_*' -o selected.h
 recr --template firmware.yaml original counter -o firmware.h
 ```
 
@@ -708,8 +757,8 @@ at build time. Refresh headers when the binary or saved signatures change.
 Check real compilation and placement, including space limits, before writing outputs.
 
 ```sh
-recr --plan ./program program@analysis.gpr hooks.re.c > plan.json
-recr --plan ./program functions.xml hooks.re.c -- -Os
+recr --plan ./program program.gbf hooks.re.c > plan.json
+recr --plan ./program program.gbf hooks.re.c -- -Os
 recr --plan firmware.yaml hooks.re.c --codezipless
 ```
 

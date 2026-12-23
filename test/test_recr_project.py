@@ -6,7 +6,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
-from shutil import copyfile
+from shutil import copyfile, copytree
 import subprocess
 
 import pytest
@@ -100,8 +100,71 @@ def test_saved_build(project, sample_elf: Path, tmp_path: Path, monkeypatch, cap
     assert sha256(db.read_bytes()).hexdigest() == before
 
 
-def test_project_identity(project, sample_elf: Path, tmp_path: Path, capsys) -> None:
+def test_snapshot_build(project, sample_elf: Path, tmp_path: Path, capsys) -> None:
     selector, _ = project
+    # Work with an independent copy so later saves cannot affect the shared fixture.
+    marker = tmp_path / "analysis.gpr"
+    marker.touch()
+    repository = marker.with_suffix(".rep")
+    copytree(Path(selector.partition("@")[2]).with_suffix(".rep"), repository)
+    live = f"sample@{marker}"
+    snapshot = tmp_path / "sample@v1.gbf"
+    assert recr.main(["--extract-gbf", live, str(snapshot)]) == 0
+    original = locate_database(live).read_bytes()
+    assert snapshot.read_bytes() == original
+    hook, output, receipt = [tmp_path / name for name in ("hook.re.c", "out", "receipt")]
+    hook.write_text("int @min_int(int a, int b) { return b; }")
+
+    def build(metadata: str):
+        args = [str(sample_elf), metadata, str(hook), "-o", str(output), "-r", str(receipt)]
+        capsys.readouterr()
+        assert recr.main(["--plan", *args]) == 0
+        plan = json.loads(capsys.readouterr().out)
+        assert plan["success"]
+        assert recr.main(args) == 0
+        return plan, output.read_bytes(), receipt.read_bytes()
+
+    expected = build(live)
+    # A direct path into the project must retain the same output protections.
+    data = repository / "idata"
+    storage = data.rename(tmp_path / "data")
+    data.symlink_to(storage, target_is_directory=True)
+    assert recr.main(["--template", str(sample_elf), str(locate_database(live)), "-o", str(marker)]) == 1
+    assert "separate from the Ghidra project" in capsys.readouterr().err
+    repository.rename(tmp_path / "offline")
+    marker.unlink()
+    assert build(str(snapshot)) == expected
+    header = tmp_path / "api.h"
+    assert recr.main(["--template", str(sample_elf), str(snapshot), "min_int", "-o", str(header)]) == 0
+    assert "extern int min_int(int, int);" in header.read_text()
+    assert recr.main(["--template", str(sample_elf), str(snapshot), "min_int", "-o", str(snapshot)]) == 1
+    assert "separate path" in capsys.readouterr().err
+    # Receipts are written in place, so another name for the inode matters.
+    linked = tmp_path / "linked.yaml"
+    linked.hardlink_to(snapshot)
+    assert recr.main([str(sample_elf), str(snapshot), str(hook), "-o", str(output), "-r", str(linked)]) == 1
+    assert "receipt must use a separate path" in capsys.readouterr().err
+    assert snapshot.read_bytes() == original
+
+
+def test_invalid_snapshot(tmp_path: Path, capsys) -> None:
+    snapshot = tmp_path / "bad.gbf"
+    output = tmp_path / "api.h"
+    output.write_bytes(b"previous")
+    args = ["--template", "program", str(snapshot), "-o", str(output)]
+    assert recr.main(args) == 1
+    assert str(snapshot) in capsys.readouterr().err
+    snapshot.write_bytes(b"invalid GBF")
+    assert recr.main(args) == 1
+    assert "invalid Ghidra GBF magic" in capsys.readouterr().err
+    assert output.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize("standalone", [False, True])
+def test_project_identity(project, sample_elf: Path, tmp_path: Path, capsys, standalone: bool) -> None:
+    selector, _ = project
+    if standalone:
+        selector = str(copyfile(locate_database(selector), tmp_path / "standalone.GBF"))
     source, output, receipt = [tmp_path / name for name in ("hook.re.c", "out", "receipt")]
     source.write_text("int @min_int(int a, int b) { return a; }")
     binary = tmp_path / "sample"
@@ -177,8 +240,11 @@ def test_saved_external_boundary(project, sample_elf: Path, tmp_path: Path, monk
     assert (binary.read_bytes(), receipt.read_bytes()) == before
 
 
-def test_saved_raw(project, sample_elf: Path, tmp_path: Path, capsys) -> None:
+@pytest.mark.parametrize("standalone", [False, True])
+def test_saved_raw(project, sample_elf: Path, tmp_path: Path, capsys, standalone: bool) -> None:
     selector, _ = project
+    if standalone:
+        selector = str(copyfile(locate_database(selector), tmp_path / "standalone.gbf"))
     image = tmp_path / "raw"
     image.write_bytes(sample_elf.read_bytes())
     manifest = tmp_path / "raw.yaml"

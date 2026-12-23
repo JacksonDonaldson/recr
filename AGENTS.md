@@ -140,9 +140,11 @@ Run the listed end-to-end targets with `make -C test <target>`.
 - `recr --docs` lists offline pages. Select a number, approximate name or `all`.
 - Recr accepts `PROGRAM@PROJECT.gpr` for local programs saved by Ghidra
   11.0 through 12.2 with a matching executable SHA-256. It reads the project
-  index, journal and latest numbered GBF directly in Python. Compaction merges
-  saved references with scanned references. Hooks follow explicit local thunk
-  chains to their terminal functions.
+  index, journal and latest numbered GBF directly in Python.
+  `recr --extract-gbf PROGRAM@PROJECT.gpr OUTPUT.gbf` copies the latest save.
+  Recr also accepts a standalone `.gbf` wherever a project selector is used.
+  Compaction merges saved references with scanned references. Hooks follow
+  explicit local thunk chains to their terminal functions.
 - `recr --template` writes reusable C declarations with optional name or glob
   filters. `--plan` reports actual placement as JSON without writing build outputs.
 - Verification passes remain stubs.

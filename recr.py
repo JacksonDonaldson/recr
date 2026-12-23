@@ -1422,6 +1422,41 @@ class _ShowDocs(argparse.Action):
         parser.exit()
 
 
+def _check_project_output(project: Path, path: Path) -> None:
+    # Replacing a symlink changes its directory entry, while writing through
+    # one changes its target. Neither may be part of the source project.
+    repositories = {project, project.resolve()}
+    markers = {repo.with_suffix(".gpr") for repo in repositories if repo.suffix == ".rep"}
+    markers |= {marker.resolve() for marker in markers}
+    roots = repositories | {(project / "idata").resolve()}
+    for destination in (Path(os.path.abspath(path)), path.parent.resolve() / path.name, path.resolve()):
+        if destination in markers or any(destination.is_relative_to(root) for root in roots):
+            raise ValueError(f"recr output must be separate from the Ghidra project. Received {path}")
+
+
+def _extract_gbf(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="recr", description="Copy the latest saved Ghidra program database.")
+    parser.add_argument("--extract-gbf", action="store_true", required=True)
+    parser.add_argument("selector", metavar="PROGRAM@PROJECT.gpr")
+    output = parser.add_mutually_exclusive_group(required=True)
+    output.add_argument("destination", type=Path, nargs="?", metavar="OUTPUT.gbf")
+    output.add_argument("-o", "--output", type=Path, metavar="OUTPUT.gbf")
+    args = parser.parse_args(argv)
+    destination = args.output or args.destination
+    try:
+        source = locate_database(args.selector)
+        project = project_directory(args.selector.partition("@")[2])
+        _check_project_output(project, destination)
+        with TemporaryDirectory(prefix=".recr-", dir=destination.parent) as directory:
+            pending = Path(directory) / "snapshot.gbf"
+            shutil.copyfile(source, pending)
+            pending.replace(destination)
+    except (OSError, ParseError, ValueError) as exc:
+        Diagnostics(parser.prog).error(str(exc))
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     original_argv = argv.copy()
@@ -1429,10 +1464,13 @@ def main(argv: list[str] | None = None) -> int:
     if "--" in argv:
         index = argv.index("--")
         argv, flags = argv[:index], argv[index + 1:]
+    if "--extract-gbf" in argv:
+        return _extract_gbf(original_argv)
     parser = argparse.ArgumentParser(
         prog="recr", description="Place compiled .re.c hooks into free space in a binary.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="Header usage: recr --template INPUT [EXPORT] [SYMBOL ...] [-o api.h]\n\n"
+        epilog="Header usage: recr --template INPUT [EXPORT] [SYMBOL ...] [-o api.h]\n"
+        "Save the latest database: recr --extract-gbf PROGRAM@PROJECT.gpr OUTPUT.gbf\n\n"
         + warning_help(RECR_WARNINGS) + "\n\nPass additional GCC flags, objects, and static archives after --.",
     )
     parser.add_argument(
@@ -1446,7 +1484,11 @@ def main(argv: list[str] | None = None) -> int:
         "--template", action="store_true",
         help="generate a C header, optionally filtering by symbol names or glob patterns",
     )
-    parser.add_argument("re_file", type=Path, nargs="?", metavar="EXPORT", help="Ghidra XML or PROGRAM@PROJECT.gpr")
+    parser.add_argument(
+        "re_file", type=Path, nargs="?", metavar="EXPORT",
+        help="Use .gbf for reproducible builds, PROGRAM@PROJECT.gpr for the latest save, "
+             "or Ghidra XML. See recr --docs project",
+    )
     if "--template" in argv:
         parser.add_argument("symbols", nargs="*", metavar="SYMBOL")
     else:
@@ -1491,7 +1533,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.receipt or args.patchstream or args.yolopatchstream or args.hook_entry:
                 raise ValueError("--template only writes a C header. Omit receipt, patch stream and hook entry options")
             if (args.input.suffix.lower() in YAML_EXTENSIONS and args.re_file is not None
-                    and args.re_file.suffix.lower() != ".xml" and "@" not in str(args.re_file)):
+                    and args.re_file.suffix.lower() not in (".xml", ".gbf") and "@" not in str(args.re_file)):
                 args.symbols.insert(0, str(args.re_file))
                 args.re_file = None
         if args.codezipless and args.cuda:
@@ -1514,11 +1556,19 @@ def main(argv: list[str] | None = None) -> int:
         args.saved = None
         project = None
         if args.re_file is not None and args.re_file.suffix.lower() != ".xml":
-            selector = str(args.re_file)
-            if "@" not in selector:
-                raise ValueError(f"the separate function export must be Ghidra XML or PROGRAM@PROJECT.gpr. Received {selector}")
-            project = project_directory(selector.partition("@")[2])
-            args.re_file = locate_database(selector)
+            if args.re_file.suffix.lower() == ".gbf":
+                # A database supplied directly may still live inside a project.
+                project = next((
+                    project_directory(str(p.parent))
+                    for p in chain(args.re_file.absolute().parents, args.re_file.resolve().parents)
+                    if p.name == "idata" and p.parent.suffix == ".rep"
+                ), None)
+            else:
+                selector = str(args.re_file)
+                if "@" not in selector:
+                    raise ValueError(f"expected PROGRAM@PROJECT.gpr, a .gbf snapshot or Ghidra XML. Received {selector}")
+                args.re_file = locate_database(selector)
+                project = project_directory(selector.partition("@")[2])
             args.saved = read_program(args.re_file)
         if args.input.suffix.lower() in YAML_EXTENSIONS:
             try:
@@ -1532,8 +1582,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             if args.re_file is None:
                 raise ValueError(
-                    "an ELF or PE input requires a typed Ghidra XML export or PROGRAM@PROJECT.gpr. "
-                    "See recr --docs ghidra for export instructions."
+                    "an ELF or PE input requires a .gbf snapshot, PROGRAM@PROJECT.gpr or a typed Ghidra XML export. "
+                    "See recr --docs project for saved programs or recr --docs ghidra for XML export instructions."
                 )
             args.binary = args.input
             if args.saved:
@@ -1547,7 +1597,10 @@ def main(argv: list[str] | None = None) -> int:
         receipt = args.receipt.resolve() if args.receipt is not None else None
         if output in inputs:
             raise ValueError(f"recr output must use a separate path from the inputs. {args.output} resolves to an input file")
-        if receipt in inputs | {output}:
+        if receipt in inputs | {output} or (
+            receipt is not None and receipt.exists() and args.saved and args.re_file.is_file()
+            and receipt.samefile(args.re_file)
+        ):
             raise ValueError(f"recr receipt must use a separate path from input and output files. {args.receipt} aliases one of them")
         destinations = inputs | {output, receipt}
         for patch_file in (args.patchstream, args.yolopatchstream):
@@ -1562,8 +1615,8 @@ def main(argv: list[str] | None = None) -> int:
             destinations.add(resolved)
         if project is not None:
             for path in (args.output, args.receipt, args.patchstream, args.yolopatchstream):
-                if path and (path.resolve().is_relative_to(project) or path.resolve() == project.with_suffix(".gpr")):
-                    raise ValueError(f"recr output must be separate from the Ghidra project. Received {path}")
+                if path:
+                    _check_project_output(project, path)
         with TemporaryDirectory(prefix="recr-") as directory:
             if args.plan:
                 plan = BuildPlan()

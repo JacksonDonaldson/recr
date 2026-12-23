@@ -8,6 +8,7 @@ import xml.etree.ElementTree as ET
 
 import pytest
 
+import recr
 from parsers.base import ParseError
 from parsers.ghidra_project import locate_database
 
@@ -57,6 +58,97 @@ def test_saved_version_and_program_path(project: Path, monkeypatch: pytest.Monke
         for name in ("bin/sample", "/bin/sample", "sample"):
             assert locate_database(f"{name}@{path}") == latest
     assert (folder / "db.9.gbf").exists()
+
+
+def test_extract_latest(project: Path, tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("PATH", "")
+    selector = f"bin/sample@{project}"
+    folder = locate_database(selector).parent
+    output = tmp_path / "saved program.gbf"
+    for name in ("db.9.gbf", "db.10.gbf", "ver.11.gbf", "db.12.gbf.tmp"):
+        (folder / name).write_bytes(name.encode() + b"\x00\xff")
+    os.utime(folder / "db.10.gbf", (1, 1))
+    assert recr.main(["--extract-gbf", selector, str(output)]) == 0
+    assert output.read_bytes() == b"db.10.gbf\x00\xff"
+    (folder / "db.11.gbf").write_bytes(b"next")
+    assert output.read_bytes() == b"db.10.gbf\x00\xff"
+    assert recr.main(["--extract-gbf", f"sample@{project.with_suffix('.rep')}", "-o", str(output)]) == 0
+    assert output.read_bytes() == b"next"
+
+
+def test_extract_protects_project(project: Path, tmp_path: Path, capsys) -> None:
+    selector = f"sample@{project}"
+    source = locate_database(selector)
+    source.write_bytes(b"program")
+    link = tmp_path / "link"
+    link.symlink_to(source.parent, target_is_directory=True)
+    inward = tmp_path / "alias.gbf"
+    inward.symlink_to(source)
+    outward = source.parent / "alias"
+    outward.symlink_to(tmp_path, target_is_directory=True)
+    for output in (project, source, source.with_name("db.2.gbf"), link / "copy.gbf", inward,
+                   outward, link / "alias", outward / "copy.gbf"):
+        assert recr.main(["--extract-gbf", selector, str(output)]) == 1
+        assert "separate from the Ghidra project" in capsys.readouterr().err
+    assert project.read_bytes() == b"" and source.read_bytes() == b"program"
+    assert outward.is_symlink() and set(source.parent.iterdir()) == {source, outward}
+
+
+@pytest.mark.parametrize("linked", ["repository", "idata", "marker"])
+def test_extract_linked_project(project: Path, tmp_path: Path, capsys, linked: str) -> None:
+    repository = project.with_suffix(".rep")
+    index = repository / "idata/~index.dat"
+    contents = index.read_bytes()
+    entry = {"repository": repository, "idata": repository / "idata", "marker": project}[linked]
+    storage = entry.rename(tmp_path / "storage")
+    entry.symlink_to(storage, target_is_directory=storage.is_dir())
+    selector = f"sample@{project}"
+    source = locate_database(selector)
+    source.write_bytes(b"program")
+    for output in (project, project.resolve(), index, index.resolve(), source.resolve(), repository.resolve() / "copy"):
+        assert recr.main(["--extract-gbf", selector, str(output)]) == 1
+        assert "separate from the Ghidra project" in capsys.readouterr().err
+    assert project.read_bytes() == b"" and index.read_bytes() == contents
+    snapshot = tmp_path / "snapshot.gbf"
+    assert recr.main(["--extract-gbf", selector, str(snapshot)]) == 0
+    assert snapshot.read_bytes() == b"program"
+
+
+def test_extract_repository_alias(project: Path, tmp_path: Path, capsys) -> None:
+    alias = tmp_path / "alias.rep"
+    alias.symlink_to(project.with_suffix(".rep"), target_is_directory=True)
+    selector = f"sample@{alias}"
+    locate_database(selector).write_bytes(b"program")
+    assert recr.main(["--extract-gbf", selector, str(project)]) == 1
+    assert "separate from the Ghidra project" in capsys.readouterr().err
+    assert project.read_bytes() == b""
+
+
+def test_extract_failure_preserves_snapshot(project: Path, tmp_path: Path, monkeypatch, capsys) -> None:
+    output = tmp_path / "saved.gbf"
+    output.write_bytes(b"previous")
+    assert recr.main(["--extract-gbf", f"missing@{project}", str(output)]) == 1
+    assert "not found" in capsys.readouterr().err
+
+    def incomplete(source, destination):
+        Path(destination).write_bytes(b"partial")
+        raise OSError("copy interrupted")
+
+    monkeypatch.setattr(recr.shutil, "copyfile", incomplete)
+    assert recr.main(["--extract-gbf", f"sample@{project}", str(output)]) == 1
+    assert "copy interrupted" in capsys.readouterr().err
+    assert output.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize("extra", [[], ["out.gbf", "-o", "other.gbf"], ["--plan", "out.gbf"],
+                                   ["--template", "out.gbf"], ["out.gbf", "--", "-Os"]])
+def test_extract_arguments(project: Path, tmp_path: Path, monkeypatch, extra) -> None:
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as error:
+        recr.main(["--extract-gbf", f"sample@{project}", *extra])
+    assert error.value.code == 2
+    assert not (tmp_path / "out.gbf").exists()
+    assert not (tmp_path / "other.gbf").exists()
 
 
 def test_ambiguous_basename_and_root_path(project: Path) -> None:
