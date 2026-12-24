@@ -639,25 +639,34 @@ def test_recr_short_hook_exception_requires_two_unequal_entries(sample_elf, tmp_
     assert not output.exists()
 
 
-def test_placement_failure_preserves_an_existing_output(sample_elf, sample_xml, tmp_path, capsys):
+def test_patchstream_placement_failure_preserves_an_existing_output(sample_elf, sample_xml, tmp_path, capsys):
     rec, output = tmp_path / "too_large.re.c", tmp_path / "output"
     rec.write_text('int @min_int(int a, int b) { __asm__ volatile(".rept 500\\n nop\\n .endr"); return a + b; }')
     output.write_bytes(b"previous output")
-    assert main([str(sample_elf), str(sample_xml), str(rec), "-o", str(output)]) == 1
+    args = [str(sample_elf), str(sample_xml), str(rec), "-o", str(output)]
+    assert main([*args, "-p", str(tmp_path / "patch")]) == 1
     assert "insufficient cleared executable space" in capsys.readouterr().err
     assert output.read_bytes() == b"previous output"
+    assert not (tmp_path / "patch").exists()
+    assert main(args) == 0
+    assert ".text2" in capsys.readouterr().err
+    subprocess.run([output], check=True)
 
 
-def test_writable_data_requires_a_writable_receipt_range(sample_elf, sample_xml, tmp_path, capsys):
+def test_patchstream_writable_data_requires_a_writable_receipt_range(sample_elf, sample_xml, tmp_path, capsys):
     rec = tmp_path / "writable.re.c"
     rec.write_text("volatile int state = 3; int @min_int(int a, int b) { return state++; }")
     output = tmp_path / "output"
-    assert main([str(sample_elf), str(sample_xml), str(rec), "-o", str(output)]) == 1
+    args = [str(sample_elf), str(sample_xml), str(rec), "-o", str(output)]
+    assert main([*args, "--yolopatchstream", str(tmp_path / "patch")]) == 1
     diagnostic = capsys.readouterr().err
     assert re.search(r"insufficient cleared space for \.data(?:\.\w+)? \(4 contiguous bytes\)", diagnostic)
     assert "needs rw permissions" in diagnostic
     assert "0 usable bytes across 0 cleared ranges" in diagnostic
-    assert not output.exists()
+    assert not output.exists() and not (tmp_path / "patch").exists()
+    assert main(args) == 0
+    assert ".data2" in capsys.readouterr().err
+    subprocess.run([output], check=True)
 
 
 def test_recr_undefined_import_identifies_the_export_and_reference(sample_elf, sample_xml, tmp_path, capsys):

@@ -179,6 +179,23 @@ def test_dynamic_elf_compaction_and_hooks(tmp_path: Path, machine: str, link: st
     check_receipt(original, ELF(patched), receipt)
     check_output(patched, 47)
 
+    if link in ("pie", "shared") and not riscv:
+        hook.write_text("""
+            static volatile int value __attribute__((aligned(65536))) = 6;
+            int @target(int n, int unused) {
+                unsigned long volatile address = (unsigned long)&value;
+                return (address & 65535) ? 0 : target(n, unused) + value;
+            }
+        """)
+        run(*recr, "--receipt", receipt)
+        with patched.open("rb") as stream:
+            elf = ELFFile(stream)
+            section = elf.get_section_by_name(".data2")
+            segment, = [s for s in elf.iter_segments(type="PT_LOAD") if s.section_in_segment(section)]
+            assert segment["p_align"] >= 65536
+            assert (segment["p_vaddr"] - segment["p_offset"]) % segment["p_align"] == 0
+        check_output(patched, 24)
+
     if pie:
         hook.write_text("""
             static int (*volatile absolute)(int, int) = target;

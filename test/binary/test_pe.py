@@ -1,7 +1,7 @@
 """Exercise PE mapping and loader metadata without requiring a cross compiler."""
 
 from pathlib import Path
-from struct import pack_into
+from struct import pack_into, unpack_from
 
 import pytest
 
@@ -12,6 +12,7 @@ from ir import Function
 from parsers.base import ParseResult
 from recr import HookError, _hook, _trampoline_at
 from recompiler.exports import read_exports
+from recompiler.growth import Growth
 from uplifter import Uplifter
 
 
@@ -284,7 +285,8 @@ def test_pe_rejects_malformed_cfg(tmp_path, cfg_bytes, offset, format_, value, m
         PE(write_image(tmp_path, cfg_bytes)).require_rewritable()
 
 
-def test_cfg_reference_checks_and_rebuild(tmp_path, cfg_bytes) -> None:
+@pytest.mark.parametrize("grow", [False, True])
+def test_cfg_reference_checks_and_rebuild(tmp_path, cfg_bytes, grow) -> None:
     from recompiler.pe import cfg_references, metadata_fragments
     from recompiler.placement import Fragment, Object, Section, Space, Symbol
 
@@ -308,9 +310,13 @@ def test_cfg_reference_checks_and_rebuild(tmp_path, cfg_bytes) -> None:
 
     imports.add(0x3018)
     cleared, = image.permissions_for([(base + 0x1130, base + 0x1180)])
-    space = Space([cleared])
+    space = Space([], Growth(image)) if grow else Space([cleared])
     tables, patches = metadata_fragments(image, extension, space, [], targets, imports)
-    assert {table.permissions for table in tables} == {cleared.flags}
+    if grow:
+        image = space.growth.materialize(tmp_path / "expanded.exe")
+        assert image.sections[-1].name == ".rodata2"
+        assert image.sections[-1].flags == 4
+    assert {table.permissions for table in tables} == {4 if grow else cleared.flags}
     for fragment in (*tables, *patches):
         image.write(fragment.address, fragment.data)
     output = tmp_path / "hooked.exe"
@@ -344,3 +350,94 @@ def test_cfg_accepts_rva_only_function_entries_and_check_only_images(tmp_path, c
     assert guard.function_entries == {0x1050: b"", 0x1060: b""}
     assert guard.iat_entries == {0x3010: b""}
     assert guard.jump_entries == {0x1041: b""}
+
+
+def test_grow_pe_headers(tmp_path, pe_bytes):
+    # Only zero bytes of header padding. Debug, COFF, and section file
+    # pointers must survive both the header insertion and overlay move.
+    pack_into("<II", pe_bytes, DIRECTORIES + 6 * 8, 0x20C0, 28)
+    pack_into("<III", pe_bytes, 0x4C0 + 16, 9, 0, 0xA00)
+    pack_into("<I", pe_bytes, 0x80 + 12, 0xA00)
+    original = PE(write_image(tmp_path, pe_bytes))
+    growth = Growth(original)
+    growth.allocate(5, 1, 5)
+    growth.allocate(513, 4, 6)
+    growth.allocate(100, 4, 4)
+    image = growth.materialize(tmp_path / "grown")
+    data = image.image_bytes()
+    assert image.sections[0].size == 0x400
+    assert image.image_size == 0x7000
+    assert image.read(BASE + 0x1000, 6) == original.read(BASE + 0x1000, 6)
+    assert image.read(BASE + 0x3000, 0x300) == original.read(BASE + 0x3000, 0x300)
+    assert image.runtime_functions == original.runtime_functions
+    assert image.base_relocations == original.base_relocations
+    assert data.endswith(b"overlay!!")
+    for field in (0x80 + 12, image.virtual_to_file(BASE + 0x20C0) + 24):
+        assert unpack_from("<I", data, field) == (len(data) - 9,)
+    assert [s.offset for s in image.sections[-3:]] == [0xC00, 0xE00, 0x1200]
+    assert [s.flags for s in image.sections[-3:]] == [5, 6, 4]
+
+
+@pytest.mark.parametrize(("field", "value", "error"), [
+    (OPTIONAL + 32, 4095, "image alignment"),
+    (OPTIONAL + 36, 513, "image alignment"),
+    (OPTIONAL + 56, 0xFFFFF000, "SizeOfImage"),
+    (OPTIONAL + 4, 0xFFFFFFFF, "section sizes"),
+    (0x80 + 12, 0xA0A, "invalid PE file pointer"),
+    (DIRECTORIES + 6 * 8 + 4, 27, "debug directory size"),
+    (DIRECTORIES + 6 * 8, 0x21F0, "debug directory exceeds"),
+])
+def test_pe_growth_limits(tmp_path, pe_bytes, field, value, error):
+    pack_into("<II", pe_bytes, DIRECTORIES + 6 * 8, 0x20C0, 28)
+    pack_into("<I", pe_bytes, field, value)
+    growth = Growth(PE(write_image(tmp_path, pe_bytes)))
+    with pytest.raises(ValueError, match=error):
+        growth.allocate(5, 1, 5)
+        growth.materialize(tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("occupied", ["bytes", "directory", "mapping"])
+def test_pe_growth_preserves_header_data(tmp_path, pe_bytes, occupied):
+    if occupied == "mapping":
+        pack_into("<I", pe_bytes, SECTIONS + 12, 0x200)
+        error = "no room for additional PE section headers"
+    else:
+        # Keep two original sections and use the former third header as padding.
+        pack_into("<H", pe_bytes, 0x86, 2)
+        offset = SECTIONS + 80
+        pe_bytes[offset:offset + 40] = bytes(40)
+        if occupied == "bytes":
+            pe_bytes[offset] = 1
+        else:
+            pack_into("<II", pe_bytes, DIRECTORIES + 6 * 8, offset, 28)
+        error = "overwrite occupied header bytes"
+    growth = Growth(PE(write_image(tmp_path, pe_bytes)))
+    growth.allocate(5, 1, 5)
+    with pytest.raises(ValueError, match=error):
+        growth.materialize(tmp_path / "out")
+
+
+def test_pe_growth_file_limit(tmp_path, pe_bytes):
+    from recompiler.growth import Addition, _extend_pe
+
+    class LargeOverlay(bytearray):
+        def __len__(self):
+            return (1 << 32) - 1
+
+    image = PE(write_image(tmp_path, pe_bytes))
+    with pytest.raises(ValueError, match="32-bit file offset limit"):
+        _extend_pe(LargeOverlay(pe_bytes), image, [Addition(".text2", BASE + 0x4000, BASE + 0x4010, 5)])
+
+
+def test_pe_growth_name_limit(tmp_path, pe_bytes):
+    # Fill all remaining single-digit names for a PE read-only section.
+    pe_bytes[0x200:0x200] = bytes(0x200)
+    pack_into("<I", pe_bytes, OPTIONAL + 60, 0x400)
+    pack_into("<H", pe_bytes, 0x86, 8)
+    for index in range(8):
+        pack_into("<8sIIIIIIHHI", pe_bytes, SECTIONS + 40 * index,
+                  f".rodata{index+2}".encode(), 16, 0x1000 + index * 16, 0, 0, 0, 0, 0, 0, 0x40000040)
+    growth = Growth(PE(write_image(tmp_path, pe_bytes)))
+    with pytest.raises(ValueError, match="exceeds eight bytes"):
+        growth.allocate(16, 1, 4)

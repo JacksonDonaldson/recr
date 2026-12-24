@@ -33,7 +33,7 @@ confirmed issues and rerun affected tests before reporting completion.
 ## Non-negotiable constraints
 
 - Binary semantics must not change.
-- Function entry points and extents must not move. Instructions may move within a function. Never append data to the binary.
+- Function entry points and extents must not move. Instructions may move within a function. Only recr may grow an ELF or PE output to accommodate extension placement when cleared space runs out. Codezip, raw images and patch streams stay fixed-size.
 - Functions must not grow. Reject any relocation that cannot be encoded at its new address.
 - No instruction may be relocated without an `isa.can_encode` check.
 - `BasicBlock` owns its instructions; `Function` owns its basic blocks.
@@ -74,10 +74,14 @@ Run the listed end-to-end targets with `make -C test <target>`.
 | Cortex-M3 soft-float ELF and raw | Function removal and LR-safe Thumb outlining, optional CUDA | Thumb B.W hooks require contiguous extension sections. Direct branches and returns can be relocated. Calls, indirect branches, and IT blocks are rejected in entry windows. | `e2e-cortex-m3`, `e2e-recr` |
 | Little-endian AArch64 LP64 ELF and raw | Function removal and X30-safe A64 outlining, optional CUDA | A64 B hooks require contiguous extension sections. Direct branches and returns can be relocated. GNU branch protection properties and context-dependent entry instructions are rejected. | `e2e-aarch64`, `e2e-recr ARCH=aarch64` |
 | Big-endian PPC32 and either byte order PPC64, static non-PIE ELF and raw | CPU function removal and LR-safe outlining around fixed calls and synchronization barriers. ELFv2 supports verified eight-byte TOC setup. Big-endian ELFv1 descriptors preserve code. | System V PPC32 and ELFv2 PPC64. Four-byte B hooks, contiguous extension sections, no new TOC. | `e2e-powerpc`, `e2e-recr-powerpc` |
-| AMD64 PE32+ EXE and DLL | Function removal outside protected loader and unwind ranges | Unsigned native images, including classic CFG and leaf IAT thunks. COFF sections and replacement tables require contiguous cleared space. CFG extensions use Windows-targeted Clang. | `e2e-recr-pe`, `e2e-recr-pe-cfg` |
+| AMD64 PE32+ EXE and DLL | Function removal outside protected loader and unwind ranges | Unsigned native images, including classic CFG and leaf IAT thunks. COFF sections and replacement tables require contiguous space. CFG extensions use Windows-targeted Clang. | `e2e-recr-pe`, `e2e-recr-pe-cfg` |
 
 - x86-64, RISC-V, and AArch64 support dynamic ELF executables, PIE, and shared
   objects. Extension fixups requiring new loader relocations are rejected.
+- After attempting reclaimed space, recr can add ELF or PE sections for
+  extension data, code, trampolines and PE loader tables. `-Wnew-section`
+  warns once per added permission group by default. Raw builds and builds
+  requesting patch streams keep a fixed image size.
 - Recr allocates trampolines only for originals imported by the extension.
   With compaction enabled, recr reuses contiguous replacement bodies
   after the landing pad and entry jump. Confirmed interior references

@@ -467,3 +467,25 @@ def test_branch_entry_trampoline(firmware, tmp_path, word, result):
     executable.write_bytes(wrapper)
     executable.chmod(0o755)
     assert run(name, executable) == result
+
+
+def test_elf_growth_runs_hook(firmware, tmp_path, capsys):
+    isa, elf, xml, _, _, _ = firmware
+    source, output = tmp_path / "large.re.c", tmp_path / "out"
+    with elf.open("rb") as stream:
+        image = ELFFile(stream)
+        header = image.header
+        data = bytearray(elf.read_bytes())
+        for index, segment in enumerate(image.iter_segments()):
+            if segment["p_type"] == "PT_LOAD":
+                offset = header.e_phoff + index * header.e_phentsize
+                segment.header.p_align = 4096
+                data[offset:offset + header.e_phentsize] = image.structs.Elf_Phdr.build(segment.header)
+    elf.write_bytes(data)
+    source.write_text('int @transform(int value) { __asm__ volatile(".rept 160; nop; .endr"); return value + 5; }')
+    assert main([str(elf), str(xml), str(source), "--cc", shlex.join(compiler(isa)), "-o", str(output)]) == 0
+    assert ".text2" in capsys.readouterr().err
+    with output.open("rb") as stream:
+        text = ELFFile(stream).get_section_by_name(".text2")
+        assert text["sh_addr"] % 65536 == text["sh_offset"] % 65536 == 0
+    assert run(isa, output) == 10

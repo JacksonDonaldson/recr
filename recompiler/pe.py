@@ -202,10 +202,13 @@ def metadata_fragments(
              if not readonly or not space.ranges[index].flags & 2),
             None,
         )
-        if candidate is None:
+        if candidate is not None:
+            region = space.take(*candidate, len(data))
+        elif space.growth is not None:
+            region = space.growth.allocate(len(data), 4, 4)
+        else:
             permissions = "read-only" if readonly else "readable"
             raise ValueError(f"insufficient {permissions} cleared space for PE {label} ({len(data)} contiguous bytes)")
-        region = space.take(*candidate, len(data))
         tables.append(Fragment(region.start, bytearray(data), permissions=region.flags))
         return region.start - base
 

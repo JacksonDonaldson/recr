@@ -52,6 +52,7 @@ from recompiler import compaction_cache, pe as pe_link, powerpc
 from recompiler.compiler import CompilerError, HOOK_PREFIX, compile_rec, import_header, rewrite_hooks
 from recompiler.docs import documentation
 from recompiler.exports import IDENTIFIER, Exports, read_exports
+from recompiler.growth import Growth
 from recompiler.patchstream import build_patch_output, select_patch_ranges
 from recompiler.placement import Fragment, Object, Space, place, validate_relocations
 from recompiler.plan import BuildPlan
@@ -68,8 +69,10 @@ UNDEFINED_TYPE = "undefined-type"
 PARAMETER_STORAGE = "parameter-storage"
 RAW_PIE = "raw-pie"
 REPLACEMENT_REFERENCE = "replacement-reference"
+NEW_SECTION = "new-section"
 RECR_WARNINGS = {
     **CODEZIP_WARNINGS,
+    NEW_SECTION: "placement needs an additional ELF or PE section (enabled by default)",
     FUNCTION_OUTSIDE_EXECUTABLE_RANGE: "a raw function falls outside executable regions",
     SKIP_SHORT_FUNCTIONS: "a raw function is shorter than the target instruction alignment",
     IGNORING_THUNK_FUNCTION: "a short hook candidate is ignored as a presumed thunk",
@@ -701,6 +704,16 @@ def _trampoline(hook: Hook, space: Space, isa: ISA, target: Target) -> Fragment:
             else:
                 fragment.permissions = space.take(index, address, window.size).flags
                 return fragment
+    if space.growth is not None:
+        try:
+            region = space.growth.allocate(
+                window.size, window.alignment, 5, bounds=window.bounds, residue=window.residue,
+            )
+            fragment = _trampoline_at(hook, region.start, isa, target)
+            fragment.permissions = region.flags
+            return fragment
+        except ValueError as exc:
+            failure = exc
     if failure is not None:
         raise HookError(
             "unencodable-trampoline", f"no encodable trampoline placement for hook {hook.name!r}. {failure}",
@@ -1265,9 +1278,10 @@ def _build(
         free.extend(reclaimed)
         # Keep accepted fallthrough extents out of compaction's strict uplift.
         preserved = preserved.union(fallthroughs)
-        _check_trampoline_space(
-            originals, parsed, image, protected | preserved, isa, target, free, preserved_ranges=split_spans,
-        )
+        if raw is not None or original_bytes is not None:
+            _check_trampoline_space(
+                originals, parsed, image, protected | preserved, isa, target, free, preserved_ranges=split_spans,
+            )
         compacted = directory / "compacted"
         receipt_path = directory / "codezip.yaml"
         output_args = [] if raw is not None else ["-o", str(compacted), "--receipt", str(receipt_path)]
@@ -1293,7 +1307,8 @@ def _build(
             image.write(region.start, b"\xff" * region.size)
     if plan is not None:
         plan.available(free)
-    space = Space(free)
+    growth = Growth(image) if isinstance(image, (PE, ELF)) and original_bytes is None else None
+    space = Space(free, growth)
     trampolines = []
     trampoline_errors: list[str] = []
     for hook in originals:
@@ -1336,6 +1351,14 @@ def _build(
         )
         placed.extend(tables)
         patches.extend(headers)
+
+    if growth is not None and growth.sections:
+        image = growth.materialize(directory / "expanded")
+        for section in growth.sections.values():
+            diagnostics.warn(
+                f"insufficient cleared space, adding {section.name} with {format_permissions(section.flags)} "
+                f"permissions at {section.start:#x} ({section.size} bytes)", NEW_SECTION,
+            )
 
     for fragment in (*trampolines, *placed, *patches):
         try:
@@ -1417,6 +1440,10 @@ def _build(
     for region in free:
         counts = totals.setdefault(format_permissions(region.flags), {"freed": 0, "used": 0})
         counts["freed"] += region.size
+    if growth is not None:
+        for section in growth.sections.values():
+            counts = totals.setdefault(format_permissions(section.flags), {"freed": 0, "used": 0})
+            counts["added"] = section.size
     for fragment in chain(trampolines, placed):
         totals[format_permissions(fragment.permissions)]["used"] += len(fragment.data)
     print(json.dumps(totals, sort_keys=True, separators=(",", ":")), file=sys.stderr)
@@ -1545,7 +1572,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("spell out --template to generate a header")
     diagnostics = Diagnostics(parser.prog, overrides={
         MISSING_PROTOTYPE: True, UNDEFINED_TYPE: True, PARAMETER_STORAGE: True,
-        RAW_PIE: True, REPLACEMENT_REFERENCE: True,
+        RAW_PIE: True, REPLACEMENT_REFERENCE: True, NEW_SECTION: True,
     })
     compiler_flags = diagnostics.configure(interspersed, RECR_WARNINGS, forward_groups=not args.template) + flags
     if args.template and compiler_flags:

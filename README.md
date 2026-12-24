@@ -2,7 +2,7 @@
 
 Modify an already-compiled binary to maximize unused space without changing
 its semantics or its overall layout. Function entry points and extents stay
-fixed; instructions may move within a function, and data is never appended.
+fixed. Instructions may move within a function. Codezip never appends data.
 
 ## Status
 
@@ -219,9 +219,9 @@ recr ./a.out a.out.gbf ./hooks.re.c -o ./a.out.recr -- -Iinclude -Llib -lexample
 ```
 
 On success, the final line on stderr is a JSON object keyed by permissions.
-`freed` counts bytes available before placement and `used` counts bytes placed
-in those ranges in the output image. Permissions with no available space are
-omitted.
+`freed` counts bytes available before placement and `used` counts all bytes
+placed. When recr adds a section, `added` gives its size including internal
+alignment padding.
 
 ```json
 {"rw":{"freed":64,"used":4},"rx":{"freed":1024,"used":180}}
@@ -318,10 +318,12 @@ in the hook. A variadic hook can read arguments with `<stdarg.h>`. When it
 calls the original, supply the variadic arguments explicitly. Pass a
 `va_list` to a function declared to receive one.
 
-Code can be split across executable receipt ranges. Each data section needs
-a contiguous range and writable sections require writable space. Placement
-fails if the extension cannot fit. See the [sample hook](test/fixtures/sample.re.c)
-and [test-only space](test/fixtures/recr_space.S).
+Recr tries reclaimed space first, including splitting code on supported targets.
+If more space is needed, recr grows ELF and PE outputs with sections such as
+`.text2` (rx), `.rodata2` (r) and `.data2` (rw). Each added permission group
+triggers one `-Wnew-section` warning. Use `-Werror=new-section` to require a
+fixed-size output. Jump and relocation limits still apply. Raw images and
+builds requesting either patch stream always require existing space.
 
 RISC-V builds default to `riscv64-linux-gnu-gcc`. Use `--cc` to select a
 different cross-compiler. Hook and fragment jumps must reach their targets
@@ -349,9 +351,9 @@ Leaf import thunks can be hooked when their entry jumps through an existing
 import address table slot.
 
 PE compaction reclaims unreferenced code outside existing Windows unwind and
-loader ranges. PE outlining is disabled. Recr needs contiguous reclaimed space
+loader ranges. PE outlining is disabled. Recr needs contiguous space
 for each COFF section and for any rebuilt loader table. Mutable extension data
-requires writable reclaimed space. The tools reject PE32, signed images, CLR
+requires writable space. The tools reject PE32, signed images, CLR
 images, and load configuration features outside classic Control Flow Guard.
 
 For CFG-enabled images, codezip preserves existing guard targets and metadata.
@@ -363,7 +365,7 @@ image's existing CFG dispatch slot or IAT. Recr validates linked objects and
 archives against the same rule. It registers new address-taken function entries and trampolines,
 keeps the original per-entry suppression flags, and updates the address-taken
 IAT table for images that advertise export suppression information. New guard
-tables need contiguous read-only cleared space.
+tables need contiguous read-only space.
 
 ```sh
 make -C test e2e-recr-pe-cfg

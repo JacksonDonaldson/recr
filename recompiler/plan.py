@@ -34,6 +34,11 @@ class BuildPlan:
             counts["used"] = counts["freed"]
         for region in space.ranges:
             self.space[format_permissions(region.flags)]["used"] -= region.size
+        if space.growth is not None:
+            for added in space.growth.sections.values():
+                counts = self.space.setdefault(format_permissions(added.flags), dict(freed=0, largest=0, used=0))
+                counts["added"] = added.size
+                counts["used"] += added.used
         for report, section in zip(self.sections, extension.sections.values(), strict=True):
             report["placements"] = [dict(address=f.address, size=len(f.data)) for f in section.fragments]
         self.success = True

@@ -156,8 +156,9 @@ each of `@` and `@@`. The `@@` count includes functions that also pass with
 The RV32 import selects Ghidra's standard RISC-V language, as in `e2e-riscv32`.
 
 An eligible entry passes recr's prototype, entry and
-reference checks, and has an encodable trampoline in the upper bound on
-reclaimable executable space. Actual placement also depends on compaction and
+reference checks, and has an encodable trampoline in potentially
+reclaimable space or a new executable section. Actual placement also depends on
+compaction, room for the loader headers and
 the compiled extension's requirements. The audit reads the original binary and
 uses the recr build prerequisites through Ghidra export. It requires no target
 emulator. `REUSE_BUILDS=1` uses existing workload binaries from the pinned source

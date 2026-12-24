@@ -21,9 +21,10 @@ from parsers.alignment import join_alignment_gaps
 from parsers.ghidra_xml import _parse_hex, parse_with_program
 from recr import (
     Hook, HookError, _hook, _hook_declaration, _hook_reference_errors, _select_hook_function,
-    _hook_reference_targets, _split_hook_error, _trampoline, _trampoline_space_error,
+    _hook_reference_targets, _split_hook_error, _trampoline,
 )
 from recompiler.exports import IDENTIFIER, Exports, read_exports
+from recompiler.growth import Growth
 from recompiler.placement import Space
 from uplifter import Uplifter
 
@@ -71,9 +72,7 @@ def _placement_error(
         )
         for region in regions
     )
-    error = _trampoline_space_error(hook, possible, uplifter.isa, exports.target)
-    if error is not None:
-        return error
+    possible.growth = Growth(uplifter.binary)
     try:
         _trampoline(hook, possible, uplifter.isa, exports.target)
     except HookError as exc:

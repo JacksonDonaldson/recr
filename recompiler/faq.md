@@ -233,6 +233,17 @@ replaces a function, recr can also reuse its remaining bytes after the
 landing pad and entry jump. Keep the full function extent in the export.
 No manual freed range is needed.
 
+When existing space cannot accommodate an extension section, a trampoline
+or a rebuilt PE loader table, recr can grow ELF and PE outputs. It groups
+overflow by permission, starting with `.text2` for rx, `.rodata2` for r and
+`.data2` for rw. If a name is taken, numbering continues with 3. The
+original virtual addresses stay fixed. Branch reach, relocation and
+loader limits can still prevent placement.
+
+Raw images and builds with `--patchstream` or `--yolopatchstream` stay
+fixed-size. The streams only address existing mappings. Omit both stream
+options to let recr add sections.
+
 Recr checks alignment NOPs between Ghidra ranges. When it can verify
 every gap and decode the whole function, it can rejoin the ranges.
 It preserves remaining split bodies and their gaps, import stubs and
@@ -510,6 +521,8 @@ Control diagnostics and distinguish uncertain matches from hard errors.
 
 Recr enables these warnings by default.
 
+- `-Wnew-section` reports each added permission group with its section
+  name, address and size. Use `-Werror=new-section` to reject growth.
 - `-Wmissing-prototype` means recr trusts the hook's source prototype
   because Ghidra has none for that entry. Verify the calling convention,
   return type and arguments before running the patched binary.
@@ -551,9 +564,13 @@ bytes and four bytes in 64 available writable bytes.
 ```
 
 The JSON freed count measures available space **before** placement.
+When an output grows, `added` counts bytes in the new section including
+internal padding. It excludes file alignment and loader headers. The
+`used` count includes payloads placed in both old and new space.
 Use `-r receipt.yaml` for the remaining free ranges and modifications.
 Addresses are virtual and lengths are in bytes. Free ranges include
-permissions. Receipts describe the layout. They contain no patch bytes.
+permissions. Receipts describe placed ranges, excluding structural changes
+such as new section headers. They contain no patch bytes.
 
 ```sh
 recr ./program program.gbf hooks.re.c -o ./patched -r receipt.yaml -p changes.bin

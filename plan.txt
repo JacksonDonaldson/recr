@@ -41,6 +41,8 @@ recr.py and recompiler/:
     - invoke codezip with the original functions needed by the extension protected
     - combine declared raw-image free ranges with compaction output, preserving overlapping function extents
     - map linked sections into cleared ranges and install function hooks
+    - when placement runs out of space, add permission-specific sections to ELF and PE outputs
+      unless emitting fixed-size patch streams. Codezip and raw outputs never grow.
     - retain callable originals using relocated entry instructions and a return jump
     - reuse replacement bodies after the entry jump, rejecting confirmed references and warning on possible matches
     - rejoin verified alignment gaps when mapping Ghidra exports, preserving remaining split hooks during compaction

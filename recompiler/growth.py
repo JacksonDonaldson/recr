@@ -1,0 +1,256 @@
+"""Allocate overflow sections and add their file and loader mappings."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from functools import cached_property
+from io import BytesIO
+from pathlib import Path
+import shutil
+from struct import pack_into, unpack_from
+
+from elftools.construct import Container
+from elftools.elf.elffile import ELFFile
+
+from binary.elf import ELF
+from binary.pe import PE
+from binary.permissions import PermissionRange
+
+
+def _align(value: int, alignment: int) -> int:
+    return (value + alignment - 1) // alignment * alignment
+
+
+@dataclass
+class Addition:
+    name: str
+    start: int
+    end: int
+    flags: int
+    used: int = 0
+    alignment: int = 1
+
+    @property
+    def size(self) -> int:
+        return self.end - self.start
+
+
+class Growth:
+    """Append allocations in permission order, keeping each group contiguous."""
+
+    def __init__(self, image: ELF | PE):
+        self.image = image
+        self.sections: dict[int, Addition] = {}
+
+    @cached_property
+    def _layout(self) -> tuple[int, int, int, set[str]]:
+        image = self.image
+        if isinstance(image, PE):
+            data = image.image_bytes()
+            pe, = unpack_from("<I", data, 60)
+            alignment, file_align = unpack_from("<II", data, pe + 24 + 32)
+            if (alignment < 4096 or alignment & (alignment - 1) or file_align & (file_align - 1)
+                    or not 512 <= file_align <= min(alignment, 65536) or image.image_size % alignment):
+                raise ValueError("cannot add PE sections with invalid or unsupported image alignment")
+            return (image.image_base + image.image_size, alignment,
+                    min(1 << 64, image.image_base + (1 << 32)), {s.name for s in image.sections})
+
+        elf = ELFFile(BytesIO(image.image_bytes()))
+        end = max(address + size for address, size in image.mapped_ranges())
+        alignment = max(4096, *(s["p_align"] for s in elf.iter_segments(type="PT_LOAD")))
+        if alignment & (alignment - 1):
+            raise ValueError("cannot add ELF sections with invalid segment alignment")
+        # Keep distinct permission groups on distinct loader pages, even
+        # when a single original load advertised only 4 KiB alignment.
+        page = 65536 if image.machine in ("EM_AARCH64", "EM_PPC", "EM_PPC64") else min(alignment, 65536)
+        return end, page, 1 << elf.elfclass, {s.name for s in elf.iter_sections()}
+
+    def allocate(
+        self, size: int, align: int, flags: int, *, bounds: tuple[int, int] | None = None, residue: int = 0,
+    ) -> PermissionRange:
+        end, alignment, limit, names = self._layout
+        last = next(reversed(self.sections.values()), None)
+        if last is not None:
+            end = last.end
+        if flags not in self.sections:
+            prefix = {4: ".rodata", 5: ".text", 6: ".data", 7: ".wx"}[flags]
+            number = 2
+            while f"{prefix}{number}" in names:
+                number += 1
+            name = f"{prefix}{number}"
+            if isinstance(self.image, PE) and len(name) > 8:
+                raise ValueError(f"new PE section name {name} exceeds eight bytes")
+            end = _align(end, alignment)
+            self.sections[flags] = Addition(name, end, end, flags)
+        section = self.sections[flags]
+        assert section.end == end
+        start = _align(end - residue, align) + residue
+        if bounds is not None and not bounds[0] <= start <= bounds[1]:
+            raise ValueError(f"new section {section.name} at {start:#x} is outside jump range "
+                             f"[{bounds[0]:#x}, {bounds[1]:#x}]")
+        if start + size > limit:
+            raise ValueError(f"new section {section.name} exceeds the image address space")
+        section.alignment = max(section.alignment, align)
+        section.used += size
+        section.end = start + size
+        return PermissionRange(start, section.end, flags)
+
+    def materialize(self, path: Path) -> ELF | PE:
+        data = bytearray(self.image.image_bytes())
+        sections = list(self.sections.values())
+        if isinstance(self.image, PE):
+            _extend_pe(data, self.image, sections)
+        else:
+            _extend_elf(data, sections, self._layout[1])
+        path.write_bytes(data)
+        shutil.copymode(self.image.path, path)
+        return type(self.image)(path)
+
+
+def _extend_elf(data: bytearray, sections: list[Addition], alignment: int) -> None:
+    """Keep existing indices and mappings. Map the larger program table read-only."""
+    elf = ELFFile(BytesIO(data))
+    hdr = elf.header
+    word = elf.elfclass // 8
+    ph, sh = elf.structs.Elf_Phdr, elf.structs.Elf_Shdr
+    if hdr.e_phentsize != ph.sizeof() or (hdr.e_shoff and hdr.e_shentsize != sh.sizeof()):
+        raise ValueError("cannot extend nonstandard ELF header tables")
+
+    def load(
+        address: int, offset: int, size: int, flags: int, kind: str = "PT_LOAD", align: int = alignment,
+    ) -> bytes:
+        return ph.build(Container(
+            p_type=kind, p_flags=flags, p_offset=offset, p_vaddr=address, p_paddr=address,
+            p_filesz=size, p_memsz=size, p_align=align,
+        ))
+
+    def section(name: int, kind: str, flags: int, address: int, offset: int, size: int, align: int) -> bytes:
+        return sh.build(Container(
+            sh_name=name, sh_type=kind, sh_flags=flags, sh_addr=address, sh_offset=offset, sh_size=size,
+            sh_link=0, sh_info=0, sh_addralign=align, sh_entsize=0,
+        ))
+
+    def table(offset: int, count: int, size: int) -> list[bytes]:
+        if offset + count * size > len(data):
+            raise ValueError("cannot extend a truncated ELF header table")
+        return [bytes(data[i:i+size]) for i in range(offset, offset + count * size, size)]
+
+    programs = table(hdr.e_phoff, elf.num_segments(), ph.sizeof())
+    headers = table(hdr.e_shoff, elf.num_sections(), sh.sizeof()) or [bytes(sh.sizeof())]
+    if hdr.e_shstrndx >= len(headers):
+        raise ValueError("cannot extend ELF with invalid section name table index")
+    names = elf.get_section(hdr.e_shstrndx) if hdr.e_shstrndx else None
+    strings = bytearray(names.data() if names else b"\0")
+    if names is None or names["sh_flags"] & 2:
+        # Do not move an allocated string table shared with runtime symbols.
+        hdr.e_shstrndx = len(headers)
+        headers.append(b"")
+        string_name = len(strings)
+        strings.extend(b".shstrtab\0")
+    else:
+        string_name = names["sh_name"]
+    for item in sections:
+        # For PIEs and DSOs the load bias must preserve the alignment of
+        # every allocation, including over-aligned objects within a section.
+        segment_align = max(alignment, item.alignment)
+        data.extend(bytes((item.start - len(data)) % segment_align))
+        offset = len(data)
+        programs.append(load(item.start, offset, item.size, item.flags, align=segment_align))
+        flags = 2 | (1 if item.flags & 2 else 0) | (4 if item.flags & 1 else 0)
+        headers.append(section(len(strings), "SHT_PROGBITS", flags, item.start, offset, item.size, alignment))
+        strings.extend(item.name.encode() + b"\0")
+        data.extend(bytes(item.size))
+
+    # Old PHDR slots can be full even when there is ample file space.
+    programs = [p for p in programs if ph.parse(p).p_type != "PT_PHDR"]
+    count = len(programs) + 2
+    size = count * ph.sizeof()
+    address = _align(sections[-1].end, alignment)
+    if count >= 65535 or size > 65536 or len(headers) >= 0xff00 or address + size > 1 << elf.elfclass:
+        raise ValueError("new ELF header tables exceed loader limits")
+    data.extend(bytes(-len(data) % alignment))
+    hdr.e_phoff = len(data)
+    hdr.e_phnum = count
+    programs.insert(0, load(address, len(data), size, 4, "PT_PHDR", word))
+    programs.append(load(address, len(data), size, 4))
+    data.extend(b"".join(programs))
+
+    headers[hdr.e_shstrndx] = section(string_name, "SHT_STRTAB", 0, 0, len(data), len(strings), 1)
+    data.extend(strings)
+    data.extend(bytes(-len(data) % word))
+    hdr.e_shoff = len(data)
+    hdr.e_shnum = len(headers)
+    hdr.e_shentsize = sh.sizeof()
+    data.extend(b"".join(headers))
+    # Keep the original ELF identification bytes, including ABI padding.
+    data[16:elf.structs.Elf_Ehdr.sizeof()] = elf.structs.Elf_Ehdr.build(hdr)[16:]
+
+
+def _extend_pe(data: bytearray, image: PE, sections: list[Addition]) -> None:
+    """Make room for section headers without changing existing RVAs."""
+    pe, = unpack_from("<I", data, 60)
+    optional = pe + 24
+    count, = unpack_from("<H", data, pe + 6)
+    optional_size, = unpack_from("<H", data, pe + 20)
+    table = optional + optional_size
+    alignment, file_align = unpack_from("<II", data, optional + 32)
+    headers, = unpack_from("<I", data, optional + 60)
+    start = table + count * 40
+    end = start + len(sections) * 40
+    new_headers = max(headers, _align(end, file_align))
+    shift = new_headers - headers
+    if count + len(sections) > 96 or any(s.address < image.image_base + new_headers for s in image.sections[1:]):
+        raise ValueError("no room for additional PE section headers")
+    directories = (image.directory(i) for i in range(unpack_from("<I", data, optional + 108)[0]))
+    if any(data[start:min(end, headers)]) or any(rva < end and start < rva + length for rva, length in directories):
+        raise ValueError("new PE section headers would overwrite occupied header bytes")
+    size = _align(sections[-1].end - image.image_base, alignment)
+    if size >= 1 << 32 or image.image_base + size > 1 << 64:
+        raise ValueError("new PE SizeOfImage exceeds the image address space")
+
+    # Preserve the overlay at EOF and fix file pointers (not RVAs) across both insertions.
+    pointers = [pe + 12]
+    overlay = headers
+    for entry in range(table, start, 40):
+        raw_size, raw = unpack_from("<II", data, entry + 16)
+        if raw_size:
+            overlay = max(overlay, raw + raw_size)
+        pointers.extend((entry + 20, entry + 24, entry + 28))
+    debug, debug_size = image.directory(6)
+    if debug_size:
+        if debug_size % 28:
+            raise ValueError("invalid PE debug directory size")
+        offset = image.virtual_to_file(image.image_base + debug)
+        if not any(s.address <= image.image_base + debug and
+                   image.image_base + debug + debug_size <= s.address + s.file_size for s in image.sections):
+            raise ValueError("PE debug directory exceeds file-backed section")
+        pointers.extend(range(offset + 24, offset + debug_size, 28))
+    raw = _align(overlay + shift, file_align)
+    added = raw - overlay - shift + sum(_align(s.size, file_align) for s in sections)
+    if len(data) + shift + added >= 1 << 32:
+        raise ValueError("new PE sections exceed the 32-bit file offset limit")
+    for field in pointers:
+        pointer, = unpack_from("<I", data, field)
+        if pointer >= headers:
+            if pointer > len(data):
+                raise ValueError("invalid PE file pointer while adding sections")
+            pack_into("<I", data, field, pointer + shift + (added if pointer >= overlay else 0))
+
+    data[overlay:overlay] = bytes(added)
+    data[headers:headers] = bytes(shift)
+    pack_into("<H", data, pe + 6, count + len(sections))
+    pack_into("<II", data, optional + 56, size, new_headers)
+    for index, item in enumerate(sections):
+        raw_size = _align(item.size, file_align)
+        code = item.flags & 1
+        flags = 0x60000020 if code else 0x40000040
+        if item.flags & 2:
+            flags |= 0x80000000
+        pack_into("<8sIIIIIIHHI", data, start + index * 40, item.name.encode(), item.size,
+                  item.start - image.image_base, raw_size, raw, 0, 0, 0, 0, flags)
+        total = optional + (4 if code else 8)
+        previous, = unpack_from("<I", data, total)
+        if previous + raw_size >= 1 << 32:
+            raise ValueError("new PE section sizes exceed 32 bits")
+        pack_into("<I", data, total, previous + raw_size)
+        raw += raw_size

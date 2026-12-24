@@ -17,6 +17,7 @@ from isa.isa import ISA
 from isa.riscv.encoding import UPPER, relative_immediate
 from isa.x86_64 import X86ISA
 from recompiler import aarch64, arm, coff, powerpc, riscv
+from recompiler.growth import Growth
 from recompiler.target import PPC_MACHINES, X86_64, Target
 
 
@@ -306,7 +307,8 @@ def _symbol(entry, target: Target) -> Symbol:
 
 
 class Space:
-    def __init__(self, freed: Iterable[PermissionRange]):
+    def __init__(self, freed: Iterable[PermissionRange], growth: Growth | None = None):
+        self.growth = growth
         self.ranges = list(freed)
 
     @staticmethod
@@ -583,6 +585,33 @@ def place(
             item[0] not in entry_bounds, -len(item[1].data),
         ),
     )
+    overflow = []
+
+    def split_or_grow(
+        section: Section, alignment: int, sites: dict[int, tuple[int, int]], bounds: tuple[int, int] | None,
+    ) -> None:
+        if space.growth is None:
+            _split(section, space, isa, target, sites, jump)
+            return
+        # Splitting can add bridge instructions but cannot shrink the payload.
+        if sum(r.size for r in space.ranges if r.flags & section.permissions == section.permissions) < len(section.data):
+            overflow.append((section, alignment, bounds))
+            return
+        # A failed split may already have consumed ranges and promoted branches.
+        # Try it in isolation before falling back to an intact section.
+        trial = Space(space.ranges)
+        candidate = Section(section.name, section.data, section.flags, alignment, section.relocations)
+        try:
+            _split(candidate, trial, isa, target, sites, jump)
+        except ValueError:
+            overflow.append((section, alignment, bounds))
+        else:
+            space.ranges = trial.ranges
+            section.fragments = candidate.fragments
+            section.instruction_addresses = candidate.instruction_addresses
+            section.pc_bias = candidate.pc_bias
+            section.promoted_branches = candidate.promoted_branches
+
     split = []
     for index, section in sections:
         sites = entry_bounds.get(index, {})
@@ -599,22 +628,27 @@ def place(
         region = space.allocate(len(section.data), alignment, section.permissions, bounds=bounds, near=near)
         if region is not None:
             section.fragments.append(Fragment(region.start, bytearray(section.data), permissions=region.flags))
-        elif target.pe_image_base is not None or target.machine in ("EM_ARM", "EM_AARCH64", "EM_386", *PPC_MACHINES):
+        elif section.flags & 4 and target.pe_image_base is None and target.machine in ("EM_X86_64", "EM_RISCV"):
+            if sites:
+                split_or_grow(section, alignment, sites, bounds)
+            else:
+                split.append((section, alignment))
+        elif space.growth is not None:
+            overflow.append((section, alignment, bounds))
+        else:
             raise ValueError(
                 f"insufficient cleared space for {section.name} ({len(section.data)} contiguous bytes). "
                 f"The section {space.describe_capacity(alignment, section.permissions, bounds)}"
             )
-        elif sites and section.flags & 4:
-            _split(section, space, isa, target, sites, jump)
-        elif section.flags & 4:
-            split.append(section)
-        else:
-            raise ValueError(
-                f"insufficient cleared space for {section.name} ({len(section.data)} contiguous bytes). "
-                f"The section {space.describe_capacity(alignment, section.permissions)}"
-            )
-    for section in split:
-        _split(section, space, isa, target, {}, jump)
+    for section, alignment in split:
+        split_or_grow(section, alignment, {}, None)
+
+    # Trampolines precede code, and PE loader tables follow read-only data.
+    order = {5: 0, 7: 1, 6: 2, 4: 3}
+    for section, alignment, bounds in sorted(overflow, key=lambda item: order[item[0].permissions]):
+        assert space.growth is not None
+        region = space.growth.allocate(len(section.data), alignment, section.permissions, bounds=bounds)
+        section.fragments.append(Fragment(region.start, bytearray(section.data), permissions=region.flags))
 
     def resolve(symbol: Symbol, addend: int) -> int:
         return _symbol_address(object_, symbol, addend, imports)
