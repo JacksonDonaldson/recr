@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from functools import partial
+import hashlib
 import io
 import json
 from pathlib import Path
+import subprocess
 import time
 from urllib.request import Request, urlopen
+from zipfile import ZipFile
 
 import pytest
 
@@ -25,7 +28,7 @@ def fake_model(request: Request, timeout: int, *, search: bool = False) -> Reply
     data = json.loads(request.data)
     assert data["model"] == run.AGENTS["deepseek-flash"]
     call = data.get("tools") and not any(m["role"] == "tool" for m in data["messages"])
-    command = "ls -A > initial; cp /usr/bin/wc patched; echo hello > build.sh"
+    command = "ls -A > initial; recr --docs all > guide; cp /usr/bin/wc patched; echo hello > build.sh"
     tool = {
         "index": 0, "id": "smoke", "type": "function",
         "function": {"name": "shell", "arguments": json.dumps({"command": command, "description": "Save output"})},
@@ -97,6 +100,42 @@ def test_trial_image() -> None:
     assert status.splitlines() == ["install ok installed"] * len(packages)
 
 
+def test_bundle_uses_working_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = tmp_path / "repo"
+    output = repo / "usability_testing/runs/trial"
+    output.mkdir(parents=True)
+    (repo / "pyproject.toml").write_bytes((run.ROOT.parent / "pyproject.toml").read_bytes())
+    (repo / "README.md").write_text("Local checkout")
+    (repo / "recr.py").write_text('__version__ = "1"\n')
+    (repo / "isa/test").mkdir(parents=True)
+    (repo / "isa/__init__.py").touch()
+    (repo / "isa/test/__init__.py").write_text("# local edit")
+    (repo / "build/lib").mkdir(parents=True)
+    (repo / "build/lib/removed.py").touch()
+    monkeypatch.setattr(run, "ROOT", repo / "usability_testing")
+    with ZipFile(run.bundle_recr(output)) as package:
+        assert package.read("isa/test/__init__.py") == b"# local edit"
+        assert "removed.py" not in package.namelist()
+
+
+def test_invalid_wheel_aborts_trial(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken_bundle(directory: Path) -> Path:
+        wheel = directory / "recr-1-py3-none-any.whl"
+        wheel.write_bytes(b"invalid wheel")
+        return wheel
+
+    monkeypatch.setattr(run, "bundle_recr", broken_bundle)
+    monkeypatch.setattr(run, "RUNS", tmp_path)
+    monkeypatch.setattr(gateway, "urlopen", fake_model)
+    with pytest.raises(subprocess.CalledProcessError, match="pip.*install"):
+        run.trial("deepseek-flash", run.TESTS / "wordcount", 60, "test-only")
+    result, = tmp_path.iterdir()
+    record = json.loads((result / "run.json").read_text())
+    assert record["status"] == "setup_error"
+    assert not (result / "events.jsonl").exists()
+    assert not run.podman("ps", "-aq", "--filter", f"name={result.name}")
+
+
 def test_headless_ghidra() -> None:
     log = run.podman(
         "run", "--rm", "--network=none", "--memory=6g", "--cpus=2", run.trial_image(), "sh", "-ec",
@@ -134,10 +173,17 @@ def test_sandbox(task: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     assert record["total_tokens"] == 360  # Conversation title, tool call and final response.
     assert record["requests_without_usage"] == 0
     assert record["duration_seconds"] > 0
+    wheel, = result.glob("recr-*.whl")
+    assert wheel.name.startswith(f"recr-{record['recr_version']}-")
+    assert record["recr_sha256"] == hashlib.sha256(wheel.read_bytes()).hexdigest()
+    with ZipFile(wheel) as package:
+        assert package.read("recr.py") == (run.ROOT.parent / "recr.py").read_bytes()
+        assert not any(name.startswith(("usability_testing/", "test/")) for name in package.namelist())
     workspace = result / "workspace"
     assert not (result / "workspace.tar").exists()
     names = (workspace / "initial").read_text().splitlines()
     assert sorted(names) == (["initial"] if task == "wordcount" else sorted(["initial", task]))
+    assert (workspace / "guide").read_bytes() == (run.ROOT.parent / "recompiler/faq.md").read_bytes()
     assert (workspace / "build.sh").read_bytes() == b"hello\n"
     assert (workspace / "patched").read_bytes() == (result / "patched").read_bytes()
     activity = (result / "activity.log").read_text()

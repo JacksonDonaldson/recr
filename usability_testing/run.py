@@ -11,6 +11,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import tarfile
 from tempfile import TemporaryDirectory
 from threading import Timer
@@ -27,7 +28,10 @@ TESTS = ROOT / "tests"
 AGENTS = {"deepseek-flash": "deepseek/deepseek-v4.1-flash-1214"}
 VERSION = "2.5.1"
 DIGEST = "44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def"
-HANDOFF = "Leave the patched executable at ./patched and a build script or Makefile so I can redo it."
+HANDOFF = (
+    "Use the local build of recr already on PATH.\n"
+    "Leave the patched executable at ./patched and a build script or Makefile so I can redo it."
+)
 
 
 def client() -> Path:
@@ -59,6 +63,37 @@ def trial_image() -> str:
         "build", "--quiet", "--layers", "--pull=missing", "--tag", "localhost/recr-usability",
         str(ROOT / "image"),
     )
+
+
+def bundle_recr(run: Path) -> Path:
+    """Build the working tree with fresh setuptools output, even for same-version edits."""
+    repo = ROOT.parent
+    exclude = shutil.ignore_patterns(".*", "*.egg-info", "build", "dist", "venv", "test", "usability_testing")
+
+    def ignore(directory: str, names: list[str]) -> set[str]:
+        skipped = {"__pycache__"}
+        if Path(directory) == repo:
+            skipped.update(exclude(directory, names))
+        return skipped
+
+    with TemporaryDirectory(dir=run) as tmp:
+        source = shutil.copytree(repo, Path(tmp) / "source", symlinks=True, ignore=ignore)
+        subprocess.run(
+            [sys.executable, "-m", "pip", "--disable-pip-version-check", "wheel",
+             "--quiet", "--no-deps", "--wheel-dir", str(run), "."],
+            cwd=source, check=True,
+        )
+    wheel, = run.glob("recr-*.whl")
+    return wheel
+
+
+def install_recr(container: str, wheel: Path) -> str:
+    guest = f"/tmp/{wheel.name}"
+    podman("cp", str(wheel), f"{container}:{guest}")
+    podman("exec", container, "python3", "-m", "venv", "/opt/recr")
+    podman("exec", container, "/opt/recr/bin/pip", "install", "--quiet", guest)
+    podman("exec", container, "ln", "-s", "/opt/recr/bin/recr", "/usr/local/bin/recr")
+    return podman("exec", container, "recr", "--version")
 
 
 def build(task: Path) -> list[Path]:
@@ -185,6 +220,8 @@ def trial(agent: str, task: Path, timeout: int, key: str) -> Path:
     manifest.write_text(json.dumps(record, indent=2))
     requests: list[RequestUsage] = []
     try:
+        wheel = bundle_recr(run)
+        record["recr_sha256"] = hashlib.sha256(wheel.read_bytes()).hexdigest()
         with gateway(model, key, requests) as (port, token):
             container = podman(
                 "create", "--name", name, "--security-opt=no-new-privileges",
@@ -193,6 +230,7 @@ def trial(agent: str, task: Path, timeout: int, key: str) -> Path:
             )
             try:
                 podman("start", container)
+                record["recr_version"] = install_recr(container, wheel)
                 podman("exec", container, "mkdir", "/work")
                 podman("cp", str(executable), f"{container}:/opencode")
                 for path in inputs:

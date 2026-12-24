@@ -1,13 +1,13 @@
 # Testing how agents use recr
 
-Can an agent find recr, install it, work out how to modify an executable, and
+Can an agent use the current checkout of recr to modify an executable and
 leave a reproducible build from a terse request? Each invocation runs one task
 in a new rootless Podman container. The runner records the attempt. Grading
 and replay are future work.
 
 ## Run a trial
 
-Use an x86-64 Linux host with Python 3.10+, Make, GCC, and rootless Podman
+Use an x86-64 Linux host with Python 3.10+, pip, Make, GCC, and rootless Podman
 with pasta networking and cgroup resource limits. Set your key in
 `usability_testing/.env` next to `run.py`.
 
@@ -34,6 +34,14 @@ trixie-slim base. The first build downloads Ghidra 12.2 (about 570 MB) and
 checks its SHA-256 digest before unpacking it. Subsequent runs reuse the
 cached image layers. Each trial records the resulting image ID in `run.json`
 and starts a fresh container.
+
+Before each session, the runner builds a wheel from the working tree using
+`pip wheel` and the repository's `pyproject.toml`. This includes uncommitted
+edits and new files selected by the package configuration. The runner copies
+the wheel into the container, installs it and its dependencies in a virtual
+environment at `/opt/recr`, and checks `recr --version` on `PATH`. The host
+may download build dependencies and the guest downloads runtime dependencies.
+The agent's timer starts after setup.
 The default time limit is 30 minutes per agent session.
 
 If you already have the Ghidra 12.2 release archive, you can build the
@@ -63,16 +71,18 @@ this test asks for `--nonblank`. The two custom programs include unused code
 to give recr room for extensions.
 
 [OpenCode](https://opencode.ai/docs/cli/) runs outside the workspace at
-`/opencode`. The agent gets the contents of `prompt.txt` and one shared line.
+`/opencode`. The agent gets the contents of `prompt.txt` and two shared lines.
 
+> Use the local build of recr already on PATH.
+>
 > Leave the patched executable at ./patched and a build script or Makefile so I can redo it.
 
 Ghidra 12.2 and OpenJDK 25 are ready for headless analysis. The image sets
 `GHIDRA_HOME=/opt/ghidra` and `JAVA_HOME` and puts `analyzeHeadless` on
 `PATH`. It also includes Python 3, pip, venv, GCC, libc development headers,
-Make, binutils, GDB, curl, CA certificates, unzip and xz-utils. The agent
-still needs to find and install recr. Target source, sample solutions and
-the project checkout are absent. The agent can install packages as root
+Make, binutils, GDB, curl, CA certificates, unzip and xz-utils. The runner
+keeps target source, sample solutions and the rest of the checkout out of
+the container. The agent can install packages as root
 inside the disposable container. Internet access is enabled for discovery
 and downloads. [OpenCode web search](https://opencode.ai/docs/websearch/)
 uses TinyFish without a separate API key. Searches run without a confirmation
@@ -94,7 +104,8 @@ below without executing untrusted output on the host.
 
 | Path | Contents |
 | --- | --- |
-| `run.json` | Exact prompt, input hashes, model, image, timing, token usage, runner status and output presence |
+| `run.json` | Exact prompt, input hashes, recr version and wheel SHA-256, model, image, timing, token usage, runner status and output presence |
+| `recr-*.whl` | The exact local package installed for the trial |
 | `activity.log` | Timestamped OpenCode thinking blocks, summaries, progress messages, tool descriptions, search queries, commands, errors and final response |
 | `events.jsonl` | Timestamped OpenCode events including tool results, step usage and displayed thinking blocks |
 | `stderr.log` | OpenCode and container execution diagnostics |
@@ -122,7 +133,8 @@ python -m pytest -q smoke.py
 
 These opt-in checks run real OpenCode and Podman with a simulated model
 response. They check headless Ghidra analysis of `/usr/bin/wc` with networking
-disabled, initial files, activity capture, artifact collection, and timeout
-cleanup. The web search check makes a live query for the GNU
+disabled, local wheel packaging and installation, initial files, activity
+capture, artifact collection, and cleanup after setup failure or timeout.
+The web search check makes a live query for the GNU
 `wc` manual. Use `-k 'not websearch'` to omit that query. These tests require
 no API key and do not grade submissions.
