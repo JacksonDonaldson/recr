@@ -104,6 +104,13 @@ def test_database_rejects_incomplete_parameters(params: list[tuple[int | None, i
     assert _signature(*params).function(7, "f") is None
 
 
+def test_missing_prototype_excludes_unsupported_abi() -> None:
+    types = _signature(flags=0x20, target=X86_32)
+    assert types.missing_prototype(7, "f")
+    assert not types.missing_prototype(7, "__atomic_load_16")
+    assert not _signature(result=99).missing_prototype(7, "f")
+
+
 def test_database_rejects_unsupported_abi() -> None:
     assert _signature(target=X86_32, convention=2).function(7, "f") is None
     assert _signature(convention=3).function(7, "f") is None

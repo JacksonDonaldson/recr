@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 # Ghidra Function Data v3 packs the signature source into bits 4 through 6.
 _VARARGS = 0x01
 _CUSTOM_STORAGE = 0x08
+_DEFAULT_SOURCE = 2
 _COMMITTED_SOURCES = {0, 1, 3, 4}  # analysis, user-defined, imported, AI
 _PARAMETER = 6
 
@@ -88,13 +89,9 @@ class DatabaseTypes:
             args.append((param, arg))
         return args
 
-    def function(self, key: int, name: str, *, for_hook: bool = True) -> CType | None:
-        record = self.functions.get(key)
-        if not record:
-            return None
-        flags = record["Flags"]
-        if flags >> 4 not in _COMMITTED_SOURCES or flags & _CUSTOM_STORAGE:
-            return None
+    def _supported_abi(self, record: dict, name: str) -> bool:
+        if record["Flags"] & _CUSTOM_STORAGE:
+            return False
         target = self.scalars.target
         convention = record["Calling Convention ID"]
         if convention not in (0, 1):  # unknown and default are rendered without a convention
@@ -106,9 +103,24 @@ class DatabaseTypes:
             if target.pe_image_base is not None:
                 supported.add("__fastcall")
             if spelling not in supported:
-                return None
+                return False
         if target.bits == 32 and _WIDE_ATOMIC.fullmatch(name):
+            return False
+        return True
+
+    def missing_prototype(self, key: int, name: str) -> bool:
+        record = self.functions[key]
+        return (
+            record["Flags"] >> 4 == _DEFAULT_SOURCE
+            and self._supported_abi(record, name)
+            and not _RUNTIME_VALUE_RESULT.fullmatch(name)
+        )
+
+    def function(self, key: int, name: str, *, for_hook: bool = True) -> CType | None:
+        record = self.functions.get(key)
+        if not record or record["Flags"] >> 4 not in _COMMITTED_SOURCES or not self._supported_abi(record, name):
             return None
+        flags = record["Flags"]
         result = self._type(record["Return DataType ID"])
         if result is None or result.postfix:
             return None

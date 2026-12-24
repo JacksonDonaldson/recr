@@ -55,6 +55,8 @@ def database_exports(
             result.function_declarations[entry] = _declare(name, hook)
             if hook.assumptions:
                 result.hook_type_assumptions[entry] = hook.assumptions
+        elif body is not None and types.missing_prototype(key, target_name):
+            result.missing_hook_prototypes.add((name, body.start_address))
         if id(fn) not in split_entries:
             result.addresses[name].add(fn.start_address)
             if declaration := types.function(key, target_name, for_hook=False):

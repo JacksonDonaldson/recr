@@ -155,7 +155,7 @@ each of `@` and `@@`. The `@@` count includes functions that also pass with
 `@`, and the report lists how many are eligible only with `@@`.
 The RV32 import selects Ghidra's standard RISC-V language, as in `e2e-riscv32`.
 
-An eligible entry has a usable exported declaration, passes recr's entry and
+An eligible entry passes recr's prototype, entry and
 reference checks, and has an encodable trampoline in the upper bound on
 reclaimable executable space. Actual placement also depends on compaction and
 the compiled extension's requirements. The audit reads the original binary and
@@ -163,8 +163,9 @@ uses the recr build prerequisites through Ghidra export. It requires no target
 emulator. `REUSE_BUILDS=1` uses existing workload binaries from the pinned source
 checkouts and reuses Ghidra exports keyed by binary and export-script hashes.
 
-The audit reports absent prototypes and exported signatures that recr cannot
-translate as distinct rejection reasons. Counts and percentages are printed and saved in
+The audit assumes the hook source supplies any missing prototypes.
+Unsupported exported signatures still count as rejections.
+Counts and percentages are printed and saved in
 `test/build/e2e/recr-pcre2/hook-audit-summary.json`. Each audited architecture
 also gets `results/hook-audit.json` with per-function diagnostics and hashes
 of the inputs. The prototype-committed XML is cached as

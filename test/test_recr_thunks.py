@@ -119,6 +119,72 @@ def test_thunk_build(program, tmp_path: Path, hook: str, original: str | None, s
     assert subprocess.run([after], timeout=5).returncode == 12
 
 
+def test_uncommitted_hook_uses_source_prototype(program, tmp_path: Path, capsys) -> None:
+    program.functions[3].update({"Flags": 0x20, "Return DataType ID": 0})
+    source = """
+        typedef int Result;
+        Result @@alias(/* { ; */
+        #if 1
+            void
+        #else
+            int unused
+        #endif
+        ) {
+            return alias() + 1;
+        }
+    """
+    assert _build(tmp_path, source) == 0
+    message = capsys.readouterr().err
+    assert f"Saved Ghidra program has no usable prototype for 'body' at {program.body:#x}" in message
+    assert "source" in message and message.count("[-Wmissing-prototype]") == 1
+    out, receipt = tmp_path / "out", tmp_path / "receipt"
+    assert subprocess.run([out], timeout=5).returncode == 12
+    assert _build(tmp_path, source, "-Werror", "-Wno-missing-prototype") == 0
+    assert "missing-prototype" not in capsys.readouterr().err
+    before = out.read_bytes(), receipt.read_bytes()
+    assert _build(tmp_path, source, "-Werror") == 1
+    assert "[-Werror=missing-prototype]" in capsys.readouterr().err
+    assert _build(tmp_path, "long alias(void); " + source) == 1
+    assert "conflicting types" in capsys.readouterr().err
+    assert (out.read_bytes(), receipt.read_bytes()) == before
+
+
+def test_missing_hook_grouped_declarations(program, tmp_path: Path, capsys) -> None:
+    program.functions[3]["Flags"] = program.functions[4]["Flags"] = 0x20
+    source = """
+        int @body(void), @other(void);
+        static int sum(void) { return body() + other(); }
+        int @body(void) { return sum(); }
+        int @other(void) { return 0; }
+    """
+    assert _build(tmp_path, source) == 0
+    assert capsys.readouterr().err.count("[-Wmissing-prototype]") == 2
+    assert subprocess.run([tmp_path / "out"], timeout=5).returncode == 36
+
+
+def test_missing_hook_requires_source_prototype(program, tmp_path: Path, capsys) -> None:
+    program.functions[3]["Flags"] = 0x20
+    source = "#define VALUE 4\nint @body(void) { int body = VALUE; return body; }"
+    assert _build(tmp_path, source) == 0
+    out, receipt = tmp_path / "out", tmp_path / "receipt"
+    assert subprocess.run([out], timeout=5).returncode == 12
+    before = out.read_bytes(), receipt.read_bytes()
+    assert _build(tmp_path, "int @body() { return body(1); }") == 1
+    assert "strict-prototypes" in capsys.readouterr().err
+    assert (out.read_bytes(), receipt.read_bytes()) == before
+
+
+@pytest.mark.parametrize(("flags", "convention"), [(0x28, 0), (0x20, 3), (0x50, 0)])
+def test_unavailable_hook_abi_still_rejected(program, tmp_path: Path, capsys, flags: int, convention: int) -> None:
+    program.functions[3].update({"Flags": flags, "Calling Convention ID": convention})
+    out, receipt = tmp_path / "out", tmp_path / "receipt"
+    out.write_bytes(b"previous")
+    receipt.write_bytes(b"receipt")
+    assert _build(tmp_path, "int @body(void) { return 4; }", "-Wno-missing-prototype") == 1
+    assert "no usable prototype for 'body'" in capsys.readouterr().err
+    assert (out.read_bytes(), receipt.read_bytes()) == (b"previous", b"receipt")
+
+
 def test_thunk_entry_selection(program, tmp_path: Path, capsys) -> None:
     # Unrelated long function vs a short thunk. Size cannot disambiguate.
     program.symbols[4]["Name"] = "alias"
@@ -215,7 +281,9 @@ def test_ppc_thunk_original(tmp_path: Path, monkeypatch, isa: str) -> None:
     assert run(isa, tmp_path / "out") == run(isa, path) + 7
 
 
-def test_thunk_uses_target_abi_checks(program, tmp_path: Path, capsys) -> None:
+@pytest.mark.parametrize("flags", [0x20, 0x30])
+def test_thunk_uses_target_abi_checks(program, tmp_path: Path, capsys, flags: int) -> None:
+    program.functions[3]["Flags"] = flags
     program.symbols[3]["Name"] = "__addtf3"
     program.functions[3]["Return DataType ID"] = 2  # A void result for this helper is unsafe.
     assert _build(tmp_path, "void @alias(void) {}") == 1

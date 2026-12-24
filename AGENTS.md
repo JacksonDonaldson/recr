@@ -133,7 +133,9 @@ Run the listed end-to-end targets with `make -C test <target>`.
   objects and `-Wreplacement-reference` for uncertain matches in reclaimed
   hook bodies. With saved programs, `-Wparameter-storage` warns by default
   about known differences between hook parameter locations and the compiler ABI.
-  Other tool warnings are opt-in.
+  When a Ghidra hook prototype is missing, recr enables `-Wmissing-prototype`
+  by default and uses the source hook type to declare the original. Unsupported
+  signatures remain errors. Other tool warnings are opt-in.
   Recr forwards compiler and linker diagnostics and supports `-Werror`.
 - Parsed SLEIGH tables are reused within a process and cached on disk across
   runs. `--cold-cache` starts a fresh process and bypasses the saved caches.

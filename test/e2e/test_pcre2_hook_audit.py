@@ -59,7 +59,7 @@ def test_hook_audit_counts_each_export_record(tmp_path: Path, reference_offset: 
         .fill 32, 1, 0x90
         ret
     unsupported:
-        .fill 6, 1, 0x90
+        .fill 16, 1, 0x90
         ret
     split:
         .fill 5, 1, 0x90
@@ -102,7 +102,7 @@ def test_hook_audit_counts_each_export_record(tmp_path: Path, reference_offset: 
     function("continuation", continuation, 1)
     function("referenced", referenced, 7)
     function("spare", spare, 33, declaration=False)
-    node = function("unsupported", unsupported, 7, declaration=False)
+    node = function("unsupported", unsupported, 17, declaration=False)
     ET.SubElement(node, "TYPEINFO_CMT").text = "void unsupported(opaque_blob value)"
     node = function("split", split, split_gap - split)
     ET.SubElement(node, "ADDRESS_RANGE", START=f"{split_tail:x}", END=f"{split_tail:x}")
@@ -119,8 +119,8 @@ def test_hook_audit_counts_each_export_record(tmp_path: Path, reference_offset: 
     report = _report(_audit(binary, xml))
     assert (binary.read_bytes(), xml.read_bytes()) == before
     assert report["total"] == 9
-    assert report["normal"]["hookable"]["count"] == (1 if reference_offset == 1 else 2)
-    assert report["forced"]["hookable"]["count"] == (3 if reference_offset == 1 else 4)
+    assert report["normal"]["hookable"]["count"] == (2 if reference_offset == 1 else 3)
+    assert report["forced"]["hookable"]["count"] == (4 if reference_offset == 1 else 5)
     assert report["force_only"] == {
         "count": 2, "percent": 22.22, "by_normal_reason": {
             "extent-fallthrough": {"count": 1, "percent": 11.11},
@@ -134,7 +134,7 @@ def test_hook_audit_counts_each_export_record(tmp_path: Path, reference_offset: 
     assert records["split"]["forced"] is None
     assert records["split"]["export_address"] == f"{split:x}"
     assert records["continuation"]["forced"]["reason"] == "short-entry-window"
-    assert records["spare"]["forced"]["reason"] == "missing-prototype"
+    assert records["spare"]["normal"] is records["spare"]["forced"] is None
     assert records["unsupported"]["forced"]["reason"] == "unsupported-prototype"
     assert "void unsupported(opaque_blob value)" in records["unsupported"]["forced"]["diagnostic"]
     assert records["<EXTERNAL>::example"]["export_address"] == "70000000"

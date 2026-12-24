@@ -63,6 +63,7 @@ from uplifter import FunctionExtentError, FunctionFallthroughError, Uplifter
 __version__ = "12"
 
 IGNORING_THUNK_FUNCTION = "ignoring-thunk-function"
+MISSING_PROTOTYPE = "missing-prototype"
 UNDEFINED_TYPE = "undefined-type"
 PARAMETER_STORAGE = "parameter-storage"
 RAW_PIE = "raw-pie"
@@ -72,6 +73,7 @@ RECR_WARNINGS = {
     FUNCTION_OUTSIDE_EXECUTABLE_RANGE: "a raw function falls outside executable regions",
     SKIP_SHORT_FUNCTIONS: "a raw function is shorter than the target instruction alignment",
     IGNORING_THUNK_FUNCTION: "a short hook candidate is ignored as a presumed thunk",
+    MISSING_PROTOTYPE: "a missing Ghidra hook prototype is taken from source (enabled by default)",
     UNDEFINED_TYPE: "a Ghidra undefined type is treated as an unsigned integer (enabled by default)",
     PARAMETER_STORAGE: "a saved hook parameter location differs from the compiler ABI (enabled by default)",
     RAW_PIE: "a raw ELF extension requires a load-time relocation (enabled by default)",
@@ -183,7 +185,9 @@ def _thunk_imports(exports: Exports, selected: Mapping[str, Function], names: se
     return aliases
 
 
-def _hook_declaration(name: str, function: Function, exports: Exports, *, manifest: bool, saved: bool = False) -> str:
+def _hook_declaration(
+    name: str, function: Function, exports: Exports, diagnostics: Diagnostics, *, manifest: bool, saved: bool = False,
+) -> str | None:
     key = name, function.start_address
     convention = exports.unsupported_hook_conventions.get(key)
     if convention is not None:
@@ -201,24 +205,20 @@ def _hook_declaration(name: str, function: Function, exports: Exports, *, manife
             f"raw manifest has no declaration for hook {name!r}. "
             "Add a C function prototype to its 'declaration' field.",
         )
-    if saved:
-        raise HookError(
-            "missing-prototype",
-            f"Saved Ghidra program has no usable prototype for {function.name!r} at {function.start_address:#x}. "
-            "Check the calling convention, use 'Commit Params/Return' and save the program. See recr --docs project.",
+    origin = "Saved Ghidra program" if saved else "Ghidra XML export"
+    message = f"{origin} has no usable prototype for {function.name!r} at {function.start_address:#x}."
+    if key in exports.missing_hook_prototypes:
+        diagnostics.warn(
+            f"{message} Using the source prototype for @{name}. Verify the ABI or use 'Commit Params/Return' in Ghidra.",
+            MISSING_PROTOTYPE,
         )
+        return None
     signature = exports.unsupported_hook_prototypes.get(key)
-    if signature is not None:
-        raise HookError(
-            "unsupported-prototype",
-            f"Ghidra XML export has no usable prototype for {function.name!r} at {function.start_address:#x}. "
-            f"Recr cannot translate the exported signature {signature!r} into a hook declaration.",
-        )
-    raise HookError(
-        "missing-prototype",
-        f"Ghidra XML export has no usable prototype for {function.name!r} at {function.start_address:#x}. "
-        "Use 'Commit Params/Return' in Ghidra's Decompiler and export the XML again. See recr --docs ghidra.",
+    detail = (
+        f"Recr cannot translate the exported signature {signature!r} into a hook declaration."
+        if signature else "Check the calling convention and types in Ghidra."
     )
+    raise HookError("unsupported-prototype", f"{message} {detail}")
 
 
 def _force_hook_hint(name: str) -> str:
@@ -1078,9 +1078,15 @@ def _build(
             if exports.parameter_storage:
                 for mismatch in exports.parameter_storage.mismatches(function, compiler, flags):
                     diagnostics.warn(f"hook {name!r} at {function.start_address:#x} {mismatch}", PARAMETER_STORAGE)
-            declarations[name] = _hook_declaration(
-                name, function, exports, manifest=args.re_file.suffix.lower() in YAML_EXTENSIONS, saved=args.saved is not None,
+            declaration = _hook_declaration(
+                name, function, exports, diagnostics,
+                manifest=args.re_file.suffix.lower() in YAML_EXTENSIONS, saved=args.saved is not None,
             )
+            if declaration is None:
+                # A shared FUNCTION_DEF can describe a different entry with this name.
+                declarations.pop(name, None)
+            else:
+                declarations[name] = declaration
             _warn_type_assumptions(
                 f"hook {function.name!r} at {function.start_address:#x}",
                 exports.hook_type_assumptions.get((name, function.start_address), frozenset()),
@@ -1538,7 +1544,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.template and not hasattr(args, "symbols"):
         parser.error("spell out --template to generate a header")
     diagnostics = Diagnostics(parser.prog, overrides={
-        UNDEFINED_TYPE: True, PARAMETER_STORAGE: True, RAW_PIE: True, REPLACEMENT_REFERENCE: True,
+        MISSING_PROTOTYPE: True, UNDEFINED_TYPE: True, PARAMETER_STORAGE: True,
+        RAW_PIE: True, REPLACEMENT_REFERENCE: True,
     })
     compiler_flags = diagnostics.configure(interspersed, RECR_WARNINGS, forward_groups=not args.template) + flags
     if args.template and compiler_flags:

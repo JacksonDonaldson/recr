@@ -19,6 +19,11 @@ _C_TOKENS = re.compile(
     r"'(?:\\[\s\S]|[^'\\])*'|@(?P<force>@)?(?P<hook>[A-Za-z_][A-Za-z_0-9]*)",
     re.DOTALL,
 )
+_HOOK_TOKENS = re.compile(
+    _C_TOKENS.pattern + rf"|^[ \t]*#(?:\\\n|[^\n])*|\b{HOOK_PREFIX}(?P<original>[A-Za-z_]\w*)\b|[{{}};]",
+    re.DOTALL | re.MULTILINE,
+)
+_STRICT_PROTOTYPES = '#pragma GCC diagnostic push\n#pragma GCC diagnostic error "-Wstrict-prototypes"\n'
 _DIAGNOSTIC = re.compile(
     r"^(?P<file>.+?):\d+(?::\d+)?: (?P<kind>error|warning|note): (?P<message>.*)$"
 )
@@ -63,6 +68,41 @@ def rewrite_hooks(source: str) -> tuple[str, tuple[str, ...], frozenset[str]]:
 
     rewritten = _C_TOKENS.sub(replace, source)
     return rewritten, tuple(hooks), frozenset(forced)
+
+
+def _declare_originals(rewritten: str, missing: set[str], visibility: str) -> str:
+    """Let the C compiler derive an original's type from its hook declarator."""
+    parts = []
+    depth = start = copied = 0
+    originals = []
+    for match in _HOOK_TOKENS.finditer(rewritten):
+        token = match[0]
+        if token == "}":
+            depth -= 1
+        if depth == 0:
+            if match["original"] in missing:
+                name = match["original"]
+                originals.append(f"extern __typeof__({HOOK_PREFIX}{name}) {name}{visibility};\n")
+            elif token in ("{", ";") and originals:
+                # Repeat just the declarator at file scope, after any local
+                # includes and typedefs. Let C check the prototype and definition.
+                signature = rewritten[start:match.start()]
+                line = 1 + rewritten.count("\n", 0, start)
+                parts.append(rewritten[copied:start])
+                copied = start if token == "{" else match.end()
+                resume = line + rewritten.count("\n", start, copied)
+                parts.append(
+                    f"\n{_STRICT_PROTOTYPES}#line {line}\n{signature};\n#pragma GCC diagnostic pop\n"
+                )
+                parts.extend(originals)
+                parts.append(f"#line {resume}\n")
+                originals.clear()
+            if token in (";", "}") or (not originals and token.lstrip().startswith("#")):
+                start = match.end()
+        if token == "{":
+            depth += 1
+    parts.append(rewritten[copied:])
+    return "".join(parts)
 
 
 def _shadowed(stderr: str, header: Path, names: set[str], protected: set[str]) -> set[str]:
@@ -135,7 +175,6 @@ def compile_rec(
     header = directory / "imports.h"
     translation_unit = directory / "extension.c"
     obj = directory / "extension.o"
-    translation_unit.write_text(f"#line 1 {json.dumps(str(source))}\n{rewritten}", encoding="utf-8")
     roots = ["-Wl,--gc-sections", *(f"-Wl,-u,{HOOK_PREFIX}{name}" for name in hooks)] if hooks else []
     try:
         driver = shlex.split(compiler)
@@ -177,20 +216,25 @@ def compile_rec(
             target.compiler, "-r", "-nostdlib", *roots, str(partial), *link_flags, "-o", str(obj),
         ]
     protected = {*hooks, *(HOOK_PREFIX + name for name in hooks)}
-    if not pe and direct_pie:
-        # The placed object binds imports directly to this image or its PLT.
+    # The placed object binds imports directly to this image or its PLT.
+    visibility = ' __attribute__((visibility("hidden")))' if not pe and direct_pie else ""
+    if missing := set(hooks) - declarations.keys():
+        rewritten = _declare_originals(rewritten, missing, visibility)
+    translation_unit.write_text(f"#line 1 {json.dumps(str(source))}\n{rewritten}", encoding="utf-8")
+    if visibility:
         declarations = {
-            name: declaration.removesuffix(";") + ' __attribute__((visibility("hidden")));'
+            name: declaration.removesuffix(";") + visibility + ";"
             for name, declaration in declarations.items()
         }
     imported = {name: declaration for name, declaration in declarations.items() if name not in hooks}
     hook_declarations = "\n".join(
-        f"{declarations[name]}\nextern __typeof__({name}) {HOOK_PREFIX}{name};" for name in hooks
+        f"{declarations[name]}\nextern __typeof__({name}) {HOOK_PREFIX}{name};"
+        for name in hooks if name in declarations
     )
     while True:
         header.write_text(
             import_header(imported)
-            + '#pragma GCC diagnostic push\n#pragma GCC diagnostic error "-Wstrict-prototypes"\n'
+            + _STRICT_PROTOTYPES
             + hook_declarations + "\n#pragma GCC diagnostic pop\n",
             encoding="utf-8",
         )

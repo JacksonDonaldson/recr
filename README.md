@@ -209,10 +209,10 @@ For `@@` on x86, recr can discard a scanner match that starts inside a
 verified instruction and has no evidence of an alternate entry there.
 
 On x86-64 ELF, `@@` can hook calls through a verified import PLT entry.
-Give the import a usable prototype in Ghidra and save it before extracting
-the snapshot. Calling the import
-from its hook uses the original GOT slot through a trampoline, preserving
-lazy and eager binding. Calls that bypass the executable's PLT bypass the hook.
+If Ghidra names only the external symbol, recr needs its saved prototype
+to associate it with the unnamed stub. Calling the import from its hook
+uses the original GOT slot through a trampoline, preserving lazy and eager
+binding. Calls that bypass the executable's PLT bypass the hook.
 
 ```sh
 recr ./a.out a.out.gbf ./hooks.re.c -o ./a.out.recr -- -Iinclude -Llib -lexample
@@ -256,7 +256,7 @@ changed bytes within a file-backed mapping. An all-`0xff` address word terminate
 each section.
 
 Codezip and recr report diagnostics in GCC style. Recr enables
-`-Wundefined-type`, `-Wraw-pie`, `-Wreplacement-reference` and
+`-Wmissing-prototype`, `-Wundefined-type`, `-Wraw-pie`, `-Wreplacement-reference` and
 `-Wparameter-storage` by default. The last warns when a saved Ghidra
 parameter location differs from the hook's compiler ABI.
 Use `-WNAME` to enable a warning, `-Wno-NAME` to disable it, and
@@ -278,12 +278,16 @@ On position-independent ELF inputs, extension references must remain valid at an
 load address. Recr rejects fixups that would require new ELF loader relocations,
 such as static pointer initializers that store addresses of functions or data
 in the image.
-Each hook must match the original function's prototype. Recr uses the
-prototype on the selected Ghidra function entry to declare the original for
-calls from the extension. Ghidra does not always include function prototypes
-in exports. If the prototype is missing, select **Commit Params/Return** in
-Ghidra's Decompiler and save the program. Refresh your snapshot with
-`--extract-gbf` or export the XML again.
+
+Each hook must match the original function's ABI. Recr uses the selected
+Ghidra entry's prototype to check the hook and declare the original for
+calls from the extension. If Ghidra has no committed prototype or the XML
+omits it, recr warns and trusts the hook's C prototype for both functions.
+Verify the return type, parameters and calling convention against the binary.
+Use `-Werror=missing-prototype` to require a Ghidra prototype. Unsupported
+signatures still fail. To save a prototype, select **Commit Params/Return**
+in Ghidra's Decompiler, save the program and refresh the snapshot or XML.
+
 Never write or modify Ghidra XML by hand or synthesize it with a script.
 Make corrections in Ghidra and re-export. Supply a C
 declaration for other imports with missing or unsupported type metadata.

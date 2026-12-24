@@ -136,9 +136,12 @@ def test_ghidra_zig_aggregate_with_nested_type_name(tmp_path: Path) -> None:
     assert ("__atomic_load_16", 0x1020) in exports.unsupported_hook_prototypes
     assert "__atomic_load_16" not in exports.declarations
 
+    for node in program.findall("FUNCTIONS/FUNCTION")[1:]:
+        node.remove(node.find("TYPEINFO_CMT"))
     program.find("DATATYPES/STRUCTURE/MEMBER[@NAME='imag']").set("OFFSET", "0x3")
     exports = read_ghidra_exports(xml, functions, [], target, program=program)
     assert key in exports.unsupported_hook_prototypes
+    assert not exports.missing_hook_prototypes
 
 
 @pytest.mark.parametrize(("destinations", "expected"), [

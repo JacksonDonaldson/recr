@@ -720,7 +720,7 @@ def test_hook_syntax_preserves_comments_and_literals():
 @pytest.mark.parametrize("metadata", [
     "return-only", "no-entry-types", "empty-parameter-list", "unsupported-formal-return",
 ])
-def test_recr_requires_a_prototype_on_the_ghidra_function_entry(
+def test_recr_missing_and_unsupported_ghidra_prototypes(
     input_image, tmp_path: Path, capsys: pytest.CaptureFixture[str], metadata: str,
 ) -> None:
     binary, original_export = input_image
@@ -738,21 +738,52 @@ def test_recr_requires_a_prototype_on_the_ghidra_function_entry(
         function.remove(function.find("RETURN_TYPE"))
     export, source = tmp_path / "untyped.xml", tmp_path / "hook.re.c"
     xml.write(export)
-    source.write_text("int @min_int(int a, int b) { return a; }", encoding="utf-8")
+    source.write_text("int @min_int(int a, int b) { return min_int(a, b); }", encoding="utf-8")
     output, receipt = tmp_path / "output", tmp_path / "receipt"
+    args = [str(binary), str(export), str(source), "-o", str(output), "-r", str(receipt)]
+    missing = metadata in ("return-only", "no-entry-types")
+    if missing:
+        assert main(args) == 0
+        diagnostic = capsys.readouterr().err
+        assert "Ghidra XML export has no usable prototype for 'min_int'" in diagnostic
+        assert "Commit Params/Return" in diagnostic and diagnostic.count("[-Wmissing-prototype]") == 1
+        assert subprocess.check_output([output]) == subprocess.check_output([binary])
+
     output.write_bytes(b"previous output")
     receipt.write_bytes(b"previous receipt")
-
-    assert main([str(binary), str(export), str(source), "-o", str(output), "-r", str(receipt)]) == 1
-
+    assert main([*args, "-Werror=missing-prototype" if missing else "-Wno-missing-prototype"]) == 1
     diagnostic = capsys.readouterr().err
     assert "Ghidra XML export has no usable prototype for 'min_int'" in diagnostic
-    if metadata in ("empty-parameter-list", "unsupported-formal-return"):
-        assert "Recr cannot translate the exported signature" in diagnostic
+    if missing:
+        assert "[-Werror=missing-prototype]" in diagnostic
     else:
-        assert "Commit Params/Return" in diagnostic
+        assert "Recr cannot translate the exported signature" in diagnostic
     assert output.read_bytes() == b"previous output"
     assert receipt.read_bytes() == b"previous receipt"
+
+
+@pytest.mark.parametrize("forward", [True, False])
+def test_source_prototype_declares_original_for_other_hooks(input_image, tmp_path, capsys, forward):
+    binary, original_export = input_image
+    xml = ET.parse(original_export)
+    function = xml.find("./FUNCTIONS/FUNCTION[@NAME='min_int']")
+    function.remove(function.find("TYPEINFO_CMT"))
+    # The import candidate by name is unrelated to the selected entry.
+    xml.find("./DATATYPES/FUNCTION_DEF[@NAME='min_int']/RETURN_TYPE").set("DATATYPE", "void")
+    export, source, output = (tmp_path / name for name in ("missing.xml", "hook.re.c", "patched"))
+    xml.write(export)
+    prototype = "typedef int Value;\n"
+    definition = "Value @min_int(Value a, Value b) { return a < b ? a : b; }\n"
+    other = "int @max_int(int a, int b) { return min_int(a, b); }\n"
+    if forward:
+        source.write_text(prototype + "Value @min_int(Value, Value);\n" + other + definition)
+    else:
+        source.write_text(prototype + definition + other)
+    assert main([str(binary), str(export), str(source), "-o", str(output)]) == 0
+    assert capsys.readouterr().err.count("[-Wmissing-prototype]") == 1
+    original = subprocess.check_output([binary])
+    total = int(original.partition(b" ")[0].removeprefix(b"total="))
+    assert subprocess.check_output([output]) == original.replace(str(total).encode(), str(total - 5).encode(), 1)
 
 
 @pytest.mark.parametrize(("code", "symbol"), [

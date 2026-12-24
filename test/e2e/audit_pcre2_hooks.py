@@ -50,7 +50,7 @@ def _select(function: Function, exports: Exports, diagnostics: Diagnostics, *, a
         raise HookError(
             "ignored-thunk", f"{name!r} resolves to {selected.start_address:#x} instead of {function.start_address:#x}",
         )
-    _hook_declaration(name, function, exports, manifest=False)
+    _hook_declaration(name, function, exports, diagnostics, manifest=False)
     return name
 
 

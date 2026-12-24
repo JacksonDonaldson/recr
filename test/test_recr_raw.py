@@ -1159,8 +1159,8 @@ def test_recr_hooks_the_longer_duplicate(
         assert "[-Wignoring-thunk-function]" not in stderr
     if not typed:
         assert f"Ghidra XML export has no usable prototype for {qualified!r} at {longer['start_address']:#x}" in stderr
-        assert "Commit Params/Return" in stderr
-    if level == "error" or not typed:
+        assert "Commit Params/Return" in stderr and "[-Wmissing-prototype]" in stderr
+    if level == "error":
         assert result == 1
         assert output.read_bytes() == b"previous output"
         assert receipt.read_bytes() == b"previous receipt"

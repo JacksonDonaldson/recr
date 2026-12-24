@@ -58,6 +58,7 @@ class Exports:
     references: set[int]
     target: Target = X86_64
     function_declarations: dict[tuple[str, int], str] = field(default_factory=dict)
+    missing_hook_prototypes: set[tuple[str, int]] = field(default_factory=set)
     unsupported_hook_conventions: dict[tuple[str, int], str] = field(default_factory=dict)
     unsupported_hook_prototypes: dict[tuple[str, int], str] = field(default_factory=dict)
     hook_type_assumptions: dict[tuple[str, int], frozenset[tuple[str, str]]] = field(default_factory=dict)
@@ -341,6 +342,7 @@ def read_ghidra_exports(
     addresses: dict[str, set[int]] = defaultdict(set)
     prototypes: dict[str, dict[str, frozenset[tuple[str, str]]]] = defaultdict(dict)
     function_declarations: dict[tuple[str, int], str] = {}
+    missing_hook_prototypes = set()
     unsupported_hook_conventions: dict[tuple[str, int], str] = {}
     unsupported_hook_prototypes: dict[tuple[str, int], str] = {}
     hook_type_assumptions = {}
@@ -381,6 +383,9 @@ def read_ghidra_exports(
                 hook_type_assumptions[key] = hook_declaration.assumptions
         elif signature:
             unsupported_hook_prototypes[key] = signature
+        elif not _RUNTIME_VALUE_RESULT.fullmatch(name) and not (target.bits == 32 and _WIDE_ATOMIC.fullmatch(name)):
+            # Keep the runtime helper ABI checks in _signature even when the formal type is absent.
+            missing_hook_prototypes.add(key)
         if split:
             continue
         declaration = hook_declaration if thiscall else _signature(name, node, definition, types) or hook_declaration
@@ -471,6 +476,7 @@ def read_ghidra_exports(
         reference_details=dict(details), bodies=functions, split_functions=split_functions,
         function_declarations=function_declarations,
         unsupported_hook_conventions=unsupported_hook_conventions,
+        missing_hook_prototypes=missing_hook_prototypes,
         unsupported_hook_prototypes=unsupported_hook_prototypes,
         hook_type_assumptions=hook_type_assumptions,
         import_type_assumptions=import_type_assumptions,
