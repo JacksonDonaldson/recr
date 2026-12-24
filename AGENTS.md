@@ -143,8 +143,10 @@ Run the listed end-to-end targets with `make -C test <target>`.
   index, journal and latest numbered GBF directly in Python.
   `recr --extract-gbf PROGRAM@PROJECT.gpr OUTPUT.gbf` copies the latest save.
   Recr also accepts a standalone `.gbf` wherever a project selector is used.
-  Compaction merges saved references with scanned references. Hooks follow
-  explicit local thunk chains to their terminal functions.
+  Compaction merges saved references with scanned references after joining
+  alignment gaps. Whole-body replacement ignores targets reached only by
+  verified local direct or computed jumps. Entry checks retain those targets.
+  Hooks follow explicit local thunk chains to their terminal functions.
 - `recr --template` writes reusable C declarations with optional name or glob
   filters. `--plan` reports actual placement as JSON without writing build outputs.
 - Verification passes remain stubs.

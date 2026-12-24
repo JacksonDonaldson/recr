@@ -67,7 +67,7 @@ class Exports:
     # be absent after filtering the program against the input mappings.
     thunk_targets: dict[int, Function | None] | None = None
 
-    # A direct jump within one body disappears on full replacement, but
+    # A jump within one body disappears on full replacement, but
     # its destination must still be checked when patching the entry.
     local_jumps: set[int] = field(default_factory=set)
     parameter_storage: ParameterStorage | None = None

@@ -23,10 +23,11 @@ def database_exports(
     plt_hooks: dict[tuple[str, int], x86.PltHook], dll_imports: dict[str, set[int]],
 ) -> Exports:
     types = DatabaseTypes(saved.database, target, saved.symbols, saved.functions)
-    references = {address - bias for address in saved.references - saved.local_jumps}
+    local_jumps = saved.local_jumps_for(functions, bias, replacement=True)
+    references = {address - bias for address in saved.references - local_jumps}
     references.update(split.function.start_address for split in split_functions)
     result = Exports(defaultdict(list), defaultdict(set), {}, segments, references, target, plt_hooks=plt_hooks)
-    result.local_jumps = {address - bias for address in saved.local_jumps}
+    result.local_jumps = {address - bias for address in local_jumps}
     result.parameter_storage = ParameterStorage(saved, types, bias)
     prototypes: dict[str, set[CType]] = defaultdict(set)
     split_entries = {id(split.function) for split in split_functions}

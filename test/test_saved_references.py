@@ -4,15 +4,18 @@ from __future__ import annotations
 
 from hashlib import sha256
 from pathlib import Path
+import subprocess
 
 import pytest
 import yaml
 
 import recr
+from binary.binary import Binary
 from ir import Address, Function, Reference
 from parsers import ghidra_db
 from recompiler import compaction_cache
-from test.test_ghidra_db import REL, BODY, Tables, _jump
+from recompiler.raw import read_raw_input
+from test.test_ghidra_db import ABS, REL, BODY, Tables, _jump
 
 
 @pytest.fixture
@@ -50,6 +53,224 @@ def program(tmp_path: Path, monkeypatch):
 
 def _ref(source: int) -> dict:
     return {"Ref Data": _jump(REL + source, kind=3), "Number of Refs": 1}
+
+
+def _switch(source: int, flags: int = 0x20, kind: int = 6) -> bytes:
+    # RefListV0 switch destinations use the mnemonic operand (-1).
+    return _jump(source, flags, kind)[:-1] + b"\xff"
+
+
+@pytest.mark.parametrize("padding", [True, False])
+def test_wc_switch_records(program, tmp_path: Path, padding: bool) -> None:
+    tables, args, *_ = program
+    # Ghidra 12.2 TO REFS records for the first switch in Debian wc 9.7.
+    # The default case is reached by both the bounds check and the dispatch.
+    tables["TO REFS"] = {
+        REL + 0x4e40: {"Ref Data": bytes.fromhex("2000000000004e2d020200 2000000000004e3a2006ff"),
+                       "Number of Refs": 2},
+        REL + 0x4e98: {"Ref Data": bytes.fromhex("2000000000004e3a2206ff"), "Number of Refs": 1},
+    }
+    # Minimal body at the original branch addresses, with one three-byte gap.
+    image = bytearray(b"\x90" * 0x4e98 + b"\xc3")
+    image[0x4e2d:0x4e2f] = b"\x77\x11"
+    image[0x4e3a:0x4e3d] = b"\x3e\xff\xe1"
+    image[0x4e3d:0x4e40] = bytes.fromhex("0f 1f 00" if padding else "48 89 c8")
+    (tmp_path / "fw").write_bytes(image)
+    tables["Property Table"]["Program Information.Executable SHA256"]["Value"] = sha256(image).hexdigest()
+    tables["Symbols"] = {1: dict(tables["Symbols"][1], Address=REL + 0x4e20, Name="wc")}
+    tables["Function Data"] = {1: tables["Function Data"][1]}
+    tables[BODY] = {
+        REL + 0x4e20: {"To": REL + 0x4e3c, "Value": 1},
+        REL + 0x4e40: {"To": REL + 0x4e98, "Value": 1},
+    }
+    manifest = Path(args[0])
+    doc = yaml.safe_load(manifest.read_text())
+    doc["regions"][0]["length"] = len(image)
+    manifest.write_text(yaml.safe_dump(doc))
+    saved = ghidra_db.read_program(tmp_path)
+    assert saved.reference_sources == {0x104e40: {0x104e2d, 0x104e3a}, 0x104e98: {0x104e3a}}
+    raw = read_raw_input(manifest, tmp_path / "db.gbf", saved=saved)
+    if padding:
+        assert raw.parsed.functions[0].alignment_gaps == ((0x104e3d, 0x104e40),)
+        assert raw.exports.local_jumps == {0x104e40, 0x104e98}
+        assert not raw.exports.references
+    else:
+        assert raw.parsed.split_functions[0].function.name == "wc"
+        assert not raw.exports.local_jumps
+        assert raw.exports.references == {0x104e20, 0x104e40, 0x104e98}
+
+
+def _split_image(tables: Tables, tmp_path: Path) -> None:
+    image = bytearray((tmp_path / "fw").read_bytes())
+    for index in (0, 2):
+        start = index * 32
+        # A conditional jump and a computed jump share the first case.
+        image[start + 5:start + 9] = bytes.fromhex("74 09 ff e0")
+        tables[BODY][REL + start]["To"] = REL + start + 8
+        tables[BODY][REL + start + 16] = {"To": REL + start + 31, "Value": index + 1}
+    (tmp_path / "fw").write_bytes(image)
+    tables["Property Table"]["Program Information.Executable SHA256"]["Value"] = sha256(image).hexdigest()
+
+
+@pytest.mark.parametrize("kind", ["direct", "computed", "both"])
+def test_rejoined_references(program, tmp_path: Path, capsys, kind: str) -> None:
+    tables, args, binary, receipt = program
+    _split_image(tables, tmp_path)
+    refs = tables["TO REFS"]
+    for offset in (0, 64):
+        edges = []
+        if kind != "computed":
+            edges.append(_jump(REL + offset + 5, kind=2))
+        if kind != "direct":
+            edges.append(_switch(REL + offset + 7))
+        refs[REL + offset + 16] = {"Ref Data": b"".join(edges), "Number of Refs": len(edges)}
+    saved = ghidra_db.read_program(tmp_path)
+    raw = read_raw_input(Path(args[0]), tmp_path / "db.gbf", saved=saved)
+    assert not raw.parsed.split_functions
+    assert raw.exports.target.isa == "x86_64"
+    assert raw.exports.local_jumps == {0x100010, 0x100050}
+    assert not raw.exports.references
+    # Computed branches still need their destinations during compaction.
+    assert saved.seed_references(raw.parsed.functions, 0) == (
+        set() if kind == "direct" else {0x100000, 0x100040}
+    )
+    assert saved.references == {0x100010, 0x100050}
+
+    Path(args[2]).write_text("int @@hooked(void) { return 7; }")
+    assert recr.main(args) == 0, capsys.readouterr().err
+    before = binary.read_bytes(), receipt.read_bytes()
+    refs[REL + 16]["Ref Data"] += _jump(REL + 32)
+    refs[REL + 16]["Number of Refs"] += 1
+    assert recr.main(args) == 1
+    assert "reference into replacement body of 'hooked' at 0x100010" in capsys.readouterr().err
+    assert (binary.read_bytes(), receipt.read_bytes()) == before
+
+
+@pytest.mark.parametrize("extra", [
+    _jump(REL + 5, kind=3), _jump(REL + 5, kind=101), _switch(REL + 7, kind=8),
+    _switch(REL + 7, flags=0x21), _switch(REL + 32), _switch(REL + 9), _switch(5 << 60), b"", None,
+])
+def test_mixed_switch_references(program, tmp_path: Path, extra: bytes | None) -> None:
+    tables, args, *_ = program
+    _split_image(tables, tmp_path)
+    tables["TO REFS"] = {
+        REL + 16: {"Ref Data": _switch(REL + 7), "Number of Refs": 1},
+        ABS + 0x100010: {"Ref Data": extra, "Number of Refs": 1},
+    }
+    saved = ghidra_db.read_program(tmp_path)
+    raw = read_raw_input(Path(args[0]), tmp_path / "db.gbf", saved=saved)
+    assert raw.exports.references == {0x100010}
+    assert not raw.exports.local_jumps
+
+
+@pytest.mark.parametrize("flags, kind", [(2, 6), (0x22, 6), (0x20, 12)])
+def test_contiguous_switch(program, tmp_path: Path, flags: int, kind: int) -> None:
+    tables, args, *_ = program
+    edge = _switch(REL + 7, flags, kind)
+    for data, count, local in (
+        (edge, 1, True),
+        (_jump(REL + 5, kind=3) + edge, 2, False),
+        (edge + _jump(REL + 5, kind=3), 2, False),
+        (edge + b"x", 1, False),
+        (edge, 2, False),
+    ):
+        tables["TO REFS"] = {REL + 16: {"Ref Data": data, "Number of Refs": count}}
+        saved = ghidra_db.read_program(tmp_path)
+        raw = read_raw_input(Path(args[0]), tmp_path / "db.gbf", saved=saved)
+        assert raw.exports.local_jumps == ({0x100010} if local else set())
+        assert raw.exports.references == (set() if local else {0x100010})
+
+
+def test_rejoined_jump_boundaries(program, tmp_path: Path) -> None:
+    tables, args, *_ = program
+    _split_image(tables, tmp_path)
+    # Joining only the lowest body appends it after the two higher functions.
+    del tables[BODY][REL + 80]
+    tables["TO REFS"] = {
+        REL + 16: {"Ref Data": _switch(REL + 7), "Number of Refs": 1},
+        REL + 32: {"Ref Data": _switch(REL + 31), "Number of Refs": 1},
+        REL + 73: {"Ref Data": _switch(REL + 71), "Number of Refs": 1},
+    }
+    saved = ghidra_db.read_program(tmp_path)
+    raw = read_raw_input(Path(args[0]), tmp_path / "db.gbf", saved=saved)
+    assert raw.exports.local_jumps == {0x100010}
+    assert raw.exports.references == {0x100020, 0x100049}
+
+
+def test_switch_entry_and_manifest(program, tmp_path: Path, capsys) -> None:
+    tables, args, binary, receipt = program
+    _split_image(tables, tmp_path)
+    Path(args[2]).write_text("int @@hooked(void) { return 1; }")
+    record = {"Ref Data": _switch(REL + 7, flags=0x22), "Number of Refs": 1}
+    tables["TO REFS"] = {REL + 16: record}
+    assert recr.main(args) == 0, capsys.readouterr().err
+    before = binary.read_bytes(), receipt.read_bytes()
+    tables["TO REFS"][REL + 1] = record
+    assert recr.main(args) == 1
+    assert "reference into its entry window" in capsys.readouterr().err
+    del tables["TO REFS"][REL + 1]
+    manifest = Path(args[0])
+    doc = yaml.safe_load(manifest.read_text())
+    manifest.write_text(yaml.safe_dump(dict(doc, entry_points=[0x100010])))
+    assert recr.main(args) == 1
+    assert "reference into replacement body" in capsys.readouterr().err
+    assert (binary.read_bytes(), receipt.read_bytes()) == before
+
+
+def test_rejoined_pie_switch(program, tmp_path: Path, capsys) -> None:
+    tables, args, binary, receipt = program
+    asm, elf = tmp_path / "test.s", tmp_path / "wc"
+    asm.write_text("""
+        .text
+        .global _start
+    _start:
+        call hooked
+        mov %eax, %edi
+        mov $60, %eax
+        syscall
+        ret
+    hooked:
+        lea tail(%rip), %rax
+        xor %ecx, %ecx
+    direct:
+        jne tail
+    dispatch:
+        jmp *%rax
+    pad:
+        .fill 8, 1, 0x90
+    tail:
+        mov $3, %eax
+        ret
+    finish:
+        ret
+    """)
+    subprocess.run(["gcc", "-nostdlib", "-pie", asm, "-o", elf], check=True)
+    image = Binary(elf)
+    start, direct, dispatch, pad, tail, end = (
+        image.symbol_address(name) for name in ("hooked", "direct", "dispatch", "pad", "tail", "finish")
+    )
+    assert image.read(dispatch, 2) == b"\xff\xe0"
+    tables["Symbols"] = {1: dict(tables["Symbols"][1], Address=REL + start)}
+    tables["Function Data"] = {1: tables["Function Data"][1]}
+    tables[BODY] = {
+        REL + start: {"To": REL + pad - 1, "Value": 1},
+        REL + tail: {"To": REL + end - 1, "Value": 1},
+    }
+    tables["Property Table"]["Program Information.Executable SHA256"]["Value"] = sha256(elf.read_bytes()).hexdigest()
+    tables["TO REFS"] = {
+        REL + tail: {"Ref Data": _jump(REL + direct, kind=2) + _switch(REL + dispatch), "Number of Refs": 2},
+    }
+    args[0] = str(elf)
+    Path(args[2]).write_text("int @@hooked(void) { return 7; }")
+    assert subprocess.run([elf]).returncode == 3
+    assert recr.main(args) == 0, capsys.readouterr().err
+    assert subprocess.run([binary]).returncode == 7
+    assert binary.stat().st_size == elf.stat().st_size
+    before = binary.read_bytes(), receipt.read_bytes()
+    tables["TO REFS"][ABS + 0x100000 + tail] = {"Ref Data": _switch(REL + end), "Number of Refs": 1}
+    assert recr.main(args) == 1
+    assert f"reference into replacement body of 'hooked' at {tail:#x}" in capsys.readouterr().err
+    assert (binary.read_bytes(), receipt.read_bytes()) == before
 
 
 def test_merge_sources_and_bias(program, tmp_path: Path) -> None:
