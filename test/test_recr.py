@@ -771,6 +771,33 @@ def test_recr_missing_and_unsupported_ghidra_prototypes(
     assert receipt.read_bytes() == b"previous receipt"
 
 
+def test_template_uses_entry_before_shared_xml_definition(input_image, tmp_path: Path, capsys) -> None:
+    binary, original_export = input_image
+    xml = ET.parse(original_export)
+    function = xml.find("./FUNCTIONS/FUNCTION[@NAME='min_int']")
+    function.remove(function.find("TYPEINFO_CMT"))
+    xml.find("./DATATYPES/FUNCTION_DEF[@NAME='min_int']/RETURN_TYPE").set("DATATYPE", "void")
+    export, source, header = (tmp_path / name for name in ("missing.xml", "hooks.re.c", "api.h"))
+    xml.write(export)
+    source.write_text(
+        '#include "api.h"\n'
+        'int @min_int(int a,\n             int b) { return min_int(a, b); }\n'
+    )
+    args = [str(binary), str(export), str(source)]
+    template = ["--template", *args, "min_int", "max_int", "-o", str(header)]
+    assert main(template) == 0
+    assert "[-Wmissing-prototype]" in capsys.readouterr().err
+    contents = " ".join(header.read_text().split())
+    assert "extern int min_int(int a, int b);" in contents
+    assert "extern int max_int(int, int);" in contents
+    assert main(["--plan", *args]) == 0
+    ET.SubElement(function, "TYPEINFO_CMT").text = "int min_int()"
+    xml.write(export)
+    assert main(template) == 1
+    assert "cannot translate the exported signature" in capsys.readouterr().err
+    assert " ".join(header.read_text().split()) == contents
+
+
 @pytest.mark.parametrize("forward", [True, False])
 def test_source_prototype_declares_original_for_other_hooks(input_image, tmp_path, capsys, forward):
     binary, original_export = input_image

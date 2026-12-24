@@ -105,6 +105,15 @@ def test_snapshot_workflow(capsys: pytest.CaptureFixture[str]) -> None:
     assert "recr ./program program.gbf hooks.re.c" in page
 
 
+def test_template_source_workflow(capsys: pytest.CaptureFixture[str]) -> None:
+    assert "[hooks.re.c] [SYMBOL ...]" in _show(capsys, "--help")
+    page = _show(capsys, "--docs", "template")
+    assert "recr --template ./program program.gbf hooks.re.c min_int -o selected.h" in page
+    assert "extern int min_int(int a, int b);" in page
+    assert "Commit Params/Return" in page and "Decompiler Parameter ID" in page
+    assert "-Werror=missing-prototype" in page
+
+
 def test_missing_export_points_to_guide(capsys: pytest.CaptureFixture[str]) -> None:
     assert recr.main(["foo", "hooks.re.c"]) == 1
     error = capsys.readouterr().err

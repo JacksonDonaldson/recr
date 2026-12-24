@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ _HOOK_TOKENS = re.compile(
     _C_TOKENS.pattern + rf"|^[ \t]*#(?:\\\n|[^\n])*|\b{HOOK_PREFIX}(?P<original>[A-Za-z_]\w*)\b|[{{}};]",
     re.DOTALL | re.MULTILINE,
 )
+_DECLARATION_TOKENS = re.compile(_C_TOKENS.pattern + r"|[(),=]|\b(?:extern|static|inline)\b", re.DOTALL)
 _STRICT_PROTOTYPES = '#pragma GCC diagnostic push\n#pragma GCC diagnostic error "-Wstrict-prototypes"\n'
 _DIAGNOSTIC = re.compile(
     r"^(?P<file>.+?):\d+(?::\d+)?: (?P<kind>error|warning|note): (?P<message>.*)$"
@@ -70,10 +72,11 @@ def rewrite_hooks(source: str) -> tuple[str, tuple[str, ...], frozenset[str]]:
     return rewritten, tuple(hooks), frozenset(forced)
 
 
-def _declare_originals(rewritten: str, missing: set[str], visibility: str) -> str:
-    """Let the C compiler derive an original's type from its hook declarator."""
-    parts = []
-    depth = start = copied = 0
+def _hook_declarators(
+    rewritten: str, missing: set[str],
+) -> Iterator[tuple[int, re.Match[str], list[str]]]:
+    """Locate file-scope hook declarations and definitions before preprocessing."""
+    depth = start = 0
     originals = []
     for match in _HOOK_TOKENS.finditer(rewritten):
         token = match[0]
@@ -81,26 +84,80 @@ def _declare_originals(rewritten: str, missing: set[str], visibility: str) -> st
             depth -= 1
         if depth == 0:
             if match["original"] in missing:
-                name = match["original"]
-                originals.append(f"extern __typeof__({HOOK_PREFIX}{name}) {name}{visibility};\n")
+                originals.append(match["original"])
             elif token in ("{", ";") and originals:
-                # Repeat just the declarator at file scope, after any local
-                # includes and typedefs. Let C check the prototype and definition.
-                signature = rewritten[start:match.start()]
-                line = 1 + rewritten.count("\n", 0, start)
-                parts.append(rewritten[copied:start])
-                copied = start if token == "{" else match.end()
-                resume = line + rewritten.count("\n", start, copied)
-                parts.append(
-                    f"\n{_STRICT_PROTOTYPES}#line {line}\n{signature};\n#pragma GCC diagnostic pop\n"
-                )
-                parts.extend(originals)
-                parts.append(f"#line {resume}\n")
-                originals.clear()
+                yield start, match, originals
+                originals = []
             if token in (";", "}") or (not originals and token.lstrip().startswith("#")):
                 start = match.end()
         if token == "{":
             depth += 1
+
+
+def _source_prototype(signature: str, name: str) -> str | None:
+    """Keep one function declarator, dropping comments and definition-only specifiers."""
+    depth = copied = 0
+    parts = []
+    for match in _DECLARATION_TOKENS.finditer(signature):
+        token = match[0]
+        if token == "(":
+            depth += 1
+        elif token == ")":
+            depth -= 1
+        elif not depth and token in (",", "="):
+            # A grouped declaration or initializer could leak unrelated symbols.
+            return None
+        elif token.startswith("/") or (not depth and token in ("extern", "static", "inline")):
+            parts.extend((signature[copied:match.start()], " "))
+            copied = match.end()
+    parts.append(signature[copied:])
+    signature = "".join(parts).strip()
+    before, _, after = signature.partition(HOOK_PREFIX + name)
+    if depth or not before or not re.match(r"\s*\(\s*[^)\s]", after) or not signature.endswith(")"):
+        return None
+    return f"extern {before}{name}{after};"
+
+
+def source_prototypes(rewritten: str, missing: set[str]) -> dict[str, str]:
+    """Copy marked C prototypes into a header under the originals' names."""
+    declarations = {}
+    definitions = set()
+    for start, end, names in _hook_declarators(rewritten, missing):
+        if len(names) != 1:
+            continue
+        name, = names
+        if end[0] == "{":
+            if name in definitions:
+                raise ValueError(f"cannot choose between multiple definitions of @{name} before preprocessing")
+            definitions.add(name)
+        elif name in declarations:
+            continue
+        signature = _source_prototype(rewritten[start:end.start()], name)
+        if signature:
+            declarations[name] = signature
+    if absent := missing - declarations.keys():
+        name = min(absent)
+        raise ValueError(f"cannot extract a C prototype for @{name}. Use a separate declaration and (void) for no parameters")
+    return declarations
+
+
+def _declare_originals(rewritten: str, missing: set[str], visibility: str) -> str:
+    """Let the C compiler derive an original's type from its hook declarator."""
+    parts = []
+    copied = 0
+    for start, match, names in _hook_declarators(rewritten, missing):
+        # Repeat just the declarator at file scope, after any local
+        # includes and typedefs. Let C check the prototype and definition.
+        signature = rewritten[start:match.start()]
+        line = 1 + rewritten.count("\n", 0, start)
+        parts.append(rewritten[copied:start])
+        copied = start if match[0] == "{" else match.end()
+        resume = line + rewritten.count("\n", start, copied)
+        parts.append(
+            f"\n{_STRICT_PROTOTYPES}#line {line}\n{signature};\n#pragma GCC diagnostic pop\n"
+        )
+        parts.extend(f"extern __typeof__({HOOK_PREFIX}{name}) {name}{visibility};\n" for name in names)
+        parts.append(f"#line {resume}\n")
     parts.append(rewritten[copied:])
     return "".join(parts)
 

@@ -37,6 +37,10 @@ recr --extract-gbf program@analysis.gpr program.gbf
 recr --template ./program program.gbf min_int -o api.h
 ```
 
+If the Decompiler shows a signature but the template cannot find it,
+see `recr --docs template` for how to commit prototypes in Ghidra or
+generate the header from a marked hook.
+
 Save this replacement as `hooks.re.c` to return zero for equal arguments
 and the smaller value otherwise.
 
@@ -193,6 +197,8 @@ Check the ABI yourself when the prototype is missing. Recr still rejects
 unsupported Ghidra signatures. Compiler helpers that require a verified
 return type still need a Ghidra prototype. Hooks using only a raw
 manifest require a declaration in that manifest.
+Pass `hooks.re.c` before the filters in `recr --template` to include the
+same fallback in a header. See `recr --docs template`.
 
 For a different function you only call, provide a matching C declaration
 if the export lacks a usable one. Recr still needs an address for it.
@@ -745,8 +751,9 @@ referenced functions.
 Inspect the function and callers in Ghidra or through a trusted Ghidra
 MCP server. Check the ABI and use **Commit Params/Return** for inferred
 signatures, then save. If you use a snapshot, rerun `--extract-gbf`
-to include the corrections. Recr can only read types already stored on disk.
-Use `--template` with an exact name to check the available C declaration.
+to include the corrections. Use `--template` with an exact name to check
+the available C declaration. See `recr --docs template` for committing
+signatures in bulk and supplying missing prototypes from a hook file.
 
 The reader supports local programs saved by Ghidra 11.0 through 12.2.
 It expects ordinary RAM addresses and checks table versions before use.
@@ -761,20 +768,61 @@ digest metadata, export XML from the reviewed project as described in
 
 ## Template headers
 
-Generate a reusable C header for all imports or a selection of functions and data.
+Generate a C header from imports and optionally supply missing hook prototypes from a .re.c file.
 
 ```sh
 recr --template ./program program.gbf -o api.h
 recr --template ./program program.gbf min_int 'global_*' -o selected.h
+recr --template ./program program.gbf hooks.re.c min_int -o selected.h
 recr --template firmware.yaml original counter -o firmware.h
 ```
 
+### How recr chooses declarations
+
+Recr matches symbols in the saved program, snapshot or XML to the input
+image and translates usable types into C. A raw manifest can also supply
+declarations directly. With no source file or filters, the header contains
+all unambiguous imports, including data. For example, a saved prototype
+can produce `extern int min_int(int, int);`.
+
+Supply case-sensitive names or shell patterns after the inputs. Quote
+patterns so the shell leaves them intact. Use the final component of a
+qualified symbol. Each filter must match a usable declaration. Overlapping
+matches appear once. A failed selection leaves an existing header untouched.
 Omit `-o` to append `.h` to the binary's filename. For a raw manifest
-this uses the referenced binary. No hook source or compiler is needed.
-The output has a single-inclusion guard and declarations for use in C.
-For example, the filtered header above might contain
-`extern int min_int(int, int);`. Include it in multiple translation units
-or use it with your editor.
+this uses the referenced binary.
+
+### Why a function can be missing
+
+The Decompiler can infer parameters and a return type while displaying a
+function. Saving the program alone can leave that guess uncommitted.
+Recr reads the recorded types on disk and does not run the decompiler.
+First check that Ghidra defined a function at the right entry and that
+the name matches. Committing types cannot create a missing function.
+
+- **One function.** Check the signature against its callers, then
+  right-click in the Decompiler and choose **Commit Params/Return**.
+  Edit the signature if the inferred types are wrong.
+- **Whole program.** After correcting function boundaries and applying
+  known library types, clear any selection and run **Analysis → One Shot →
+  Decompiler Parameter ID**. This built-in analyzer follows the call tree
+  and commits inferred signatures. Work on a copy and review important
+  entries. A bad guess can propagate to callers and become fixed in the
+  database. See [Ghidra’s analyzer guide](https://ghidra.re/ghidra_docs/GhidraClass/Advanced/improvingDisassemblyAndDecompilation.pdf#page=36).
+
+Save the program. A project selector reads the latest save. For a pinned
+input, extract a fresh snapshot or export the XML again, then check the
+declaration without supplying a hook file.
+
+```sh
+recr --extract-gbf program@analysis.gpr program.gbf
+recr --template ./program program.gbf min_int -o selected.h
+```
+
+### Supply a missing prototype from a hook
+
+If you know the original ABI, put the hook in `hooks.re.c`. The header
+can be generated before the first build, even if the source includes it.
 
 ```c
 #include "selected.h"
@@ -785,16 +833,27 @@ int @min_int(int a, int b)
 }
 ```
 
-Supply zero or more case-sensitive names or shell patterns after the
-inputs. Quote patterns so the shell leaves them intact. Use the final
-component of a qualified symbol. Each filter must match a usable declaration.
-Overlapping matches appear once. A failed selection leaves an existing
-header untouched. Omit filters for the full set of unambiguous imports.
+```sh
+recr --template ./program program.gbf hooks.re.c min_int -o selected.h
+recr --plan ./program program.gbf hooks.re.c
+```
 
-A declaration describes an import. It does not guarantee the entry has
-enough room for a hook. Some split or overloaded functions can only be
-selected as hooks and do not appear here. Recr still reads the metadata
-at build time. Refresh headers when the binary or saved signatures change.
+Pass one `.re.c` file before any filters. For selected `@` and `@@` hooks,
+recr uses the original entry's prototype when available. If it is missing,
+recr warns with `-Wmissing-prototype` and copies the hook signature under
+the original name, here `extern int min_int(int a, int b);`. Check the
+return type, arguments and calling convention against the binary.
+Use `-Werror=missing-prototype` to require a recorded prototype.
+Unsupported signatures still fail. A raw manifest used alone still needs
+its own hook declarations. Unmarked helpers do not supply missing imports.
+
+Template generation reads the source without running the C preprocessor.
+Write each marked prototype separately and use `(void)` for no parameters.
+Keep one definition per inferred hook, even across `#if` branches.
+Make any required typedefs, tags and macros visible before including the
+header. Recr does not copy function bodies or local type definitions into
+it. Regenerate it after changing signatures or inputs. Use `--plan` to
+check C types, hook entry safety and placement.
 
 ## Build plans
 

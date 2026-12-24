@@ -162,6 +162,76 @@ def test_missing_hook_grouped_declarations(program, tmp_path: Path, capsys) -> N
     assert subprocess.run([tmp_path / "out"], timeout=5).returncode == 36
 
 
+def test_template_source_prototypes(program, tmp_path: Path, capsys) -> None:
+    program.functions[3]["Flags"] = program.functions[4]["Flags"] = 0x20
+    header, source = tmp_path / "api.h", tmp_path / "hooks.re.c"
+    args = ["--template", str(tmp_path / "input"), "input@saved.gpr"]
+    assert recr.main([*args, "alias", "-o", str(header)]) == 1
+    assert "hooks.re.c" in capsys.readouterr().err
+    source.write_text("""
+        #include "api.h"
+        /* int @ignored(void) { } */
+        static const char text[] = "@@ignored";
+        int @alias(void), @other(void);
+        int @@alias(/* { ; */ void) { return alias() + 1; }
+        int @other(void) { return 0; }
+        long @spare(long x) { return x; }
+    """)
+    args.extend([str(source), "-o", str(header)])
+    assert recr.main(args) == 0
+    assert capsys.readouterr().err.count("[-Wmissing-prototype]") == 2
+    full = header.read_text()
+    assert "extern int spare(void);" in full and "extern int other(void);" in full
+    assert "return" not in full and "ignored" not in full and "__recr_hook_" not in full
+    assert recr.main([*args, "ali*", "alias", "-Wno-missing-prototype"]) == 0
+    assert not capsys.readouterr().err
+    selected = header.read_text()
+    assert selected.count("alias(") == 1 and "other" not in selected and "spare" not in selected
+    subprocess.run(["gcc", "-Werror", "-x", "c", "-fsyntax-only", "-"], text=True, check=True,
+                   cwd=tmp_path, input='#include "api.h"\nint check(void) { return alias(); }')
+    assert recr.main([*args, "alias", "-Werror=missing-prototype"]) == 1
+    assert "[-Werror=missing-prototype]" in capsys.readouterr().err
+    program.functions[3]["Calling Convention ID"] = 3
+    assert recr.main([*args, "alias"]) == 1
+    assert "no usable prototype" in capsys.readouterr().err
+    assert header.read_text() == selected
+
+
+def test_template_source_requires_prototype(program, tmp_path: Path, capsys) -> None:
+    program.functions[3]["Flags"] = 0x20
+    source = tmp_path / "hooks.re.c"
+    source.write_text("int @body() { return 0; }")
+    args = ["--template", str(tmp_path / "input"), "input@saved.gpr", str(source)]
+    assert recr.main([*args, "spare"]) == 0
+    assert not capsys.readouterr().err
+    assert recr.main([*args, "body"]) == 1
+    assert "prototype" in capsys.readouterr().err
+    assert recr.main([*args, "-o", str(source)]) == 1
+    assert "resolves to an input file" in capsys.readouterr().err
+    assert source.read_text() == "int @body() { return 0; }"
+
+
+def test_template_individual_declarators(program, tmp_path: Path, capsys) -> None:
+    program.functions[3]["Flags"] = 0x20
+    source, header = tmp_path / "hooks.re.c", tmp_path / "api.h"
+    args = ["--template", str(tmp_path / "input"), "input@saved.gpr", str(source), "body", "-o", str(header)]
+    source.write_text(
+        "__attribute__((noinline)) extern int @body(int (*cb)(int, int)) { return cb(1, 2); }"
+    )
+    assert recr.main(args) == 0
+    contents = header.read_text()
+    assert "body(int (*cb)(int, int));" in contents
+    subprocess.run(["gcc", "-Werror", "-x", "c", "-fsyntax-only", "-"], text=True, check=True,
+                   cwd=tmp_path, input='#include "api.h"\nint call(void) { return body(0); }')
+    source.write_text("#if 1\nint @body(void) { return 1; }\n#else\nlong @body(long x) { return x; }\n#endif")
+    assert recr.main(args) == 1
+    assert "multiple definitions" in capsys.readouterr().err
+    source.write_text("int @body(void), helper(void);")
+    assert recr.main(args) == 1
+    assert "cannot extract a C prototype" in capsys.readouterr().err
+    assert header.read_text() == contents
+
+
 def test_missing_hook_requires_source_prototype(program, tmp_path: Path, capsys) -> None:
     program.functions[3]["Flags"] = 0x20
     source = "#define VALUE 4\nint @body(void) { int body = VALUE; return body; }"

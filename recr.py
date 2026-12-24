@@ -49,7 +49,7 @@ from parsers.ghidra_db import read_program
 from parsers.ghidra_project import locate_database, project_directory
 from parsers.yaml import EXTENSIONS as YAML_EXTENSIONS
 from recompiler import compaction_cache, pe as pe_link, powerpc
-from recompiler.compiler import CompilerError, HOOK_PREFIX, compile_rec, import_header, rewrite_hooks
+from recompiler.compiler import CompilerError, HOOK_PREFIX, compile_rec, import_header, rewrite_hooks, source_prototypes
 from recompiler.docs import documentation
 from recompiler.exports import IDENTIFIER, Exports, read_exports
 from recompiler.growth import Growth
@@ -1005,8 +1005,16 @@ def _compact(
     return receipt, rewrites
 
 
+def _read_hooks(path: Path) -> tuple[str, tuple[str, ...], frozenset[str]]:
+    try:
+        return rewrite_hooks(path.read_text(encoding="utf-8"))
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"cannot read hook source {path} as UTF-8. Invalid bytes at offset {exc.start:#x}") from exc
+
+
 def _write_template(args: argparse.Namespace, exports: Exports, diagnostics: Diagnostics) -> None:
-    available = exports.declarations
+    rewritten, hooks, _ = _read_hooks(args.rec) if args.rec else ("", (), frozenset())
+    available = exports.declarations.keys() | set(hooks)
     selected = set()
     for pattern in args.symbols or ["*"]:
         matches = {name for name in available if fnmatchcase(name, pattern)}
@@ -1014,15 +1022,37 @@ def _write_template(args: argparse.Namespace, exports: Exports, diagnostics: Dia
             for split in exports.split_functions:
                 if split.join_error and fnmatchcase(split.function.name.rpartition("::")[2], pattern):
                     raise ValueError(f"no usable import declaration matches {pattern!r}. {split.join_error}")
+            if any(fnmatchcase(name, pattern) for name, _ in exports.missing_hook_prototypes):
+                raise ValueError(
+                    f"no usable import declaration matches {pattern!r}. Ghidra has no committed prototype. "
+                    "Use Commit Params/Return or pass hooks.re.c before the filters. See recr --docs template"
+                )
             raise ValueError(f"no usable import declaration matches {pattern!r}. Check the symbol and its prototype")
         selected.update(matches)
     declarations = {}
-    assumptions = exports.import_type_assumptions
+    missing = set()
     for name in sorted(selected):
-        _warn_type_assumptions(
-            f"import {name!r}", assumptions.get(name, assumptions.get(f"__imp_{name}", frozenset())), diagnostics,
-        )
-        declarations[name] = available[name]
+        if name in hooks:
+            function, _ = _select_hook_function(
+                name, exports.functions.get(name, []), diagnostics, thunk_targets=exports.thunk_targets,
+            )
+            declaration = _hook_declaration(
+                name, function, exports, diagnostics,
+                manifest=args.re_file.suffix.lower() in YAML_EXTENSIONS, saved=args.saved is not None,
+            )
+            if declaration is None:
+                missing.add(name)
+                continue
+            assumptions = exports.hook_type_assumptions.get((name, function.start_address), frozenset())
+        else:
+            declaration = exports.declarations[name]
+            imports = exports.import_type_assumptions
+            assumptions = imports.get(name, imports.get(f"__imp_{name}", frozenset()))
+        _warn_type_assumptions(f"import {name!r}", assumptions, diagnostics)
+        declarations[name] = declaration
+    if missing:
+        declarations.update(source_prototypes(rewritten, missing))
+        declarations = dict(sorted(declarations.items()))
     header = "#pragma once\n\n" + import_header(declarations)
     with TemporaryDirectory(prefix=".recr-", dir=args.output.parent) as directory:
         pending = Path(directory) / "imports.h"
@@ -1060,11 +1090,7 @@ def _build(
     if args.template:
         _write_template(args, exports, diagnostics)
         return
-    try:
-        source = args.rec.read_text(encoding="utf-8")
-    except UnicodeDecodeError as exc:
-        raise ValueError(f"cannot read hook source {args.rec} as UTF-8. Invalid bytes at offset {exc.start:#x}") from exc
-    rewritten, names, forced = rewrite_hooks(source)
+    rewritten, names, forced = _read_hooks(args.rec)
     hook_entries = dict(args.hook_entry)
     if len(hook_entries) != len(args.hook_entry):
         raise ValueError("--hook-entry must specify each hook name only once")
@@ -1518,7 +1544,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="recr", description="Place compiled .re.c hooks into free space in a binary.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="Header usage: recr --template INPUT [EXPORT] [SYMBOL ...] [-o api.h]\n"
+        epilog="Header usage: recr --template INPUT [EXPORT] [hooks.re.c] [SYMBOL ...] [-o api.h]\n"
         "Save the latest database: recr --extract-gbf PROGRAM@PROJECT.gpr OUTPUT.gbf\n\n"
         + warning_help(RECR_WARNINGS) + "\n\nPass additional GCC flags, objects, and static archives after --.",
     )
@@ -1531,7 +1557,7 @@ def main(argv: list[str] | None = None) -> int:
     modes.add_argument("--plan", action="store_true", help="check a build and print a JSON placement plan without writing outputs")
     modes.add_argument(
         "--template", action="store_true",
-        help="generate a C header, optionally filtering by symbol names or glob patterns",
+        help="generate a C header, optionally supplying .re.c hook prototypes and filtering by names or globs",
     )
     parser.add_argument(
         "re_file", type=Path, nargs="?", metavar="EXPORT",
@@ -1591,6 +1617,7 @@ def main(argv: list[str] | None = None) -> int:
                     and args.re_file.suffix.lower() not in (".xml", ".gbf") and "@" not in str(args.re_file)):
                 args.symbols.insert(0, str(args.re_file))
                 args.re_file = None
+            args.rec = Path(args.symbols.pop(0)) if args.symbols and args.symbols[0].endswith(".re.c") else None
         if args.codezipless and args.backend:
             raise ValueError(f"--codezipless cannot be combined with --{args.backend}")
         if args.codezipless and args.input.suffix.lower() not in YAML_EXTENSIONS:
@@ -1646,7 +1673,7 @@ def main(argv: list[str] | None = None) -> int:
         suffix = ".h" if args.template else ".recr"
         args.output = args.output or args.binary.with_name(args.binary.name + suffix)
         inputs = {path.resolve() for path in (args.input, args.binary, args.re_file)}
-        if not args.template:
+        if args.rec is not None:
             inputs.add(args.rec.resolve())
         output = args.output.resolve()
         receipt = args.receipt.resolve() if args.receipt is not None else None

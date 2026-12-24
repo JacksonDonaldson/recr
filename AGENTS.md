@@ -160,7 +160,8 @@ Run the listed end-to-end targets with `make -C test <target>`.
   through a saved thunk, can end an extent. Join errors identify the failing
   gap or instruction. Reference errors include known sources, kinds and owners.
 - `recr --template` writes reusable C declarations with optional name or glob
-  filters. `--plan` reports actual placement as JSON without writing build outputs.
+  filters. A `.re.c` file before the filters supplies missing Ghidra hook
+  prototypes. `--plan` reports actual placement as JSON without writing build outputs.
 - Verification passes remain stubs.
 
 ## Setup and checks

@@ -111,6 +111,22 @@ def test_template_invalid_flag(firmware: Path, capsys) -> None:
     assert "unknown options" in capsys.readouterr().err
 
 
+def test_template_manifest_requires_its_own_declaration(firmware: Path, tmp_path: Path, capsys) -> None:
+    source = tmp_path / "hooks.re.c"
+    source.write_text("long @original(long x) { return x; }")
+    header = tmp_path / "image.h"
+    args = ["--template", str(firmware), str(source), "original", "-o", str(header)]
+    assert recr.main(args) == 0
+    contents = header.read_text()
+    assert "extern int original(int);" in contents and "spare" not in contents
+    doc = yaml.safe_load(firmware.read_text())
+    del doc["functions"]["original"]["declaration"]
+    firmware.write_text(yaml.safe_dump(doc))
+    assert recr.main(args) == 1
+    assert "raw manifest has no declaration" in capsys.readouterr().err
+    assert header.read_text() == contents
+
+
 def test_plan_compiler_failure(firmware: Path, tmp_path: Path, capsys) -> None:
     source = tmp_path / "hooks.re.c"
     source.write_text("int @original(int x) { return x; }")

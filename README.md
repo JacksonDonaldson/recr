@@ -137,8 +137,11 @@ recr ./program program.gbf hooks.re.c -o ./patched
 ```
 
 The optional header contains reusable C declarations. Omit the filters for
-all usable imports. The plan runs placement and prints JSON without writing
-build outputs. Both modes also accept XML and raw manifests.
+all usable imports. To supply missing Ghidra prototypes from marked hooks,
+run `recr --template ./program program.gbf hooks.re.c -o api.h`.
+See `recr --docs template` for filters and how to commit prototypes in bulk.
+The plan runs placement and prints JSON without writing build outputs.
+Both modes also accept XML and raw manifests.
 Recr reads the snapshot without the project, Ghidra or Java.
 
 ### Follow the latest save during analysis
