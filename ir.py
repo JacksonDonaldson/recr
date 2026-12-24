@@ -101,7 +101,8 @@ class Instruction:
     its context is preserved, as with a PowerPC call kept at its original PC.
     The outliner can also pin an otherwise relocatable instruction, as with
     a recursive ARM call or a RISC-V call whose link value is observable.
-    A direct call's target precedes its continuation in flows_to. RISC-V
+    A direct call's target precedes its continuation in flows_to, even
+    when no-return metadata permits the call to end a function. RISC-V
     call analysis can prove an indirect target without changing these flows.
     On RISC-V all GPRs are live at every original RET. A synthesized
     outline call modifies the chosen link register and the matching

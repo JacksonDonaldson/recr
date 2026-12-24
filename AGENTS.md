@@ -147,6 +147,9 @@ Run the listed end-to-end targets with `make -C test <target>`.
   alignment gaps. Whole-body replacement ignores targets reached only by
   verified local direct or computed jumps. Entry checks retain those targets.
   Hooks follow explicit local thunk chains to their terminal functions.
+  A final unconditional direct call to a Ghidra No Return function, including
+  through a saved thunk, can end an extent. Join errors identify the failing
+  gap or instruction. Reference errors include known sources, kinds and owners.
 - `recr --template` writes reusable C declarations with optional name or glob
   filters. `--plan` reports actual placement as JSON without writing build outputs.
 - Verification passes remain stubs.

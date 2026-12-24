@@ -27,6 +27,12 @@ def database_exports(
     references = {address - bias for address in saved.references - local_jumps}
     references.update(split.function.start_address for split in split_functions)
     result = Exports(defaultdict(list), defaultdict(set), {}, segments, references, target, plt_hooks=plt_hooks)
+    result.bodies = functions
+    result.split_functions = split_functions
+    result.reference_details = {
+        address - bias: [(source - bias if source is not None else None, kind) for source, kind in refs]
+        for address, refs in saved.reference_details.items()
+    }
     result.local_jumps = {address - bias for address in local_jumps}
     result.parameter_storage = ParameterStorage(saved, types, bias)
     prototypes: dict[str, set[CType]] = defaultdict(set)

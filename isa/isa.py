@@ -70,6 +70,10 @@ class ISA(ABC):
         """
         raise NotImplementedError
 
+    def call_may_be_skipped(self, instruction: Instruction) -> bool:
+        """Whether a CALL can fall through without invoking its target."""
+        return instruction.context_dependent
+
     def fallthrough_target(self, instruction: Instruction) -> int | None:
         """Return the implicit next address of a decoded instruction, if any."""
         target = instruction.address + instruction.length

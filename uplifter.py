@@ -44,9 +44,18 @@ class FunctionFallthroughError(FunctionExtentError):
     """The last instruction can continue beyond the declared extent."""
 
     def __init__(self, function: Function, last: Instruction, target: int) -> None:
+        hint = ""
+        if last.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT):
+            callee = "The callee"
+            if last.type is InstructionType.CALL and last.flows_to[0].kind is AddressKind.ABSOLUTE:
+                callee += f" at {last.flows_to[0].value:#x}"
+            hint = (
+                f". {callee} may be non-returning. If so, mark it as No Return in Ghidra and save the program. "
+                "Only unconditional direct calls can end a function this way"
+            )
         super().__init__(
             f"cannot uplift function {function.name}: last instruction at "
-            f"{last.address:#x} falls through to {target:#x} outside the declared extent",
+            f"{last.address:#x} falls through to {target:#x} outside the declared extent{hint}",
             function.start_address + function.length,
         )
         self.target = target
@@ -55,10 +64,20 @@ class FunctionFallthroughError(FunctionExtentError):
 class Uplifter:
     """Turn function locations from an input description into IR."""
 
-    def __init__(self, isa: str, binary: "Binary") -> None:
+    def __init__(self, isa: str, binary: "Binary", *, noreturn_entries: frozenset[int] = frozenset()) -> None:
+        self.noreturn_entries = noreturn_entries
         self.isa: ISA = create_isa(isa)
         self.binary = binary
         self.function_map: dict[Address, Function] = {}
+
+    def extent_fallthrough(self, last: Instruction) -> int | None:
+        """Check a final call against Ghidra without changing decoded flows."""
+        if self.noreturn_entries and last.type is InstructionType.CALL:
+            callee = last.flows_to[0]
+            if (callee.kind is AddressKind.ABSOLUTE and callee.value in self.noreturn_entries
+                    and not self.isa.call_may_be_skipped(last)):
+                return None
+        return self.isa.fallthrough_target(last)
 
     def uplift_function(
         self, function: Function, *, require_terminator: bool = False,
@@ -100,32 +119,45 @@ class Uplifter:
             for lo, hi in body_ranges
             for address, instruction in self._decode_linear(function, lo, hi).items()
         }
+        padding = self._alignment_padding(function, instructions) if function.alignment_gaps else set()
         if require_terminator:
             last = instructions[next(reversed(instructions))]
-            target = self.isa.fallthrough_target(last)
+            target = self.extent_fallthrough(last)
             if target is not None:
                 raise FunctionFallthroughError(function, last, target)
         basic_blocks, outgoing_references = self._recover_flow(
-            function, instructions, start, end, body_ranges=body_ranges,
+            function, instructions, start, end, padding, body_ranges=body_ranges,
         )
 
         function.basic_blocks = basic_blocks
         function.outgoing_references = outgoing_references
         self.function_map[Address.absolute(start)] = function
 
-    def _alignment_padding(self, function: Function, instructions: dict[int, Instruction]) -> set[int]:
-        """Check gaps against the complete decode, including any Thumb IT context."""
+    def _alignment_padding(
+        self, function: Function, instructions: dict[int, Instruction], *, failed_at: int | None = None,
+    ) -> set[int]:
+        """Verify padding after context recovery or diagnose a partial decode."""
         preceding = {i.address + i.length: i for i in instructions.values()}
         padding = set()
         for start, end in function.alignment_gaps:
+            if failed_at is not None and failed_at < start:
+                break
             before = preceding.get(start)
-            if before is None or end not in instructions or self.isa.fallthrough_target(before) is not None:
-                raise ValueError(f"invalid alignment boundary at {start:#x} in {function.name}")
+            gap = f"gap [{start:#x}, {end:#x}) in {function.name}"
+            if before is None or (end not in instructions and (failed_at is None or end < failed_at)):
+                boundary = start if before is None else end
+                raise ValueError(f"{gap} cuts through an instruction at {boundary:#x}")
+            if self.isa.fallthrough_target(before) is not None:
+                raise ValueError(f"instruction at {before.address:#x} falls through into {gap}")
             address = start
             while address < end:
+                if address == failed_at:
+                    raise ValueError(f"{gap} failed to decode at {address:#x} using {self.isa.name}")
                 insn = instructions[address]
-                if insn.type is not InstructionType.NOP or insn.context_dependent:
-                    raise ValueError(f"invalid alignment instruction at {address:#x} in {function.name}")
+                if insn.type is not InstructionType.NOP:
+                    raise ValueError(f"{gap} contains a non-NOP instruction at {address:#x} ({insn.type.name})")
+                if insn.context_dependent:
+                    raise ValueError(f"{gap} contains a context-dependent NOP at {address:#x}")
                 padding.add(address)
                 address += insn.length
         return padding
@@ -253,6 +285,9 @@ class Uplifter:
             try:
                 instruction = self.isa.disassemble(self.binary, address)
             except ValueError as exc:
+                # A later decode error must not mask an earlier bad gap.
+                if function.alignment_gaps:
+                    self._alignment_padding(function, instructions, failed_at=address)
                 raise ValueError(
                     f"cannot uplift function {function.name}: failed to decode instruction at {address:#x} "
                     f"in extent [{start:#x}, {end:#x}) using {self.isa.name}. {exc}"
@@ -270,6 +305,8 @@ class Uplifter:
                     f"{address:#x} has non-positive length"
                 )
             if address + instruction.length > end:
+                if function.alignment_gaps:
+                    self._alignment_padding(function, instructions, failed_at=address)
                 raise FunctionExtentError(
                     f"cannot uplift function {function.name}: instruction at "
                     f"{address:#x} extends past the function end {end:#x}. "
@@ -292,6 +329,7 @@ class Uplifter:
         instructions: dict[int, Instruction],
         start: int,
         end: int,
+        padding: set[int],
         *, body_ranges: tuple[tuple[int, int], ...] = (),
     ) -> tuple[list[BasicBlock], list[Reference]]:
         """Recover predecessors, outgoing references, and basic blocks."""
@@ -372,11 +410,10 @@ class Uplifter:
 
         # Only connect skipped NOPs after walking the actual control flow.
         # Starting the walk at a gap could hide unreachable code after it.
-        if function.alignment_gaps:
-            for address in self._alignment_padding(function, instructions) - visited:
-                successor = instructions[address + instructions[address].length]
-                successor.flows_from.append(Address.absolute(address))
-                visited.add(address)
+        for address in padding - visited:
+            successor = instructions[address + instructions[address].length]
+            successor.flows_from.append(Address.absolute(address))
+            visited.add(address)
         if len(visited) != len(instructions):
             unreachable = set(instructions) - visited
             raise FunctionExtentError(

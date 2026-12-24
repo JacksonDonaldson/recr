@@ -21,6 +21,7 @@ class SplitFunction:
     function: Function
     ranges: tuple[tuple[int, int], ...]
     thumb_entry_marker: bool = False
+    join_error: str = field(default="", compare=False)
 
     @property
     def hook_ranges(self) -> tuple[tuple[int, int], ...]:
@@ -30,10 +31,13 @@ class SplitFunction:
 
     @property
     def warning(self) -> Warning:
-        return Warning(
+        message = (
             f"skipping function {self.function.name}: {len(self.ranges)} non-contiguous "
-            "address ranges are not supported", "ghidra-noncontiguous-function",
+            "address ranges are not supported"
         )
+        if self.join_error:
+            message += f". {self.join_error}"
+        return Warning(message, "ghidra-noncontiguous-function")
 
     def rebased(self, bias: int) -> SplitFunction:
         return replace(
@@ -53,3 +57,4 @@ class ParseResult:
     image_base: int | None = None
     split_functions: list[SplitFunction] = field(default_factory=list)
     thumb_entry_points: frozenset[int] = frozenset()
+    noreturn_entries: frozenset[int] = frozenset()

@@ -445,6 +445,7 @@ class PE(Binary):
             parsed, image_base=self.image_base,
             functions=[replace(function, start_address=function.start_address - bias) for function in parsed.functions],
             switch_case_ranges=[(lo - bias, hi - bias) for lo, hi in parsed.switch_case_ranges],
+            noreturn_entries=frozenset(address - bias for address in parsed.noreturn_entries),
             split_functions=[split.rebased(bias) for split in parsed.split_functions],
         )
 

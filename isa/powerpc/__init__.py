@@ -75,6 +75,12 @@ class PPC32ISA(LinkRegisterISA):
         enc.check_address(address, self.bits)
         return self._decode(binary.read(address, 4), address)[2]
 
+    def call_may_be_skipped(self, instruction: Instruction) -> bool:
+        # Link register effects pin even unconditional calls. Check the BO
+        # field for branch-conditional instructions that ignore both CR and CTR.
+        word = int.from_bytes(instruction.original_data, self.byteorder)
+        return word >> 26 == 16 and (word >> 21 & 20) != 20
+
     def fallthrough_target(self, instruction: Instruction) -> int | None:
         if instruction.type is Kind.BRANCH and len(instruction.flows_to) == 1:
             return None

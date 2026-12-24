@@ -225,10 +225,12 @@ def _force_hook_hint(name: str) -> str:
     return f"Use @@{name} to override this check. This is risky if a jump or pointer needs the overwritten bytes."
 
 
-def _split_hook_error(name: str) -> HookError:
+def _split_hook_error(name: str, reason: str = "") -> HookError:
+    detail = f" {reason}." if reason else ""
     return HookError(
         "ghidra-noncontiguous-function",
-        f"hook {name!r} has a non-contiguous Ghidra body. Use @@{name} to request a hook within its first range",
+        f"hook {name!r} has a non-contiguous Ghidra body.{detail} "
+        f"Use @@{name} to request a hook within its first range",
     )
 
 
@@ -359,6 +361,7 @@ def _hook(
     targets = chain(exports.references, exports.local_jumps)
     reference = min((address for address in targets if start < address < end), default=None)
     window = f"[{start:#x}, {end:#x})"
+    loader = None
     plt_slot = None
     plt = exports.plt_hooks.get((name, entry)) if force and isinstance(binary, ELF) else None
     if plt is not None and len(stolen) == 1 and (start, end) == (plt.jump, plt.end):
@@ -389,8 +392,11 @@ def _hook(
             f"{label} overlaps a Ghidra switch case at {case_address:#x} in its entry span [{entry:#x}, {end:#x})",
         )
     if reference is not None:
+        detail = exports.reference_description(reference, loader=loader is not None and reference in loader.targets)
         raise HookError(
-            "entry-reference", f"hook {function.name!r} has a reference into its entry window {window} at {reference:#x}",
+            "entry-reference",
+            f"hook {function.name!r} has a reference into its entry window {window} at {reference:#x}"
+            + (f" ({detail})" if detail else ""),
         )
     for symbol, address_set in exports.addresses.items():
         address = min((candidate for candidate in address_set if start < candidate < end), default=None)
@@ -412,7 +418,7 @@ def _hook(
                 raise HookError(
                     "entry-local-control-flow",
                     f"{label} has control flow into its entry window {window} "
-                    f"from instruction {instruction.address:#x} to {destination:#x}"
+                    f"from instruction {instruction.address:#x} to {destination:#x} ({instruction.type.name.lower()})"
                 )
     try:
         unwind = pe_link.trampoline_unwind(binary, entry, stolen) if isinstance(binary, PE) else b""
@@ -480,7 +486,7 @@ def _verified_instruction_interiors(
         for source in sources:
             if any(lo <= source < hi for lo, hi in ranges):
                 owners[source].append(index)
-    uplifter = Uplifter(exports.target.isa, image)
+    uplifter = Uplifter(exports.target.isa, image, noreturn_entries=parsed.noreturn_entries)
     checked: dict[int, list[Instruction]] = {}
     for source, candidates in owners.items():
         if len(candidates) != 1:
@@ -529,8 +535,8 @@ def _hook_reference_errors(
                     if hook.name not in forced and not hook.start <= source < hook.resume:
                         yield hook.name, HookError(
                             "possible-entry-pointer",
-                            f"hook {hook.name!r} has a possible pointer from {source:#x} into its entry window "
-                            f"at {destination:#x}. {_force_hook_hint(hook.name)}",
+                            f"hook {hook.name!r} has a possible pointer from {source:#x}{exports.source_owner(source)} "
+                            f"into its entry window at {destination:#x}. {_force_hook_hint(hook.name)}",
                             forceable=True,
                         )
     instruction_starts = {
@@ -546,10 +552,10 @@ def _hook_reference_errors(
     pending: list[tuple[str, int, str]] = []
     for start, end in ranges:
         references = chain(
-            isa.iter_address_references(image, start, end, targets),
-            isa.iter_control_flow_references(image, start, end, targets),
+            ((s, d, "address") for s, d in isa.iter_address_references(image, start, end, targets)),
+            ((s, d, "control flow") for s, d in isa.iter_control_flow_references(image, start, end, targets)),
         )
-        for source, destination in references:
+        for source, destination, kind in references:
             for hook in interior[destination]:
                 scan_hook = scan_interior or hook.body_ranges or hook.plt_slot is not None
                 if not (scan_hook or target.machine == "EM_ARM"):
@@ -568,6 +574,7 @@ def _hook_reference_errors(
                 if not hook.start <= source < hook.resume:
                     message = (
                         f"hook {hook.name!r} has a reference from {source:#x} into its entry window at {destination:#x}"
+                        f" ({kind}{exports.source_owner(source)})"
                     )
                     if target.machine in X86_MACHINES and (audit or hook.name in forced):
                         pending.append((hook.name, source, message))
@@ -796,7 +803,13 @@ def _replacement_tails(
             continue
         reference = min((a for a in addresses if start <= a < end), default=None)
         if reference is not None:
-            raise ValueError(f"reference into replacement body of {hook.name!r} at {reference:#x}")
+            loader = isinstance(image, (ELF, PE)) and reference in image.loader_metadata.targets
+            details = [exports.reference_description(reference, loader=loader)]
+            details.extend(f"import {name!r}" for name, address in imports.items() if address == reference)
+            detail = ", ".join(filter(None, details))
+            owner = f" in {function.name!r}" if function.name != hook.name else ""
+            message = f"reference into replacement body of {hook.name!r} at {reference:#x}{owner}"
+            raise ValueError(f"{message} ({detail})" if detail else message)
         if isinstance(image, (ELF, PE)) and image.loader_metadata.protects(start, end):
             continue
         # An unused exported label (for example a switch case) need not be
@@ -831,8 +844,9 @@ def _replacement_tails(
                     scanned.append((name, kind, source, destination))
     starts = _instruction_starts({s for _, k, s, _ in scanned if k != "pointer"}, parsed, image, isa)
     for name, kind, source, destination in scanned:
-        detail = f"{kind} from {source:#x} to {destination:#x}"
         if kind != "pointer" and source in starts:
+            owner = f" in {selected[name].name!r}" if selected[name].name != name else ""
+            detail = f"{kind} from {source:#x}{exports.source_owner(source)} to {destination:#x}{owner}"
             raise ValueError(f"reference into replacement body of {name!r}: {detail}")
         possible[name][kind].append(f"{source:#x} -> {destination:#x}")
     for name, groups in possible.items():
@@ -985,6 +999,9 @@ def _write_template(args: argparse.Namespace, exports: Exports, diagnostics: Dia
     for pattern in args.symbols or ["*"]:
         matches = {name for name in available if fnmatchcase(name, pattern)}
         if not matches:
+            for split in exports.split_functions:
+                if split.join_error and fnmatchcase(split.function.name.rpartition("::")[2], pattern):
+                    raise ValueError(f"no usable import declaration matches {pattern!r}. {split.join_error}")
             raise ValueError(f"no usable import declaration matches {pattern!r}. Check the symbol and its prototype")
         selected.update(matches)
     declarations = {}
@@ -1057,7 +1074,7 @@ def _build(
                 thunk_targets=exports.thunk_targets,
             )
             if id(function) in split_functions and name not in forced:
-                raise _split_hook_error(name)
+                raise _split_hook_error(name, split_functions[id(function)].join_error)
             if exports.parameter_storage:
                 for mismatch in exports.parameter_storage.mismatches(function, compiler, flags):
                     diagnostics.warn(f"hook {name!r} at {function.start_address:#x} {mismatch}", PARAMETER_STORAGE)
@@ -1083,7 +1100,7 @@ def _build(
     if hook_errors and not selected:
         raise ValueError("\n  ".join(hook_errors.values()))
 
-    uplifter = Uplifter(target.isa, image)
+    uplifter = Uplifter(target.isa, image, noreturn_entries=parsed.noreturn_entries)
     isa = uplifter.isa
     hooks = []
     aliases: dict[int, list[str]] = {}
@@ -1209,7 +1226,7 @@ def _build(
         function.start_address: continuation
         for name, function in selected.items()
         if name in forced and (
-            continuation := isa.fallthrough_target(function.basic_blocks[-1].instructions[-1])
+            continuation := uplifter.extent_fallthrough(function.basic_blocks[-1].instructions[-1])
         ) is not None
     }
     if fallthroughs:

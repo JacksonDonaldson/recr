@@ -307,7 +307,7 @@ def read_raw_input(
             (f.name, f.start_address): declarations[f.name] for f in parsed.functions if f.name in declarations
         }
         exports = Exports(
-            functions, addresses, declarations, segments, set(), target,
+            functions, addresses, declarations, segments, set(), target, bodies=parsed.functions,
             function_declarations=function_declarations,
         )
     else:
@@ -324,6 +324,10 @@ def read_raw_input(
     for name in declarations:
         exports.import_type_assumptions.pop(name, None)
     exports.references.update(declared_references)
+    for address in entries:
+        exports.reference_details.setdefault(address, []).append((None, "manifest entry"))
+    for name, address in symbols.items():
+        exports.reference_details.setdefault(address, []).append((None, f"manifest symbol {name!r}"))
     for function in parsed.functions:
         start = function.start_address
         index = bisect_left(points, start)

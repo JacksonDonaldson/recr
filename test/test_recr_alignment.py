@@ -13,13 +13,77 @@ import yaml
 from binary.binary import Binary
 from binary.raw import RawBinary, Region
 import codezip
-from ir import Address, Function, Instruction
+from ir import Address, Function, Instruction, InstructionType
 from isa import X86_64ISA
 from parsers.alignment import join_alignment_gaps
 from parsers.base import ParseResult, SplitFunction
 from recompiler.raw import read_raw_input
 import recr
-from uplifter import Uplifter
+from uplifter import FunctionFallthroughError, Uplifter
+
+
+@pytest.mark.parametrize(("isa", "code", "target", "accepted"), [
+    ("x86", "e80b000000", 16, True),
+    ("x86_64", "e80b000000", 16, True),
+    ("x86_64", "e80b000000", 17, False),
+    ("x86_64", "ffd0", 2, False),  # Indirect call, continuation marked.
+    ("x86_64", "750e", 16, False),  # Conditional branch.
+    ("cortex_m3", "00f000f8", 4, True),
+    ("cortex_m3", "08bf00f000f8", 6, False),  # BL under IT EQ.
+    ("aarch64", "04000094", 16, True),
+    ("riscv32", "ef000001", 16, True),
+    ("riscv64", "ef000001", 16, True),
+    ("ppc32", "48000011", 16, True),
+    ("ppc64", "42800011", 16, True),  # BCL ignoring both CR and CTR.
+    ("ppc64le", "11008042", 16, True),
+    ("ppc32", "41820011", 16, False),
+    ("ppc64", "42000011", 16, False),
+    ("ppc64le", "11008241", 16, False),
+])
+def test_final_call(tmp_path: Path, isa: str, code: str, target: int, accepted: bool) -> None:
+    path = tmp_path / "input"
+    size = path.write_bytes(bytes.fromhex(code))
+    image = RawBinary(path, [Region(0, 0, size, 5)])
+    fn = Function("caller", -1, 0, size)
+    with pytest.raises(FunctionFallthroughError) as error:
+        Uplifter(isa, image).uplift_function(fn, require_terminator=True)
+    assert ("No Return in Ghidra" in str(error.value)) == (code != "750e")
+    uplifter = Uplifter(isa, image, noreturn_entries=frozenset({target}))
+    if accepted:
+        uplifter.uplift_function(fn, require_terminator=True)
+        assert fn.basic_blocks[-1].instructions[-1].flows_to == [Address.absolute(target), Address.absolute(size)]
+    else:
+        with pytest.raises(FunctionFallthroughError):
+            uplifter.uplift_function(fn, require_terminator=True)
+
+
+def test_unresolved_final_call(tmp_path: Path) -> None:
+    # An unknown address has a numeric placeholder of zero. Address zero
+    # can itself be a marked entry in a raw image.
+    path = tmp_path / "input"
+    size = path.write_bytes(bytes.fromhex("ffd0"))
+    image = RawBinary(path, [Region(0, 0, size, 5)])
+    uplifter = Uplifter("x86_64", image, noreturn_entries=frozenset({0}))
+    call = uplifter.isa.disassemble(image, 0)
+    assert call.flows_to == [Address.unknown_nonlocal(), Address.absolute(size)]
+    assert uplifter.extent_fallthrough(call) == size
+    call.type = InstructionType.CALL_INDIRECT
+    call.flows_to[0] = Address.absolute(0)
+    assert uplifter.extent_fallthrough(call) == size
+
+
+@pytest.mark.parametrize("first", ["cc", "90"])
+def test_bad_gap_before_decode_failure(tmp_path: Path, first: str) -> None:
+    path = tmp_path / "input"
+    size = path.write_bytes(bytes.fromhex(f"eb 01 {first} eb 01 0f c3"))
+    image = RawBinary(path, [Region(0, 0, size, 5)])
+    split = SplitFunction(Function("test", -1, 0, size), ((0, 2), (3, 5), (6, 7)))
+    result = join_alignment_gaps(ParseResult("x86_64", split_functions=[split]), image)
+    error = result.split_functions[0].join_error
+    if first == "cc":
+        assert "gap [0x2, 0x3)" in error and "non-NOP" in error
+    else:
+        assert "gap [0x5, 0x6)" in error and "failed to decode" in error
 
 
 @pytest.mark.parametrize("case", [
@@ -39,6 +103,7 @@ def test_alignment_gaps(tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPat
     if case == "truncated":
         ranges = ((0, 2), (7, 10), (16, 17))
     if case == "partial-start":
+        data[1] = 0  # Keep the NOP reachable even if the broken gap is ignored.
         ranges = ((0, 1), (8, 10), (16, 17))
     if case == "no-terminator":
         data[-1] = 0x90
@@ -80,10 +145,21 @@ def test_alignment_gaps(tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPat
     if case not in ("join", "adjacent", "cold"):
         assert split in result.split_functions
         assert result.functions == parsed.functions
-        assert split.warning in result.warnings
+        failed = result.split_functions[0]
+        assert failed.join_error and failed.warning in result.warnings
+        if case in ("partial-start", "truncated"):
+            assert "cuts through an instruction" in failed.join_error
+        if case == "non-nop":
+            assert "gap [0xa, 0x10)" in failed.join_error and "0xd" in failed.join_error
+        if case == "fallthrough":
+            assert "gap [0x2, 0x8)" in failed.join_error and "falls through" in failed.join_error
+        if case in ("other-function", "switch", "other-split"):
+            assert "gap [0xa, 0x10)" in failed.join_error
         return
     assert result.split_functions == parsed.split_functions[1:]
-    assert result.warnings == parsed.warnings[1:]
+    assert result.warnings == [item.warning for item in result.split_functions]
+    if case == "cold":
+        assert "away from entry 0x14" in result.split_functions[0].join_error
     joined, = result.functions
     assert joined.alignment_gaps == (((2, 8), (10, 16)) if case != "adjacent" else ((10, 16),))
     assert not joined.basic_blocks
@@ -117,7 +193,7 @@ def test_alignment_isa(tmp_path: Path, isa: str, jump: str, nop: str, ret: str) 
 
 
 @pytest.mark.parametrize("reference", [
-    "none", "branch", "address", "fixed-address", "scan", "markup", "symbol", "loader", "cold",
+    "none", "branch", "address", "fixed-address", "scan", "markup", "markup-no-source", "symbol", "loader", "cold",
 ])
 def test_rejoined_replacement(tmp_path: Path, capsys: pytest.CaptureFixture[str], reference: str) -> None:
     asm, binary, xml, source, output, receipt = (
@@ -161,6 +237,8 @@ def test_rejoined_replacement(tmp_path: Path, capsys: pytest.CaptureFixture[str]
     )
     assert pad == entry + 7 and tail == entry + 16
     bias = 0 if fixed else 0x100000
+    metadata = ParseResult("x86_64", image_base=bias, noreturn_entries=frozenset({bias + entry}))
+    assert image.normalize_export(metadata).noreturn_entries == {entry}
     root = ET.Element("PROGRAM", IMAGE_BASE=f"{bias:x}")
     ET.SubElement(root, "PROCESSOR", LANGUAGE_PROVIDER="x86:LE:64:default:gcc")
     functions = ET.SubElement(root, "FUNCTIONS")
@@ -173,9 +251,10 @@ def test_rejoined_replacement(tmp_path: Path, capsys: pytest.CaptureFixture[str]
         for lo, hi in ranges:
             ET.SubElement(node, "ADDRESS_RANGE", START=f"{lo+bias:x}", END=f"{hi+bias-1:x}")
         ET.SubElement(node, "TYPEINFO_CMT").text = f"int {name}(void)"
-    if reference == "markup":
-        ET.SubElement(ET.SubElement(root, "MARKUP"), "MEMORY_REFERENCE",
-                      ADDRESS=f"{start+bias:x}", TO_ADDRESS=f"{tail+bias:x}")
+    if reference in ("markup", "markup-no-source"):
+        ref = ET.SubElement(ET.SubElement(root, "MARKUP"), "MEMORY_REFERENCE", TO_ADDRESS=f"{tail+bias:x}")
+        if reference == "markup":
+            ref.set("ADDRESS", f"{start+bias:x}")
     if reference == "symbol":
         ET.SubElement(ET.SubElement(root, "SYMBOL_TABLE"), "SYMBOL", NAME="caseD_a", ADDRESS=f"{tail+bias:x}")
     ET.ElementTree(root).write(xml)
@@ -188,9 +267,17 @@ def test_rejoined_replacement(tmp_path: Path, capsys: pytest.CaptureFixture[str]
     args.extend(["--", "-fcf-protection=none"])
     result = recr.main(args)
     diag = capsys.readouterr().err
-    if reference in ("branch", "address", "fixed-address", "markup", "loader"):
+    if reference in ("branch", "address", "fixed-address", "markup", "markup-no-source", "loader"):
         assert result == 1
         assert "reference into replacement body" in diag and f"{tail:#x}" in diag
+        if reference == "markup":
+            assert f"XML memory reference from {start:#x}" in diag
+        if reference == "loader":
+            assert "loader" in diag
+        elif reference == "markup-no-source":
+            assert "XML memory reference" in diag and "'_start'" not in diag
+        else:
+            assert "'_start'" in diag
         assert (output.read_bytes(), receipt.read_bytes()) == (b"old image", b"old receipt")
         return
     assert result == 0, diag

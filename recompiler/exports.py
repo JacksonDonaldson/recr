@@ -72,6 +72,29 @@ class Exports:
     local_jumps: set[int] = field(default_factory=set)
     parameter_storage: ParameterStorage | None = None
 
+    reference_details: dict[int, list[tuple[int | None, str]]] = field(default_factory=dict)
+    bodies: Sequence[Function] = ()
+    split_functions: Sequence[SplitFunction] = ()
+
+    def source_owner(self, source: int) -> str:
+        """Identify the containing body without claiming gaps in split functions."""
+        names = [f.name for f in self.bodies if f.start_address <= source < f.start_address + f.length]
+        names.extend(s.function.name for s in self.split_functions if any(lo <= source < hi for lo, hi in s.ranges))
+        return " in " + ", ".join(map(repr, names)) if names else ""
+
+    def reference_description(self, target: int, *, loader: bool = False) -> str:
+        descriptions = []
+        for source, kind in self.reference_details.get(target, ()):
+            if source is None:
+                descriptions.append(kind)
+            else:
+                descriptions.append(f"{kind} from {source:#x}{self.source_owner(source)}")
+        if loader:
+            descriptions.append("loader reference")
+        if any(s.function.start_address == target for s in self.split_functions):
+            descriptions.append("split function entry")
+        return ", ".join(dict.fromkeys(descriptions))
+
     def add_plt_hooks(self, external_types: dict[str, set[CType | None]]) -> None:
         """Bind verified stubs when Ghidra has no named thunk at the entry."""
         for (name, entry), stub in self.plt_hooks.items():
@@ -428,16 +451,24 @@ def read_ghidra_exports(
             if declaration.assumptions:
                 import_type_assumptions[import_name] = declaration.assumptions
     reference_addresses = {split.function.start_address for split in split_functions}
+    details = defaultdict(list)
     for node in root.findall("MARKUP/MEMORY_REFERENCE"):
         to_address = node.get("TO_ADDRESS")
         if to_address:
             try:
-                reference_addresses.add(_parse_hex(to_address) - bias)
+                destination = _parse_hex(to_address) - bias
             except ValueError as exc:
                 source = node.get("ADDRESS", "<unknown>")
                 raise ValueError(f"invalid TO_ADDRESS {to_address!r} for the MEMORY_REFERENCE at {source!r} in {xml}") from exc
+            reference_addresses.add(destination)
+            try:
+                origin = _parse_hex(node.get("ADDRESS", "")) - bias
+            except ValueError:
+                origin = None
+            details[destination].append((origin, "XML memory reference"))
     result = Exports(
         by_name, addresses, declarations, segments, reference_addresses, target,
+        reference_details=dict(details), bodies=functions, split_functions=split_functions,
         function_declarations=function_declarations,
         unsupported_hook_conventions=unsupported_hook_conventions,
         unsupported_hook_prototypes=unsupported_hook_prototypes,

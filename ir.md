@@ -367,6 +367,13 @@ ISA contract:
         unconditional jump can target the next address explicitly, so
         flows_to alone can be ambiguous.
 
+        call_may_be_skipped reports whether a CALL can fall through without
+        invoking its target in its decoded context. At a function boundary
+        the uplifter can accept an unconditional CALL to a known absolute
+        no-return entry as a terminator.
+        This leaves the decoded continuation in flows_to for conservative
+        control-flow analysis.
+
         disassemble models unknown transfers conservatively using the
         architecture's calling convention. On x86-64:
             calls depend on the System V AMD64 argument state (RDI, RSI, RDX,

@@ -457,10 +457,18 @@ help with a separate import. The hook still needs its own metadata.
 
 ### Non-contiguous body, unresolved flow or short entry
 
-Recr first attempts to rejoin verified alignment gaps. Check the
-remaining ranges in Ghidra. If a split is genuine, a forced hook needs
-a complete entry patch within the first range. The remaining body and
-gaps stay protected. Do not widen the function to claim unrelated bytes.
+Recr first attempts to rejoin verified alignment gaps. Use the reported
+gap or instruction address to check the remaining ranges in Ghidra.
+If a split is genuine, a forced hook needs a complete entry patch within
+the first range. The remaining body and gaps stay protected. Do not widen
+the function to claim unrelated bytes.
+
+When the final instruction is a call, check whether the callee can
+return. If it never returns, mark it **No Return** in Ghidra and save
+the program. Recr follows explicit thunk chains, including import stubs,
+and accepts unconditional direct calls to marked entries. Use a saved
+project or GBF snapshot for this check. XML lacks the flag. Conditional
+calls can still fall through and unresolved calls still need a continuation.
 
 For unresolved branches, inspect indirect transfers and possible
 alternate entries before considering @@. If there is too little room

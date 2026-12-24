@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
-from collections import Counter
+from collections import defaultdict, deque
 from dataclasses import replace
 
 from binary.binary import Binary
@@ -22,10 +22,10 @@ def join_alignment_gaps(parsed: ParseResult, image: Binary) -> ParseResult:
     starts = sorted(lo for lo, _ in spans)
     ends = sorted(hi for _, hi in spans)
 
-    uplifter = Uplifter(parsed.isa, image)
+    uplifter = Uplifter(parsed.isa, image, noreturn_entries=parsed.noreturn_entries)
     joined = []
     remaining = []
-    removed = Counter()
+    updates = defaultdict(deque)
     for split in parsed.split_functions:
         ranges = split.ranges
         start, end = ranges[0][0], ranges[-1][1]
@@ -33,26 +33,40 @@ def join_alignment_gaps(parsed: ParseResult, image: Binary) -> ParseResult:
         # A distant cold block may bracket unrelated functions. Count only
         # actual ranges that intersect our proposed contiguous extent.
         owners = bisect_left(starts, end) - bisect_right(ends, start)
-        if (split.thumb_entry_marker or start != split.function.start_address
-                or owners != len(ranges) or any(lo > hi for lo, hi in gaps)
-                or not any(r.start <= start and end <= r.end for r in executable)):
-            remaining.append(split)
-            continue
-        function = replace(split.function, alignment_gaps=tuple((lo, hi) for lo, hi in gaps if lo < hi))
-        try:
-            uplifter.uplift_function(function, require_terminator=True)
-        except (ValueError, NotImplementedError):
-            remaining.append(split)
-            continue
-        joined.append(replace(split.function, alignment_gaps=function.alignment_gaps))
-        removed[split.warning] += 1
+        reason = ""
+        if split.thumb_entry_marker:
+            reason = "Thumb entry marker splits the first instruction"
+        elif start != split.function.start_address:
+            reason = f"first range starts at {start:#x}, away from entry {split.function.start_address:#x}"
+        elif any(lo > hi for lo, hi in gaps):
+            reason = "Ghidra body ranges overlap"
+        elif owners != len(ranges):
+            reason = "body overlaps another function or switch case"
+            for lo, hi in gaps:
+                if lo < hi and bisect_left(starts, hi) > bisect_right(ends, lo):
+                    reason = f"gap [{lo:#x}, {hi:#x}) overlaps another function or switch case"
+                    break
+        elif not any(r.start <= start and end <= r.end for r in executable):
+            reason = f"extent [{start:#x}, {end:#x}) does not fit in one file-backed executable region"
+        else:
+            function = replace(split.function, alignment_gaps=tuple((lo, hi) for lo, hi in gaps if lo < hi))
+            try:
+                uplifter.uplift_function(function, require_terminator=True)
+            except (ValueError, NotImplementedError) as exc:
+                reason = str(exc) or "instruction decoding is unsupported"
+            else:
+                joined.append(replace(split.function, alignment_gaps=function.alignment_gaps))
+        if reason:
+            rejected = replace(split, join_error=reason)
+            remaining.append(rejected)
+            updates[split.warning].append(rejected.warning)
+        else:
+            updates[split.warning].append(None)
 
-    if not joined:
-        return parsed
     warnings = []
     for warning in parsed.warnings:
-        if removed[warning]:
-            removed[warning] -= 1
-        else:
+        if updates.get(warning):
+            warning = updates[warning].popleft()
+        if warning is not None:
             warnings.append(warning)
     return replace(parsed, functions=[*parsed.functions, *joined], split_functions=remaining, warnings=warnings)

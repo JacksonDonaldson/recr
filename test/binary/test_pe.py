@@ -109,6 +109,12 @@ def test_recr_only_relocates_pe_tail_jumps_through_import_slots(tmp_path, pe_byt
     assert address + 6 + int.from_bytes(trampoline.data[2:6], "little", signed=True) == slot
 
 
+def test_pe_rebase_noreturn(tmp_path: Path, pe_bytes: bytearray) -> None:
+    image = PE(write_image(tmp_path, pe_bytes))
+    parsed = ParseResult("x86_64", image_base=0x100000, noreturn_entries=frozenset({0x101020}))
+    assert image.normalize_export(parsed).noreturn_entries == {BASE + 0x1020}
+
+
 def test_pe_mapping_read_write_and_overlay(tmp_path: Path, pe_bytes: bytearray) -> None:
     original = write_image(tmp_path, pe_bytes)
     image = Binary.open(original)

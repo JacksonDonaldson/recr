@@ -53,7 +53,7 @@ def entry_path(
         sorted((f.start_address, ref.to.value, ref.from_.kind.name, ref.from_.value)
                for f in raw.parsed.functions for ref in f.incoming_references),
         raw.parsed.switch_case_ranges, sorted(raw.parsed.thumb_entry_points),
-        sorted(preserved_ranges),
+        sorted(raw.parsed.noreturn_entries), sorted(preserved_ranges),
         [(r.start_address, r.file_offset, r.length, r.flags) for r in binary.regions],
         sorted(raw.symbols.items()),
     )

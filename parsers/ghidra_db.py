@@ -15,6 +15,24 @@ from parsers.gbf import Database
 from parsers.ghidra_xml import is_switch_case, processor_isa
 
 
+# Ghidra RefType values. These names are diagnostic only.
+_REF_NAMES = {
+    0: "fallthrough", 1: "unconditional jump", 2: "conditional jump", 3: "unconditional call",
+    4: "conditional call", 5: "terminator", 6: "computed jump", 7: "conditional terminator",
+    8: "computed call", 9: "indirection", 10: "call terminator", 11: "jump terminator",
+    12: "conditional computed jump", 13: "conditional computed call", 14: "conditional call terminator",
+    15: "computed call terminator", 100: "data reference", 101: "read", 102: "write", 103: "read/write",
+    104: "indirect read", 105: "indirect write", 106: "indirect read/write", 107: "parameter",
+}
+_INCOMPLETE = (None, "incomplete Ghidra reference")
+
+
+def _ref_name(kind: int | None) -> str:
+    if kind is None:
+        return "Ghidra reference"
+    return _REF_NAMES.get(kind, f"Ghidra reference type {kind}")
+
+
 class _Incoming(IntEnum):
     """The most restrictive incoming edge determines how a target can be used."""
 
@@ -41,6 +59,7 @@ class SavedProgram:
     # Direct jumps in initially contiguous bodies are already in local_jumps.
     # Keep other candidates until verified joins and the intended use are known.
     pending_jumps: dict[int, _Incoming] = field(default_factory=dict)
+    reference_details: dict[int, list[tuple[int | None, str]]] = field(default_factory=dict)
 
     def check_binary(self, binary: Path) -> None:
         if sha256(binary.read_bytes()).hexdigest() != self.digest:
@@ -129,30 +148,32 @@ def _qualified_name(symbols: dict, key: int) -> str:
     return "::".join(reversed(parts))
 
 
-def _incoming(db: Database, key: int, record: dict, addresses: _Addresses) -> tuple[set[int | None], _Incoming]:
+def _incoming(
+    db: Database, key: int, record: dict, addresses: _Addresses,
+) -> tuple[list[tuple[int | None, str]], _Incoming]:
     """Read all sources, retaining jump eligibility only for complete inline lists."""
     data = record.get("Ref Data")
     count = record.get("Number of Refs", 0)
     if data is None:
         table = f"BigRefList_{key:x}"
         if not db.has_table(table):
-            return {None}, _Incoming.PROTECTED
+            return [_INCOMPLETE], _Incoming.PROTECTED
         rows = db.rows(table, (1,))
-        sources = {addresses.decode(row["Address"]) for row in rows.values()}
+        sources = [(addresses.decode(row["Address"]), _ref_name(row.get("Type"))) for row in rows.values()]
         if not rows or len(rows) != count:
-            sources.add(None)
+            sources.append(_INCOMPLETE)
         # Keep out-of-line lists protected even when the sources are local.
         return sources, _Incoming.PROTECTED
 
-    sources = set()
+    sources = []
     incoming = _Incoming.DIRECT
     offset = 0
     for _ in range(count):
         if offset + 11 > len(data):
-            return sources | {None}, _Incoming.PROTECTED
+            return [*sources, _INCOMPLETE], _Incoming.PROTECTED
         source = int.from_bytes(data[offset:offset + 8], "big", signed=True)
         flags, kind = data[offset + 8:offset + 10]
-        sources.add(addresses.decode(source))
+        sources.append((addresses.decode(source), _ref_name(kind)))
         # Ghidra's switch analyzer records primary and secondary computed
         # jumps (including conditional ones) with ANALYSIS provenance.
         if kind in (6, 12) and flags in (0x02, 0x20, 0x22):
@@ -166,21 +187,21 @@ def _incoming(db: Database, key: int, record: dict, addresses: _Addresses) -> tu
         if flags & 0x14:
             offset += 8
     if not sources or offset != len(data):
-        return sources | {None}, _Incoming.PROTECTED
+        return [*sources, _INCOMPLETE], _Incoming.PROTECTED
     return sources, incoming
 
 
 def _references(
     db: Database, addresses: _Addresses,
-) -> tuple[dict[int, set[int | None]], dict[int, _Incoming]]:
-    incoming = defaultdict(set)
+) -> tuple[dict[int, list[tuple[int | None, str]]], dict[int, _Incoming]]:
+    incoming = defaultdict(list)
     kinds: dict[int, _Incoming] = {}
     for key, record in db.rows("TO REFS", (1,)).items():
         target = addresses.decode(key)
         if target is None:
             continue
         sources, kind = _incoming(db, key, record, addresses)
-        incoming[target].update(sources)
+        incoming[target].extend(sources)
         # Absolute and image-relative records can name the same destination.
         kinds[target] = max(kinds.get(target, _Incoming.DIRECT), kind)
     return dict(incoming), {t: k for t, k in kinds.items() if k != _Incoming.PROTECTED}
@@ -226,6 +247,7 @@ def _program(db: Database) -> SavedProgram:
     signatures = {}
     externals = defaultdict(list)
     entries = set()
+    noreturn = set()
     for key in functions:
         symbol = symbols[key]
         if symbol["Symbol Type"] != 5:
@@ -273,6 +295,9 @@ def _program(db: Database) -> SavedProgram:
         if entry in entries:
             raise ParseError(f"duplicate Ghidra function entry {entry:#x}")
         entries.add(entry)
+        # FunctionDB delegates hasNoReturn() to the terminal thunk target.
+        if functions[target].get("Flags", 0) & 0x04:
+            noreturn.add(entry)
         signatures[name, entry] = target
         function = Function(name, UNKNOWN_FILE_OFFSET, entry, ranges[-1][1] - entry)
         if len(ranges) == 1 and ranges[0][0] == entry:
@@ -282,6 +307,7 @@ def _program(db: Database) -> SavedProgram:
             parsed.split_functions.append(split)
             parsed.warnings.append(split.warning)
 
+    parsed.noreturn_entries = frozenset(noreturn)
     parsed.functions.sort(key=lambda f: f.start_address)
     parsed.split_functions.sort(key=lambda s: s.function.start_address)
     data = db.rows("Data", (0,))
@@ -292,19 +318,21 @@ def _program(db: Database) -> SavedProgram:
         address = addresses.decode(record["Address"])
         if address is not None:
             labels.append((record["Name"], address, data.get(record["Address"], {}).get("Data Type ID")))
-    sources, jumps = _references(db, addresses)
+    details, jumps = _references(db, addresses)
     # The binary scan may miss an indirect jump to an intermediate thunk.
     # Preserve each local hop, including chains ending at an external symbol.
     for entry, direct in thunk_edges.items():
-        sources.setdefault(direct, set()).add(entry)
+        details.setdefault(direct, []).append((entry, "thunk"))
         jumps.pop(direct, None)
+    sources = {target: {source for source, _ in refs} for target, refs in details.items()}
     references = set(sources)
     if isa == "cortex_m3":
         entries.update(address for _, address, _ in labels)
         parsed.thumb_entry_points = frozenset(address & ~1 for address in entries | references)
     saved = SavedProgram(
         db, parsed, symbols, functions, signatures, externals, labels, references, set(), digest.lower(),
-        reference_sources=sources, thunk_targets=thunk_targets, language=language, pending_jumps=jumps,
+        reference_sources=sources, reference_details=details, thunk_targets=thunk_targets,
+        language=language, pending_jumps=jumps,
     )
     saved.local_jumps = saved.local_jumps_for(parsed.functions, 0)
     for target in saved.local_jumps:

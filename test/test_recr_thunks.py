@@ -145,6 +145,11 @@ def test_thunk_refuses_duplicate_hooks_and_interior_reference(program, tmp_path:
     before = out.read_bytes(), receipt.read_bytes()
     assert _build(tmp_path, hook + "int @body(void) { return 5; }") == 1
     assert "multiple hooks alias the same function entry" in capsys.readouterr().err
+    program.tables["TO REFS"][(1 << 60) + program.body + 5] = {"Ref Data": b""}
+    assert _build(tmp_path, hook) == 1
+    error = capsys.readouterr().err
+    assert "reference into replacement body of 'alias'" in error and "in 'body'" in error
+    assert (out.read_bytes(), receipt.read_bytes()) == before
     program.tables["TO REFS"][(1 << 60) + program.body + 1] = {"Ref Data": b""}
     assert _build(tmp_path, hook) == 1
     assert "reference into its entry window" in capsys.readouterr().err

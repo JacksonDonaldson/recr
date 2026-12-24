@@ -359,7 +359,7 @@ def run_pipeline(
     elif parsed.functions and isa_name in ISA_REGISTRY and ISA_REGISTRY[isa_name].supports_outlining:
         prepare_cuda()
     try:
-        uplifter = Uplifter(isa_name, binary)
+        uplifter = Uplifter(isa_name, binary, noreturn_entries=parsed.noreturn_entries)
     except (OSError, ValueError) as exc:
         diagnostics.error("cannot initialize ISA %r for %s (export %s). %s", isa_name, args.binary, args.re_file, exc)
         return 1

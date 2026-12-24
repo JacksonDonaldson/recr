@@ -115,7 +115,7 @@ def _audit(binary: Path, xml: Path) -> list[Entry]:
         raise ValueError(f"unexpected Ghidra function record count in {xml}")
 
     diagnostics = Diagnostics("pcre2-hook-audit")
-    uplifter = Uplifter(target.isa, image)
+    uplifter = Uplifter(target.isa, image, noreturn_entries=parsed.noreturn_entries)
     selected: dict[str, Function] = {}
     hooks: dict[str, Hook] = {}
     candidates: dict[str, Entry] = {}
@@ -124,7 +124,7 @@ def _audit(binary: Path, xml: Path) -> list[Entry]:
         entry = Entry(function.name, function.start_address)
         split = split_functions.get(id(function))
         if split is not None:
-            entry.normal = _split_hook_error(function.name.rpartition("::")[2])
+            entry.normal = _split_hook_error(function.name.rpartition("::")[2], split.join_error)
             entry.export_address = split_addresses.get((function.start_address, function.name))
         entries.append(entry)
         try:

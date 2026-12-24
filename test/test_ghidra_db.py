@@ -55,6 +55,7 @@ def test_addresses(tables, tmp_path: Path) -> None:
     image = tmp_path / "image"
     saved = ghidra_db.read_program(image)
     assert saved.language == "x86:LE:64:default"
+    assert not saved.parsed.noreturn_entries
     assert saved.parsed.isa == "x86_64" and saved.parsed.image_base == 0x100000
     fn, = saved.parsed.functions
     assert (fn.name, fn.start_address, fn.length, fn.file_offset) == ("ns::f", 0x100024, 4, UNKNOWN_FILE_OFFSET)
@@ -217,8 +218,10 @@ def test_out_of_line_and_incomplete_sources(tables, tmp_path: Path) -> None:
         REL + 0x26: {"Ref Data": _jump(REL + 0x24) + b"x", "Number of Refs": 1},
         REL + 0x27: {"Ref Data": _jump(REL + 0x25), "Number of Refs": 2},
     }
-    tables[f"BigRefList_{REL + 0x24:x}"] = {1: {"Address": ABS + 0x41}, 2: {"Address": REL + 0x35}}
+    tables[f"BigRefList_{REL + 0x24:x}"] = {1: {"Address": ABS + 0x41, "Type": 101}, 2: {"Address": REL + 0x35}}
     saved = ghidra_db.read_program(tmp_path)
+    assert saved.reference_details[0x100024] == [(0x41, "read"), (0x100035, "Ghidra reference")]
+    assert saved.reference_details[0x100025] == [(None, "incomplete Ghidra reference")]
     assert saved.reference_sources == {
         0x100024: {0x41, 0x100035}, 0x100025: {None},
         0x100026: {0x100024, None}, 0x100027: {0x100025, None},

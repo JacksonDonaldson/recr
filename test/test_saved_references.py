@@ -55,6 +55,92 @@ def _ref(source: int) -> dict:
     return {"Ref Data": _jump(REL + source, kind=3), "Number of Refs": 1}
 
 
+def _no_return_image(program, tmp_path: Path, *, split: bool = True) -> None:
+    tables, args, *_ = program
+    fw = tmp_path / "fw"
+    image = bytearray(fw.read_bytes())
+    # write_counts ends in CALL 0x100020, through a PLT stub and an
+    # artificial thunk to the external function, as in the wc project.
+    if split:
+        image[5:7] = b"\xeb\x09"
+        tables[BODY][REL]["To"] = REL + 6
+        tables[BODY][REL + 16] = {"To": REL + 20, "Value": 1}
+    else:
+        tables[BODY][REL]["To"] = REL + 20
+    image[16:21] = bytes.fromhex("e8 0b 00 00 00")
+    image[32:38] = bytes.fromhex("ff 25 5a 00 00 00")
+    tables[BODY][REL + 32]["To"] = REL + 37
+    fw.write_bytes(image)
+    tables["Property Table"]["Program Information.Executable SHA256"]["Value"] = sha256(image).hexdigest()
+    tables["Symbols"][1]["Name"] = "write_counts"
+    tables["Symbols"][2]["Name"] = ""
+    tables["Memory Blocks"][1] = {"Start Address": REL + 0x100, "Flags": 16, "Length": 8}
+    for key, address in ((4, REL + 0x100), (5, 5 << 60)):
+        tables["Symbols"][key] = dict(tables["Symbols"][2], Address=address, Name="__stack_chk_fail")
+        tables["Function Data"][key] = dict(tables["Function Data"][2], Flags=0x24 if key == 5 else 0x20)
+    tables["Thunk Functions"] = {2: {"Linked Function ID": 4}, 4: {"Linked Function ID": 5}}
+    Path(args[2]).write_text("int @write_counts(void) { return 7; }")
+
+
+@pytest.mark.parametrize("split", [True, False])
+def test_no_return_stub(program, tmp_path: Path, capsys, split: bool) -> None:
+    tables, args, binary, receipt = program
+    _no_return_image(program, tmp_path, split=split)
+    saved = ghidra_db.read_program(tmp_path)
+    assert saved.parsed.noreturn_entries == {0x100020}
+    raw = read_raw_input(Path(args[0]), tmp_path / "db.gbf", saved=saved)
+    assert not raw.parsed.split_functions
+    assert raw.parsed.noreturn_entries == {0x100020}
+    args.append("-Werror=invalid-function-extent")
+    assert recr.main(args) == 0, capsys.readouterr().err
+    before = binary.read_bytes(), receipt.read_bytes()
+
+    # A flag on an intermediate thunk cannot override a returning terminal.
+    tables["Function Data"][2]["Flags"] |= 4
+    tables["Function Data"][4]["Flags"] |= 4
+    tables["Function Data"][5]["Flags"] = 0x20
+    assert recr.main(args) == 1
+    error = capsys.readouterr().err
+    assert "last instruction at 0x100010 falls through to 0x100015" in error
+    assert "callee at 0x100020 may be non-returning" in error and "No Return in Ghidra" in error
+    assert ("non-contiguous" in error) == split
+    assert before == (binary.read_bytes(), receipt.read_bytes())
+
+
+def test_no_return_compaction_cache(program, tmp_path: Path, capsys) -> None:
+    tables, args, binary, receipt = program
+    # Change only the terminal function's flag between otherwise identical builds.
+    _no_return_image(program, tmp_path, split=False)
+    tables["Thunk Functions"] = {}
+    tables["Symbols"][2]["Name"] = "stop"
+    tables["Function Data"][2]["Flags"] |= 4
+    Path(args[2]).write_text("int @saved(void) { return 7; }")
+    args.append("-Werror=invalid-function-extent")
+    assert recr.main(args) == 0, capsys.readouterr().err
+    before = binary.read_bytes(), receipt.read_bytes()
+    tables["Function Data"][2]["Flags"] &= ~4
+    assert recr.main(args) == 1
+    assert "callee at 0x100020 may be non-returning" in capsys.readouterr().err
+    assert before == (binary.read_bytes(), receipt.read_bytes())
+
+
+def test_live_gap_diagnostic(program, tmp_path: Path, capsys) -> None:
+    tables, args, binary, receipt = program
+    _no_return_image(program, tmp_path)
+    fw = tmp_path / "fw"
+    data = bytearray(fw.read_bytes())
+    data[10:13] = bytes.fromhex("48 89 c8")
+    fw.write_bytes(data)
+    tables["Property Table"]["Program Information.Executable SHA256"]["Value"] = sha256(data).hexdigest()
+    binary.write_bytes(b"original")
+    receipt.write_bytes(b"receipt")
+    for options in (args, ["--template", *args[:2], "write_counts", "-o", str(binary)]):
+        assert recr.main(options) == 1
+        error = capsys.readouterr().err
+        assert "gap [0x100007, 0x100010)" in error and "0x10000a" in error and "NOP" in error
+        assert (binary.read_bytes(), receipt.read_bytes()) == (b"original", b"receipt")
+
+
 def _switch(source: int, flags: int = 0x20, kind: int = 6) -> bytes:
     # RefListV0 switch destinations use the mnemonic operand (-1).
     return _jump(source, flags, kind)[:-1] + b"\xff"
@@ -142,7 +228,11 @@ def test_rejoined_references(program, tmp_path: Path, capsys, kind: str) -> None
     refs[REL + 16]["Ref Data"] += _jump(REL + 32)
     refs[REL + 16]["Number of Refs"] += 1
     assert recr.main(args) == 1
-    assert "reference into replacement body of 'hooked' at 0x100010" in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert "reference into replacement body of 'hooked' at 0x100010" in error
+    assert "unconditional jump from 0x100020" in error and "'scanned'" in error
+    if kind != "direct":
+        assert "computed jump from 0x100007" in error
     assert (binary.read_bytes(), receipt.read_bytes()) == before
 
 
@@ -207,13 +297,15 @@ def test_switch_entry_and_manifest(program, tmp_path: Path, capsys) -> None:
     before = binary.read_bytes(), receipt.read_bytes()
     tables["TO REFS"][REL + 1] = record
     assert recr.main(args) == 1
-    assert "reference into its entry window" in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert "reference into its entry window" in error and "computed jump from 0x100007" in error
     del tables["TO REFS"][REL + 1]
     manifest = Path(args[0])
     doc = yaml.safe_load(manifest.read_text())
     manifest.write_text(yaml.safe_dump(dict(doc, entry_points=[0x100010])))
     assert recr.main(args) == 1
-    assert "reference into replacement body" in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert "reference into replacement body" in error and "manifest entry" in error
     assert (binary.read_bytes(), receipt.read_bytes()) == before
 
 
@@ -269,7 +361,9 @@ def test_rejoined_pie_switch(program, tmp_path: Path, capsys) -> None:
     before = binary.read_bytes(), receipt.read_bytes()
     tables["TO REFS"][ABS + 0x100000 + tail] = {"Ref Data": _switch(REL + end), "Number of Refs": 1}
     assert recr.main(args) == 1
-    assert f"reference into replacement body of 'hooked' at {tail:#x}" in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert f"reference into replacement body of 'hooked' at {tail:#x}" in error
+    assert f"computed jump from {end:#x}" in error and f"conditional jump from {direct:#x}" in error
     assert (binary.read_bytes(), receipt.read_bytes()) == before
 
 
