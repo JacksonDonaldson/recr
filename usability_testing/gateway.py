@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import secrets
@@ -18,17 +19,23 @@ class RequestUsage:
     """Keep the latest cumulative usage report for one model request."""
 
     total_tokens: int | None = None
+    cost: Decimal | None = None
 
     def observe(self, payload: bytes) -> None:
         if b'"usage"' not in payload:
             return
         try:
-            data = json.loads(payload)
+            data = json.loads(payload, parse_float=Decimal)
         except (json.JSONDecodeError, UnicodeDecodeError):
             return
         usage = data.get("usage") if isinstance(data, dict) else None
-        if isinstance(usage, dict) and isinstance(usage.get("total_tokens"), int):
+        if not isinstance(usage, dict):
+            return
+        if isinstance(usage.get("total_tokens"), int):
             self.total_tokens = usage["total_tokens"]
+        cost = usage.get("cost")
+        if isinstance(cost, Decimal) or type(cost) is int:
+            self.cost = Decimal(cost)
 
 
 @contextmanager

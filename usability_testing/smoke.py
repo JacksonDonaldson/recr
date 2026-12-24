@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from functools import partial
 import hashlib
 import io
@@ -46,7 +47,7 @@ def fake_model(request: Request, timeout: int, *, search: bool = False) -> Reply
         }
         if finish:
             payload["usage"] = {
-                "prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120,
+                "prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120, "cost": 0.0001,
                 "prompt_tokens_details": {"cached_tokens": 40},
                 "completion_tokens_details": {"reasoning_tokens": 5},
             }
@@ -64,11 +65,12 @@ def fake_model(request: Request, timeout: int, *, search: bool = False) -> Reply
 def test_gateway_usage(monkeypatch: pytest.MonkeyPatch) -> None:
     stream = (
         b'data: {"usage": null}\n\n'
-        b'data: {"usage": {"total_tokens": 12}}\n\n'
+        b'data: {"usage": {"total_tokens": 12, "cost": 0.001}}\n\n'
+        b'data: {"usage": {"cost": 0.002}}\n\n'
         b'data: {"usage": {"total_tokens": 18}}\n\n'
         b'data: [DONE]\n\n'
     )
-    body = b'{"usage": {"total_tokens": 7}}'
+    body = b'{"usage": {"total_tokens": 7, "cost": 0}}'
     plain = Reply(body)
     plain.headers = {"Content-Type": "application/json"}
     replies = iter([Reply(stream), plain, Reply(b"data: [DONE]\n\n")])
@@ -83,6 +85,7 @@ def test_gateway_usage(monkeypatch: pytest.MonkeyPatch) -> None:
             with urlopen(request) as response:
                 assert response.read() == expected
     assert [request.total_tokens for request in requests] == [18, 7, None]
+    assert [request.cost for request in requests] == [Decimal("0.002"), 0, None]
 
 
 def test_trial_image() -> None:
@@ -171,6 +174,8 @@ def test_sandbox(task: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     record = json.loads((result / "run.json").read_text())
     assert record["status"] == "finished"
     assert record["total_tokens"] == 360  # Conversation title, tool call and final response.
+    assert record["total_cost"] == 0.0003
+    assert list(record).index("total_cost") == list(record).index("total_tokens") + 1
     assert record["requests_without_usage"] == 0
     assert record["duration_seconds"] > 0
     wheel, = result.glob("recr-*.whl")
@@ -205,6 +210,7 @@ def test_timeout_keeps_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert record["status"] == "timeout"
     assert record["duration_seconds"] >= 1
     assert record["total_tokens"] == 0
+    assert record["total_cost"] == 0
     assert (result / "workspace").is_dir()
 
 

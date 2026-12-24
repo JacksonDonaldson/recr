@@ -104,7 +104,7 @@ below without executing untrusted output on the host.
 
 | Path | Contents |
 | --- | --- |
-| `run.json` | Exact prompt, input hashes, recr version and wheel SHA-256, model, image, timing, token usage, runner status and output presence |
+| `run.json` | Exact prompt, input hashes, recr version and wheel SHA-256, model, image, timing, token usage, cost, runner status and output presence |
 | `recr-*.whl` | The exact local package installed for the trial |
 | `activity.log` | Timestamped OpenCode thinking blocks, summaries, progress messages, tool descriptions, search queries, commands, errors and final response |
 | `events.jsonl` | Timestamped OpenCode events including tool results, step usage and displayed thinking blocks |
@@ -114,9 +114,11 @@ below without executing untrusted output on the host.
 
 When the run ends, `run.json` records `duration_seconds` from `started` to
 `ended`, including container setup, workspace collection and cleanup.
-`total_tokens` sums OpenRouter's reported totals across all model requests,
-including OpenCode's conversation title request. If `requests_without_usage`
-is nonzero, the total excludes those requests. This can happen on timeout.
+`total_tokens` and `total_cost` sum the token counts and costs in OpenRouter
+credits across all model requests, including OpenCode's conversation title
+request. Each total includes only reported values and is zero if none were
+reported. `requests_without_usage` counts requests missing a token count,
+which can happen on timeout.
 
 Treat workspace files and links as untrusted. The separate copy is for inspection. Work
 outside `/work` disappears with the container. The runner uses OpenCode's

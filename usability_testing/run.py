@@ -248,6 +248,7 @@ def trial(agent: str, task: Path, timeout: int, key: str) -> Path:
         record["duration_seconds"] = monotonic() - started
         counts = [request.total_tokens for request in requests]
         record["total_tokens"] = sum(count for count in counts if count is not None)
+        record["total_cost"] = float(sum(request.cost for request in requests if request.cost is not None))
         record["requests_without_usage"] = counts.count(None)
         record["output_saved"] = (run / "patched").is_file()
         manifest.write_text(json.dumps(record, indent=2) + "\n")
