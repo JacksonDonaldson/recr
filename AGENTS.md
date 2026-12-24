@@ -55,7 +55,7 @@ When in doubt, be conservative: reject an optimization rather than risk changing
 | `cache.py` | Shared on-disk cache root for the CUDA build and SLA parse |
 | `uplifter.py` | Bytes → instructions → basic blocks → CFG |
 | `isa/` | ISA interface, SLEIGH support, and x86, RISC-V, Cortex-M3, AArch64, and PowerPC backends |
-| `gpu/` | Optional CUDA backend for range scans and outline matching |
+| `gpu/` | Optional CUDA and Vulkan backends for range scans and outline matching |
 | `optimizers/` | Function removal and outlining |
 | `binary/` | ELF, PE, and raw binary access |
 | `test/` | Grouped pytest suites, sample C input, NASM fixtures, Ghidra export |
@@ -67,12 +67,12 @@ Run the listed end-to-end targets with `make -C test <target>`.
 
 | Target and formats | Codezip compaction | recr hooks and placement limits | End-to-end targets |
 | --- | --- | --- | --- |
-| x86-32 non-PIE ELF and raw | Function removal and outlining, optional CUDA. Outlining preserves call addresses by jumping over reclaimed bytes and excludes functions with MOV to SS. | System V i386, checked entry trampolines, and contiguous extension sections. Dynamic ELF calls use existing absolute PLT stubs. | `e2e-x86`, `e2e-recr ARCH=x86` |
-| x86-64 ELF and raw | Function removal and outlining, optional CUDA | Fixed-width entry jumps and trampolines. Dynamic ELF calls use existing PLT entries, and verified import stubs accept `@@` hooks. | `e2e`, `e2e-recr` |
-| Little-endian RV32 ELF and raw | Function removal and outlining around fixed calls, including proven JALR and C.JALR targets. Each shared body uses one proven dead link register. All registers are live at returns. Optional CUDA. | Fixed-width jumps must reach their targets. Compressed entry windows may span a conditional branch and its fallthrough. Raw manifests declare the ISA and ABI. | `e2e-riscv32`, `e2e-recr` |
+| x86-32 non-PIE ELF and raw | Function removal and outlining, optional CUDA or Vulkan. Outlining preserves call addresses by jumping over reclaimed bytes and excludes functions with MOV to SS. | System V i386, checked entry trampolines, and contiguous extension sections. Dynamic ELF calls use existing absolute PLT stubs. | `e2e-x86`, `e2e-recr ARCH=x86` |
+| x86-64 ELF and raw | Function removal and outlining, optional CUDA or Vulkan | Fixed-width entry jumps and trampolines. Dynamic ELF calls use existing PLT entries, and verified import stubs accept `@@` hooks. | `e2e`, `e2e-recr` |
+| Little-endian RV32 ELF and raw | Function removal and outlining around fixed calls, including proven JALR and C.JALR targets. Each shared body uses one proven dead link register. All registers are live at returns. Optional CUDA or Vulkan. | Fixed-width jumps must reach their targets. Compressed entry windows may span a conditional branch and its fallthrough. Raw manifests declare the ISA and ABI. | `e2e-riscv32`, `e2e-recr` |
 | Little-endian RV64 ELF and raw | Same as RV32 | Same hook and placement limits as RV32. | `e2e-riscv`, `e2e-recr` |
-| Cortex-M3 soft-float ELF and raw | Function removal and LR-safe Thumb outlining, optional CUDA | Thumb B.W hooks require contiguous extension sections. Direct branches and returns can be relocated. Calls, indirect branches, and IT blocks are rejected in entry windows. | `e2e-cortex-m3`, `e2e-recr` |
-| Little-endian AArch64 LP64 ELF and raw | Function removal and X30-safe A64 outlining, optional CUDA | A64 B hooks require contiguous extension sections. Direct branches and returns can be relocated. GNU branch protection properties and context-dependent entry instructions are rejected. | `e2e-aarch64`, `e2e-recr ARCH=aarch64` |
+| Cortex-M3 soft-float ELF and raw | Function removal and LR-safe Thumb outlining, optional CUDA or Vulkan | Thumb B.W hooks require contiguous extension sections. Direct branches and returns can be relocated. Calls, indirect branches, and IT blocks are rejected in entry windows. | `e2e-cortex-m3`, `e2e-recr` |
+| Little-endian AArch64 LP64 ELF and raw | Function removal and X30-safe A64 outlining, optional CUDA or Vulkan | A64 B hooks require contiguous extension sections. Direct branches and returns can be relocated. GNU branch protection properties and context-dependent entry instructions are rejected. | `e2e-aarch64`, `e2e-recr ARCH=aarch64` |
 | Big-endian PPC32 and either byte order PPC64, static non-PIE ELF and raw | CPU function removal and LR-safe outlining around fixed calls and synchronization barriers. ELFv2 supports verified eight-byte TOC setup. Big-endian ELFv1 descriptors preserve code. | System V PPC32 and ELFv2 PPC64. Four-byte B hooks, contiguous extension sections, no new TOC. | `e2e-powerpc`, `e2e-recr-powerpc` |
 | AMD64 PE32+ EXE and DLL | Function removal outside protected loader and unwind ranges | Unsigned native images, including classic CFG and leaf IAT thunks. COFF sections and replacement tables require contiguous space. CFG extensions use Windows-targeted Clang. | `e2e-recr-pe`, `e2e-recr-pe-cfg` |
 
@@ -82,6 +82,9 @@ Run the listed end-to-end targets with `make -C test <target>`.
   extension data, code, trampolines and PE loader tables. `-Wnew-section`
   warns once per added permission group by default. Raw builds and builds
   requesting patch streams keep a fixed image size.
+- The `--vulkan` and `--cuda` options require a device scan on fresh
+  compaction and check availability on cache hits. Overlapping ELF mappings
+  require scalar scans. PowerPC and `--codezipless` exclude both options.
 - Recr allocates trampolines only for originals imported by the extension.
   With compaction enabled, recr reuses contiguous replacement bodies
   after the landing pad and entry jump. Confirmed interior references
@@ -162,7 +165,7 @@ Run the listed end-to-end targets with `make -C test <target>`.
 
 ## Setup and checks
 
-See the [test setup guide](test/setup.md) for non-CUDA dependencies on
+See the [test setup guide](test/setup.md) for non-GPU dependencies on
 x86-64 Fedora, Debian and Ubuntu. Use `./install.sh --check` to verify the
 installed tools. Source the environment in each shell before testing.
 
@@ -172,10 +175,16 @@ source .venv/test-env
 python -m pytest -q --ignore=test/gpu
 ```
 
-Use `python -m pytest -q` to include the GPU suite. CUDA acceleration is
-optional for the CLI. The GPU tests require `nvcc`
-and access to a CUDA device. The backend loads the shared library built from
-`gpu/kernels.cu` using `ctypes`. Both the kernel build and
+Use `python -m pytest -q` to include the GPU suite. It selects CUDA if
+`nvcc` is on `PATH`, otherwise Vulkan. Run
+`python -m pytest -q test/gpu --gpu-backend=vulkan` to select Vulkan
+explicitly. Add `--gpu-backend=cuda` to exercise both. Recr tries CUDA by
+default and falls back to the CPU. Use `--vulkan` or `--cuda` to require a
+backend. Vulkan needs a Vulkan 1.1 loader and compute driver. Rebuild the
+[packaged shaders](gpu/vulkan/README.md) after editing Slang sources.
+
+CUDA needs `nvcc` and a CUDA device. The backend loads the shared library
+built from `gpu/kernels.cu` using `ctypes`. Both the kernel build and
 the parsed SLEIGH specification are cached under the system temporary
 directory (`codezip-cuda/`). Remove that directory to force a rebuild or a
 fresh parse. Tests of the raw compaction cache use a separate temporary

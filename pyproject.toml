@@ -27,7 +27,7 @@ include-package-data = false
 version = {attr = "recr.__version__"}
 
 [tool.setuptools.packages.find]
-include = ["binary", "gpu", "isa", "isa.*", "optimizers", "parsers", "recompiler"]
+include = ["binary", "gpu", "gpu.vulkan", "isa", "isa.*", "optimizers", "parsers", "recompiler"]
 namespaces = false
 
 [tool.setuptools.package-data]
@@ -35,3 +35,4 @@ recompiler = ["faq.md"]
 "isa.riscv" = ["ghidra/*.sla", "reference_scan.c"]
 "isa.x86_64" = ["ghidra/*.sla"]
 gpu = ["kernels.cu"]
+"gpu.vulkan" = ["*.spv", "*.slang"]

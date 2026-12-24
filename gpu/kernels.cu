@@ -780,15 +780,16 @@ __device__ bool relative_target(
     if (size <= 0 || size > 8 || offset < 0 || offset + size > available) {
         return false;
     }
-    int64_t displacement = 0;
+    uint64_t displacement = 0;
     for (int i = size - 1; i >= 0; --i) {
         displacement = (displacement << 8) | win[offset + i];
     }
     int bits = size * 8;
-    if (bits < 64 && (displacement & (1ll << (bits - 1)))) {
-        displacement -= (1ll << bits);
+    if (bits < 64 && (displacement & (1ull << (bits - 1)))) {
+        displacement -= (1ull << bits);
     }
-    int64_t target = address + res->length + displacement;
+    // A forward branch can cross bit 63. Preserve its bits for _flow_from.
+    uint64_t target = (uint64_t)address + res->length + displacement;
     if (pointer_size == 4 && offset >= 2 && win[offset - 2] == 0xC7 && win[offset - 1] == 0xF8) {
         // XBEGIN rel16 sign-extends its displacement without narrowing EIP.
         target &= UINT32_MAX;
@@ -808,7 +809,7 @@ __device__ bool relative_target(
         }
         target &= mask;
     }
-    *out = target;
+    memcpy(out, &target, sizeof(target));
     return true;
 }
 

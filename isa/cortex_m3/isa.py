@@ -67,9 +67,9 @@ _PC = _REGISTERS[15]
 _ADDRESS_MASK = 0xFFFFFFFF
 _SCAN_CHUNK = 1 << 18
 _WORD = Struct("<I")
-_CUDA_FLOW = Struct("<III")
+_GPU_FLOW = Struct("<III")
 # Matches ThumbFlowKind in gpu/kernels.cu.
-_CUDA_FLOW_TYPES = (
+_GPU_FLOW_TYPES = (
     None, InstructionType.ARITHMETIC, InstructionType.NOP,
     InstructionType.BRANCH, InstructionType.BRANCH, InstructionType.CALL,
 )
@@ -199,7 +199,7 @@ class CortexM3ISA(LinkRegisterISA):
 
     def __init__(self) -> None:
         self._decoder = self._new_decoder()
-        self._cuda_image: tuple[Binary, int, gpu.Device | None] | None = None
+        self._gpu_image: tuple[Binary, int, str, gpu.Device | None] | None = None
 
     @staticmethod
     def _new_decoder() -> Cs:
@@ -215,6 +215,10 @@ class CortexM3ISA(LinkRegisterISA):
                 word = int.from_bytes(data[:length], "little")
                 decoder = self._new_decoder() if it_mask(word, length) else self._decoder
                 insn = next(decoder.disasm(data[:length], address, 1), None)
+                # Whole-image scans also encounter VPT/VPST encodings in
+                # data. Their predicate must not affect the next address.
+                if insn is not None and insn.id in (arm.ARM_INS_VPT, arm.ARM_INS_VPST):
+                    self._decoder = self._new_decoder()
                 if (
                     insn is not None and not insn.illegal and insn.size == length and insn.id not in _COPROCESSOR
                     and not _NO_M3_GROUPS.intersection(insn.groups)
@@ -267,28 +271,28 @@ class CortexM3ISA(LinkRegisterISA):
         if not hasattr(binary, "mapped_segments") or not gpu.available():
             return None
         revision = binary.image_revision()
-        cached = self._cuda_image
-        if cached is not None and cached[0] is binary and cached[1] == revision:
-            return cached[2]
+        cached = self._gpu_image
+        if cached is not None and cached[0] is binary and cached[1] == revision and cached[2] == gpu.backend_name():
+            return cached[3]
         device = None
         try:
             device = gpu.Device.from_nonoverlapping_image(binary)
         except gpu.BackendError as exc:
             gpu.fail_on_fallback(exc)
-        self._cuda_image = (binary, revision, device)
+        self._gpu_image = (binary, revision, gpu.backend_name(), device)
         return device
 
-    def _cuda_failed(self, binary: Binary, error: gpu.BackendError) -> None:
-        self._cuda_image = (binary, binary.image_revision(), None)
+    def _gpu_failed(self, binary: Binary, error: gpu.BackendError) -> None:
+        self._gpu_image = (binary, binary.image_revision(), gpu.backend_name(), None)
         gpu.fail_on_fallback(error)
 
-    def _cuda_flow(self, address: int, word: int, info: int, target: int) -> DecodedFlow | None:
+    def _gpu_flow(self, address: int, word: int, info: int, target: int) -> DecodedFlow | None:
         length, kind = info & 255, info >> 8
         if not length:
             return None
         continuation = Address.absolute((address + length) & _ADDRESS_MASK)
         if kind in (1, 2):
-            return DecodedFlow(address, length, _CUDA_FLOW_TYPES[kind], (continuation,))
+            return DecodedFlow(address, length, _GPU_FLOW_TYPES[kind], (continuation,))
         try:
             decoded = self._decode(word.to_bytes(length, "little"), address)
         except ValueError:
@@ -297,7 +301,7 @@ class CortexM3ISA(LinkRegisterISA):
             destinations = (Address.absolute(target),)
             if kind != 3:
                 destinations += (continuation,)
-            return DecodedFlow(address, length, _CUDA_FLOW_TYPES[kind], destinations)
+            return DecodedFlow(address, length, _GPU_FLOW_TYPES[kind], destinations)
         return self._flow(decoded)
 
     def decode_range(self, binary: Binary, start: int, end: int) -> Iterator[DecodedFlow | None]:
@@ -310,13 +314,13 @@ class CortexM3ISA(LinkRegisterISA):
                 try:
                     rows = device.decode_thumb(aligned, parcels) if parcels else b""
                 except gpu.BackendError as exc:
-                    self._cuda_failed(binary, exc)
+                    self._gpu_failed(binary, exc)
                     break
                 if aligned != start:
                     yield None
-                for index, (word, info, target) in enumerate(_CUDA_FLOW.iter_unpack(rows)):
+                for index, (word, info, target) in enumerate(_GPU_FLOW.iter_unpack(rows)):
                     address = aligned + 2 * index
-                    yield self._cuda_flow(address, word, info, target)
+                    yield self._gpu_flow(address, word, info, target)
                     if address + 1 < stop:
                         yield None
                 start = stop
@@ -658,7 +662,7 @@ class CortexM3ISA(LinkRegisterISA):
                 try:
                     hits = device.scan_pointers(start, count, encoded, pointer_size=4)
                 except gpu.BackendError as exc:
-                    self._cuda_failed(binary, exc)
+                    self._gpu_failed(binary, exc)
                     break
                 for address, pointer in sorted(hits):
                     yield address, pointer & ~1
@@ -684,7 +688,7 @@ class CortexM3ISA(LinkRegisterISA):
                 try:
                     hits = device.scan_thumb_flow_candidates(start, count, entries)
                 except gpu.BackendError as exc:
-                    self._cuda_failed(binary, exc)
+                    self._gpu_failed(binary, exc)
                     break
                 for address, word in sorted(hits):
                     length = 4 if _thumb32_prefix(word & 0xFFFF) else 2

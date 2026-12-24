@@ -119,7 +119,13 @@ byte for byte. Cortex-M3 also runs the same hook with two raw-image
 manifests. Normal compaction must reclaim the spares itself. The
 `--codezipless` manifest declares them in `freed` with the permissions
 of their ELF segments. Only newly reclaimed space gets filled with `0xff`.
-Use `make -C test e2e-recr CUDA=1` to require CUDA during compaction.
+Use `make -C test e2e-recr VULKAN=1` or `make -C test e2e-recr CUDA=1`
+to require that backend during compaction. The same options work with
+`e2e-recr-pe` and `e2e-recr-pe-cfg`. Each accelerated build starts with
+`--cold-cache`. The runner builds the same input again on the CPU and
+requires identical output images, receipts and patch streams. It saves
+the reference files under `results/cpu/`. Both builds read the same
+linked input so link timestamps cannot affect the comparison.
 
 In addition to Ghidra and the JDK, this target needs CMake, GCC and binutils,
 `riscv64-linux-gnu-gcc`, an RV64 Linux sysroot, and both QEMU user-mode

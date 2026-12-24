@@ -17,6 +17,46 @@ from recompiler.exports import read_ghidra_exports
 from recompiler.target import X86_64
 
 
+@pytest.mark.parametrize("difference", [None, "-o", "-r", "--patchstream"])
+def test_accelerated_recr_requires_identical_outputs(
+    difference: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(run_e2e, "BUILD_ROOT", tmp_path)
+    layout = run_e2e._layout("x86_64")
+    layout.results.mkdir(parents=True)
+    commands = []
+
+    def build(command: list[str], **kwargs: object) -> None:
+        commands.append(command)
+        for flag in ("-o", "-r", "--patchstream"):
+            path = Path(command[command.index(flag) + 1])
+            changed = flag == difference and "--vulkan" in command
+            path.write_bytes(flag.encode() + bytes([changed]))
+
+    monkeypatch.setattr(run_recr_pcre2, "_run", build)
+    output, receipt, patch = (layout.results / name for name in ("binary", "receipt", "patch"))
+
+    def compare() -> None:
+        run_recr_pcre2._run_recr(
+            layout, ["image", "metadata", "hooks.re.c"], ["--", "subject.o"], output, receipt,
+            backend="vulkan", log_name="recr.log", patch=patch,
+        )
+
+    if difference is None:
+        compare()
+    else:
+        with pytest.raises(SystemExit, match="1"):
+            compare()
+        changed = {"-o": output, "-r": receipt, "--patchstream": patch}[difference]
+        assert f"output {changed} differs from the CPU reference" in capsys.readouterr().err
+    accelerated, cpu = commands
+    assert accelerated[2:5] == cpu[2:5] == ["image", "metadata", "hooks.re.c"]
+    assert accelerated[-2:] == cpu[-2:] == ["--", "subject.o"]
+    assert "--vulkan" in accelerated and "--cold-cache" in accelerated
+    assert Path(cpu[1]).name == "recr_cpu.py"
+    assert "--vulkan" not in cpu and "--cuda" not in cpu
+
+
 @pytest.mark.parametrize(("arch", "selector"), [
     ("x86", "~3"), ("riscv32", "~3"), ("aarch64", "~3"),
     ("x86_64", ""), ("riscv64", ""),

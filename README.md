@@ -230,11 +230,18 @@ alignment padding.
 Use `recr --cold-cache` for a fresh build with saved compaction, SLEIGH, and
 CUDA caches bypassed. Any rebuilt CUDA library stays in a temporary directory.
 
-Use `recr --cuda` to require a usable CUDA backend. Fresh compaction must
-complete a CUDA scan, and failures of CUDA operations abort the build. Small
-batches and instruction forms handled by the CPU remain eligible. Reusing a
-saved raw-image compaction checks CUDA availability and skips compaction.
-Combine `--cuda` with `--cold-cache` to require a fresh CUDA scan.
+Use `recr --vulkan` or `recr --cuda` to require a particular compute backend.
+With neither option, recr tries CUDA and falls back to the CPU. Vulkan uses
+the system Vulkan 1.1 loader and a compatible compute driver. Its
+[precompiled shaders](gpu/vulkan/README.md) work offline without a shader
+compiler or extra Python packages.
+
+Fresh compaction must complete a scan on the requested backend. A failed
+device operation stops the build. Small batches and unsupported instruction
+forms still run on the CPU. Reusing saved raw-image compaction checks
+availability and skips compaction. Add `--cold-cache` to require a fresh scan.
+ELF images with overlapping load segments need CPU scans because the bytes
+read from an overlap can depend on the order of previous reads.
 
 Use `-p FILE` or `--patchstream FILE` to also save a binary patch stream for an
 ELF, PE, or raw image. The stream contains the extension and the rewrites it
@@ -467,8 +474,8 @@ removal and outlining for every function whose extent overlaps a declared
 range. Recr can use the declared bytes within those extents and preserves
 any unused bytes in the declared ranges. Use `--codezipless` to skip
 compaction and place the extension using only the declared ranges. Hook
-metadata can come from a saved program or XML in either mode. The
-`--cuda` option requires compaction and is incompatible with `--codezipless`.
+metadata can come from a saved program or XML in either mode. Both
+`--cuda` and `--vulkan` require compaction and exclude `--codezipless`.
 
 ### Cortex-M3 firmware
 
@@ -480,7 +487,7 @@ Thumb pointers with bit 0 set.
 
 Codezip reclaims unreferenced function extents and outlines repeated Thumb
 instructions when the link register is dead at the continuation. It can
-also branch to identical function endings while preserving LR. CUDA can
+also branch to identical function endings while preserving LR. CUDA and Vulkan can
 accelerate reference scanning and outline matching. List externally
 reachable and application-specific indirect entry points in raw manifests,
 and include the mapped region containing the interrupt vector table.
@@ -503,7 +510,7 @@ Use `isa: aarch64` in YAML or the Ghidra language `AARCH64:LE:64:v8A`.
 Both tools accept little-endian LP64 ELF and raw images. Codezip reclaims
 unreferenced functions and outlines repeated instructions when the old X30
 value is dead. It can also share identical endings with a non-linking
-branch. CUDA can accelerate reference scans and outline matching.
+branch. CUDA and Vulkan can accelerate reference scans and outline matching.
 Recr defaults to `aarch64-linux-gnu-gcc`,
 places each extension section in a contiguous range, and uses a single
 `B` instruction for each hook entry and trampoline return. Direct branches

@@ -52,7 +52,7 @@ class _StackDisplacement:
     value: int
 
 
-# Values shared with the stack-slot walker in gpu/kernels.cu.
+# Values shared with both GPU stack-slot walkers.
 class _StackOp(IntEnum):
     KEEP = 0
     ADJUST = 1
@@ -198,7 +198,7 @@ class X86ISA(ISA):
         self._gpu_tables: gpu.GpuTables | None = None
         self._gpu_device: gpu.Device | None = None
         self._gpu_binary: object | None = None
-        self._gpu_revision = -1
+        self._gpu_revision: tuple[int, str] | None = None
         # The outliner asks about the same function many times.  Functions are
         # not mutated during the planning pass, so the red-zone verdict and
         # block-entry states are stable for the life of the object.
@@ -249,7 +249,7 @@ class X86ISA(ISA):
         return self._gpu_tables
 
     def device(self, binary: "Binary") -> gpu.Device | None:
-        """Return a CUDA device holding ``binary``, or ``None``.
+        """Return a compute device holding ``binary``, or ``None``.
 
         The device caches the image, so it is rebuilt whenever the binary is
         patched.  Anything that cannot be uploaded falls back to the CPU.
@@ -258,19 +258,14 @@ class X86ISA(ISA):
 
         if not hasattr(binary, "mapped_segments") or not gpu.available():
             return None
-        revision = binary.image_revision()
+        revision = (binary.image_revision(), gpu.backend_name())
         if self._gpu_binary is binary and self._gpu_revision == revision:
             return self._gpu_device
 
         self._gpu_device = None
         self._gpu_binary = None
         try:
-            segments = [
-                gpu.Segment(*values) for values in binary.mapped_segments()
-            ]
-            device = gpu.Device(
-                self.tables().blob, binary.image_bytes(), segments
-            )
+            device = gpu.Device.from_nonoverlapping_image(binary, self.tables().blob)
         except (gpu.BackendError, ValueError) as exc:
             gpu.fail_on_fallback(exc)
             return None
@@ -315,7 +310,13 @@ class X86ISA(ISA):
             if kind == gpu.KIND_NONE:
                 continue
             if kind == gpu.KIND_ABSOLUTE:
-                values.append(Address.absolute(targets[index * 2 + slot]))
+                target = targets[index * 2 + slot]
+                # The packed targets are signed. An x86 relative displacement
+                # is at most 32 bits, so a negative value from a higher site
+                # crossed bit 63. A branch near zero really can go negative.
+                if target < 0 and position + index >= 1 << 31:
+                    target += 1 << 64
+                values.append(Address.absolute(target))
             elif kind == gpu.KIND_UNK_LOCAL:
                 values.append(Address.unknown_local())
             else:

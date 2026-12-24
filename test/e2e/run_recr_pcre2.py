@@ -505,7 +505,33 @@ def _extension_inputs(layout: Layout, compiler: list[str], flags: tuple[str, ...
     return ["--", *flags, "-DPCRE2_ERROR_NOMATCH=-1", str(objects["next"]), str(archive)]
 
 
-def _check(layout: Layout, arch: str, *, cuda: bool) -> None:
+def _run_recr(
+    layout: Layout, inputs: list[str], extension: list[str], output: Path, receipt: Path, *,
+    backend: str | None, log_name: str, patch: Path | None = None,
+) -> None:
+    """Compare fresh builds on the same linked image, including its PE timestamps."""
+    paths = {"-o": output, "-r": receipt}
+    if patch is not None:
+        paths["--patchstream"] = patch
+
+    def run(script: Path, flags: list[str], directory: Path, log: str) -> None:
+        outputs = [arg for flag, path in paths.items() for arg in (flag, str(directory / path.name))]
+        _run([sys.executable, str(script), *inputs, *flags, *outputs, *extension],
+             cwd=layout.root, log_name=log, logs=layout.logs)
+
+    flags = [f"--{backend}", "--cold-cache"] if backend else []
+    run(PROJECT_ROOT / "recr.py", flags, layout.results, log_name)
+    if backend:
+        reference = layout.results / "cpu"
+        reference.mkdir(exist_ok=True)
+        run(HERE / "recr_cpu.py", [], reference, "cpu-" + log_name)
+        for path in paths.values():
+            expected = reference / path.name
+            if path.read_bytes() != expected.read_bytes():
+                _fail(f"{backend} output {path} differs from the CPU reference {expected}")
+
+
+def _check(layout: Layout, arch: str, *, backend: str | None) -> None:
     binary, compiler, flags = _build(layout, arch)
     _check_output(binary, arch, patched=False)
     control = (layout.source / "testdata/testinput1").read_bytes()
@@ -532,24 +558,20 @@ def _check(layout: Layout, arch: str, *, cuda: bool) -> None:
     output = layout.results / ("pcre2test.recr" + (binary.suffix if arch in PE_ARCHES else ""))
     receipt = layout.results / "pcre2test.receipt.yaml"
     patch = layout.results / "pcre2test.patch"
-    command = [
-        sys.executable, str(PROJECT_ROOT / "recr.py"), str(binary), str(export),
-        str(HERE / "recr_pcre2.re.c"),
+    inputs = [
+        str(binary), str(export), str(HERE / "recr_pcre2.re.c"),
         *(["--cc", shlex.join(compiler)] if arch != PE_CFG else []),
-        *(["--cuda"] if cuda else []),
     ]
     if arch in PE_ARCHES:
         full = layout.results / ("pcre2test.full" + binary.suffix)
         full_receipt = layout.results / "pcre2test.full.yaml"
-        _run([*command, "-o", str(full), "-r", str(full_receipt), *extension],
-             cwd=layout.root, log_name="recr-full.log", logs=layout.logs)
+        _run_recr(layout, inputs, extension, full, full_receipt, backend=backend, log_name="recr-full.log")
         if not _verify_codezipped(binary, full, full_receipt)[0] or PE(full).update_checksum():
             _fail(f"{full} has no remaining cleared space or has an invalid checksum")
         _check_output(full, arch, patched=True)
         if _execute(full, arch, control) != expected:
             _fail(f"{full} changed the upstream control output")
-    _run([*command, "-o", str(output), "-r", str(receipt), "--patchstream", str(patch), *extension],
-         cwd=layout.root, log_name="recr.log", logs=layout.logs)
+    _run_recr(layout, inputs, extension, output, receipt, backend=backend, log_name="recr.log", patch=patch)
     _verify_codezipped(binary, output, receipt)
     _replay(binary, output, patch, receipt, 32 if arch in ("x86", "riscv32", "cortex_m3") else 64)
     if arch in PE_ARCHES:
@@ -582,7 +604,7 @@ def _check(layout: Layout, arch: str, *, cuda: bool) -> None:
     if _execute(output, arch, control) != expected:
         _fail(f"{output} changed the upstream control output")
     if arch == "cortex_m3":
-        _check_raw(layout, binary, compiler, extension, cuda=cuda)
+        _check_raw(layout, binary, compiler, extension, backend=backend)
     print(f"PASS: {arch} upstream pcre2test stdout and patch replay")
 
 
@@ -609,7 +631,7 @@ def _spare_ranges(symbols: dict[str, tuple[int, int]], regions: list[Region]) ->
     return ranges
 
 
-def _check_raw(layout: Layout, binary: Path, compiler: list[str], extension: list[str], *, cuda: bool) -> None:
+def _check_raw(layout: Layout, binary: Path, compiler: list[str], extension: list[str], *, backend: str | None) -> None:
     """Feed recr a headerless Cortex image, then rewrap its segments for Unicorn."""
     symbols = _symbols(binary)
     image = bytearray()
@@ -652,18 +674,16 @@ def _check_raw(layout: Layout, binary: Path, compiler: list[str], extension: lis
         "functions": functions,
         "symbols": {PERIOD: dict(address=symbols[PERIOD][0], declaration=f"extern unsigned int {PERIOD};")},
     }
-    for mode, options in (("raw", ["--cuda"] if cuda else []), ("codezipless", ["--codezipless"])):
+    for mode, options in (("raw", []), ("codezipless", ["--codezipless"])):
         # Only newly reclaimed space is filled with 0xff during compaction.
         manifest = raw.with_suffix(f".{mode}.input.yaml")
         space = {"freed": _spare_ranges(symbols, file_regions)} if mode == "codezipless" else {}
         manifest.write_text(yaml.safe_dump({**document, **space}))
         output = layout.results / f"pcre2test.{mode}.bin"
         receipt = output.with_suffix(".yaml")
-        _run([
-            sys.executable, str(PROJECT_ROOT / "recr.py"), str(manifest),
-            str(HERE / "recr_pcre2.re.c"), "--cc", shlex.join(compiler),
-            "-o", str(output), "-r", str(receipt), *options, *extension,
-        ], cwd=layout.root, log_name=f"recr-{mode}.log", logs=layout.logs)
+        inputs = [str(manifest), str(HERE / "recr_pcre2.re.c"), "--cc", shlex.join(compiler), *options]
+        _run_recr(layout, inputs, extension, output, receipt, backend=backend if mode == "raw" else None,
+                  log_name=f"recr-{mode}.log")
 
         patched = output.read_bytes()
         if len(patched) != len(image):
@@ -694,11 +714,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", choices=ARCHES, action="append",
                         help="target to test (repeatable, defaults to the ELF targets)")
-    parser.add_argument("--cuda", action="store_true",
-                        help="require CUDA during compaction")
+    backends = parser.add_mutually_exclusive_group()
+    for name in ("CUDA", "Vulkan"):
+        backends.add_argument(f"--{name.lower()}", action="store_const", dest="backend", const=name.lower(),
+                             help=f"require {name} during compaction")
     args = parser.parse_args()
     for arch in args.arch or ELF_ARCHES:
-        _check(_source(arch), arch, cuda=args.cuda)
+        _check(_source(arch), arch, backend=args.backend)
     return 0
 
 

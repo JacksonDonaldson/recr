@@ -9,6 +9,7 @@ LDFLAGS ?= -m64 -no-pie -Wl,-z,ibtplt,-z,relro
 LDLIBS ?=
 NASM ?= nasm
 PYTHON ?= python3
+GPU_FLAGS := $(if $(filter 1,$(CUDA)),--cuda) $(if $(filter 1,$(VULKAN)),--vulkan)
 COMPACTNESS_FLAGS := $(if $(filter 1,$(RAISE_MINIMA)),--raise-minima)
 
 BUILD_DIR := build
@@ -84,13 +85,13 @@ e2e-outline-audit:
 	cd .. && $(PYTHON) -m test.e2e.audit_outlining $(ARCH) $(COMPACTNESS_FLAGS)
 
 e2e-recr:
-	$(PYTHON) $(CURDIR)/e2e/run_recr_pcre2.py $(if $(ARCH),--arch $(ARCH)) $(if $(filter 1,$(CUDA)),--cuda)
+	$(PYTHON) $(CURDIR)/e2e/run_recr_pcre2.py $(if $(ARCH),--arch $(ARCH)) $(GPU_FLAGS)
 
 e2e-recr-pe:
-	$(PYTHON) $(CURDIR)/e2e/run_recr_pcre2.py --arch pe-x86_64 --arch pe-x86_64-aslr --arch pe-x86_64-dll $(if $(filter 1,$(CUDA)),--cuda)
+	$(PYTHON) $(CURDIR)/e2e/run_recr_pcre2.py --arch pe-x86_64 --arch pe-x86_64-aslr --arch pe-x86_64-dll $(GPU_FLAGS)
 
 e2e-recr-pe-cfg:
-	$(PYTHON) $(CURDIR)/e2e/run_recr_pcre2.py --arch pe-x86_64-cfg $(if $(filter 1,$(CUDA)),--cuda)
+	$(PYTHON) $(CURDIR)/e2e/run_recr_pcre2.py --arch pe-x86_64-cfg $(GPU_FLAGS)
 
 e2e-hook-audit:
 	$(PYTHON) $(CURDIR)/e2e/audit_pcre2_hooks.py $(if $(ARCH),--arch $(ARCH)) $(if $(filter 1,$(REUSE_BUILDS)),--reuse-builds)

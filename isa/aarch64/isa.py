@@ -75,7 +75,7 @@ _BL = 0x94000000
 _RET = bytes.fromhex("c0035fd6")
 _CALLS = (InstructionType.CALL, InstructionType.CALL_INDIRECT)
 _STRAIGHT = (InstructionType.ARITHMETIC, InstructionType.NOP)
-_CUDA_ROW = Struct("<IIQ")
+_GPU_ROW = Struct("<IIQ")
 # Match A64Kind in gpu/kernels.cu.
 _UNMAPPED, _DEFER, _ARITHMETIC, _NOP, _BRANCH, _CONDITIONAL, _CALL = range(7)
 
@@ -284,7 +284,7 @@ class AArch64ISA(LinkRegisterISA):
     def __init__(self) -> None:
         self._decoder = Cs(CS_ARCH_AARCH64, CS_MODE_LITTLE_ENDIAN)
         self._decoder.detail = True
-        self._cuda_image: tuple[Binary, int, gpu.Device | None] | None = None
+        self._gpu_image: tuple[Binary, int, str, gpu.Device | None] | None = None
 
     def _decode(self, data: bytes, address: int) -> CsInsn:
         check_address(address)
@@ -560,19 +560,19 @@ class AArch64ISA(LinkRegisterISA):
         if not hasattr(binary, "mapped_segments") or not gpu.available():
             return None
         revision = binary.image_revision()
-        cached = self._cuda_image
-        if cached is not None and cached[0] is binary and cached[1] == revision:
-            return cached[2]
+        cached = self._gpu_image
+        if cached is not None and cached[0] is binary and cached[1] == revision and cached[2] == gpu.backend_name():
+            return cached[3]
         device = None
         try:
             device = gpu.Device.from_nonoverlapping_image(binary)
         except gpu.BackendError as exc:
             gpu.fail_on_fallback(exc)
-        self._cuda_image = (binary, revision, device)
+        self._gpu_image = (binary, revision, gpu.backend_name(), device)
         return device
 
-    def _cuda_failed(self, binary: Binary, error: gpu.BackendError) -> None:
-        self._cuda_image = (binary, binary.image_revision(), None)
+    def _gpu_failed(self, binary: Binary, error: gpu.BackendError) -> None:
+        self._gpu_image = (binary, binary.image_revision(), gpu.backend_name(), None)
         gpu.fail_on_fallback(error)
 
     def _range_device(self, binary: Binary, start: int, end: int) -> gpu.Device | None:
@@ -590,9 +590,9 @@ class AArch64ISA(LinkRegisterISA):
                 try:
                     rows = device.decode_a64(aligned, count) if count else b""
                 except gpu.BackendError as exc:
-                    self._cuda_failed(binary, exc)
+                    self._gpu_failed(binary, exc)
                     break
-                for index, (word, kind, target) in enumerate(_CUDA_ROW.iter_unpack(rows)):
+                for index, (word, kind, target) in enumerate(_GPU_ROW.iter_unpack(rows)):
                     if kind == _UNMAPPED:
                         continue
                     if control_only and kind < _BRANCH and not (kind == _DEFER and _may_have_control_flow(word)):
@@ -651,7 +651,7 @@ class AArch64ISA(LinkRegisterISA):
                 try:
                     hits = device.scan_pointers(start, count, entries, pointer_size=8)
                 except gpu.BackendError as exc:
-                    self._cuda_failed(binary, exc)
+                    self._gpu_failed(binary, exc)
                     break
                 yield from sorted(hits)
                 start += count
@@ -674,7 +674,7 @@ class AArch64ISA(LinkRegisterISA):
                 try:
                     hits = device.scan_a64_flow_candidates(start, count, entries)
                 except gpu.BackendError as exc:
-                    self._cuda_failed(binary, exc)
+                    self._gpu_failed(binary, exc)
                     break
                 for address, word in sorted(hits):
                     yield from self._flow_references(address, word, targets)

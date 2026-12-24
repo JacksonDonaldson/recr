@@ -817,8 +817,8 @@ def test_batch_merges_link_masks(fixture_builder, monkeypatch, fallback):
     fn = functions["site"]
     block = fn.basic_blocks[0]
     monkeypatch.setattr(gpu, "available", lambda: True)
-    monkeypatch.setattr(riscv, "_CUDA_MIN_BLOCKS_PER_FUNCTION", 1)
-    monkeypatch.setattr(riscv, "_CUDA_MIN_LINK_BATCH_BLOCKS", 1)
+    monkeypatch.setattr(riscv, "_GPU_MIN_BLOCKS_PER_FUNCTION", 1)
+    monkeypatch.setattr(riscv, "_GPU_MIN_LINK_BATCH_BLOCKS", 1)
 
     def solve(rows, offsets):
         assert list(offsets) == [0, 3]

@@ -403,3 +403,14 @@ def test_it_context_distinguishes_implicit_and_explicit_flag_updates(tmp_path):
     ]
     for insn in (it, add, adds, compare, move):
         assert not uplifter.isa.can_encode(insn, 0x2000)
+
+
+@pytest.mark.parametrize("vector_prefix", ["41fe899f", "71fe4d0f"])
+def test_vector_predicate_state_does_not_leak_into_independent_thumb_decode(vector_prefix):
+    # A halfword scan can encounter VPT or VPST in data. Capstone remembers
+    # its predicate even when the following decode is at an unrelated address.
+    isa = create_isa("cortex_m3")
+    image = Image(bytes.fromhex(vector_prefix + "6c29 4830 ff48"))
+    expected = create_isa("cortex_m3").decode_flows(image, image.base + 4)
+    list(isa.decode_range(image, image.base, image.base + 1))
+    assert isa.decode_flows(image, image.base + 4) == expected

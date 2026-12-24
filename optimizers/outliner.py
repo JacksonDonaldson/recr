@@ -46,11 +46,11 @@ _MAX_MATCHES_PER_BLOCK = 10
 _MATCH_SCORE_CACHE_SIZE = 4096
 _MATCH_SCORE_CACHE_MAX_GROUPS = 128
 _OUTLINE_WINDOW_CACHE_SIZE = 65536
-_CUDA_MIN_SIGNATURES = 1024
-_CUDA_MAX_SIGNATURES = 1 << 18
-_CUDA_MAX_PAIRS_PER_BATCH = 1 << 21
-_CUDA_MIN_WINDOW_INSTRUCTIONS = 4096
-_CUDA_STACK_LOOKAHEAD = 256
+_GPU_MIN_SIGNATURES = 1024
+_GPU_MAX_SIGNATURES = 1 << 18
+_GPU_MAX_PAIRS_PER_BATCH = 1 << 21
+_GPU_MIN_WINDOW_INSTRUCTIONS = 4096
+_GPU_STACK_LOOKAHEAD = 256
 
 
 @dataclass(slots=True)
@@ -575,22 +575,22 @@ def _tail_candidate(match: BasicBlockMatch) -> _OutlineCandidate:
 
 
 def _find_indexed_matches(index: _InstructionIndex, isa: ISA) -> Iterator[BasicBlockMatch]:
-    """Find matches in block order, using CUDA for large signature sets."""
+    """Find matches in block order, using the GPU for large signature sets."""
     import gpu
 
     scores: OrderedDict[int, list[_MatchScore]] = OrderedDict()
     row_count = len(index.signatures)
     # Sparse postings let the CPU skip most comparisons. Avoid all-pairs
     # scans when even the sum of posting pair counts is small.
-    use_cuda = (
-        _CUDA_MIN_SIGNATURES <= row_count <= _CUDA_MAX_SIGNATURES
+    use_gpu = (
+        _GPU_MIN_SIGNATURES <= row_count <= _GPU_MAX_SIGNATURES
         and sum(len(posting) ** 2 for posting in index.postings.values()) * 32 >= row_count ** 2
         and len(index.lengths) <= 1 << 24
         and max(index.lengths.values(), default=0) <= 255
         and row_count + 1 + sum(map(len, index.signatures)) < 1 << 31
         and gpu.available()
     )
-    if not use_cuda:
+    if not use_gpu:
         for block in index.blocks:
             if not block.used_for_outlining:
                 yield from find_basic_block_matches(block, index, isa, scores=scores)
@@ -612,7 +612,7 @@ def _find_indexed_matches(index: _InstructionIndex, isa: ISA) -> Iterator[BasicB
         rows.extend(encodings[key] for key in keys)
     rows[row_count] = len(rows)
 
-    batch_size = max(1, min(128, _CUDA_MAX_PAIRS_PER_BATCH // row_count))
+    batch_size = max(1, min(128, _GPU_MAX_PAIRS_PER_BATCH // row_count))
     try:
         matcher = gpu.OutlineMatcher(rows, row_count, batch_size)
     except gpu.BackendError as exc:
@@ -625,7 +625,7 @@ def _find_indexed_matches(index: _InstructionIndex, isa: ISA) -> Iterator[BasicB
             if matcher is not None:
                 anchors = ({index.block_signatures[position] for position in positions} & eligible) - scores.keys()
                 try:
-                    groups = _cuda_match_groups(matcher, ordered, anchors, call_length)
+                    groups = _gpu_match_groups(matcher, ordered, anchors, call_length)
                 except gpu.BackendError as exc:
                     matcher.close()
                     matcher = None
@@ -641,7 +641,7 @@ def _find_indexed_matches(index: _InstructionIndex, isa: ISA) -> Iterator[BasicB
             matcher.close()
 
 
-def _cuda_match_groups(
+def _gpu_match_groups(
     matcher: "gpu.OutlineMatcher", ordered: list[tuple[bytes, ...]], anchors: set[int], call_length: int,
 ) -> dict[int, dict[frozenset[bytes], list[int]]]:
     masks: dict[int, dict[int, list[int]]] = {anchor: {} for anchor in anchors}
@@ -1360,7 +1360,7 @@ def _lookahead_stack_windows(
     keys: dict[tuple[int, tuple[bytes, ...]], None] = {}
     call_length = isa.call_instruction_length()
     ret_length = isa.ret_instruction_length()
-    budget = _CUDA_STACK_LOOKAHEAD
+    budget = _GPU_STACK_LOOKAHEAD
     for offset in range(start, len(matches)):
         match = matches[offset]
         if len(match.blocks) > budget:
@@ -1401,7 +1401,7 @@ def _prepare_window_conflicts(
             if (position := by_block.get(id(block))) is not None
         )
         positions = [position for position, count in visits.items() if count >= 4]
-    if sum(len(index.blocks[position].instructions) for position in positions) < _CUDA_MIN_WINDOW_INSTRUCTIONS:
+    if sum(len(index.blocks[position].instructions) for position in positions) < _GPU_MIN_WINDOW_INSTRUCTIONS:
         return {}
 
     rows = array("Q")

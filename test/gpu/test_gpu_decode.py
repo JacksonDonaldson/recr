@@ -1,19 +1,23 @@
-"""The CUDA scans and outliner must agree with the CPU implementations.
+"""The GPU scans and outliner must agree with the CPU implementations.
 
-Every test here compares against the CPU implementation, so a wrong kernel is
-a test failure rather than a silently different binary.
+Compare decoded results and complete build artifacts on each backend.
 """
 
 from __future__ import annotations
 
+from array import array
 from itertools import chain
 from pathlib import Path
 from random import Random
+import shlex
+from struct import pack_into
 import subprocess
 from threading import Event
 
+from elftools.elf.elffile import ELFFile
 import pytest
 
+import cache
 import gpu
 import recr
 from binary.binary import Binary
@@ -30,6 +34,7 @@ from test.optimizers.test_aarch64_outliner import BODY as A64_OUTLINE_BODY
 from test.optimizers.test_cortex_m3_outliner import BODY as THUMB_OUTLINE_BODY
 from test.optimizers.test_riscv_outliner import fixture_builder
 from test.test_recr import FIXTURES, input_image
+from test.test_recr_raw import HOOK, Firmware, firmware
 from uplifter import Uplifter
 
 
@@ -60,39 +65,140 @@ class _ImageBinary:
         return self._revision
 
 
-@pytest.fixture(scope="session")
-def cuda_device_name() -> str:
-    """Require a usable CUDA backend for GPU tests."""
-    name = gpu.device_name()
-    if name is None:
-        pytest.fail(f"CUDA backend unavailable: {gpu.build_error()}", pytrace=False)
-    return name
+def _compare_builds(
+    args: list[str], backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    *, check_native_riscv: bool = False,
+) -> Path:
+    # Neither run may reuse the other's saved raw compaction. The reference
+    # build must also stay scalar on machines that have CUDA installed.
+    monkeypatch.setattr(cache, "PERSISTENT", False)
+
+    def build(name: str, options: list[str]) -> tuple[Path, ...]:
+        paths = tuple(tmp_path / f"{name}.{part}" for part in ("bin", "yaml", "patch", "diff"))
+        output, receipt, patch, diff = paths
+        assert recr.main([
+            *args, *options, "-o", str(output), "-r", str(receipt),
+            "--patchstream", str(patch), "--yolopatchstream", str(diff),
+        ]) == 0
+        return paths
+
+    with monkeypatch.context() as scalar:
+        scalar.setattr(gpu, "available", lambda: False)
+        if check_native_riscv:
+            # RISC-V's address propagation pass has separate C and Python
+            # implementations. Force both even on this small raw fixture.
+            from isa.riscv import native_references, references
+
+            scan = native_references.scan
+            native_batches = []
+
+            def record(*args):
+                result = scan(*args)
+                if result is not None:
+                    native_batches.append(result)
+                return result
+
+            scalar.setattr(native_references, "scan", record)
+            scalar.setattr(references, "_NATIVE_MIN_BYTES", 0)
+            native = build("native", [])
+            assert native_batches
+            scalar.setattr(references, "_NATIVE_MIN_BYTES", 1 << 63)
+        expected = build("cpu", [])
+        if check_native_riscv:
+            for cpu, compiled in zip(expected, native, strict=True):
+                assert cpu.read_bytes() == compiled.read_bytes(), compiled.name
+    actual = build(backend, [f"--{backend}"])
+    for cpu, accelerated in zip(expected, actual, strict=True):
+        assert cpu.read_bytes() == accelerated.read_bytes(), accelerated.name
+    return actual[0]
 
 
-def test_recr_runs_fresh_compaction_with_required_cuda(
-    cuda_device_name: str, input_image: tuple[Path, Path], tmp_path: Path,
+def test_recr_runs_fresh_compaction_with_required_gpu(
+    gpu_backend: str, input_image: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     binary, export = input_image
-    output = tmp_path / "hooked"
-    receipt = tmp_path / "receipt.yaml"
-    assert recr.main([
-        str(binary), str(export), str(FIXTURES / "sample.re.c"),
-        "--cuda", "-o", str(output), "-r", str(receipt),
-    ]) == 0
+    args = [str(binary), str(export), str(FIXTURES / "sample.re.c")]
+    output = _compare_builds(args, gpu_backend, tmp_path, monkeypatch)
     assert b"min_int just got called" in subprocess.check_output([output])
-    assert receipt.is_file()
+
+
+def test_x86_gpu_requires_unambiguous_elf_mappings(
+    gpu_backend: str, input_image: tuple[Path, Path], tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    binary, export = input_image
+    with binary.open("rb") as stream:
+        elf = ELFFile(stream)
+        loads = [(i, segment) for i, segment in enumerate(elf.iter_segments()) if segment["p_type"] == "PT_LOAD"]
+        # Keep executable bytes intact so the lifter can reach the scan.
+        (index, first), (_, second) = next(
+            (a, b) for a, b in zip(loads, loads[1:]) if not b[1]["p_flags"] & 1
+        )
+        size_offset = elf["e_phoff"] + index * elf["e_phentsize"] + 40  # ELF64 p_memsz
+        size = second["p_vaddr"] - first["p_vaddr"]
+        assert first["p_memsz"] <= size
+
+    image = bytearray(binary.read_bytes())
+    source, output, receipt = (tmp_path / name for name in ("source", "output", "receipt.yaml"))
+    args = [str(source), str(export), str(FIXTURES / "sample.re.c"), f"--{gpu_backend}",
+            "-o", str(output), "-r", str(receipt)]
+    # Extend zero fill exactly to the next segment, then one byte into it.
+    pack_into("<Q", image, size_offset, size)
+    source.write_bytes(image)
+    assert recr.main(args) == 0
+    before = output.read_bytes(), receipt.read_bytes()
+    pack_into("<Q", image, size_offset, size + 1)
+    source.write_bytes(image)
+    assert recr.main(args) == 1
+    assert "overlapping image mappings" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == before
+    assert X86_64ISA().device(Binary(source)) is None
+
+
+def test_raw_build_matches_cpu(
+    gpu_backend: str, firmware: Firmware, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    args = [str(firmware.manifest), str(HOOK), "--cc", shlex.join(firmware.compiler)]
+    output = _compare_builds(
+        args, gpu_backend, tmp_path, monkeypatch, check_native_riscv=firmware.isa == "riscv64",
+    )
+    assert firmware.run(output, tmp_path / "hooked") == 24
 
 
 def _decode_range(isa: X86_64ISA, binary, start: int, end: int):
-    return list(isa.decode_range(binary, start, end))
+    with gpu.require_backend(gpu.backend_name()):
+        return list(isa.decode_range(binary, start, end))
 
 
-def test_high_virtual_address_uses_cpu_pointer_scan(cuda_device_name: str) -> None:
+def test_high_virtual_address_uses_cpu_pointer_scan(gpu_backend: str) -> None:
     base = 0xffff800000000000
     target = base + 8
     binary = _ImageBinary(target.to_bytes(8, "little") + b"\xc3", base)
     isa = X86_64ISA()
     assert list(isa.iter_pointer_references(binary, base, base + 9, {target})) == [(base, target)]
+
+
+@pytest.mark.parametrize("mode", ["x86_64", "riscv64", "cortex_m3", "aarch64"])
+def test_device_cache_tracks_backend(mode: str, gpu_backend: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from gpu import backend as cuda, vulkan
+
+    image = _ImageBinary(b"\0" * 8)
+    isa = create_isa(mode)
+    device = isa.device(image)
+    assert device is not None
+    other, driver = ("cuda", cuda) if gpu_backend == "vulkan" else ("vulkan", vulkan)
+    # Switching backends on the same binary must invalidate the cached
+    # device. Only the selected driver needs to be present.
+    monkeypatch.setattr(driver, "library", object)
+    monkeypatch.setattr(driver, "Device", lambda *args: object())
+    with gpu.use_backend(other):
+        replacement = isa.device(image)
+        assert replacement is not None and replacement is not device
+        with pytest.raises(gpu.BackendError, match="did not run"):
+            with gpu.require_backend(other):
+                assert device.scan_pointers(0, 1, {0}) == [(0, 0)]
+    assert gpu.backend_name() == gpu_backend
+    with gpu.require_backend(gpu_backend):
+        assert isa.device(image).scan_pointers(0, 1, {0}) == [(0, 0)]
 
 
 # Every Intel form is at most 8 bytes; the stride leaves a full window for each
@@ -139,7 +245,7 @@ def _compare_cpu(
 
 
 def test_decode_range_matches_cpu_on_sample(
-    x86_64_isa: X86_64ISA, sample_elf: Path, cuda_device_name: str
+    x86_64_isa: X86_64ISA, sample_elf: Path, gpu_backend: str
 ) -> None:
     binary = Binary(sample_elf)
 
@@ -151,7 +257,7 @@ def test_decode_range_matches_cpu_on_sample(
 
 
 def test_decode_range_matches_cpu_on_opcode_corpus(
-    x86_64_isa: X86_64ISA, opcodes_binary: Path, cuda_device_name: str
+    x86_64_isa: X86_64ISA, opcodes_binary: Path, gpu_backend: str
 ) -> None:
     data = opcodes_binary.read_bytes()
     binary = _ImageBinary(data, base=0x1000)
@@ -164,7 +270,7 @@ def test_decode_range_matches_cpu_on_opcode_corpus(
 def test_decode_range_matches_cpu_on_every_intel_corpus_instruction(
     x86_64_isa: X86_64ISA,
     intel_cases: dict[str, dict[str, str]],
-    cuda_device_name: str,
+    gpu_backend: str,
 ) -> None:
     data, starts = _intel_corpus_image(intel_cases)
     binary = _ImageBinary(data)
@@ -186,7 +292,7 @@ def test_decode_range_matches_cpu_on_every_intel_corpus_instruction(
 def test_decode_range_matches_cpu_at_every_intel_corpus_byte(
     x86_64_isa: X86_64ISA,
     intel_cases: dict[str, dict[str, str]],
-    cuda_device_name: str,
+    gpu_backend: str,
 ) -> None:
     data, starts = _intel_corpus_image(intel_cases)
     binary = _ImageBinary(data)
@@ -213,7 +319,7 @@ def test_decode_range_matches_cpu_at_every_intel_corpus_byte(
 
 
 def test_decode_range_reports_undecodable_bytes(
-    x86_64_isa: X86_64ISA, sample_elf: Path, cuda_device_name: str
+    x86_64_isa: X86_64ISA, sample_elf: Path, gpu_backend: str
 ) -> None:
     binary = Binary(sample_elf)
     start = sorted(binary.mapped_ranges())[0][0]
@@ -225,7 +331,7 @@ def test_decode_range_reports_undecodable_bytes(
 
 
 def test_check_addresses_never_exceeds_the_cpu_instruction_window(
-    x86_64_isa: X86_64ISA, cuda_device_name: str
+    x86_64_isa: X86_64ISA, gpu_backend: str
 ) -> None:
     """The kernel must see exactly the bytes the CPU decoder can read."""
     data = b"\x90" * 64
@@ -243,7 +349,7 @@ def test_check_addresses_never_exceeds_the_cpu_instruction_window(
 
 
 def test_control_flow_range_matches_decode_range(
-    x86_64_isa: X86_64ISA, sample_elf: Path, cuda_device_name: str
+    x86_64_isa: X86_64ISA, sample_elf: Path, gpu_backend: str
 ) -> None:
     binary = Binary(sample_elf)
     start, size = sorted(binary.mapped_ranges())[0]
@@ -274,7 +380,7 @@ def test_control_flow_range_matches_decode_range(
 
 
 def test_pointer_scan_matches_per_address_reads(
-    x86_64_isa: X86_64ISA, sample_elf: Path, cuda_device_name: str
+    x86_64_isa: X86_64ISA, sample_elf: Path, gpu_backend: str
 ) -> None:
     binary = Binary(sample_elf)
     targets = {0x401150, 0x401156, 0x40182B}
@@ -299,7 +405,7 @@ def test_pointer_scan_matches_per_address_reads(
 
 
 def test_device_is_rebuilt_after_patching(
-    x86_64_isa: X86_64ISA, sample_elf: Path, cuda_device_name: str
+    x86_64_isa: X86_64ISA, sample_elf: Path, gpu_backend: str
 ) -> None:
     binary = Binary(sample_elf)
     start = sorted(binary.mapped_ranges())[0][0]
@@ -316,10 +422,10 @@ def test_device_is_rebuilt_after_patching(
     assert patched.address == address
 
 
-def test_cpu_fallback_matches_cuda(
+def test_cpu_fallback_matches_gpu(
     x86_64_isa: X86_64ISA,
     sample_elf: Path,
-    cuda_device_name: str,
+    gpu_backend: str,
     monkeypatch,
 ) -> None:
     binary = Binary(sample_elf)
@@ -339,10 +445,10 @@ def test_cpu_fallback_matches_cuda(
     assert accelerated == fallback
 
 
-def test_pointer_scan_falls_back_without_cuda(
+def test_pointer_scan_falls_back_without_gpu(
     x86_64_isa: X86_64ISA,
     sample_elf: Path,
-    cuda_device_name: str,
+    gpu_backend: str,
     monkeypatch,
 ) -> None:
     binary = Binary(sample_elf)
@@ -365,7 +471,7 @@ def test_pointer_scan_falls_back_without_cuda(
 
 
 @pytest.mark.parametrize("xlen", [32, 64])
-def test_riscv_control_flow_candidates_match_scalar(xlen: int, cuda_device_name: str) -> None:
+def test_riscv_control_flow_candidates_match_scalar(xlen: int, gpu_backend: str) -> None:
     isa = create_isa(f"riscv{xlen}")
     data = b"".join(parcel.to_bytes(2, "little") for parcel in range(1 << 16))
     # Use an odd image base but put every parcel on an even address.
@@ -381,7 +487,7 @@ def test_riscv_control_flow_candidates_match_scalar(xlen: int, cuda_device_name:
 
 
 @pytest.mark.parametrize("xlen", [32, 64])
-def test_riscv_cuda_reads_across_scan_end_and_validates_candidates(xlen: int, cuda_device_name: str) -> None:
+def test_riscv_gpu_reads_across_scan_end_and_validates_candidates(xlen: int, gpu_backend: str) -> None:
     isa = create_isa(f"riscv{xlen}")
     # A taken branch, a JALR with rs1=zero, a reserved branch, and a truncated JAL.
     binary = _ImageBinary(bytes.fromhex("63040000 6700d0ff 63240000 ef00"), 0x1000)
@@ -396,8 +502,16 @@ def test_riscv_cuda_reads_across_scan_end_and_validates_candidates(xlen: int, cu
     assert list(isa.iter_control_flow_references(binary, 0x1008, 0x100e, targets)) == []
     assert isa.device(binary) is device
 
+    # Test the unfiltered batch too. A parcel announcing a longer instruction
+    # must never emit a four-byte fallthrough candidate.
+    data = bytes.fromhex("13000000 1f000000 0000")
+    device = isa.device(_ImageBinary(data, 0x2000))
+    assert device is not None
+    assert device.scan_riscv_flow_candidates(0x2000, 1, {0x2004}, xlen // 8) == [(0x2000, 0x13)]
+    assert device.scan_riscv_flow_candidates(0x2004, 1, {0x2008}, xlen // 8) == []
 
-def test_rv32_cuda_control_flow_wraps_at_xlen(cuda_device_name: str) -> None:
+
+def test_rv32_gpu_control_flow_wraps_at_xlen(gpu_backend: str) -> None:
     isa = create_isa("riscv32")
     binary = _ImageBinary(bytes.fromhex("ef008000 13000000"), 0xfffffffc)
     device = isa.device(binary)
@@ -408,7 +522,7 @@ def test_rv32_cuda_control_flow_wraps_at_xlen(cuda_device_name: str) -> None:
     assert isa.device(binary) is device
 
 
-def test_thumb_cuda_flow_matches_scalar_corpus(tmp_path: Path, cuda_device_name: str, monkeypatch) -> None:
+def test_thumb_gpu_flow_matches_scalar_corpus(tmp_path: Path, gpu_backend: str, monkeypatch) -> None:
     payload = assemble_thumb(tmp_path, """
         cbz r0,.+130
         cbnz r7,.+68
@@ -459,8 +573,8 @@ def test_thumb_cuda_flow_matches_scalar_corpus(tmp_path: Path, cuda_device_name:
     assert launches == ["decode", "decode", "references"] * len(ranges)
 
 
-def test_thumb_cuda_crosses_mappings_and_resumes_on_failure(
-    tmp_path: Path, cuda_device_name: str, monkeypatch: pytest.MonkeyPatch,
+def test_thumb_gpu_crosses_mappings_and_resumes_on_failure(
+    tmp_path: Path, gpu_backend: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from isa.cortex_m3.encoding import jump
 
@@ -488,7 +602,7 @@ def test_thumb_cuda_crosses_mappings_and_resumes_on_failure(
     def fail_second(start, parcels):
         launches.append(start)
         if len(launches) == 2:
-            raise gpu.BackendError("simulated Thumb CUDA decode failure")
+            raise gpu.BackendError("simulated Thumb GPU decode failure")
         return decode(start, parcels)
 
     monkeypatch.setattr(device, "decode_thumb", fail_second)
@@ -498,7 +612,7 @@ def test_thumb_cuda_crosses_mappings_and_resumes_on_failure(
     assert list(isa.iter_pointer_references(image, base + 2, base + 14, {target})) == [(base + 6, target)]
 
 
-def test_thumb_cuda_outline_matcher(tmp_path: Path, cuda_device_name: str, monkeypatch) -> None:
+def test_thumb_gpu_outline_matcher(tmp_path: Path, gpu_backend: str, monkeypatch) -> None:
     code = assemble_thumb(tmp_path, f"push {{r4,lr}}\n{THUMB_OUTLINE_BODY}\npop {{r4,pc}}")
     image = _ImageBinary(code * 3, 0x08001000)
     uplifter = Uplifter("cortex_m3", image)
@@ -518,13 +632,13 @@ def test_thumb_cuda_outline_matcher(tmp_path: Path, cuda_device_name: str, monke
         launches.append(call_length)
         return scan(self, anchors, call_length)
 
-    monkeypatch.setattr(outliner, "_CUDA_MIN_SIGNATURES", 1)
+    monkeypatch.setattr(outliner, "_GPU_MIN_SIGNATURES", 1)
     monkeypatch.setattr(gpu.OutlineMatcher, "intersections", record)
     assert list(outliner._find_indexed_matches(index, isa)) == expected
     assert launches and set(launches) == {4}
 
 
-def test_a64_cuda_range_decoding_and_direct_references(tmp_path: Path, cuda_device_name: str, monkeypatch) -> None:
+def test_a64_gpu_range_decoding_and_direct_references(tmp_path: Path, gpu_backend: str, monkeypatch) -> None:
     branches = """
         b .+4
         bl .+4
@@ -577,8 +691,8 @@ def test_a64_cuda_range_decoding_and_direct_references(tmp_path: Path, cuda_devi
     assert launches == ["decode", "decode", "references"]
 
 
-def test_a64_cuda_split_mappings_pointers_and_failed_decode(
-    tmp_path: Path, cuda_device_name: str, monkeypatch: pytest.MonkeyPatch,
+def test_a64_gpu_split_mappings_pointers_and_failed_decode(
+    tmp_path: Path, gpu_backend: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     base = 0x400000
     target = 0x123456789ABCDEF0
@@ -610,7 +724,7 @@ def test_a64_cuda_split_mappings_pointers_and_failed_decode(
     def fail_second(start, count):
         launches.append(start)
         if len(launches) == 2:
-            raise gpu.BackendError("simulated AArch64 CUDA decode failure")
+            raise gpu.BackendError("simulated AArch64 GPU decode failure")
         return decode(start, count)
 
     monkeypatch.setattr(device, "decode_a64", fail_second)
@@ -622,7 +736,7 @@ def test_a64_cuda_split_mappings_pointers_and_failed_decode(
     assert isa.device(image) not in (None, device)
 
 
-def test_a64_cuda_outline_matcher(tmp_path: Path, cuda_device_name: str, monkeypatch) -> None:
+def test_a64_gpu_outline_matcher(tmp_path: Path, gpu_backend: str, monkeypatch) -> None:
     code = section_a64(build_a64(tmp_path, f"{A64_OUTLINE_BODY}\nret", "gpu-outline"))
     image = _ImageBinary(code * 3, 0x00400000)
     uplifter = Uplifter("aarch64", image)
@@ -642,14 +756,14 @@ def test_a64_cuda_outline_matcher(tmp_path: Path, cuda_device_name: str, monkeyp
         launches.append(call_length)
         return scan(self, anchors, call_length)
 
-    monkeypatch.setattr(outliner, "_CUDA_MIN_SIGNATURES", 1)
+    monkeypatch.setattr(outliner, "_GPU_MIN_SIGNATURES", 1)
     monkeypatch.setattr(gpu.OutlineMatcher, "intersections", launch)
     assert list(outliner._find_indexed_matches(index, isa)) == expected
     assert launches and set(launches) == {4}
 
 
 @pytest.mark.parametrize("xlen", [32, 64])
-def test_riscv_cuda_pointer_widths_and_image_revision(xlen: int, cuda_device_name: str) -> None:
+def test_riscv_gpu_pointer_widths_and_image_revision(xlen: int, gpu_backend: str) -> None:
     isa = create_isa(f"riscv{xlen}")
     wide = 0xfedcba9800002000
     binary = _ImageBinary(b"\x7f" + wide.to_bytes(8, "little") + b"\x00\x20\x00\x00", 0x1000)
@@ -670,8 +784,8 @@ def test_riscv_cuda_pointer_widths_and_image_revision(xlen: int, cuda_device_nam
     assert isa.device(binary) not in (None, device)
 
 
-def test_riscv_cuda_crosses_adjacent_mappings_and_resumes_after_failure(
-    tmp_path: Path, cuda_device_name: str, monkeypatch: pytest.MonkeyPatch,
+def test_riscv_gpu_crosses_adjacent_mappings_and_resumes_after_failure(
+    tmp_path: Path, gpu_backend: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     isa = create_isa("riscv64")
     path = tmp_path / "image"
@@ -690,7 +804,7 @@ def test_riscv_cuda_crosses_adjacent_mappings_and_resumes_after_failure(
 
     def fail_second_batch(start, *args, **kwargs):
         if start == 0x1004:
-            raise gpu.BackendError("simulated CUDA launch failure")
+            raise gpu.BackendError("simulated GPU launch failure")
         return scan(start, *args, **kwargs)
 
     monkeypatch.setattr(device, "scan_pointers", fail_second_batch)
@@ -745,21 +859,20 @@ def test_cuda_preparation_starts_early_and_is_reused(
     assert attempts == [1]
 
 
-def test_cuda_reuses_only_immutable_reference_targets(
-    cuda_device_name: str, monkeypatch: pytest.MonkeyPatch,
+def test_gpu_reuses_only_immutable_reference_targets(
+    gpu_backend: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     base, first, second = 0x1000, 0x1337, 0x1777
     data = first.to_bytes(8, "little") + second.to_bytes(8, "little")
     device = gpu.Device(None, data, [gpu.Segment(base, 0, len(data), len(data))])
-    lib = gpu.library().lib
-    upload = lib.codezip_set_reference_targets
+    upload = device._image.set_reference_targets
     uploads = []
 
-    def record(handle, entries, count):
-        uploads.append(tuple(entries[i] for i in range(count)))
-        return upload(handle, entries, count)
+    def record(entries):
+        uploads.append(tuple(entries))
+        return upload(entries)
 
-    monkeypatch.setattr(lib, "codezip_set_reference_targets", record)
+    monkeypatch.setattr(device._image, "set_reference_targets", record)
     targets = frozenset((first, second))
     assert device.scan_pointers(base, 1, targets) == [(base, first)]
     assert device.scan_pointers(base + 8, 1, targets) == [(base + 8, second)]
@@ -774,7 +887,7 @@ def test_cuda_reuses_only_immutable_reference_targets(
 
 
 @pytest.mark.parametrize("overlapping", [False, True])
-def test_cuda_pointer_scan_preserves_segment_boundaries(cuda_device_name: str, overlapping: bool) -> None:
+def test_gpu_pointer_scan_preserves_segment_boundaries(gpu_backend: str, overlapping: bool) -> None:
     base = 0x1000
     data = bytes(range(1, 21))
     if overlapping:
@@ -798,8 +911,8 @@ def test_cuda_pointer_scan_preserves_segment_boundaries(cuda_device_name: str, o
 
 @pytest.mark.parametrize("mode", ["x86", "x86_64"])
 @pytest.mark.parametrize("fail_second_batch", [False, True])
-def test_cuda_outline_matches_preserve_cpu_order_and_groups(
-    mode: str, cuda_device_name: str, monkeypatch: pytest.MonkeyPatch,
+def test_gpu_outline_matches_preserve_cpu_order_and_groups(
+    mode: str, gpu_backend: str, monkeypatch: pytest.MonkeyPatch,
     fail_second_batch: bool,
 ) -> None:
     # Duplicate signatures in different instruction orders, an anchor at the
@@ -828,8 +941,8 @@ def test_cuda_outline_matches_preserve_cpu_order_and_groups(
     ]
     assert any(match.encodings == {b"\xb8\x3e\0\0\0", b"\xb8\x3f\0\0\0"} for match in expected)
 
-    monkeypatch.setattr(outliner, "_CUDA_MIN_SIGNATURES", 1)
-    monkeypatch.setattr(outliner, "_CUDA_MAX_PAIRS_PER_BATCH", len(index.signatures) * 3)
+    monkeypatch.setattr(outliner, "_GPU_MIN_SIGNATURES", 1)
+    monkeypatch.setattr(outliner, "_GPU_MAX_PAIRS_PER_BATCH", len(index.signatures) * 3)
     launches = []
     scan = gpu.OutlineMatcher.intersections
     opened = []
@@ -842,7 +955,7 @@ def test_cuda_outline_matches_preserve_cpu_order_and_groups(
     def record(self, anchors, call_length):
         launches.append(tuple(anchors))
         if fail_second_batch and len(launches) == 2:
-            raise gpu.BackendError("simulated CUDA launch failure")
+            raise gpu.BackendError("simulated GPU launch failure")
         return scan(self, anchors, call_length)
 
     monkeypatch.setattr(gpu.OutlineMatcher, "__init__", open_matcher)
@@ -860,7 +973,7 @@ def test_cuda_outline_matches_preserve_cpu_order_and_groups(
 
 
 @pytest.mark.parametrize("xlen", [32, 64])
-def test_riscv_cuda_scalar_instructions_match_cpu(xlen: int, cuda_device_name: str) -> None:
+def test_riscv_gpu_scalar_instructions_match_cpu(xlen: int, gpu_backend: str) -> None:
     isa = create_isa(f"riscv{xlen}")
     cpu = create_isa(f"riscv{xlen}")
     random = Random(1984)
@@ -918,7 +1031,7 @@ def test_riscv_cuda_scalar_instructions_match_cpu(xlen: int, cuda_device_name: s
 
 
 def test_riscv_state_batch_waits_for_build_and_falls_back_on_failure(
-    cuda_device_name: str, monkeypatch: pytest.MonkeyPatch,
+    gpu_backend: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     isa = create_isa("riscv64")
     image = _ImageBinary(bytes.fromhex("13851500"), 0x1000)
@@ -927,9 +1040,9 @@ def test_riscv_state_batch_waits_for_build_and_falls_back_on_failure(
 
     def fail(*args):
         attempts.append(1)
-        raise gpu.BackendError("simulated CUDA state batch failure")
+        raise gpu.BackendError("simulated GPU state batch failure")
 
-    monkeypatch.setattr(isa, "_CUDA_STATE_MIN_BYTES", 1)
+    monkeypatch.setattr(isa, "_GPU_STATE_MIN_BYTES", 1)
     monkeypatch.setattr(gpu, "build_pending", lambda: True)
     monkeypatch.setattr(gpu.Device, "riscv_states", fail)
     isa.prepare_disassembly(image, [Function("code", 0, image.base, len(image.data))])
@@ -942,7 +1055,7 @@ def test_riscv_state_batch_waits_for_build_and_falls_back_on_failure(
     assert attempts == [1]
 
 
-def test_cuda_outline_conflicts_match_cpu(cuda_device_name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_gpu_outline_conflicts_match_cpu(gpu_backend: str, monkeypatch: pytest.MonkeyPatch) -> None:
     isa = X86_64ISA()
     states = [StateSpace(StateSpaceKind.REGISTER, name, 8) for name in ("rax", "rbx", "rcx", "rdx")]
     random = Random(1591)
@@ -958,7 +1071,7 @@ def test_cuda_outline_conflicts_match_cpu(cuda_device_name: str, monkeypatch: py
     block = BasicBlock(Address.absolute(0), instructions=items)
     index = outliner._InstructionIndex(blocks=[block], positions={id(block): 0})
     match = outliner.BasicBlockMatch((block,), (), frozenset(), 0, 0)
-    monkeypatch.setattr(outliner, "_CUDA_MIN_WINDOW_INSTRUCTIONS", 1)
+    monkeypatch.setattr(outliner, "_GPU_MIN_WINDOW_INSTRUCTIONS", 1)
     conflicts = outliner._prepare_window_conflicts([match] * 64, isa, index)[0]
     assert len(conflicts) == 64
     accepted = rejected = 0
@@ -979,8 +1092,8 @@ def test_cuda_outline_conflicts_match_cpu(cuda_device_name: str, monkeypatch: py
     assert outliner._prepare_window_conflicts([match] * 64, isa, index) == {}
 
 
-def test_cuda_outline_stack_slots_match_cpu(
-    cuda_device_name: str, red_zone_object: Path, monkeypatch: pytest.MonkeyPatch,
+def test_gpu_outline_stack_slots_match_cpu(
+    gpu_backend: str, red_zone_object: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from test.optimizers.test_outliner import _load_red_zone_functions
     from uplifter import Uplifter
@@ -1036,8 +1149,8 @@ def test_cuda_outline_stack_slots_match_cpu(
     assert check(sites) == expected
 
 
-def test_riscv_cuda_outline_link_liveness(
-    cuda_device_name: str, fixture_builder, monkeypatch: pytest.MonkeyPatch,
+def test_riscv_gpu_outline_link_liveness(
+    gpu_backend: str, fixture_builder, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from isa.riscv.liveness import live_block_exits, solve_link_graph, summarize_link_graph
 
@@ -1103,7 +1216,7 @@ def test_riscv_cuda_outline_link_liveness(
     check()
 
 
-def test_x86_32_cuda_range_references_and_fallback(cuda_device_name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_x86_32_gpu_range_references_and_fallback(gpu_backend: str, monkeypatch: pytest.MonkeyPatch) -> None:
     from test.isa.test_x86_32_isa import MALFORMED, STATE_CASES
 
     isa = create_isa("x86")
@@ -1124,16 +1237,16 @@ def test_x86_32_cuda_range_references_and_fallback(cuda_device_name: str, monkey
     ]
     targets = {0, 0x12345678, base, *(flow.address for flow in cpu_control)}
     cpu_pointers = list(ISA.iter_pointer_references(isa, binary, base, end, targets))
-    with gpu.require_cuda(True):
+    with gpu.require_backend(gpu_backend):
         assert list(isa.decode_range(binary, base, end)) == expected
-    with gpu.require_cuda(True):
+    with gpu.require_backend(gpu_backend):
         assert list(isa.decode_control_flow_range(binary, base, end)) == cpu_control
-    with gpu.require_cuda(True):
+    with gpu.require_backend(gpu_backend):
         assert list(isa.iter_pointer_references(binary, base, end, targets)) == cpu_pointers
     assert (end - 6, 0x12345678) in cpu_pointers
 
     def fail(*args, **kwargs):
-        raise gpu.BackendError("simulated x86 CUDA launch failure")
+        raise gpu.BackendError("simulated x86 GPU launch failure")
 
     monkeypatch.setattr(gpu.Device, "decode_range", fail)
     monkeypatch.setattr(gpu.Device, "scan_pointers", fail)
@@ -1142,7 +1255,7 @@ def test_x86_32_cuda_range_references_and_fallback(cuda_device_name: str, monkey
     assert list(isa.iter_pointer_references(binary, base, end, targets)) == cpu_pointers
 
 
-def test_x86_32_cuda_stack_slots_match_cpu(cuda_device_name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_x86_32_gpu_stack_slots_match_cpu(gpu_backend: str, monkeypatch: pytest.MonkeyPatch) -> None:
     isa = create_isa("x86")
     cases = [
         ("894424fc 8b4424fc c3", True),   # The full four-byte slot is overwritten.
@@ -1179,3 +1292,109 @@ def test_x86_32_cuda_stack_slots_match_cpu(cuda_device_name: str, monkeypatch: p
     expected = [verdict for _, verdict in cases] * 4
     assert check(sites * 4) == expected
     assert observed == expected
+
+
+def test_gpu_decode_handles_carry_truncation_and_deferred_forms(gpu_backend: str) -> None:
+    # Near CALL crosses the low word, the JMP borrows it back. Thirteen
+    # prefixes exhaust the bounded resolver. The final CALL is truncated.
+    base = 0xfffffffc
+    code = bytes.fromhex("e8 08000000 eb f8 c3") + b"\x66" * 13 + b"\x90\xe8\x12"
+    image = _ImageBinary(code, base)
+    isa = X86_64ISA()
+    device = isa.device(image)
+    assert device is not None
+    n = len(code)
+    with gpu.require_backend(gpu_backend):
+        status, _, _, targets, kinds = device.decode_range(
+            base, n, device.check_addresses(base, n), isa.tables().root, isa._sleigher.context,
+        )
+    assert status[0] == status[5] == status[7] == gpu.STATUS_FLOW
+    assert list(targets[:2]) == [0x100000009, 0x100000001]
+    assert targets[10] == base - 1
+    assert kinds[14:16] == bytes([gpu.KIND_NONE] * 2)
+    assert status[8] == gpu.STATUS_DEFER
+    assert status[-2] == gpu.STATUS_UNDECODED
+    assert _compare_cpu(isa, image, [(base, n)]) == n
+
+
+@pytest.mark.parametrize(("base", "branch", "target"), [
+    (0, "eb f0", -14),
+    ((1 << 63) - 32, "eb 20", (1 << 63) + 2),
+])
+def test_x86_relative_targets_across_signed_limits(
+    gpu_backend: str, base: int, branch: str, target: int,
+) -> None:
+    # Both displacements yield a packed target with its high bit set. Only
+    # a backward branch near zero has a negative target in the scalar ISA.
+    image = _ImageBinary(bytes.fromhex(branch), base)
+    isa = X86_64ISA()
+    expected = _cpu_flow(isa, image, base)
+    assert expected.flows_to == (Address.absolute(target),)
+    with gpu.require_backend(gpu_backend):
+        assert list(isa.decode_control_flow_range(image, base, base + 1)) == [expected]
+
+
+def test_gpu_pointer_scan_crosses_low_word_and_respects_holes(gpu_backend: str, monkeypatch) -> None:
+    from gpu.vulkan import runtime
+
+    # Force several dispatches with a shared atomic output counter.
+    monkeypatch.setattr(runtime, "_MAX_GROUPS", 1)
+    base = 0xffffffc0
+    word = bytes.fromhex("12345678 fedcba98")
+    image = word * 26
+    segments = [
+        gpu.Segment(base, 0, 63, 63), gpu.Segment(base + 63, 63, 65, 68),
+        gpu.Segment(base + 132, 132, 76, 76),
+    ]
+    device = gpu.Device(None, image, segments)
+    mapped = image[:128] + b"\0" * 3 + b"?" + image[132:]
+    expected = {
+        (base + i, int.from_bytes(mapped[i:i + width], "little"))
+        for width in (4, 8) for i in range(len(image) - width + 1)
+        if not i <= 131 < i + width
+    }
+    targets = {value for _, value in expected} | {0, int.from_bytes(word, "little")}
+    with gpu.require_backend(gpu_backend):
+        assert sorted(device.scan_pointers(base, len(image), targets)) == sorted(expected)
+    assert device.check_addresses(base + 124, 10) == bytes([7, 6, 5, 4, 3, 2, 1, 0, 15, 15])
+
+
+def test_gpu_high_bits_in_outline_masks(gpu_backend: str) -> None:
+    rows = array("Q")
+    for position in range(64):
+        reads = 1 << 63 if position == 35 else 0
+        writes = 1 << 63 if position in (32, 63) else 0
+        rows.extend((position, int(position == 60), reads, writes))
+    conflicts = gpu.outline_conflicts(rows)
+    assert conflicts[35] == 1 << 32
+    assert conflicts[60] == (1 << 60) - 1
+    assert conflicts[63] == (1 << 32) | (1 << 35) | (1 << 60)
+
+
+def test_gpu_liveness_workgroup_limits_and_convergence(gpu_backend: str, monkeypatch) -> None:
+    from gpu.vulkan import runtime
+
+    monkeypatch.setattr(runtime, "_MAX_GROUPS", 2)
+    rows = array("i")
+    offsets = array("i", [0])
+    expected = bytearray()
+    for size in (2, 63, 64, 65, 1024, 1025):
+        # Across lanes, a single open exit is live on one side of a fork.
+        # Its predecessor kills the incoming register, so only the exit and
+        # the fork have live exits. Oversized graphs defer to the CPU.
+        for i in range(size):
+            rows.extend((2 if i == 0 else 0, int(i == size - 1), -1, size - 1 if i == 0 else -1))
+            expected.append(2 if size > 1024 else int(i in (0, size - 1)))
+        offsets.append(offsets[-1] + size)
+    assert gpu.riscv_link_liveness(rows, offsets) == expected
+
+
+def test_thumb_scan_does_not_carry_vector_predicates_between_addresses(gpu_backend: str) -> None:
+    isa = create_isa("cortex_m3")
+    image = _ImageBinary(bytes.fromhex("41fe899f 47b3 6c29 4830 ff48"), base=0x1000)
+    end = image.base + len(image.data)
+    expected = [_cpu_flow(create_isa("cortex_m3"), image, address) for address in range(image.base, end)]
+    assert expected[6].type is InstructionType.ARITHMETIC
+    assert expected[10].type is InstructionType.PC_RELATIVE
+    with gpu.require_backend(gpu_backend):
+        assert list(isa.decode_range(image, image.base, end)) == expected

@@ -81,9 +81,18 @@ make -C test e2e-recr
 
 See the [end-to-end guide](e2e/README.md) for the architecture-specific targets,
 emulator overrides and prerequisites for each check. Run `e2e` before
-`e2e-mutation` to prepare its inputs. The installer omits CUDA. To include
-`test/gpu`, install `nvcc` separately, provide a CUDA device and run
-`python -m pytest -q` without the ignore option.
+`e2e-mutation` to prepare its inputs. Install accelerator drivers separately.
+The GPU suite uses CUDA if `nvcc` is on `PATH`, otherwise Vulkan. CUDA
+requires `nvcc` and a CUDA device. Vulkan requires a Vulkan 1.1 loader and
+compute driver. A software driver such as Mesa Lavapipe also works. See
+[the shader guide](../gpu/vulkan/README.md) for the optional build tools.
+
+Select one backend explicitly, or repeat the option to test both.
+
+```sh
+python -m pytest -q test/gpu --gpu-backend=vulkan
+python -m pytest -q test/gpu --gpu-backend=cuda --gpu-backend=vulkan
+```
 
 ## Host-dependent results
 

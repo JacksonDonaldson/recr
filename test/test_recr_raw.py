@@ -18,7 +18,7 @@ import yaml
 from binary.permissions import PermissionRange
 import codezip
 import gpu
-from gpu import backend as cuda_backend
+from gpu import backend as cuda_backend, vulkan
 import recr
 from recr import main
 from recompiler import compaction_cache, riscv
@@ -113,20 +113,21 @@ def test_built_static_raw_fixture_runs(firmware: Firmware, tmp_path: Path) -> No
 
 
 @pytest.mark.parametrize("firmware", ["x86_64"], indirect=True)
-def test_required_cuda_checks_availability_even_with_saved_compaction(
-    firmware: Firmware, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,
+@pytest.mark.parametrize(("name", "driver"), [("CUDA", cuda_backend), ("Vulkan", vulkan)])
+def test_required_backend_checks_availability_even_with_saved_compaction(
+    name, driver, firmware: Firmware, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,
 ) -> None:
     _isolate_compaction_cache(tmp_path, monkeypatch)
     monkeypatch.setattr(codezip, "prepare_cuda", lambda: None)
 
     def unavailable():
-        raise gpu.BackendError("test CUDA device unavailable")
+        raise gpu.BackendError(f"test {name} device unavailable")
 
-    monkeypatch.setattr(cuda_backend, "library", unavailable)
+    monkeypatch.setattr(driver, "library", unavailable)
     output, receipt, patch = (tmp_path / name for name in ("output", "receipt", "patch"))
     args = [str(firmware.manifest), str(HOOK), "-o", str(output), "-r", str(receipt), "-p", str(patch)]
-    assert main([*args, "--cuda"]) == 1
-    assert "--cuda requires CUDA. test CUDA device unavailable" in capsys.readouterr().err
+    assert main([*args, f"--{name.lower()}"]) == 1
+    assert f"--{name.lower()} requires {name}. test {name} device unavailable" in capsys.readouterr().err
     assert not any(path.exists() for path in (output, receipt, patch))
 
     assert main(args) == 0
@@ -136,38 +137,62 @@ def test_required_cuda_checks_availability_even_with_saved_compaction(
         pytest.fail("expected saved raw compaction")
 
     monkeypatch.setattr(codezip, "run_pipeline", unexpected_compaction)
-    assert main([*args, "--cuda"]) == 1
-    assert "--cuda requires CUDA. test CUDA device unavailable" in capsys.readouterr().err
+    assert main([*args, f"--{name.lower()}"]) == 1
+    assert f"--{name.lower()} requires {name}. test {name} device unavailable" in capsys.readouterr().err
     assert [path.read_bytes() for path in (output, receipt, patch)] == expected
 
-    monkeypatch.setattr(cuda_backend, "library", object)
-    assert main([*args, "--cuda"]) == 0
+    monkeypatch.setattr(driver, "library", object)
+    assert main([*args, f"--{name.lower()}"]) == 0
     assert [path.read_bytes() for path in (output, receipt, patch)] == expected
 
 
 @pytest.mark.parametrize("firmware", ["riscv64"], indirect=True)
-def test_required_cuda_reports_failed_scan_instead_of_resuming_on_cpu(
-    firmware: Firmware, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,
+@pytest.mark.parametrize(("name", "driver"), [("CUDA", cuda_backend), ("Vulkan", vulkan)])
+def test_required_backend_reports_failed_scan_instead_of_resuming_on_cpu(
+    name, driver, firmware: Firmware, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,
 ) -> None:
     _isolate_compaction_cache(tmp_path, monkeypatch)
     monkeypatch.setattr(codezip, "prepare_cuda", lambda: None)
-    monkeypatch.setattr(cuda_backend, "library", object)
+    monkeypatch.setattr(driver, "library", object)
 
     class FailingDevice:
-        def __init__(self, tables, image, segments):
-            pass
+        @classmethod
+        def from_nonoverlapping_image(cls, binary, tables):
+            return cls()
 
         def scan_pointers(self, start, count, entries, *, pointer_size):
-            raise gpu.BackendError("CUDA pointer scan failed in test")
+            raise gpu.BackendError(f"{name} pointer scan failed in test")
 
     monkeypatch.setattr(gpu, "Device", FailingDevice)
-    output = tmp_path / "output"
-    args = [str(firmware.manifest), str(HOOK), "-o", str(output)]
-    assert main([*args, "--cuda"]) == 1
-    assert "CUDA pointer scan failed in test" in capsys.readouterr().err
-    assert not output.exists()
+    output, receipt, patch = (tmp_path / part for part in ("output", "receipt", "patch"))
+    for path in (output, receipt, patch):
+        path.write_bytes(b"original")
+    args = [str(firmware.manifest), str(HOOK), "-o", str(output), "-r", str(receipt), "-p", str(patch)]
+    assert main([*args, f"--{name.lower()}"]) == 1
+    assert f"{name} pointer scan failed in test" in capsys.readouterr().err
+    assert all(path.read_bytes() == b"original" for path in (output, receipt, patch))
+    assert gpu.backend_name() == "cuda"
     assert main(args) == 0
-    assert output.exists()
+    assert all(path.read_bytes() != b"original" for path in (output, receipt, patch))
+
+
+@pytest.mark.parametrize("firmware", ["x86_64"], indirect=True)
+def test_vulkan_requires_compaction_and_excludes_cuda(
+    firmware: Firmware, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    output, receipt = tmp_path / "output", tmp_path / "receipt"
+    output.write_bytes(b"existing image")
+    receipt.write_bytes(b"existing receipt")
+    args = [str(firmware.manifest), str(HOOK), "-o", str(output), "-r", str(receipt), "--vulkan"]
+    assert main([*args, "--codezipless"]) == 1
+    assert "--codezipless cannot be combined with --vulkan" in capsys.readouterr().err
+    with pytest.raises(SystemExit) as error:
+        main([*args, "--cuda"])
+    assert error.value.code == 2
+    message = capsys.readouterr().err
+    assert "--cuda" in message and "--vulkan" in message
+    assert output.read_bytes() == b"existing image"
+    assert receipt.read_bytes() == b"existing receipt"
 
 
 @pytest.mark.parametrize("firmware", ["x86_64"], indirect=True)

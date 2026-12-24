@@ -9,10 +9,8 @@ no device is available; callers fall back to the CPU path.
 from __future__ import annotations
 
 from array import array
-from collections.abc import Collection, Iterator
+from collections.abc import Iterator
 from concurrent.futures import Future
-from contextlib import contextmanager
-from contextvars import ContextVar
 import ctypes
 from dataclasses import dataclass
 import hashlib
@@ -21,12 +19,8 @@ from pathlib import Path
 import shutil
 import subprocess
 from threading import Lock, Thread
-from typing import TYPE_CHECKING
 
 import cache
-
-if TYPE_CHECKING:
-    from binary.binary import Binary
 
 SOURCE = Path(__file__).with_name("kernels.cu")
 CACHE_ROOT = cache.CACHE_ROOT
@@ -46,48 +40,7 @@ KIND_NONE = 3
 
 
 class BackendError(RuntimeError):
-    """Raised when the CUDA backend cannot be built or used."""
-
-
-@dataclass
-class _RequiredRun:
-    scanned: bool = False
-
-
-_required_run: ContextVar[_RequiredRun | None] = ContextVar("required_cuda_run", default=None)
-
-
-@contextmanager
-def require_cuda(enabled: bool) -> Iterator[None]:
-    """Require a successful CUDA scan before returning from this build."""
-    if not enabled:
-        yield
-        return
-    run = _RequiredRun()
-    token = _required_run.set(run)
-    try:
-        yield
-        if not run.scanned:
-            fail_on_fallback(build_error() or "the build did not run a CUDA scan")
-    finally:
-        _required_run.reset(token)
-
-
-def fail_on_fallback(reason: str | Exception) -> None:
-    """Report a failed CUDA path if the caller requested CUDA."""
-    if _required_run.get() is not None:
-        if isinstance(reason, BackendError):
-            raise reason
-        error = BackendError(f"--cuda requires CUDA. {reason}")
-        if isinstance(reason, Exception):
-            raise error from reason
-        raise error
-
-
-def _record_scan() -> None:
-    run = _required_run.get()
-    if run is not None:
-        run.scanned = True
+    """Raised when the compute backend cannot be built or used."""
 
 
 def _nvcc_version(nvcc: str) -> str:
@@ -403,18 +356,6 @@ class OutlineMatcher:
             yield pair >> 32, pair & 0xffffffff, self._hits[index + 1]
 
 
-def outline_intersections(
-    rows: array, row_count: int, anchors: array, call_length: int,
-) -> Iterator[tuple[int, int, int]]:
-    """Run a standalone intersection batch."""
-    if anchors:
-        matcher = OutlineMatcher(rows, row_count, len(anchors))
-        try:
-            yield from matcher.intersections(anchors, call_length)
-        finally:
-            matcher.close()
-
-
 def outline_conflicts(rows: array) -> tuple[int, ...]:
     """Return masks of preceding instructions that each position cannot cross."""
     if not rows:
@@ -473,33 +414,14 @@ class Segment:
 class Device:
     """Decode tables and a binary image resident on one CUDA device."""
 
-    @classmethod
-    def from_nonoverlapping_image(cls, binary: Binary) -> Device:
-        """Upload a table-free image whose scalar and CUDA mapping rules agree."""
-        segments = sorted((Segment(*row) for row in binary.mapped_segments()),
-                          key=lambda segment: segment.virtual_address)
-        if any(left.virtual_address + left.memory_size > right.virtual_address
-               for left, right in zip(segments, segments[1:])):
-            raise BackendError("overlapping image mappings cannot be scanned with CUDA")
-        return cls(None, binary.image_bytes(), segments)
-
     def __init__(
         self,
         tables: array | None,
         image: bytes,
         segments: list[Segment],
     ) -> None:
-        self._scan_lock = Lock()
-        self._reference_targets: frozenset[int] | None = None
         self._handle = ctypes.c_void_p()
-        if not segments:
-            raise BackendError("an image needs at least one mapped segment")
-        if any(segment.virtual_address + segment.memory_size >= 1 << 63 for segment in segments):
-            raise BackendError("CUDA image addresses must fit in signed 64 bits")
         self._library = library()
-        self._tables = tables
-        self._image = image
-        self._segments = segments
 
         table_array = _pointer(ctypes.c_uint32, tables) if tables is not None else None
         image_array = ctypes.cast(
@@ -526,11 +448,9 @@ class Device:
             raise BackendError(f"CUDA image upload failed for {len(image)} bytes in {len(segments)} mapped segments. {self._library.error(code)}")
 
     def close(self) -> None:
-        with self._scan_lock:
-            if self._handle:
-                self._library.lib.codezip_close(self._handle)
-                self._handle = ctypes.c_void_p()
-            self._reference_targets = None
+        if self._handle:
+            self._library.lib.codezip_close(self._handle)
+            self._handle = ctypes.c_void_p()
 
     def __del__(self) -> None:
         self.close()
@@ -588,14 +508,7 @@ class Device:
         )
         if code != 0:
             raise BackendError(f"CUDA instruction decode failed for {count} addresses from {start:#x}. {self._library.error(code)}")
-        _record_scan()
         return bytes(status), bytes(types), bytes(length), targets, bytes(kinds)
-
-    def scan_pointers(
-        self, start: int, count: int, entries: Collection[int], *, pointer_size: int = 8,
-    ) -> list[tuple[int, int]]:
-        """Return ``(address, target)`` for pointer readings of known entries."""
-        return self._scan_references(start, count, entries, pointer_size, flow_isa=0)
 
     def riscv_states(
         self, start: int, size: int, root: int, context: int, recipes: int, xlen: int,
@@ -605,78 +518,43 @@ class Device:
         if count <= 0:
             return b""
         effects = (ctypes.c_uint32 * count)()
-        with self._scan_lock:
-            code = self._library.lib.codezip_riscv_states(
-                self._handle, start, size, root, context, recipes, xlen, effects,
-            )
+        code = self._library.lib.codezip_riscv_states(
+            self._handle, start, size, root, context, recipes, xlen, effects,
+        )
         if code != 0:
             raise BackendError(f"CUDA RISC-V state decode failed for {size} bytes from {start:#x}. {self._library.error(code)}")
-        _record_scan()
         return bytes(effects)
-
-    def scan_riscv_flow_candidates(
-        self, start: int, count: int, entries: Collection[int], pointer_size: int,
-    ) -> list[tuple[int, int]]:
-        """Return ``(address, word)`` for parcels that could reference an entry."""
-        return self._scan_references(start, count, entries, pointer_size, flow_isa=1)
-
-    def scan_thumb_flow_candidates(
-        self, start: int, count: int, entries: Collection[int],
-    ) -> list[tuple[int, int]]:
-        """Return Thumb parcel addresses and words that could reference an entry."""
-        return self._scan_references(start, count, entries, 4, flow_isa=2)
 
     def decode_thumb(self, start: int, parcels: int) -> bytes:
         """Return a (word, width and kind, target) record per aligned Thumb parcel."""
         result = (ctypes.c_uint32 * (parcels * 3))()
-        with self._scan_lock:
-            code = self._library.lib.codezip_decode_thumb(self._handle, start, parcels, result)
+        code = self._library.lib.codezip_decode_thumb(self._handle, start, parcels, result)
         if code != 0:
             raise BackendError(f"CUDA Thumb decode failed from {start:#x}. {self._library.error(code)}")
-        _record_scan()
         return bytes(result)
-
-    def scan_a64_flow_candidates(
-        self, start: int, count: int, entries: Collection[int],
-    ) -> list[tuple[int, int]]:
-        """Return aligned A64 words that could reference an entry."""
-        return self._scan_references(start, count, entries, 8, flow_isa=3)
 
     def decode_a64(self, start: int, count: int) -> bytes:
         """Return a (word, kind, target) record per aligned A64 instruction."""
         result = (ctypes.c_uint64 * (2 * count))()
-        with self._scan_lock:
-            code = self._library.lib.codezip_decode_a64(self._handle, start, count, result)
+        code = self._library.lib.codezip_decode_a64(self._handle, start, count, result)
         if code != 0:
             raise BackendError(f"CUDA AArch64 decode failed from {start:#x}. {self._library.error(code)}")
-        _record_scan()
         return bytes(result)
 
-    def _scan_references(
-        self, start: int, count: int, entries: Collection[int], pointer_size: int, *,
-        flow_isa: int,
-    ) -> list[tuple[int, int]]:
-        if count <= 0 or not entries:
-            return []
-        immutable = entries if type(entries) is frozenset else None
+    def set_reference_targets(self, values: array) -> None:
+        code = self._library.lib.codezip_set_reference_targets(
+            self._handle, _pointer(ctypes.c_uint64, values), len(values),
+        )
+        if code != 0:
+            raise BackendError(f"CUDA reference target upload failed. {self._library.error(code)}")
+
+    def scan_references(self, start: int, count: int, pointer_size: int, flow_isa: int) -> list[tuple[int, int]]:
         hits = ctypes.POINTER(ctypes.c_uint64)()
         written = ctypes.c_int(0)
-        with self._scan_lock:
-            if immutable is None or immutable is not self._reference_targets:
-                values = array("Q", sorted({entry for entry in entries if 0 <= entry < 1 << 64}))
-                if not values:
-                    return []
-                code = self._library.lib.codezip_set_reference_targets(
-                    self._handle, _pointer(ctypes.c_uint64, values), len(values),
-                )
-                if code != 0:
-                    raise BackendError(f"CUDA reference target upload failed. {self._library.error(code)}")
-                self._reference_targets = immutable
-            code = self._library.lib.codezip_scan_references(
-                self._handle, start, count, pointer_size, flow_isa, ctypes.byref(hits), ctypes.byref(written),
-            )
-            if code != 0:
-                scan = ("pointer", "RISC-V flow", "Thumb flow", "AArch64 flow")[flow_isa]
-                raise BackendError(f"CUDA {scan} scan failed for {count} addresses from {start:#x}. {self._library.error(code)}")
-            _record_scan()
-            return [(hits[index * 2], hits[index * 2 + 1]) for index in range(written.value)]
+        code = self._library.lib.codezip_scan_references(
+            self._handle, start, count, pointer_size, flow_isa, ctypes.byref(hits), ctypes.byref(written),
+        )
+        if code != 0:
+            scan = ("pointer", "RISC-V flow", "Thumb flow", "AArch64 flow")[flow_isa]
+            raise BackendError(f"CUDA {scan} scan failed for {count} addresses from {start:#x}. {self._library.error(code)}")
+        return [(hits[index * 2], hits[index * 2 + 1]) for index in range(written.value)]

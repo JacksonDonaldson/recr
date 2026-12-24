@@ -951,7 +951,7 @@ def _trampoline_at(hook: Hook, address: int, isa: ISA, target: Target) -> Fragme
 def _compact(
     options: argparse.Namespace, parsed: ParseResult, raw: RawInput | None,
     protected: frozenset[int], diagnostics: Diagnostics, hooks: list[Hook],
-    *, preserved: frozenset[int], preserved_ranges: Sequence[tuple[int, int]] = (), cuda: bool = False,
+    *, preserved: frozenset[int], preserved_ranges: Sequence[tuple[int, int]] = (), backend: str | None = None,
 ) -> tuple[codezip.Receipt, list[FunctionRewrite]]:
     def warn_extent(start: int, covered_end: int, message: str) -> None:
         for hook in hooks:
@@ -966,14 +966,13 @@ def _compact(
     if raw is not None and path is not None:
         cached = compaction_cache.load(path)
         if cached is not None:
-            if cuda and (error := gpu.build_error()) is not None:
-                raise gpu.BackendError(f"--cuda requires CUDA. {error}")
             for event in cached.warnings:
                 if isinstance(event, Warning):
                     diagnostics.warn(*event)
                 else:
                     warn_extent(*event)
-            cached.apply(raw.binary)
+            with gpu.require_backend(backend, scan=False):
+                cached.apply(raw.binary)
             return cached.receipt, cached.rewrites
 
     events: list[compaction_cache.WarningEvent] = []
@@ -989,7 +988,7 @@ def _compact(
 
     rewrites: list[FunctionRewrite] = []
     receipt: codezip.Receipt | None = {} if raw is not None else None
-    with gpu.require_cuda(cuda):
+    with gpu.require_backend(backend):
         if codezip.run_pipeline(
             options, protected_entries=protected, preserved_entries=preserved,
             preserved_ranges=preserved_ranges,
@@ -1052,8 +1051,8 @@ def _build(
         parsed, exports, image = raw.parsed, raw.exports, raw.binary
         bias = 0
     target = exports.target
-    if target.machine in PPC_MACHINES and args.cuda:
-        raise ValueError("PowerPC compaction does not support --cuda")
+    if target.machine in PPC_MACHINES and args.backend:
+        raise ValueError(f"PowerPC compaction does not support --{args.backend}")
     isa_name = args.isa or parsed.isa
     if isa_name != target.isa:
         selection = "--isa" if args.isa else str(args.re_file)
@@ -1291,7 +1290,7 @@ def _build(
         ])
         receipt, rewrites = _compact(
             options, parsed, raw, protected, diagnostics, hooks,
-            preserved=preserved, preserved_ranges=split_spans, cuda=args.cuda,
+            preserved=preserved, preserved_ranges=split_spans, backend=args.backend,
         )
         free.extend(
             PermissionRange(
@@ -1561,7 +1560,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cc", default=os.environ.get("CC"), help="compiler command (Clang for CFG PE, GCC otherwise)")
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--cold-cache", action="store_true", help="build from scratch without reading or writing saved build caches")
-    parser.add_argument("--cuda", action="store_true", help="require a usable CUDA backend and a CUDA scan during fresh compaction")
+    accelerators = parser.add_mutually_exclusive_group()
+    for name in ("CUDA", "Vulkan"):
+        accelerators.add_argument(
+            f"--{name.lower()}", action="store_const", dest="backend", const=name.lower(),
+            help=f"require a usable {name} backend and a {name} scan during fresh compaction",
+        )
     parser.add_argument(
         "--codezipless", action="store_true",
         help="skip compaction and use only the raw manifest's 'freed' ranges",
@@ -1587,8 +1591,8 @@ def main(argv: list[str] | None = None) -> int:
                     and args.re_file.suffix.lower() not in (".xml", ".gbf") and "@" not in str(args.re_file)):
                 args.symbols.insert(0, str(args.re_file))
                 args.re_file = None
-        if args.codezipless and args.cuda:
-            raise ValueError("--codezipless cannot be combined with --cuda")
+        if args.codezipless and args.backend:
+            raise ValueError(f"--codezipless cannot be combined with --{args.backend}")
         if args.codezipless and args.input.suffix.lower() not in YAML_EXTENSIONS:
             raise ValueError("--codezipless requires a raw-image YAML manifest with a 'freed' list")
         if args.cold_cache and os.environ.get("_RECR_COLD_CACHE") != "1":
@@ -1668,7 +1672,11 @@ def main(argv: list[str] | None = None) -> int:
             for path in (args.output, args.receipt, args.patchstream, args.yolopatchstream):
                 if path:
                     _check_project_output(project, path)
-        with TemporaryDirectory(prefix="recr-") as directory:
+        # Hook reference checks also scan the image outside compaction.
+        with (
+            gpu.use_backend(args.backend or "cuda", required=args.backend is not None),
+            TemporaryDirectory(prefix="recr-") as directory,
+        ):
             if args.plan:
                 plan = BuildPlan()
                 try:

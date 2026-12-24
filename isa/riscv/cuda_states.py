@@ -1,4 +1,4 @@
-"""State recipes for CUDA decoding of ordinary RISC-V scalar instructions."""
+"""State recipes for GPU decoding of ordinary RISC-V scalar instructions."""
 
 from __future__ import annotations
 

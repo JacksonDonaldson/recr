@@ -66,7 +66,7 @@ def entry_path(
     for package in ("binary", "gpu", "isa", "optimizers", "recompiler"):
         sources.extend(
             path for path in (_SOURCE_ROOT / package).rglob("*")
-            if path.suffix in (".py", ".sla", ".cu", ".c")
+            if path.suffix in (".py", ".sla", ".cu", ".c", ".spv")
         )
     try:
         for source in sorted(sources):

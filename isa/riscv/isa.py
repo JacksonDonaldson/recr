@@ -32,10 +32,10 @@ if TYPE_CHECKING:
 
 _WORD = Struct("<I")
 _DOUBLEWORD = Struct("<Q")
-_CUDA_MIN_BLOCKS_PER_FUNCTION = 4
-_CUDA_MAX_BLOCKS_PER_FUNCTION = 1024
-_CUDA_MIN_LINK_BATCH_BLOCKS = 32
-_CUDA_MAX_LINK_BATCH_BLOCKS = 8192
+_GPU_MIN_BLOCKS_PER_FUNCTION = 4
+_GPU_MAX_BLOCKS_PER_FUNCTION = 1024
+_GPU_MIN_LINK_BATCH_BLOCKS = 32
+_GPU_MAX_LINK_BATCH_BLOCKS = 8192
 _ORDINARY_COMPRESSED = frozenset({
     "c.add", "c.addi", "c.addi16sp", "c.addi4spn", "c.addiw", "c.addw",
     "c.and", "c.andi", "c.li", "c.lui", "c.mv", "c.or", "c.slli", "c.srai",
@@ -54,7 +54,7 @@ class _RISCVISA(ISA):
     supports_outlining = True
     outline_registers = LINKS
     _RANGE_CHUNK = 1 << 20
-    _CUDA_STATE_MIN_BYTES = 1 << 14
+    _GPU_STATE_MIN_BYTES = 1 << 14
     _sla_filename: str
     _mxl: int
 
@@ -63,7 +63,7 @@ class _RISCVISA(ISA):
         self.context = self.spec.build_context({"MXL": self._mxl})
         self.xlen = self.pointer_size * 8
         self.address_mask = (1 << self.xlen) - 1
-        self._cuda_image: tuple[Binary, int, gpu.Device | None] | None = None
+        self._gpu_image: tuple[Binary, int, str, gpu.Device | None] | None = None
         self._decode_image: tuple[Binary, int] | None = None
         self._decode_regions: list[tuple[int, int]] = []
         self._state_batches: list[StateBatch] = []
@@ -121,7 +121,7 @@ class _RISCVISA(ISA):
         image = self._decode_image
         if image is not None and image[0] is binary and image[1] == binary.image_revision():
             if self._decode_regions:
-                self._prepare_cuda_states(binary, address)
+                self._prepare_gpu_states(binary, address)
             index = bisect_right(self._state_starts, address) - 1
             if index >= 0:
                 instruction = self._state_batches[index].instruction(address, self.address_mask, self._state_spaces)
@@ -135,7 +135,7 @@ class _RISCVISA(ISA):
         self._decode_regions.clear()
         self._state_batches.clear()
         self._state_starts.clear()
-        if sum(function.length for function in functions) < self._CUDA_STATE_MIN_BYTES:
+        if sum(function.length for function in functions) < self._GPU_STATE_MIN_BYTES:
             return
 
         # Coalesce nearby extents to amortize launches. Unmapped spans can
@@ -152,7 +152,7 @@ class _RISCVISA(ISA):
                 self._decode_regions.append((start, end))
         self._decode_image = (binary, binary.image_revision())
 
-    def _prepare_cuda_states(self, binary: Binary, address: int) -> None:
+    def _prepare_gpu_states(self, binary: Binary, address: int) -> None:
         import gpu
 
         # Continue CPU uplift while a cold run builds the kernel library.
@@ -161,14 +161,14 @@ class _RISCVISA(ISA):
         regions, self._decode_regions = self._decode_regions, []
         first = address & ~1
         regions = [(max(start, first), end) for start, end in regions if end > first]
-        if (sum(end - start for start, end in regions) < self._CUDA_STATE_MIN_BYTES
+        if (sum(end - start for start, end in regions) < self._GPU_STATE_MIN_BYTES
                 or not gpu.available()):
             self._decode_image = None
             return
         try:
             if self._state_tables is None:
                 self._state_tables = state_tables(self.spec)
-                self._cuda_image = None
+                self._gpu_image = None
             tables, recipes = self._state_tables
             device = self.device(binary)
             if device is None:
@@ -241,7 +241,7 @@ class _RISCVISA(ISA):
     ) -> Iterator[tuple[int, int]]:
         if not targets or start >= end:
             return
-        for start, candidates in self._cuda_batches(binary, start, end, targets, control_flow=True):
+        for start, candidates in self._gpu_batches(binary, start, end, targets, control_flow=True):
             for address, word in candidates:
                 length = 4 if word & 3 == 3 else 2
                 yield from self._flow_references(word.to_bytes(length, "little"), address, targets)
@@ -300,36 +300,27 @@ class _RISCVISA(ISA):
             yield from flow.references(targets)
 
     def device(self, binary: Binary) -> gpu.Device | None:
-        """Return the current CUDA image when its mappings can be scanned there."""
+        """Return the current device image when its mappings can be scanned there."""
         import gpu
 
         if not hasattr(binary, "mapped_segments") or not gpu.available():
             return None
         revision = binary.image_revision()
-        cached = self._cuda_image
-        if cached is not None and cached[0] is binary and cached[1] == revision:
-            return cached[2]
+        cached = self._gpu_image
+        if cached is not None and cached[0] is binary and cached[1] == revision and cached[2] == gpu.backend_name():
+            return cached[3]
 
-        self._cuda_image = None
-        segments = sorted(
-            (gpu.Segment(*values) for values in binary.mapped_segments()),
-            key=lambda segment: segment.virtual_address,
-        )
+        self._gpu_image = None
         device = None
-        # ELF resolves overlapping mappings according to its last read.
-        if all(left.virtual_address + left.memory_size <= right.virtual_address
-               for left, right in zip(segments, segments[1:])):
-            try:
-                tables = self._state_tables[0].blob if self._state_tables is not None else None
-                device = gpu.Device(tables, binary.image_bytes(), segments)
-            except gpu.BackendError as exc:
-                gpu.fail_on_fallback(exc)
-        else:
-            gpu.fail_on_fallback("overlapping image mappings cannot be scanned with CUDA")
-        self._cuda_image = (binary, revision, device)
+        try:
+            tables = self._state_tables[0].blob if self._state_tables is not None else None
+            device = gpu.Device.from_nonoverlapping_image(binary, tables)
+        except gpu.BackendError as exc:
+            gpu.fail_on_fallback(exc)
+        self._gpu_image = (binary, revision, gpu.backend_name(), device)
         return device
 
-    def _cuda_batches(
+    def _gpu_batches(
         self, binary: Binary, start: int, end: int, targets: Set[int], *, control_flow: bool,
     ) -> Iterator[tuple[int, list[tuple[int, int]]]]:
         """Yield each completed batch's end and hits so the CPU can resume on failure."""
@@ -338,7 +329,7 @@ class _RISCVISA(ISA):
         # Device addresses are signed and pointer reads can look seven bytes ahead.
         if not 0 <= start < end <= (1 << 63) - 7:
             if start < end:
-                gpu.fail_on_fallback(f"the scan range [{start:#x}, {end:#x}) exceeds CUDA address limits")
+                gpu.fail_on_fallback(f"the scan range [{start:#x}, {end:#x}) exceeds device address limits")
             return
         device = self.device(binary)
         if device is None:
@@ -353,7 +344,7 @@ class _RISCVISA(ISA):
                 else:
                     hits = device.scan_pointers(position, count, entries, pointer_size=self.pointer_size)
             except gpu.BackendError as exc:
-                self._cuda_image = (binary, binary.image_revision(), None)
+                self._gpu_image = (binary, binary.image_revision(), gpu.backend_name(), None)
                 gpu.fail_on_fallback(exc)
                 return
             yield position + count, sorted(hits)
@@ -438,13 +429,13 @@ class _RISCVISA(ISA):
             if key in candidates or key in self._outline_liveness:
                 continue
             count = len(function.basic_blocks)
-            if not _CUDA_MIN_BLOCKS_PER_FUNCTION <= count <= _CUDA_MAX_BLOCKS_PER_FUNCTION:
+            if not _GPU_MIN_BLOCKS_PER_FUNCTION <= count <= _GPU_MAX_BLOCKS_PER_FUNCTION:
                 continue
-            if block_count + count > _CUDA_MAX_LINK_BATCH_BLOCKS:
+            if block_count + count > _GPU_MAX_LINK_BATCH_BLOCKS:
                 break
             candidates[key] = function
             block_count += count
-        if block_count < _CUDA_MIN_LINK_BATCH_BLOCKS:
+        if block_count < _GPU_MIN_LINK_BATCH_BLOCKS:
             return
 
         graphs: list[tuple[Function, tuple[list[Instruction], ...], list[LinkRow]]] = []
@@ -741,7 +732,7 @@ class _RISCVISA(ISA):
     ) -> Iterator[tuple[int, int]]:
         if not targets or start >= end:
             return
-        for start, hits in self._cuda_batches(binary, start, end, targets, control_flow=False):
+        for start, hits in self._gpu_batches(binary, start, end, targets, control_flow=False):
             yield from hits
         if start >= end:
             return

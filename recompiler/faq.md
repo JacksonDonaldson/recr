@@ -415,7 +415,7 @@ They can restrict what fits within a region.
 Normal builds combine those ranges with recovered space. Compaction
 preserves functions overlapping declared ranges, and placement can use
 the declared bytes. With `--codezipless`, only the declared ranges are
-available. This option requires a raw manifest and excludes `--cuda`.
+available. This option requires a raw manifest and excludes `--cuda` and `--vulkan`.
 Verify that nothing uses those bytes before declaring them free.
 
 ## Compilers and targets
@@ -626,8 +626,10 @@ patched: $(PROGRAM) program.gbf hooks.re.c
 
 Use `--cold-cache` to rebuild in a fresh process
 without saved compaction, SLEIGH or CUDA caches. It leaves the snapshot
-unchanged. Use `--cuda` to require GPU support. Combine the two flags when
-a fresh GPU scan matters. PowerPC uses the CPU backend.
+unchanged. Use `--cuda` or `--vulkan` to require a particular backend. Add
+`--cold-cache` for a fresh scan. Vulkan needs a Vulkan 1.1 compute driver
+and loader. The shaders ship with recr and work offline. The default tries
+CUDA and falls back to the CPU. PowerPC uses the CPU backend.
 
 ### Exercise both old and new paths
 

@@ -1,10 +1,4 @@
-"""Optional CUDA acceleration for instruction decoding and outlining.
-
-The backend is optional: :func:`available` reports whether a device and a CUDA
-compiler are present, and every caller has a CPU path.  Nothing here changes
-decoding semantics; the kernels reimplement the same table-driven resolution as
-:class:`isa.sleigher.sla.SlaSpec`.
-"""
+"""Optional CUDA and Vulkan acceleration for instruction decoding and outlining."""
 
 from __future__ import annotations
 
@@ -18,19 +12,26 @@ from gpu.backend import (
     STATUS_STRAIGHT,
     STATUS_UNDECODED,
     BackendError,
+    Segment,
+)
+from gpu.dispatch import (
     Device,
     OutlineMatcher,
-    Segment,
+    available,
+    backend_name,
     build_error,
     build_pending,
+    device_name,
     fail_on_fallback,
     library,
     outline_conflicts,
     outline_intersections,
     outline_stack_slots,
     prepare,
+    require_backend,
     require_cuda,
     riscv_link_liveness,
+    use_backend,
 )
 from gpu.tables import GpuTables, build_tables
 
@@ -49,6 +50,7 @@ __all__ = [
     "OutlineMatcher",
     "Segment",
     "available",
+    "backend_name",
     "build_error",
     "build_pending",
     "build_tables",
@@ -58,23 +60,8 @@ __all__ = [
     "outline_intersections",
     "outline_stack_slots",
     "prepare",
+    "require_backend",
     "require_cuda",
     "riscv_link_liveness",
+    "use_backend",
 ]
-
-
-def available() -> bool:
-    """Return whether a usable CUDA device and compiler are present."""
-    error = build_error()
-    if error is None:
-        return True
-    fail_on_fallback(error)
-    return False
-
-
-def device_name() -> str | None:
-    """Return the CUDA device name, or ``None`` when unavailable."""
-    try:
-        return library().device_name()
-    except BackendError:
-        return None
