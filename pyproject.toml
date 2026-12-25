@@ -19,6 +19,9 @@ test = ["pytest>=8.0", "unicorn>=2,<3", "ziglang==0.17.1"]
 codezip = "codezip:main"
 recr = "recr:main"
 
+[tool.pytest.ini_options]
+testpaths = ["test"]
+
 [tool.setuptools]
 py-modules = ["cache", "codezip", "diagnostics", "input_parser", "ir", "recr", "uplifter"]
 include-package-data = false

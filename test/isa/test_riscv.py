@@ -10,6 +10,7 @@ import subprocess
 
 from elftools.elf.elffile import ELFFile
 import pytest
+import yaml
 
 from ir import Address, InstructionType, StateSpaceKind
 from isa import create_isa
@@ -718,7 +719,9 @@ def test_riscv_pipeline_keeps_materialized_addresses(tmp_path, backend):
     output, receipt = tmp_path / "output.elf", tmp_path / "receipt.yaml"
     assert main([str(path), str(export), "-o", str(output), "--receipt", str(receipt)]) == 0
     unused = entries["unused"]
-    assert receipt.read_text() == f"freed:\n  - address: {unused:#x}\n    length: 0x2\n    permissions: rx\n"
+    assert yaml.safe_load(receipt.read_text()) == {
+        "freed": [{"address": unused, "length": 2, "permissions": "rx"}],
+    }
     patched = bytearray(path.read_bytes())
     offset = image.virtual_to_file(unused)
     patched[offset:offset + 2] = b"\xff\xff"

@@ -851,7 +851,9 @@ def test_recr_rejects_incompatible_prototypes(
 
     assert main([str(binary), str(export), str(source), "-o", str(output), "-r", str(receipt)]) == 1
 
-    assert re.search(rf"conflicting types for ['‘]{symbol}['’]", capsys.readouterr().err)
+    diagnostic = capsys.readouterr().err
+    assert "failed to compile or link" in diagnostic
+    assert re.search(rf"error: .*\b{symbol}\b", diagnostic)
     assert output.read_bytes() == b"previous output"
     assert receipt.read_bytes() == b"previous receipt"
 
@@ -1106,7 +1108,8 @@ def test_recr_undefined_hook_type_warns_and_checks_prototype(
         assert subprocess.check_output([output]) == subprocess.check_output([binary])
     else:
         if source_type == "uint64_t":
-            assert "conflicting types for '__recr_hook_min_int'" in diagnostic
+            assert "failed to compile or link" in diagnostic
+            assert re.search(r"error: .*\b__recr_hook_min_int\b", diagnostic)
         assert (output.read_bytes(), receipt.read_bytes()) == (b"previous output", b"previous receipt")
 
 

@@ -63,18 +63,19 @@ def test_invalid_bytes_are_rejected_by_flow_decode(
     assert sleigher.parse_flow(data) is None
 
 
-@pytest.mark.parametrize(
-    "form",
-    [form for form in FORMS if form not in GHIDRA_GAPS],
-)
 def test_proper_prefixes_are_rejected(
-    form: str,
     intel_cases: dict[str, dict[str, str]],
     sleigher: X86Sleigher,
 ) -> None:
-    data = bytes.fromhex(intel_cases[form]["old"])
-    for length in range(1, len(data)):
-        prefix = data[:length]
+    prefixes: dict[bytes, list[str]] = {}
+    for form in FORMS:
+        if form in GHIDRA_GAPS:
+            continue
+        data = bytes.fromhex(intel_cases[form]["old"])
+        for length in range(1, len(data)):
+            prefixes.setdefault(data[:length], []).append(form)
+
+    for prefix, forms in prefixes.items():
         decoded = sleigher.parse(prefix)
         if decoded is not None:
             # FWAIT (0x9b) is a complete instruction that also appears
@@ -83,7 +84,7 @@ def test_proper_prefixes_are_rejected(
                 prefix[:1] == b"\x9b"
                 and decoded.original_data == b"\x9b"
                 and decoded.length == 1
-            ), (form, length, prefix.hex())
+            ), (prefix.hex(), forms)
 
 
 def test_random_bytes_that_decode_are_self_consistent(

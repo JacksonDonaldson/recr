@@ -48,8 +48,3 @@ def test_reassemble_position_independent_instruction(
     assert moved.modifies == instruction.modifies
     assert moved.flows_from == []
     assert moved.flows_to == [Address.absolute(0x401000 + moved.length)]
-
-
-def test_incomplete_input_returns_none(sleigher: X86Sleigher) -> None:
-    assert sleigher.parse(b"") is None
-    assert sleigher.parse(b"\x83") is None

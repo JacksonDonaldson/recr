@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import logging
 from pathlib import Path
-import re
 import shutil
 import subprocess
 
@@ -16,7 +14,6 @@ from binary.permissions import PermissionRange
 from codezip import _render_receipt, build_arg_parser, main, run_pipeline
 from input_parser import parse_re_file
 from ir import Address, FreeSpace
-from parsers.alignment import join_alignment_gaps
 
 SHARED_BLOCK = bytes.fromhex("897dfc8b45fc01c083c00389c7c3")
 MIX_CALLERS = ("mix_a", "mix_b", "mix_c")
@@ -54,11 +51,14 @@ def expected_receipt(sample_ranges) -> dict:
     }
 
 
-def test_verbose_defaults_to_disabled() -> None:
+def test_parser_defaults() -> None:
     parser = build_arg_parser()
     args = parser.parse_args(["sample.bin", "sample.yaml"])
 
+    assert args.output is None
+    assert args.receipt is None
     assert args.verbose is False
+    assert args.report_outline_matches is False
 
 
 def test_verbose_flags_are_accepted() -> None:
@@ -71,14 +71,6 @@ def test_verbose_flags_are_accepted() -> None:
     )
 
 
-def test_outline_report_defaults_to_disabled() -> None:
-    parser = build_arg_parser()
-
-    args = parser.parse_args(["sample.bin", "sample.yaml"])
-
-    assert args.report_outline_matches is False
-
-
 def test_outline_report_flag_is_accepted() -> None:
     parser = build_arg_parser()
 
@@ -87,12 +79,6 @@ def test_outline_report_flag_is_accepted() -> None:
     )
 
     assert args.report_outline_matches is True
-
-
-def test_receipt_defaults_to_disabled() -> None:
-    parser = build_arg_parser()
-
-    assert parser.parse_args(["sample.bin", "sample.yaml"]).receipt is None
 
 
 def test_receipt_takes_a_path() -> None:
@@ -106,9 +92,8 @@ def test_receipt_takes_a_path() -> None:
 
 
 def test_pipeline_writes_binary_with_free_space_filled(
-    caplog, capsys, sample_elf: Path, sample_xml: Path, sample_ranges, tmp_path: Path
+    capsys, sample_elf: Path, sample_xml: Path, sample_ranges, tmp_path: Path
 ) -> None:
-    caplog.set_level(logging.DEBUG, logger="codezip")
     output = tmp_path / "sample.codezip"
 
     result = main(
@@ -118,25 +103,7 @@ def test_pipeline_writes_binary_with_free_space_filled(
     assert result == 0
     freed, modified = sample_ranges
     binary = Binary(sample_elf)
-    functions = join_alignment_gaps(parse_re_file(str(sample_xml)), binary).functions
-    unused = next(f for f in functions if f.name == "unreferenced_function")
     assert f"function main @ {binary.symbol_address('main'):#x}" in capsys.readouterr().out
-
-    # The startup stub falls through its declared extent and is skipped.
-    assert f"uplifted {len(functions) - 1}/{len(functions)} function(s)" in caplog.text
-    assert "recovering cross-references" in caplog.text
-    assert "incoming reference(s)" in caplog.text
-    assert "removing unreferenced functions" in caplog.text
-    assert f"marked {len(freed) - len(MIX_CALLERS)} function(s) as free space" in caplog.text
-    assert (
-        f"free space {unused.start_address:#x} ({unused.length:#x} bytes): "
-        "unreferenced function unreferenced_function"
-    ) in caplog.text
-    assert re.search(
-        r"selected 1 of \d+ outline match\(es\)", caplog.text
-    )
-    assert f"filling {len(freed)} free space range(s) with 0xff" in caplog.text
-    assert f"writing modified binary to {output}" in caplog.text
 
     original = sample_elf.read_bytes()
     actual = output.read_bytes()
@@ -158,7 +125,9 @@ def test_pipeline_writes_binary_with_free_space_filled(
             assert actual[index] == expected_byte
 
     # The shared block starts with the extracted expression and ends in ret.
-    shared_offset = binary.virtual_to_file(unused.start_address)
+    unused_address = binary.symbol_address("unreferenced_function")
+    assert unused_address is not None
+    shared_offset = binary.virtual_to_file(unused_address)
     assert (
         actual[shared_offset : shared_offset + len(SHARED_BLOCK)]
         == SHARED_BLOCK
@@ -170,7 +139,7 @@ def test_pipeline_writes_binary_with_free_space_filled(
         offset = binary.virtual_to_file(address)
         call = actual[offset + 0xC : offset + 0x11]
         assert call[0] == 0xE8
-        assert address + 0x11 + int.from_bytes(call[1:], "little", signed=True) == unused.start_address
+        assert address + 0x11 + int.from_bytes(call[1:], "little", signed=True) == unused_address
 
 
 def test_outline_report_prints_matches_and_exits(

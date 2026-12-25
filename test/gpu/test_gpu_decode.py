@@ -253,7 +253,9 @@ def test_decode_range_matches_cpu_on_sample(
         x86_64_isa, binary, sorted(binary.mapped_ranges())
     )
 
-    assert checked > 5000
+    with sample_elf.open("rb") as stream:
+        expected = sum(segment["p_memsz"] for segment in ELFFile(stream).iter_segments(type="PT_LOAD"))
+    assert checked == expected > 0
 
 
 def test_decode_range_matches_cpu_on_opcode_corpus(
@@ -264,29 +266,7 @@ def test_decode_range_matches_cpu_on_opcode_corpus(
 
     checked = _compare_cpu(x86_64_isa, binary, [(0x1000, len(data))])
 
-    assert checked > 100
-
-
-def test_decode_range_matches_cpu_on_every_intel_corpus_instruction(
-    x86_64_isa: X86_64ISA,
-    intel_cases: dict[str, dict[str, str]],
-    gpu_backend: str,
-) -> None:
-    data, starts = _intel_corpus_image(intel_cases)
-    binary = _ImageBinary(data)
-    assert x86_64_isa.device(binary) is not None
-
-    flows = _decode_range(x86_64_isa, binary, 0, len(data))
-    assert len(flows) == len(data)
-
-    mismatches = []
-    for offset, form in starts.items():
-        expected = _cpu_flow(x86_64_isa, binary, offset)
-        if flows[offset] != expected:
-            mismatches.append((form, offset, expected, flows[offset]))
-
-    assert len(starts) == len(intel_cases)
-    assert not mismatches, mismatches[:5]
+    assert checked == len(data) > 0
 
 
 def test_decode_range_matches_cpu_at_every_intel_corpus_byte(
@@ -295,10 +275,12 @@ def test_decode_range_matches_cpu_at_every_intel_corpus_byte(
     gpu_backend: str,
 ) -> None:
     data, starts = _intel_corpus_image(intel_cases)
+    assert len(starts) == len(intel_cases)
     binary = _ImageBinary(data)
     assert x86_64_isa.device(binary) is not None
 
     flows = _decode_range(x86_64_isa, binary, 0, len(data))
+    assert len(flows) == len(data)
 
     mismatches = []
     for address in range(len(data)):

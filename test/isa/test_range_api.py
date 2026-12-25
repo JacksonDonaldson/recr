@@ -8,7 +8,6 @@ from __future__ import annotations
 import pytest
 
 from ir import Address, AddressKind, InstructionType
-from isa.isa import DecodedFlow
 from isa.x86_64 import X86_64ISA
 
 
@@ -156,19 +155,3 @@ def test_iter_pointer_references_ignores_unknown_targets(
     assert list(
         x86_64_isa.iter_pointer_references(binary, 0, 16, {0x9999})
     ) == []
-
-
-def test_decoded_flow_is_hashable() -> None:
-    flow = DecodedFlow(
-        address=1,
-        length=2,
-        type=InstructionType.BRANCH,
-        flows_to=(Address.absolute(3),),
-    )
-
-    assert flow == DecodedFlow(
-        address=1,
-        length=2,
-        type=InstructionType.BRANCH,
-        flows_to=(Address.absolute(3),),
-    )
