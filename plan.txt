@@ -19,7 +19,8 @@ Overview:
         - Use a common representation for reverse-engineering metadata.
         - Recr also accepts a local saved Ghidra program. Resolve the latest saved database
           through the project index and decode it read-only, without launching Ghidra.
-          Feed the same function and import metadata to header generation, planning and builds.
+          Feed the same function and import metadata to inspection, header generation, planning and builds.
+          Inspection checks individual hook entries without compiling an extension or planning placement.
         
     2. Uplift each function into a series of instructions
         - Extract code flow and dependency graphs

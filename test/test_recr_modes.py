@@ -163,6 +163,12 @@ def test_template_unavailable_xml_symbols(firmware: Path, tmp_path: Path, capsys
     assert "'plain' at 0x400040" in message and "Commit Params/Return" in message
     assert message.count("extern declaration") == 1 and "prototype on @plain" in message
     assert "manifest has no declaration for 'untyped' at 0x40003e" in message
+    assert recr.main(["--inspect", "--json", str(firmware), str(xml), "odd", "plain", "untyped"]) == 0
+    odd, plain, untyped = json.loads(capsys.readouterr().out)["entries"]
+    assert odd["prototype"] == "unsupported" and odd["hook"] is None
+    assert odd["normal_error"]["reason"] == "unsupported-prototype"
+    assert plain["prototype"] == "missing" and plain["hook"] == "@"
+    assert untyped["kind"] == "symbol" and "manifest" in untyped["import_error"]
     assert recr.main([*args, "*"]) == 0
     assert "counter" in (tmp_path / "image.bin.h").read_text()
 
@@ -229,3 +235,66 @@ def test_plan_compiler_failure(firmware: Path, tmp_path: Path, capsys) -> None:
     output = capsys.readouterr()
     assert not json.loads(output.out)["success"]
     assert "compiler-message" in output.err
+
+
+def test_inspect_read_only(firmware: Path, capsys, monkeypatch) -> None:
+    def unexpected(*args, **kwargs):
+        pytest.fail("inspection attempted compilation, compaction or placement")
+
+    for name in ("compile_rec", "_compact", "place"):
+        monkeypatch.setattr(recr, name, unexpected)
+    directory = firmware.parent
+    (directory / "image.bin.recr").write_bytes(b"existing")
+    before = {p: p.read_bytes() for p in directory.iterdir()}
+    args = ["--inspect", str(firmware), "orig*", "0x400001", "counter", "unknown", "0x400040"]
+    assert recr.main(args) == 0
+    text = capsys.readouterr()
+    assert "original" in text.out and "extern const int counter;" in text.out and not text.err
+    assert "No matching export" in text.out and "--plan" in text.out
+    assert recr.main([*args, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    first, interior, counter, missing, last = report["entries"]
+    assert first["name"] == "original" and first["hook"] == "@" and first["ghidra_address"] is None
+    assert first["window"] == [0x400000, 0x400005] and first["ranges"] == [[0x400000, 0x400040]]
+    assert interior["kind"] == missing["kind"] == "absent" and interior["query"] == "0x400001"
+    assert counter["kind"] == "symbol" and counter["hook"] is None
+    assert last["name"] == "spare" and last["hook"] == "@"
+    assert {p: p.read_bytes() for p in directory.iterdir()} == before
+
+
+def test_inspect_glob_limit(firmware: Path, capsys, monkeypatch) -> None:
+    def unexpected(*args, **kwargs):
+        pytest.fail("a symbol-only query should not initialize the uplifter")
+
+    monkeypatch.setattr(recr, "Uplifter", unexpected)
+    doc = yaml.safe_load(firmware.read_text())
+    doc["symbols"] = {f"x{i:02}": {"address": 0x400000 + i} for i in reversed(range(51))}
+    firmware.write_text(yaml.safe_dump(doc))
+    assert recr.main(["--inspect", "--json", str(firmware), "x*", "x50"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["omitted"] == {"x*": 1}
+    assert [e["name"] for e in report["entries"]] == [f"x{i:02}" for i in range(51)]
+    assert report["entries"][-1]["query"] == "x50"
+
+
+@pytest.mark.parametrize("flag", ["-r", "-o", "-p", "--yolopatchstream", "--hook-entry"])
+def test_inspect_rejects_output_options(firmware: Path, flag: str, capsys) -> None:
+    path = firmware.parent / "existing"
+    path.write_bytes(b"old")
+    value = "original=0x400000" if flag == "--hook-entry" else str(path)
+    assert recr.main(["--inspect", str(firmware), "original", flag, value]) == 1
+    assert "read-only" in capsys.readouterr().err and path.read_bytes() == b"old"
+
+
+def test_inspect_arguments(firmware: Path, capsys) -> None:
+    args = ["--inspect", str(firmware)]
+    for extra in ([], ["hooks.re.c"]):
+        assert recr.main([*args, *extra]) == 1
+        assert "symbol names" in capsys.readouterr().err
+    for extra in (["--plan"], ["--template"], ["--", "-Os"], ["--cc", "gcc"], ["--unknown"]):
+        with pytest.raises(SystemExit) as error:
+            recr.main([*args, "original", *extra])
+        assert error.value.code == 2
+    with pytest.raises(SystemExit) as error:
+        recr.main(["--json", str(firmware), "hooks.re.c"])
+    assert error.value.code == 2

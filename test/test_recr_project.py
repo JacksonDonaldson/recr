@@ -100,6 +100,26 @@ def test_saved_build(project, sample_elf: Path, tmp_path: Path, monkeypatch, cap
     assert sha256(db.read_bytes()).hexdigest() == before
 
 
+def test_inspect_saved_and_snapshot(project, sample_elf: Path, tmp_path: Path, capsys) -> None:
+    selector, _ = project
+    snapshot = tmp_path / "program.gbf"
+    assert recr.main(["--extract-gbf", selector, str(snapshot)]) == 0
+    capsys.readouterr()
+    reports = []
+    for metadata in (selector, str(snapshot)):
+        assert recr.main(["--inspect", str(sample_elf), metadata, "min_int", "global_string", "--json"]) == 0
+        report = json.loads(capsys.readouterr().out)
+        reports.append(report["entries"])
+    assert reports[0] == reports[1]
+    function, data = reports[0]
+    assert function["hook"] == "@" and function["prototype"] == "recorded"
+    assert data["kind"] == "symbol" and "global_string" in data["declaration"]
+    wrong = tmp_path / "wrong"
+    wrong.write_bytes(b"other binary")
+    assert recr.main(["--inspect", str(wrong), str(snapshot), "min_int"]) == 1
+    assert "SHA-256" in capsys.readouterr().err
+
+
 def test_snapshot_build(project, sample_elf: Path, tmp_path: Path, capsys) -> None:
     selector, _ = project
     # Work with an independent copy so later saves cannot affect the shared fixture.

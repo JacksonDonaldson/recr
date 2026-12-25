@@ -137,10 +137,15 @@ the build. Extract again only when you want to adopt a new save.
 
 ```sh
 recr --extract-gbf bin/program@analysis.gpr program.gbf
+recr --inspect ./program program.gbf min_int 'global_*'
 recr --template ./program program.gbf min_int 'global_*' -o api.h
 recr --plan ./program program.gbf hooks.re.c
 recr ./program program.gbf hooks.re.c -o ./patched
 ```
+
+Use `--inspect` before writing C to check names, addresses, prototypes
+and individual hook entries. It includes untyped symbols and explains
+rejections. Add `--json` for structured results. See `recr --docs inspect`.
 
 The optional header contains reusable C declarations. Omit the filters for
 all usable imports. To supply missing Ghidra prototypes from marked hooks,

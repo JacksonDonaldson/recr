@@ -54,6 +54,7 @@ from recompiler.compiler import CompilerError, HOOK_PREFIX, compile_rec, import_
 from recompiler.docs import documentation
 from recompiler.exports import IDENTIFIER, Exports, read_exports
 from recompiler.growth import Growth
+from recompiler.inspection import Entry, Inspection, Rejection, select_entries
 from recompiler.patchstream import build_patch_output, select_patch_ranges
 from recompiler.placement import Fragment, Object, Space, place, validate_relocations
 from recompiler.plan import BuildPlan
@@ -1166,10 +1167,7 @@ def _write_template(args: argparse.Namespace, exports: Exports, diagnostics: Dia
         pending.replace(args.output)
 
 
-def _build(
-    args: argparse.Namespace, flags: list[str], directory: Path, raw: RawInput | None,
-    diagnostics: Diagnostics, plan: BuildPlan | None,
-) -> None:
+def _read_image(args: argparse.Namespace, raw: RawInput | None) -> tuple[Binary, ParseResult, Exports, int]:
     if raw is None:
         parsed = args.saved.parsed if args.saved else parse_re_file(str(args.re_file))
         image = Binary(args.binary)
@@ -1193,6 +1191,116 @@ def _build(
     if isa_name != target.isa:
         selection = "--isa" if args.isa else str(args.re_file)
         raise ValueError(f"{selection} selects {isa_name!r}, but {args.binary} uses {target.isa!r}")
+    return image, parsed, exports, bias
+
+
+def _inspect(args: argparse.Namespace, raw: RawInput | None) -> Inspection:
+    image, parsed, exports, bias = _read_image(args, raw)
+    manifest = args.re_file.suffix.lower() in YAML_EXTENSIONS
+    report = Inspection(str(args.binary), str(args.re_file))
+    select_entries(
+        report, exports, args.symbols, bias=None if manifest else bias,
+        manifest_symbols=frozenset(raw.symbols) if raw else frozenset(),
+    )
+    splits = {id(split.function): split for split in parsed.split_functions}
+    diagnostics = Diagnostics("recr")
+    target = exports.target
+    candidates: list[tuple[Entry, Function, SplitFunction | None]] = []
+    for row in report.entries:
+        if row.kind not in ("function", "PLT") or row.normal_error:
+            continue
+        name = row.name
+        functions = exports.functions[name]
+        try:
+            # An address query identifies a candidate, but an ordinary @ hook
+            # still has to select that same body by name alone.
+            try:
+                function, ignored = _select_hook_function(
+                    name, functions, diagnostics, thunk_targets=exports.thunk_targets,
+                )
+                if ignored is not None and ignored.start_address == row.address:
+                    raise HookError("ignored-thunk", f"@{name} selects {function.start_address:#x}")
+            except HookError as exc:
+                row.normal_error = Rejection(exc.reason, str(exc))
+                function, _ = _select_hook_function(
+                    name, functions, diagnostics, at=row.address, thunk_targets=exports.thunk_targets,
+                )
+                row.hook_entry = f"{name}={row.address:#x}"
+            split = splits.get(id(function))
+            prototype_entry = function
+            if target.machine == "EM_PPC64" and split is None:
+                function = powerpc.hook_body(image, function, parsed.functions, target.byteorder)
+            row.target = function.start_address
+            row.ranges = split.hook_ranges if split else ((row.target, row.target + function.length),)
+            if split and not row.normal_error:
+                error = _split_hook_error(name, split)
+                row.normal_error = Rejection(error.reason, str(error))
+            row.hook_declaration = _hook_declaration(
+                name, prototype_entry, exports, diagnostics, manifest=manifest, saved=args.saved is not None,
+            )
+            row.prototype = "recorded" if row.hook_declaration else "missing"
+            candidates.append((row, function, split))
+        except ValueError as exc:
+            rejection = Rejection(exc.reason if isinstance(exc, HookError) else "global-entry", str(exc))
+            if rejection.reason == "missing-prototype":
+                row.prototype = "missing"
+            elif rejection.reason in ("unsupported-prototype", "unsupported-calling-convention"):
+                row.prototype = "unsupported"
+            row.normal_error = row.normal_error or rejection
+            row.forced_error = rejection
+
+    if not candidates:
+        return report
+    uplifter = Uplifter(target.isa, image, noreturn_entries=parsed.noreturn_entries)
+    # Batch image-wide reference scans. Recheck only rejected candidates
+    # with the forced rules, including the forced entry window and PLT checks.
+    for force in (False, True):
+        selected = {}
+        hooks = {}
+        rows: dict[str, list[Entry]] = defaultdict(list)
+        for row, function, split in candidates:
+            if bool(row.normal_error) != force:
+                continue
+            key = row.hook_entry or row.name
+            if key not in hooks:
+                try:
+                    hook = _hook(
+                        row.name, function, image, uplifter, exports, parsed.switch_case_ranges,
+                        force=force, body_ranges=split.hook_ranges if split else (),
+                    )
+                except HookError as exc:
+                    if force:
+                        row.forced_error = Rejection(exc.reason, str(exc))
+                    else:
+                        row.normal_error = Rejection(exc.reason, str(exc))
+                    continue
+                selected[key] = function
+                hooks[key] = replace(hook, name=key)
+            rows[key].append(row)
+        interior = _hook_reference_targets(list(hooks.values()), target)
+        failures = {}
+        for key, error in _hook_reference_errors(
+            image, uplifter.isa, target, interior, selected, frozenset(hooks) if force else frozenset(), parsed, exports,
+        ):
+            failures.setdefault(key, Rejection(error.reason, str(error)))
+        for key, matches in rows.items():
+            for row in matches:
+                if key not in failures:
+                    row.hook = "@@" if force else "@"
+                    row.window = hooks[key].start, hooks[key].resume
+                elif force:
+                    row.forced_error = failures[key]
+                else:
+                    row.normal_error = failures[key]
+    return report
+
+
+def _build(
+    args: argparse.Namespace, flags: list[str], directory: Path, raw: RawInput | None,
+    diagnostics: Diagnostics, plan: BuildPlan | None,
+) -> None:
+    image, parsed, exports, bias = _read_image(args, raw)
+    target = exports.target
     if args.template:
         _write_template(args, exports, diagnostics, raw)
         return
@@ -1667,6 +1775,7 @@ def main(argv: list[str] | None = None) -> int:
         prog="recr", description="Place compiled .re.c hooks into free space in a binary.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="Header usage: recr --template INPUT [EXPORT] [hooks.re.c] [SYMBOL ...] [-o api.h]\n"
+        "Inspect entries: recr --inspect INPUT [EXPORT] SYMBOL ... [--json]\n"
         "Save the latest database: recr --extract-gbf PROGRAM@PROJECT.gpr OUTPUT.gbf\n\n"
         + warning_help(RECR_WARNINGS) + "\n\nPass additional GCC flags, objects, and static archives after --.",
     )
@@ -1678,6 +1787,11 @@ def main(argv: list[str] | None = None) -> int:
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--plan", action="store_true", help="check a build and print a JSON placement plan without writing outputs")
     modes.add_argument(
+        "--inspect", action="store_true",
+        help="report symbols and hook entry checks by name, glob or address without hook source. See recr --docs inspect",
+    )
+    parser.add_argument("--json", action="store_true", help="print --inspect results as JSON")
+    modes.add_argument(
         "--template", action="store_true",
         help="generate a C header, optionally supplying .re.c hook prototypes and filtering by names or globs",
     )
@@ -1686,7 +1800,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Use .gbf for reproducible builds, PROGRAM@PROJECT.gpr for the latest save, "
              "or Ghidra XML. See recr --docs project",
     )
-    if "--template" in argv:
+    if "--template" in argv or "--inspect" in argv:
         parser.add_argument("symbols", nargs="*", metavar="SYMBOL")
     else:
         parser.add_argument("rec", type=Path, metavar="REC", help=".re.c source file")
@@ -1705,7 +1819,8 @@ def main(argv: list[str] | None = None) -> int:
         "--hook-entry", action="append", default=[], type=_hook_entry_argument, metavar="NAME=ADDRESS",
         help="select an exact exported entry for an @@ hook using its link-time address",
     )
-    parser.add_argument("--cc", default=os.environ.get("CC"), help="compiler command (Clang for CFG PE, GCC otherwise)")
+    parser.add_argument("--cc", default=None if "--inspect" in argv else os.environ.get("CC"),
+                        help="compiler command (Clang for CFG PE, GCC otherwise)")
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--cold-cache", action="store_true", help="build from scratch without reading or writing saved build caches")
     accelerators = parser.add_mutually_exclusive_group()
@@ -1722,6 +1837,12 @@ def main(argv: list[str] | None = None) -> int:
     args, interspersed = parser.parse_known_intermixed_args(argv)
     if args.template and not hasattr(args, "symbols"):
         parser.error("spell out --template to generate a header")
+    if args.inspect and not hasattr(args, "symbols"):
+        parser.error("spell out --inspect to inspect symbols")
+    if args.json and not args.inspect:
+        parser.error("--json requires --inspect")
+    if args.inspect and (interspersed or flags or args.cc is not None):
+        parser.error("--inspect does not accept compiler arguments or unknown options")
     diagnostics = Diagnostics(parser.prog, overrides={
         MISSING_PROTOTYPE: True, UNDEFINED_TYPE: True, PARAMETER_STORAGE: True,
         RAW_PIE: True, REPLACEMENT_REFERENCE: True, NEW_SECTION: True,
@@ -1732,14 +1853,23 @@ def main(argv: list[str] | None = None) -> int:
     if diagnostics.warnings_as_errors:
         compiler_flags.append("-Wl,--fatal-warnings")
     try:
-        if args.template:
+        if args.inspect or args.template:
+            if args.inspect and (
+                args.output or args.receipt or args.patchstream or args.yolopatchstream or args.hook_entry
+                or args.backend or args.codezipless
+            ):
+                raise ValueError("--inspect is read-only. Omit output, hook entry and compaction options")
             if args.receipt or args.patchstream or args.yolopatchstream or args.hook_entry:
                 raise ValueError("--template only writes a C header. Omit receipt, patch stream and hook entry options")
             if (args.input.suffix.lower() in YAML_EXTENSIONS and args.re_file is not None
                     and args.re_file.suffix.lower() not in (".xml", ".gbf") and "@" not in str(args.re_file)):
                 args.symbols.insert(0, str(args.re_file))
                 args.re_file = None
-            args.rec = Path(args.symbols.pop(0)) if args.symbols and args.symbols[0].endswith(".re.c") else None
+            if args.inspect:
+                if not args.symbols or any(symbol.endswith(".re.c") for symbol in args.symbols):
+                    raise ValueError("--inspect requires one or more symbol names, globs or addresses. Omit hook source")
+            else:
+                args.rec = Path(args.symbols.pop(0)) if args.symbols and args.symbols[0].endswith(".re.c") else None
         if args.codezipless and args.backend:
             raise ValueError(f"--codezipless cannot be combined with --{args.backend}")
         if args.codezipless and args.input.suffix.lower() not in YAML_EXTENSIONS:
@@ -1792,6 +1922,11 @@ def main(argv: list[str] | None = None) -> int:
             args.binary = args.input
             if args.saved:
                 args.saved.check_binary(args.binary)
+        if args.inspect:
+            with redirect_stdout(sys.stderr):
+                report = _inspect(args, raw)
+            print(report.render(args.json))
+            return 0
         suffix = ".h" if args.template else ".recr"
         args.output = args.output or args.binary.with_name(args.binary.name + suffix)
         inputs = {path.resolve() for path in (args.input, args.binary, args.re_file)}

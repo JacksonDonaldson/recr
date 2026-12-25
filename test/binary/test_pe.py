@@ -1,5 +1,6 @@
 """Exercise PE mapping and loader metadata without requiring a cross compiler."""
 
+import json
 from pathlib import Path
 from struct import pack_into, unpack_from
 
@@ -10,7 +11,7 @@ from binary.binary import Binary
 from binary.pe import PE
 from ir import Function
 from parsers.base import ParseResult
-from recr import HookError, _hook, _trampoline_at
+from recr import HookError, _hook, _trampoline_at, main
 from recompiler.exports import read_exports
 from recompiler.growth import Growth
 from uplifter import Uplifter
@@ -108,6 +109,28 @@ def test_recr_only_relocates_pe_tail_jumps_through_import_slots(tmp_path, pe_byt
     trampoline = _trampoline_at(hook, address, uplifter.isa, exports.target)
     assert trampoline.data[:2] == b"\xff\x25"
     assert address + 6 + int.from_bytes(trampoline.data[2:6], "little", signed=True) == slot
+
+
+def test_inspect_preferred_addresses(tmp_path: Path, pe_bytes: bytearray, capsys) -> None:
+    binary = write_image(tmp_path, pe_bytes)
+    xml = tmp_path / "program.xml"
+    xml.write_text("""<PROGRAM IMAGE_BASE="100000">
+      <PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default:windows" />
+      <FUNCTIONS>
+        <FUNCTION NAME="first" ENTRY_POINT="101050">
+          <ADDRESS_RANGE START="101050" END="101055" />
+        </FUNCTION>
+        <FUNCTION NAME="second" ENTRY_POINT="101030">
+          <ADDRESS_RANGE START="101030" END="101035" />
+        </FUNCTION>
+      </FUNCTIONS>
+    </PROGRAM>""")
+    assert main(["--inspect", str(binary), str(xml), hex(BASE + 0x1050), "second", "--json"]) == 0
+    first, second = json.loads(capsys.readouterr().out)["entries"]
+    assert first["ghidra_address"] == 0x101050 and first["address"] == BASE + 0x1050
+    assert first["hook"] == "@"
+    assert second["forced_error"]["reason"] == "entry-reference" and second["hook"] is None
+    assert binary.read_bytes() == pe_bytes
 
 
 def test_pe_rebase_noreturn(tmp_path: Path, pe_bytes: bytearray) -> None:

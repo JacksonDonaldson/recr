@@ -433,6 +433,11 @@ def test_recr_hooks_multiple_elf_plt_imports(
         exports.local_jumps.clear()
         exports.references.update(interior)
         assert not _verified_instruction_interiors(original, X86_64ISA(), parsed, exports, interior)
+    if mode == "external":
+        assert main(["--inspect", "--json", str(binary), str(export), "free", "strlen"]) == 0
+        rows = json.loads(capsys.readouterr().out)["entries"]
+        assert [row["name"] for row in rows] == ["free", "strlen"]
+        assert all(row["kind"] == "PLT" and row["hook"] == "@@" for row in rows)
 
     assert main([str(binary), str(export), str(source), "-o", str(output), "-r", str(receipt)]) == 0
     original, patched = Binary(binary), Binary(output)
@@ -610,6 +615,11 @@ def test_recr_force_rechecks_scanned_x86_instruction_interiors(tmp_path: Path, c
         if label == "transform":
             ET.SubElement(node, "TYPEINFO_CMT").text = "int transform(void)"
     ET.ElementTree(root).write(xml)
+    assert main(["--inspect", "--json", str(binary), str(xml), "transform", "spare"]) == 0
+    transform, spare = json.loads(capsys.readouterr().out)["entries"]
+    assert transform["normal_error"]["reason"] == "scanned-entry-reference"
+    assert transform["hook"] == (None if alternate_entry else "@@")
+    assert spare["hook"] == "@"
     source.write_text(f"int {marker}transform(void) {{ return transform() + 1; }}")
     result = main([str(binary), str(xml), str(source), "-o", str(output)])
     if marker == "@" or alternate_entry:

@@ -40,8 +40,12 @@ generate a header to review the C declaration.
 
 ```sh
 recr --extract-gbf program@analysis.gpr program.gbf
+recr --inspect ./program program.gbf min_int
 recr --template ./program program.gbf min_int -o api.h
 ```
+
+Inspection checks the entry before you write a hook. Use
+`recr --docs inspect` for address queries, globs and JSON output.
 
 If the Decompiler shows a signature but the template cannot find it,
 see `recr --docs template` for how to commit prototypes in Ghidra or
@@ -556,6 +560,9 @@ Trace rejection messages back to the analysis, entry, compiler or layout.
 
 ### No matching function or ambiguous name
 
+Run `recr --inspect ./program program.gbf NAME` on the same inputs.
+Use an exact link-time address in place of NAME to find generated names.
+
 Check the exact binary and the function records in Ghidra. Use the final
 component of a qualified name. A stripped binary may have a generated
 name. A data label or an external record in an artificial block may
@@ -900,7 +907,8 @@ qualified symbol. Each filter must match a usable declaration. Overlapping
 matches appear once. A failed selection leaves an existing header untouched.
 Recr reports all unmatched filters together. For a broad filter it shows
 up to five matching names and why their declarations were unavailable.
-Use an exact name to inspect one symbol. Multiple candidate addresses
+Use `recr --docs inspect` to look up symbols even when they have no
+usable declaration. Multiple candidate addresses
 mean the name is ambiguous. Conflicting declarations can occur even when
 the address is unique.
 Omit `-o` to append `.h` to the binary's filename. For a raw manifest
@@ -1074,9 +1082,73 @@ prototype for `min_int`, check what recr can read.
 
 ```sh
 recr --extract-gbf program@analysis.gpr program.gbf
+recr --inspect ./program program.gbf min_int
 recr --template ./program program.gbf min_int -o api.h
 ```
 
 An older snapshot can still match the binary's SHA-256. Extract again
 after adopting edits. If MCP is unavailable, use Ghidra's CodeBrowser
 or `analyzeHeadless` and follow the same save and extraction steps.
+
+## Inspect symbols
+
+Use --inspect to check exported names, addresses and hook entries before writing C.
+
+```sh
+recr --inspect ./program program.gbf 0x4ae0 main read 'global_*'
+recr --inspect ./program program@analysis.gpr min_int --json
+recr --inspect ./program functions.xml min_int
+recr --inspect firmware.yaml original counter
+```
+
+Supply one or more case-sensitive names, quoted shell patterns or exact
+addresses in decimal or `0x` hexadecimal. Use the final component of a
+qualified name. Each glob shows up to 50 matches in name and address
+order and reports how many were omitted. Exact queries have no such limit.
+
+Use ELF link-time, PE preferred or raw mapped addresses. For example,
+if Ghidra loaded a zero-based PIE at `0x100000`, query `0x4ae0` for
+Ghidra's `0x104ae0`. See `recr --docs pie`. An address inside a function
+does not select its entry. A symbol at that address can match separately.
+
+### Read the table
+
+- **Name and kind** identify a function, a verified PLT entry, another
+  symbol or an absent match. A label alone cannot define a hook.
+  If a name is absent, check the selected save and refresh stale
+  snapshots before editing Ghidra. Generated function names work as-is.
+- **Address and Ghidra** show the address used by recr and its counterpart
+  in Ghidra. A standalone raw manifest has no Ghidra column value.
+  A separate target identifies the body reached through a saved thunk.
+  Each body range includes its start and excludes its end.
+- **Hook** shows `@` when the ordinary entry checks pass. `@@` means
+  only the forced checks passed. Review the reason and all paths into
+  the entry window before using an override. An ambiguous name can
+  require an explicit `--hook-entry` as well. A dash means no passing
+  hook was found. See `recr --docs hooks`.
+- **Prototype** can be missing even for a passing entry. Verify the ABI
+  and write a matching marked definition or commit the type in Ghidra.
+  Unsupported prototypes and missing raw manifest declarations block
+  hooking. See `recr --docs template` for import declarations.
+
+Inspection checks each candidate independently. It skips hook compilation,
+compaction, trampoline placement and output generation. Reference scans
+can still build and cache optional CUDA or RISC-V helpers. Use `--template`
+for a reusable header and `--plan` to check the actual combination of
+hooks, compiler flags, references and available space.
+
+### Use JSON in an agent or script
+
+Add `--json` to write one object to stdout. It identifies the binary and
+metadata file, lists `entries` in query order and records omitted counts
+by pattern in `omitted`. Addresses are integers. Each entry includes its
+`query`, `name`, `kind`, `address`, `ghidra_address`, resolved `target`
+and `ranges`. Check `declaration` and `import_error` for ordinary imports.
+For a hook, check `prototype`, `hook_declaration`, `hook`, `hook_entry`
+and the half-open patch `window`. Fields without a value are null or
+empty. Each populated `normal_error` or `forced_error` provides a short
+`reason` and the full `diagnostic`.
+
+A successful report exits zero even when individual queries are absent
+or rejected. Check each result. Invalid inputs or options fail the
+command and write diagnostics to stderr.

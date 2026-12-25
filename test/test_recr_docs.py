@@ -58,6 +58,7 @@ def test_page_lookup(words: list[str], capsys: pytest.CaptureFixture[str]) -> No
 
 @pytest.mark.parametrize(("query", "title"), [
     ("plan", "Build plans"),
+    ("inspect", "Inspect symbols"),
     ("template", "Template headers"),
     ("project", "Saved projects and databases"),
     ("ghidra project", "Saved projects and databases"),
@@ -88,8 +89,10 @@ def test_reproducible_build_workflow(capsys: pytest.CaptureFixture[str]) -> None
     assert ".gbf for reproducible builds" in _show(capsys, "--docs")
     quickstart = _show(capsys, "--docs", "quickstart")
     assert "recr --extract-gbf program@analysis.gpr program.gbf" in quickstart
-    for prefix in ("recr --template", "recr --plan", "recr"):
+    for prefix in ("recr --inspect", "recr --template", "recr --plan", "recr"):
         assert f"{prefix} ./program program.gbf" in quickstart
+    assert "--inspect INPUT [EXPORT] SYMBOL ... [--json]" in help_text
+    assert "recr --inspect ./program program.gbf 0x4ae0" in _show(capsys, "--docs", "inspect")
     tracking = _show(capsys, "--docs", "makefile")
     assert "version control" in tracking and "SHA-256" in tracking
     assert "recr --docs project" in _show(capsys, "--docs", "xml")

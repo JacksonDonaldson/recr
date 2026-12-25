@@ -76,6 +76,13 @@ def test_call_split_pie(tmp_path: Path, capsys, cold_first: bool, mode: str) -> 
             params = "int value" if name == "helper" else "void"
             ET.SubElement(fn, "TYPEINFO_CMT").text = f"int {name}({params})"
     ET.ElementTree(root).write(xml)
+    if mode == "original":
+        assert main(["--inspect", "--json", str(binary), str(xml), hex(entry)]) == 0
+        row, = json.loads(capsys.readouterr().out)["entries"]
+        assert row["name"] == "helper" and row["ghidra_address"] == entry + bias
+        assert row["hook"] == "@@" and row["window"][0] == entry + 4
+        assert row["normal_error"]["reason"] == "ghidra-noncontiguous-function"
+        assert len(row["ranges"]) == 2 and row["ranges"][int(cold_first)][0] == entry
     hook.write_text({
         "direct": "int @caller(void) { return helper(0) + helper(1); }",
         "indirect": "int @caller(void) { int (*volatile f)(int) = helper; return f(0) + f(1); }",
@@ -154,6 +161,16 @@ def test_invalid_split_import(tmp_path: Path, capsys, options: dict, detail: str
         if command[0] == "--plan":
             assert not json.loads(result.out)["success"]
         assert all(p.read_bytes() == b"previous" for p in (output, receipt, header))
+
+
+def test_inspect_invalid_split_without_prototype(tmp_path: Path, capsys) -> None:
+    manifest, xml, _ = _raw(tmp_path, entry=0x1041)
+    xml.write_text(xml.read_text().replace("<TYPEINFO_CMT>int helper(void)</TYPEINFO_CMT>", ""))
+    assert main(["--inspect", str(manifest), str(xml), "helper", "--json"]) == 0
+    row, = json.loads(capsys.readouterr().out)["entries"]
+    assert "start of a body range" in row["import_error"]
+    assert row["prototype"] == "missing" and row["hook"] is None
+    assert row["forced_error"]["reason"] == "invalid-extent"
 
 
 @pytest.mark.parametrize("codezipless", [False, True])

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shlex
 import subprocess
 import xml.etree.ElementTree as ET
@@ -325,7 +326,7 @@ def test_outline_elfv2_global_and_local_entries(name, tmp_path):
 
 @pytest.mark.parametrize("name", ["ppc64", "ppc64le"])
 @pytest.mark.parametrize("separate", [False, True])
-def test_local_and_global_entries_share_hook(name, tmp_path, separate):
+def test_local_and_global_entries_share_hook(name, tmp_path, separate, capsys):
     source = _PROGRAM.replace("bl transform", """
         lis 12, transform@ha
         addi 12,12,transform@l
@@ -358,6 +359,11 @@ def test_local_and_global_entries_share_hook(name, tmp_path, separate):
             ET.SubElement(node, "RETURN_TYPE", DATATYPE="int")
             ET.SubElement(node, "REGISTER_VAR", DATATYPE="int", NAME="value", REGISTER="r3")
     ET.ElementTree(root).write(xml)
+    assert main(["--inspect", str(elf), str(xml), "transform", "--json"]) == 0
+    row, = json.loads(capsys.readouterr().out)["entries"]
+    assert row["address"] == entry and row["target"] == entry + (8 if separate else 0)
+    assert row["ranges"] == [[row["target"], entry + 20]]
+    assert row["window"] == [entry + 8, entry + 12]
     hook, output = tmp_path / "test.re.c", tmp_path / "out"
     hook.write_text("int @transform(int value) { return transform(value) + 7; }")
     assert main([str(elf), str(xml), str(hook), "--cc", shlex.join(compiler(name)), "-o", str(output)]) == 0

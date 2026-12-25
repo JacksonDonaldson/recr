@@ -282,6 +282,21 @@ def test_thunk_entry_selection(program, tmp_path: Path, capsys) -> None:
     assert out.read_bytes() != before[0]
 
 
+def test_inspect_thunk_candidates(program, tmp_path: Path, capsys) -> None:
+    args = ["--inspect", "--json", str(tmp_path / "input"), "input@saved.gpr", "alias"]
+    assert recr.main(args) == 0
+    entry, = json.loads(capsys.readouterr().out)["entries"]
+    assert entry["target"] == program.body and entry["address"] == program.alias
+    assert entry["hook"] == "@" and entry["window"][0] == program.body
+    program.symbols[4]["Name"] = "alias"
+    assert recr.main(args) == 0
+    first, second = json.loads(capsys.readouterr().out)["entries"]
+    assert first["target"] == program.body and second["target"] == program.other
+    for row in (first, second):
+        assert row["normal_error"]["reason"] == "ambiguous-name" and row["hook"] == "@@"
+        assert row["hook_entry"] == f"alias={row['address']:#x}"
+
+
 def test_thunk_refuses_duplicate_hooks_and_interior_reference(program, tmp_path: Path, capsys) -> None:
     hook = "int @alias(void) { return 4; }"
     program.tables["TO REFS"][(1 << 60) + program.body] = {"Ref Data": b""}

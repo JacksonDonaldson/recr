@@ -167,6 +167,9 @@ Run the listed end-to-end targets with `make -C test <target>`.
   A final unconditional direct call to a Ghidra No Return function, including
   through a saved thunk, can end an extent. Join errors identify the failing
   gap or instruction. Reference errors include known sources, kinds and owners.
+- `recr --inspect` reports exported symbols, address translations, prototypes
+  and individual hook entry checks as a table or JSON. Use names, address
+  queries or bounded globs. It skips hook compilation and placement.
 - `recr --template` writes reusable C declarations with optional name or glob
   filters. A `.re.c` file before the filters supplies missing Ghidra hook
   prototypes. Unmatched filters are reported together. Templates, plans and
