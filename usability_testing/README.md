@@ -1,7 +1,7 @@
 # Testing how agents use recr
 
 Can an agent use the current checkout of recr to modify an executable and
-leave a reproducible build from a terse request? Each invocation runs one task
+leave a reproducible build from a terse request? Each trial runs one task
 in a new rootless Podman container. The runner records the attempt. Grading
 and replay are future work.
 
@@ -20,14 +20,47 @@ file or key is missing or blank. Live runs incur OpenRouter charges.
 
 ```sh
 cd usability_testing
-python run.py --agent deepseek-flash --test temperature
-python run.py --agent deepseek-flash --test scoreboard
+python run.py --test temperature
+python run.py --agent mistral-nano --test scoreboard
 python run.py --agent deepseek-flash --test wordcount --timeout 1800
 ```
 
-The default and currently only agent is [DeepSeek Flash](https://openrouter.ai/deepseek/deepseek-flash)
-through OpenRouter, pinned to `deepseek/deepseek-v4.1-flash-1214` for comparison
-across runs. The runner downloads and checks the OpenCode 2.5.1 Linux client
+Use `--agent` to select an OpenRouter model. Omitting it selects
+`deepseek-flash`, pinned to the December 14 release for comparison across runs.
+
+| `--agent` | OpenRouter model |
+| --- | --- |
+| `deepseek-flash` | [`deepseek/deepseek-v4.1-flash-1214`](https://openrouter.ai/deepseek/deepseek-v4.1-flash-1214) |
+| `hy-flash` | [`tencent/hy4.1-flash`](https://openrouter.ai/tencent/hy4.1-flash) |
+| `muse-ember` | [`meta/muse-ember-1.1`](https://openrouter.ai/meta/muse-ember-1.1) |
+| `mistral-nano` | [`mistralai/mistral-5-nano`](https://openrouter.ai/mistralai/mistral-5-nano) |
+| `mistral-flash` | [`mistralai/mistral-5-flash`](https://openrouter.ai/mistralai/mistral-5-flash) |
+| `solar-mini` | [`upstage/solar-mini-4-5`](https://openrouter.ai/upstage/solar-mini-4-5) |
+| `mimo-flash` | [`xiaomi/mimo-v2.6-flash`](https://openrouter.ai/xiaomi/mimo-v2.6-flash) |
+
+## Run trials in parallel
+
+From `usability_testing/`, use a test name, an agent alias, or `all` as a
+Make target. Each pair runs once, even when targets overlap.
+
+```sh
+make wordcount      # All seven models on wordcount
+make mistral-nano   # Mistral Nano on all three tests
+make all            # All 21 trials
+make -j2 all        # Limit concurrency to two trials
+make -n all         # Preview the commands without running trials
+```
+
+Bare `make` lists the available targets. GNU Make runs up to four trials
+at once by default. Each guest can use two CPUs and 6 GiB of memory.
+Trials share a lock while staging inputs, fetching OpenCode and building
+the image. Each session gets its own container and run directory.
+If a trial fails or times out, Make continues the remaining trials and
+returns a nonzero exit status.
+
+## Trial setup
+
+The runner downloads and checks the OpenCode 2.5.1 Linux client
 on first use and caches it under `.cache/`. Before starting the session timer,
 Podman builds the [trial image](image/Containerfile) from a pinned Debian
 trixie-slim base. The first build downloads Ghidra 12.2 (about 570 MB) and
@@ -105,6 +138,7 @@ below without executing untrusted output on the host.
 | Path | Contents |
 | --- | --- |
 | `run.json` | Exact prompt, input hashes, recr version and wheel SHA-256, model, image, timing, token usage, cost, runner status and output presence |
+| `inputs/` | Trial-specific copies of staged files, empty for wordcount |
 | `recr-*.whl` | The exact local package installed for the trial |
 | `activity.log` | Timestamped OpenCode thinking blocks, summaries, progress messages, tool descriptions, search queries, commands, errors and final response |
 | `events.jsonl` | Timestamped OpenCode events including tool results, step usage and displayed thinking blocks |
@@ -134,8 +168,9 @@ python -m pytest -q smoke.py
 ```
 
 These opt-in checks run real OpenCode and Podman with a simulated model
-response. They check headless Ghidra analysis of `/usr/bin/wc` with networking
-disabled, local wheel packaging and installation, initial files, activity
+response. They check Make target selection and parallel execution, model
+selection for every agent, headless Ghidra analysis of `/usr/bin/wc` with
+networking disabled, local wheel packaging and installation, initial files, activity
 capture, artifact collection, and cleanup after setup failure or timeout.
 The web search check makes a live query for the GNU
 `wc` manual. Use `-k 'not websearch'` to omit that query. These tests require

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import json
 import os
@@ -25,7 +26,15 @@ from gateway import RequestUsage, gateway
 ROOT = Path(__file__).resolve().parent
 RUNS = ROOT / "runs"
 TESTS = ROOT / "tests"
-AGENTS = {"deepseek-flash": "deepseek/deepseek-v4.1-flash-1214"}
+AGENTS = {
+    "deepseek-flash": "deepseek/deepseek-v4.1-flash-1214",
+    "hy-flash": "tencent/hy4.1-flash",
+    "muse-ember": "meta/muse-ember-1.1",
+    "mistral-nano": "mistralai/mistral-5-nano",
+    "mistral-flash": "mistralai/mistral-5-flash",
+    "solar-mini": "upstage/solar-mini-4-5",
+    "mimo-flash": "xiaomi/mimo-v2.6-flash",
+}
 VERSION = "2.5.1"
 DIGEST = "44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def"
 HANDOFF = (
@@ -199,16 +208,24 @@ def execute(container: str, run: Path, model: str, prompt: str, timeout: int, po
 def trial(agent: str, task: Path, timeout: int, key: str) -> Path:
     if podman("info", "--format", "{{.Host.Security.Rootless}}") != "true":
         raise RuntimeError("Use rootless Podman")
-    inputs = build(task)
-    executable = client()
-    image = trial_image()
     model = AGENTS[agent]
     prompt = (task / "prompt.txt").read_text().strip() + "\n" + HANDOFF
-    now = datetime.now(timezone.utc)
-    started = monotonic()
-    name = f"{now:%Y%m%dT%H%M%SZ}-{agent}-{task.name}-{uuid.uuid4().hex[:8]}"
-    run = RUNS / name
-    run.mkdir(parents=True, mode=0o700)
+    # Parallel trials share the staged executables, client download and image tag.
+    cache = ROOT / ".cache"
+    cache.mkdir(exist_ok=True)
+    with (cache / "setup.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        staged = build(task)
+        executable = client()
+        image = trial_image()
+        now = datetime.now(timezone.utc)
+        started = monotonic()
+        name = f"{now:%Y%m%dT%H%M%SZ}-{agent}-{task.name}-{uuid.uuid4().hex[:8]}"
+        run = RUNS / name
+        run.mkdir(parents=True, mode=0o700)
+        # A forced rebuild in the next trial can replace the staged files.
+        (run / "inputs").mkdir()
+        inputs = [Path(shutil.copy2(path, run / "inputs")) for path in staged]
     print(run, flush=True)
     record = {
         "test": task.name, "agent": agent, "model": model, "opencode": VERSION, "image": image,

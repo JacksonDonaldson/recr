@@ -9,6 +9,7 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 import time
 from urllib.request import Request, urlopen
 from zipfile import ZipFile
@@ -18,16 +19,20 @@ import pytest
 import gateway
 import run
 
+DEEPSEEK = "deepseek/deepseek-v4.1-flash-1214"
+
 
 class Reply(io.BytesIO):
     status = 200
     headers = {"Content-Type": "text/event-stream"}
 
 
-def fake_model(request: Request, timeout: int, *, search: bool = False) -> Reply:
+def fake_model(
+    request: Request, timeout: int, *, model: str = DEEPSEEK, search: bool = False,
+) -> Reply:
     assert request.get_header("Authorization") == "Bearer test-only"
     data = json.loads(request.data)
-    assert data["model"] == run.AGENTS["deepseek-flash"]
+    assert data["model"] == model
     call = data.get("tools") and not any(m["role"] == "tool" for m in data["messages"])
     command = "ls -A > initial; recr --docs all > guide; cp /usr/bin/wc patched; echo hello > build.sh"
     tool = {
@@ -86,6 +91,48 @@ def test_gateway_usage(monkeypatch: pytest.MonkeyPatch) -> None:
                 assert response.read() == expected
     assert [request.total_tokens for request in requests] == [18, 7, None]
     assert [request.cost for request in requests] == [Decimal("0.002"), 0, None]
+
+
+@pytest.mark.parametrize("goals", [
+    ["temperature"], ["mistral-nano"], ["all"], ["wordcount", "hy-flash"],
+])
+def test_make_selection(goals: list[str]) -> None:
+    commands = subprocess.check_output(
+        ["make", "--no-print-directory", "-n", *goals, f"PYTHON={sys.executable}"], cwd=run.ROOT, text=True,
+    )
+    expected = [
+        f"{sys.executable} run.py --agent {agent} --test {task.parent.name}"
+        for task in run.TESTS.glob("*/prompt.txt") for agent in run.AGENTS
+        if "all" in goals or agent in goals or task.parent.name in goals
+    ]
+    assert sorted(commands.splitlines()) == sorted(expected)
+
+
+def test_make_parallel_failure(tmp_path: Path) -> None:
+    task = tmp_path / "tests" / "sample"
+    task.mkdir(parents=True)
+    (task / "prompt.txt").touch()
+    (tmp_path / "run.py").write_text("""
+from pathlib import Path
+import sys
+import time
+
+AGENTS = ["first", "second", "third", "fourth", "fifth"]
+if __name__ == "__main__":
+    agent = sys.argv[2]
+    Path(agent + ".started").touch()
+    deadline = time.monotonic() + 5
+    while len(list(Path().glob("*.started"))) < 2:
+        assert time.monotonic() < deadline, "Trials ran serially"
+        time.sleep(0.01)
+    Path(agent + ".finished").touch()
+    sys.exit(agent == "first")
+""")
+    result = subprocess.run(
+        ["make", "-f", str(run.ROOT / "Makefile"), "sample", f"PYTHON={sys.executable}"], cwd=tmp_path,
+    )
+    assert result.returncode != 0
+    assert len(list(tmp_path.glob("*.finished"))) == 5
 
 
 def test_trial_image() -> None:
@@ -166,18 +213,42 @@ def test_activity_includes_display_events(tmp_path: Path) -> None:
     assert not (tmp_path / "thinking.log").exists()
 
 
-@pytest.mark.parametrize("task", ["wordcount", "temperature", "scoreboard"])
-def test_sandbox(task: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(gateway, "urlopen", fake_model)
+@pytest.mark.parametrize("task, agent, model", [
+    ("wordcount", "deepseek-flash", DEEPSEEK),
+    ("temperature", "deepseek-flash", DEEPSEEK),
+    ("scoreboard", "deepseek-flash", DEEPSEEK),
+    ("wordcount", "hy-flash", "tencent/hy4.1-flash"),
+    ("wordcount", "muse-ember", "meta/muse-ember-1.1"),
+    ("wordcount", "mistral-nano", "mistralai/mistral-5-nano"),
+    ("wordcount", "mistral-flash", "mistralai/mistral-5-flash"),
+    ("wordcount", "solar-mini", "upstage/solar-mini-4-5"),
+    ("wordcount", "mimo-flash", "xiaomi/mimo-v2.6-flash"),
+])
+def test_sandbox(task: str, agent: str, model: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gateway, "urlopen", partial(fake_model, model=model))
     monkeypatch.setattr(run, "RUNS", tmp_path)
-    result = run.trial("deepseek-flash", run.TESTS / task, 60, "test-only")
+    monkeypatch.setattr(run, "api_key", lambda: "test-only")
+    args = ["run.py", "--test", task, "--timeout", "60"]
+    if agent != "deepseek-flash" or task != "wordcount":
+        args.extend(["--agent", agent])
+    monkeypatch.setattr(sys, "argv", args)
+    assert run.main() == 0
+    result, = tmp_path.iterdir()
     record = json.loads((result / "run.json").read_text())
+    assert record["agent"] == agent
+    assert record["model"] == model
     assert record["status"] == "finished"
     assert record["total_tokens"] == 360  # Conversation title, tool call and final response.
     assert record["total_cost"] == 0.0003
     assert list(record).index("total_cost") == list(record).index("total_tokens") + 1
     assert record["requests_without_usage"] == 0
     assert record["duration_seconds"] > 0
+    inputs = result / "inputs"
+    assert sorted(p.name for p in inputs.iterdir()) == ([] if task == "wordcount" else [task])
+    if task != "wordcount":
+        assert not (inputs / task).samefile(run.TESTS / task / "build" / task)
+        assert record["inputs"] == {task: hashlib.sha256((inputs / task).read_bytes()).hexdigest()}
+        assert (result / "workspace" / task).read_bytes() == (inputs / task).read_bytes()
     wheel, = result.glob("recr-*.whl")
     assert wheel.name.startswith(f"recr-{record['recr_version']}-")
     assert record["recr_sha256"] == hashlib.sha256(wheel.read_bytes()).hexdigest()
