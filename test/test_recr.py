@@ -966,7 +966,7 @@ def test_hook_uses_zig_pointers_and_a_c_aggregate(tmp_path, capsys, matching_lay
 @pytest.mark.parametrize(("mode", "diagnostic"), [
     pytest.param("forced", None, id="forced-live-gap"),
     pytest.param("normal", "Use @@transform", id="requires-force"),
-    pytest.param("short", "within its first range", id="first-range-too-short"),
+    pytest.param("short", "within its entry range", id="first-range-too-short"),
     pytest.param("partial", "extends past the function end", id="partial-instruction-in-first-range"),
     pytest.param("gap-reference", "into its entry window", id="gap-jumps-into-the-patch"),
     pytest.param("raw", None, id="raw-xml"),

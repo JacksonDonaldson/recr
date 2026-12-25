@@ -63,9 +63,8 @@ def _placement_error(
     possible = Space(
         region for function, regions in ranges
         if function.start_address not in protected
-        and (not hook.body_ranges or
-             function.start_address >= hook.body_ranges[-1][1] or
-             function.start_address + function.length <= hook.body_ranges[0][0])
+        and not any(function.start_address < hi and lo < function.start_address + function.length
+                    for lo, hi in hook.preserved_ranges)
         and not (
             continuation is not None
             and function.start_address <= continuation < function.start_address + function.length
@@ -123,7 +122,7 @@ def _audit(binary: Path, xml: Path) -> list[Entry]:
         entry = Entry(function.name, function.start_address)
         split = split_functions.get(id(function))
         if split is not None:
-            entry.normal = _split_hook_error(function.name.rpartition("::")[2], split.join_error)
+            entry.normal = _split_hook_error(function.name.rpartition("::")[2], split)
             entry.export_address = split_addresses.get((function.start_address, function.name))
         entries.append(entry)
         try:

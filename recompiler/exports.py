@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import chain
 from pathlib import Path
@@ -14,8 +14,10 @@ import xml.etree.ElementTree as ET
 from elftools.common.exceptions import ELFError
 from elftools.elf.elffile import ELFFile
 
+from binary.binary import Binary
 from binary.pe import PE
 from ir import Function
+from isa import create_isa
 from parsers.base import UNKNOWN_FILE_OFFSET, ParseError, SplitFunction
 from parsers.ghidra_db import SavedProgram
 from parsers.ghidra_xml import _parse_hex, is_switch_case
@@ -76,6 +78,9 @@ class Exports:
     reference_details: dict[int, list[tuple[int | None, str]]] = field(default_factory=dict)
     bodies: Sequence[Function] = ()
     split_functions: Sequence[SplitFunction] = ()
+    conflicting_declarations: set[str] = field(default_factory=set)
+    split_import_errors: dict[int, str] = field(default_factory=dict)
+    thunk_edges: dict[int, int] = field(default_factory=dict)
 
     def source_owner(self, source: int) -> str:
         """Identify the containing body without claiming gaps in split functions."""
@@ -111,16 +116,107 @@ class Exports:
             if declaration.assumptions:
                 self.hook_type_assumptions[key] = declaration.assumptions
 
+    def validate_split_imports(self, image: Binary | None) -> None:
+        """Check the exported entry independently of which fragment sorts first."""
+        if not self.split_functions:
+            return
+        isa = create_isa(self.target.isa) if image is not None else None
+        for split in self.split_functions:
+            entry = split.function.start_address
+            ranges = split.hook_ranges
+            reason = ""
+            end = next((hi for lo, hi in ranges if lo == entry), None)
+            if end is None:
+                reason = "entry is not the start of a body range"
+            elif any(hi > lo for (_, hi), (lo, _) in zip(ranges, ranges[1:])):
+                reason = "body ranges overlap"
+            elif entry % self.target.alignment:
+                reason = f"entry requires {self.target.alignment}-byte alignment"
+            elif not any(s.flags & 1 and s.start <= entry < end <= s.start + s.size for s in self.segments):
+                reason = "entry range is outside file-backed executable memory"
+            elif isa is not None and image is not None:
+                try:
+                    length = isa.decode_flows(image, entry).length
+                except (ValueError, NotImplementedError) as exc:
+                    reason = f"cannot decode the first instruction. {exc}"
+                else:
+                    if entry + length > end:
+                        reason = f"first instruction extends past the entry range ending at {end:#x}"
+            if reason:
+                self.split_import_errors[entry] = (
+                    f"cannot import split function {split.function.name!r} at {entry:#x}. {reason}"
+                )
+
+        self.filter_split_declarations()
+
+    def filter_split_declarations(self) -> None:
+        """Labels and raw manifest aliases must respect rejected entries too."""
+        if not self.split_import_errors:
+            return
+        for name, values in self.addresses.items():
+            if len(values) == 1 and self._split_import_error(next(iter(values))):
+                self.declarations.pop(name, None)
+
+    def import_path(self, entry: int) -> Iterator[int]:
+        """Ordinary calls execute each local thunk on the way to the body."""
+        seen = set()
+        while entry not in seen:
+            yield entry
+            if entry not in self.thunk_edges:
+                break
+            seen.add(entry)
+            entry = self.thunk_edges[entry]
+
+    def _split_import_error(self, entry: int) -> str | None:
+        for address in self.import_path(entry):
+            if address in self.split_import_errors:
+                return self.split_import_errors[address]
+        return None
+
     def address(self, name: str, *, ignored_entry: int | None = None) -> int:
         values = self.addresses.get(name, set())
         if ignored_entry is not None:
             values = values - {ignored_entry}
-        if not values:
-            raise ValueError(f"undefined exported symbol {name!r}. Check that it has an address in the export or raw manifest")
         if len(values) != 1:
+            raise ValueError(self._address_error(name, values))
+        entry, = values
+        if error := self._split_import_error(entry):
+            raise ValueError(error)
+        return entry
+
+    def _address_error(self, name: str, values: set[int]) -> str:
+        if values:
             candidates = ", ".join(f"{address:#x}" for address in sorted(values))
-            raise ValueError(f"ambiguous exported symbol {name!r}. Candidate addresses are {candidates}")
-        return next(iter(values))
+            return f"ambiguous exported symbol {name!r}. Candidate addresses are {candidates}"
+        return f"undefined exported symbol {name!r}. Check that it has an address in the export or raw manifest"
+
+    def declaration_error(self, name: str, *, manifest: bool) -> str:
+        """Explain why a known name has no reusable import declaration."""
+        values = self.addresses.get(name, set())
+        if len(values) != 1:
+            return self._address_error(name, values)
+        address, = values
+        if error := self._split_import_error(address):
+            return error
+        label = f"{name!r} at {address:#x}"
+        if manifest:
+            return f"Raw manifest has no declaration for {label}. Add a C declaration to its 'declaration' field"
+        if name in self.conflicting_declarations:
+            return f"Ghidra has conflicting declarations for {label}. Check the types recorded for this name"
+        body = self.thunk_targets.get(address) if self.thunk_targets else None
+        key = name, body.start_address if body is not None else address
+        if key in self.missing_hook_prototypes:
+            return (
+                f"Ghidra has no committed prototype for {label}. Use Commit Params/Return or pass "
+                "hooks.re.c before the filters for a marked hook. See recr --docs template"
+            )
+        if convention := self.unsupported_hook_conventions.get(key):
+            return f"{label} uses unsupported i386 calling convention {convention!r}"
+        if signature := self.unsupported_hook_prototypes.get(key):
+            return f"Recr cannot translate the exported signature {signature!r} for {label}"
+        if self.functions.get(name):
+            return f"No usable prototype for {label}. Check the calling convention, parameter storage and types"
+        return f"No usable declaration for {label}. Check the data type or import prototype in Ghidra"
 
 
 def _formal_type(text: str, types: GhidraTypes, metadata: ET.Element | None) -> CType | None:
@@ -252,7 +348,8 @@ def _signature(
 
 def read_exports(
     binary: Path, xml: Path, functions: list[Function], *, bias: int = 0,
-    pe: PE | None = None, split_functions: Sequence[SplitFunction] = (), saved: SavedProgram | None = None,
+    pe: PE | None = None, image: Binary | None = None, split_functions: Sequence[SplitFunction] = (),
+    saved: SavedProgram | None = None,
 ) -> Exports:
     if pe is not None:
         target = replace(
@@ -261,7 +358,8 @@ def read_exports(
         )
         segments = [Segment(s.address, s.file_size, s.size, s.flags) for s in pe.sections]
         return read_ghidra_exports(
-            xml, functions, segments, target, bias=bias, saved=saved, dll_imports=pe.imports[0], split_functions=split_functions,
+            xml, functions, segments, target, bias=bias, saved=saved, image=pe,
+            dll_imports=pe.imports[0], split_functions=split_functions,
         )
     with binary.open("rb") as stream:
         try:
@@ -286,8 +384,10 @@ def read_exports(
             start = segment["p_vaddr"]
             if segment["p_type"] == "PT_LOAD":
                 segments.append(Segment(start, segment["p_filesz"], segment["p_memsz"], segment["p_flags"]))
+    if split_functions and image is None:
+        image = Binary(binary)
     return read_ghidra_exports(
-        xml, functions, segments, target, imports=imports, bias=bias,
+        xml, functions, segments, target, imports=imports, bias=bias, image=image,
         split_functions=split_functions, plt_hooks=plt_hooks, saved=saved,
     )
 
@@ -295,7 +395,7 @@ def read_exports(
 def read_ghidra_exports(
     xml: Path, functions: list[Function], segments: list[Segment], target: Target,
     *, imports: dict[str, set[int]] | None = None,
-    program: ET.Element | None = None, saved: SavedProgram | None = None,
+    image: Binary | None = None, program: ET.Element | None = None, saved: SavedProgram | None = None,
     bias: int = 0, dll_imports: dict[str, set[int]] | None = None,
     split_functions: Sequence[SplitFunction] = (),
     plt_hooks: dict[tuple[str, int], x86.PltHook] | None = None,
@@ -309,7 +409,7 @@ def read_ghidra_exports(
         try:
             return database_exports(
                 saved, functions, segments, target, bias=bias, split_functions=split_functions,
-                imports=imports, plt_hooks=plt_hooks, dll_imports=dll_imports,
+                imports=imports, plt_hooks=plt_hooks, dll_imports=dll_imports, image=image,
             )
         except (KeyError, TypeError, AttributeError, IndexError) as exc:
             raise ParseError(f"invalid saved Ghidra declaration in {xml}. {exc}") from exc
@@ -352,15 +452,12 @@ def read_ghidra_exports(
         choices = prototypes[name]
         choices[declaration] = choices.get(declaration, frozenset()) | datatype.assumptions
 
-    split_entries = {id(split.function) for split in split_functions}
     for function in chain(functions, (split.function for split in split_functions)):
         name = function.name.rpartition("::")[2]
         if not IDENTIFIER.fullmatch(name):
             continue
         by_name[name].append(function)
-        split = id(function) in split_entries
-        if not split:
-            addresses[name].add(function.start_address)
+        addresses[name].add(function.start_address)
         node = named_function_nodes.get((function.start_address, function.name), function_nodes.get(function.start_address))
         if node is None:
             raise ValueError(f"no typed entry for {function.name!r} at {function.start_address:#x} in {xml}")
@@ -386,8 +483,6 @@ def read_ghidra_exports(
         elif not _RUNTIME_VALUE_RESULT.fullmatch(name) and not (target.bits == 32 and _WIDE_ATOMIC.fullmatch(name)):
             # Keep the runtime helper ABI checks in _signature even when the formal type is absent.
             missing_hook_prototypes.add(key)
-        if split:
-            continue
         declaration = hook_declaration if thiscall else _signature(name, node, definition, types) or hook_declaration
         if declaration:
             add_prototype(name, _declare(name, declaration), declaration)
@@ -474,6 +569,7 @@ def read_ghidra_exports(
     result = Exports(
         by_name, addresses, declarations, segments, reference_addresses, target,
         reference_details=dict(details), bodies=functions, split_functions=split_functions,
+        conflicting_declarations={name for name, choices in prototypes.items() if len(choices) > 1},
         function_declarations=function_declarations,
         unsupported_hook_conventions=unsupported_hook_conventions,
         missing_hook_prototypes=missing_hook_prototypes,
@@ -483,4 +579,5 @@ def read_ghidra_exports(
         plt_hooks=plt_hooks,
     )
     result.add_plt_hooks(external_types)
+    result.validate_split_imports(image)
     return result

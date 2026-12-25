@@ -176,7 +176,7 @@ def test_forced_hook_recovers_a_thumb_tag_in_the_first_halfword(firmware, tmp_pa
         assert _run(output) == 17
     else:
         assert main([str(elf), str(xml), str(source), "-o", str(output)]) == 1
-        assert "within its first range" in capsys.readouterr().err
+        assert "within its entry range" in capsys.readouterr().err
         assert not output.exists()
 
 

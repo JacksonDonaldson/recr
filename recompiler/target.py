@@ -17,6 +17,11 @@ PPC_MACHINES = ("EM_PPC", "EM_PPC64")
 X86_MACHINES = ("EM_386", "EM_X86_64")
 
 
+class LoadTimeRelocationError(ValueError):
+    def __init__(self) -> None:
+        super().__init__("requires a load-time relocation in a position-independent ELF")
+
+
 @dataclass(frozen=True)
 class Target:
     isa: str

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from hashlib import sha256
+import json
 from pathlib import Path
 import shlex
 import subprocess
@@ -68,6 +69,7 @@ def program(tmp_path: Path, monkeypatch, request) -> _Program:
         lea (%rbx,%rax), %edi
         mov $60, %eax
         syscall
+        .fill 5, 1, 0xcc
     alias:
         jmp middle
     middle:
@@ -261,12 +263,17 @@ def test_thunk_entry_selection(program, tmp_path: Path, capsys) -> None:
     hook = "int @@alias(void) { return alias() + 1; }"
     assert _build(tmp_path, hook) == 1
     assert "must match exactly one original function, found 2" in capsys.readouterr().err
+    assert recr.main(["--template", str(tmp_path / "input"), "input@saved.gpr", str(tmp_path / "hooks.re.c")]) == 1
+    template_error = capsys.readouterr().err
+    assert "Candidates are" in template_error and "--hook-entry" not in template_error
     assert _build(tmp_path, hook, "--hook-entry", f"alias={program.alias:#x}") == 0
     out, receipt = tmp_path / "out", tmp_path / "receipt"
     assert subprocess.run([out], timeout=5).returncode == 12
     before = out.read_bytes(), receipt.read_bytes()
     assert _build(tmp_path, hook, "--hook-entry", f"alias={program.alias + 1:#x}") == 1
-    assert "must match exactly one original function at" in capsys.readouterr().err
+    message = capsys.readouterr().err
+    assert "must match exactly one original function at" in message
+    assert f"at {program.alias:#x}" in message and f"at {program.other:#x}" in message
     assert (out.read_bytes(), receipt.read_bytes()) == before
     assert _build(tmp_path, hook, "--hook-entry", f"alias={program.other:#x}") == 0
     assert subprocess.run([out], timeout=5).returncode == 9
@@ -295,6 +302,7 @@ def test_thunk_refuses_duplicate_hooks_and_interior_reference(program, tmp_path:
 def test_thunk_chain(program, tmp_path: Path) -> None:
     saved = ghidra_db.read_program(tmp_path)
     assert saved.thunk_targets == {program.alias: program.body, program.middle: program.body}
+    assert saved.thunk_edges == {program.alias: program.middle, program.middle: program.body}
     assert saved.signatures["alias", program.alias] == 3
     program.symbols[3]["Address"] = 6 << 60
     with pytest.raises(ParseError, match="unsupported Ghidra thunk target address space"):
@@ -302,6 +310,7 @@ def test_thunk_chain(program, tmp_path: Path) -> None:
     program.symbols[3]["Address"] = 5 << 60
     saved = ghidra_db.read_program(tmp_path)
     assert not saved.thunk_targets
+    assert saved.thunk_edges == {program.alias: program.middle}
     assert saved.signatures["alias", program.alias] == 3
 
 
@@ -363,7 +372,55 @@ def test_thunk_uses_target_abi_checks(program, tmp_path: Path, capsys, flags: in
 def test_thunk_import_preserves_unrelated_duplicates(program, tmp_path: Path, capsys) -> None:
     program.symbols[4]["Name"] = "middle"
     assert _build(tmp_path, "int middle(void); int @body(void) { return middle(); }") == 1
-    assert "ambiguous exported symbol 'middle'" in capsys.readouterr().err
+    detail = f"ambiguous exported symbol 'middle'. Candidate addresses are {program.middle:#x}, {program.other:#x}"
+    assert detail in capsys.readouterr().err
+    assert recr.main(["--template", str(tmp_path / "input"), "input@saved.gpr", "middle"]) == 1
+    assert detail in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("committed", [True, False])
+def test_saved_split_import(program, tmp_path: Path, capsys, committed: bool) -> None:
+    cold = program.alias - 5
+    program.ranges[(1 << 60) + cold] = {"To": (1 << 60) + cold + 4, "Value": 4}
+    if not committed:
+        program.functions[4]["Flags"] = 0x20
+    header = tmp_path / "api.h"
+    template = ["--template", str(tmp_path / "input"), "input@saved.gpr", "-o", str(header)]
+    assert recr.main([*template, "oth*"]) == (0 if committed else 1)
+    if committed:
+        assert "extern int other(void);" in header.read_text()
+    else:
+        assert "no committed prototype" in capsys.readouterr().err
+    source = ("" if committed else "extern int other(void); ") + "int @body(void) { return other(); }"
+    assert _build(tmp_path, source, "--plan") == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["success"] and not report["trampolines"]
+    assert _build(tmp_path, source) == 0
+    assert subprocess.run([tmp_path / "out"], timeout=5).returncode == 27
+    outputs = [tmp_path / "out", tmp_path / "receipt"]
+    before = [path.read_bytes() for path in outputs]
+    reason = f"first range starts at {cold:#x}, away from entry {program.other:#x}"
+    assert _build(tmp_path, "int @other(void) { return 0; }") == 1
+    message = capsys.readouterr().err
+    assert reason in message and "Use @@other" in message
+    assert "cold block" in message and "recr --docs troubleshooting" in message
+    assert [path.read_bytes() for path in outputs] == before
+    assert _build(tmp_path, "int @@other(void) { return other() + 1; } int @body(void) { return other(); }") == 0
+    # A call to a hooked name from the extension resolves to its original.
+    assert subprocess.run([tmp_path / "out"], timeout=5).returncode == 27
+
+
+@pytest.mark.parametrize("key", [2, 3])
+def test_saved_split_thunk_import(program, tmp_path: Path, capsys, key: int) -> None:
+    cold = program.alias - 5
+    program.ranges[(1 << 60) + cold] = {"To": (1 << 60) + cold + 4, "Value": key}
+    source = "extern int alias(void); int @other(void) { return alias(); }"
+    assert _build(tmp_path, source, "-Werror=ghidra-noncontiguous-function") == 0
+    # Truncate the intermediate JMP or terminal MOV by one byte.
+    start, size = (program.middle, 2) if key == 2 else (program.body, 5)
+    program.ranges[(1 << 60) + start]["To"] = (1 << 60) + start + size - 2
+    assert _build(tmp_path, source) == 1
+    assert "first instruction extends past" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(("target", "message"), [(1, "circular"), (6, "missing Ghidra thunk target")])

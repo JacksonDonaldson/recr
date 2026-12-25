@@ -18,7 +18,7 @@ from isa.riscv.encoding import UPPER, relative_immediate
 from isa.x86_64 import X86ISA
 from recompiler import aarch64, arm, coff, powerpc, riscv
 from recompiler.growth import Growth
-from recompiler.target import PPC_MACHINES, X86_64, Target
+from recompiler.target import PPC_MACHINES, X86_64, LoadTimeRelocationError, Target
 
 
 _I386_RELOCATION_NAMES = {value: name for name, value in ENUM_RELOC_TYPE_i386.items()}
@@ -49,9 +49,14 @@ class Relocation:
     symbol: Symbol
     addend: int
 
-    def describe(self, section: Section, kind: str) -> str:
+    def describe(self, section: Section, kind: str, sections: dict[int, Section] | None = None) -> str:
         symbol = self.symbol
-        name = f"symbol {symbol.name!r}" if symbol.name else f"section {symbol.section} at offset {symbol.offset:#x}"
+        if symbol.name:
+            name = f"symbol {symbol.name!r}"
+        elif sections and isinstance(symbol.section, int) and symbol.section in sections:
+            name = f"section {sections[symbol.section].name} at offset {symbol.offset:#x}"
+        else:
+            name = f"section {symbol.section} at offset {symbol.offset:#x}"
         addend = f" (addend {self.addend:+#x})" if self.addend else ""
         return f"{kind} at {section.name}+{self.offset:#x} for {name}{addend}"
 
@@ -216,6 +221,7 @@ def _relocation_name(kind: int, target: Target) -> str:
 def validate_relocations(object_: Object, imports: dict[str, int], target: Target) -> list[str]:
     """Report invalid fixups that can be diagnosed before allocating space."""
     errors = []
+    explained_pointers = False
     for section in object_.sections.values():
         load_bias = Counter()
         if target.position_independent and target.machine == "EM_RISCV":
@@ -283,17 +289,24 @@ def validate_relocations(object_: Object, imports: dict[str, int], target: Targe
                     else:
                         needs_fixup = relative == absolute
                     if needs_fixup:
-                        raise ValueError("requires a load-time relocation in a position-independent ELF")
+                        raise LoadTimeRelocationError()
             except ValueError as exc:
-                site = relocation.describe(section, _relocation_name(relocation.kind, target))
-                errors.append(f"{site} {exc}")
+                site = relocation.describe(section, _relocation_name(relocation.kind, target), object_.sections)
+                message = f"{site} {exc}"
+                if isinstance(exc, LoadTimeRelocationError) and not section.flags & 4 and not explained_pointers:
+                    message += (
+                        ". Check static pointer initializers and address tables. Where possible, compute "
+                        "addresses at runtime. See recr --docs elf"
+                    )
+                    explained_pointers = True
+                errors.append(message)
                 continue
             if value is not None and width is not None:
                 try:
                     value.to_bytes(width, "little", signed=signed)
                 except OverflowError:
                     field = "signed" if signed else "unsigned"
-                    site = relocation.describe(section, _relocation_name(relocation.kind, target))
+                    site = relocation.describe(section, _relocation_name(relocation.kind, target), object_.sections)
                     errors.append(f"{site} resolves to {value:#x}, outside the {field} {width * 8}-bit range")
     return errors
 
@@ -678,7 +691,7 @@ def place(
                 else:
                     _apply_x86(object_, section, relocation, imports, isa, target)
             except ValueError as exc:
-                site = relocation.describe(section, _relocation_name(relocation.kind, target))
+                site = relocation.describe(section, _relocation_name(relocation.kind, target), object_.sections)
                 errors.append(f"{site} failed. {exc}")
     if errors:
         raise ValueError("\n  ".join(errors))

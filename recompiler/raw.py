@@ -312,15 +312,19 @@ def read_raw_input(
         )
     else:
         exports = read_ghidra_exports(
-            xml, parsed.functions, segments, target, program=program, saved=saved, split_functions=parsed.split_functions,
+            xml, parsed.functions, segments, target, image=binary, program=program, saved=saved,
+            split_functions=parsed.split_functions,
         )
     split_entries = {id(split.function) for split in parsed.split_functions}
     for name, address in symbols.items():
         if any(id(function) not in split_entries for function in exports.functions.get(name, ())):
             raise ValueError(f"raw name {name!r} is declared as both a function and a symbol")
+        if exports.functions.get(name) and exports.address(name) != address:
+            raise ValueError(f"raw symbol {name!r} at {address:#x} disagrees with the split function entry")
         exports.addresses[name] = {address}
     declarations = _declarations(symbol_records)
     exports.declarations.update(declarations)
+    exports.filter_split_declarations()
     for name in declarations:
         exports.import_type_assumptions.pop(name, None)
     exports.references.update(declared_references)

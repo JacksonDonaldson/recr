@@ -100,9 +100,11 @@ Run the listed end-to-end targets with `make -C test <target>`.
 - PE rejects CLR images and load configuration features outside classic CFG.
 - `.re.c` hooks marked `@@` can override fallthrough past the declared function
   extent, unresolved local flow, and heuristic pointer matches. After
-  rejoining verified alignment gaps, any remaining split Ghidra functions
-  require `@@` and a complete entry patch in the first range. Their
-  body ranges and gaps are preserved during compaction. Hooks using `@@`
+  rejoining verified alignment gaps, recr can import a split Ghidra function
+  at a checked entry starting any range and preserves its fragments.
+  Hooking one requires `@@` and a complete patch within the entry range.
+  Split hooks preserve forward gaps and earlier gaps with possible local
+  flow. Hooks using `@@`
   can select an exact exported entry with `--hook-entry`. On x86 they can
   discard entry-reference scan hits verified to start inside another instruction.
 - Cortex-M3 compaction recognizes adjacent MOVW/MOVT pairs in lifted code.
@@ -161,7 +163,9 @@ Run the listed end-to-end targets with `make -C test <target>`.
   gap or instruction. Reference errors include known sources, kinds and owners.
 - `recr --template` writes reusable C declarations with optional name or glob
   filters. A `.re.c` file before the filters supplies missing Ghidra hook
-  prototypes. `--plan` reports actual placement as JSON without writing build outputs.
+  prototypes. Unmatched filters are reported together. Templates, plans and
+  builds explain invalid split entries and list ambiguous addresses.
+  `--plan` reports actual placement as JSON without writing build outputs.
 - Verification passes remain stubs.
 
 ## Setup and checks

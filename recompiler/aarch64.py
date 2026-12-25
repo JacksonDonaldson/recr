@@ -11,6 +11,7 @@ from elftools.elf.relocation import RelocationSection
 from elftools.elf.segments import NoteSegment
 
 from isa.aarch64 import encoding
+from recompiler.target import LoadTimeRelocationError
 
 if TYPE_CHECKING:
     from recompiler.placement import Relocation, Section, Symbol
@@ -75,7 +76,7 @@ def validate_relocation(section: Section, relocation: Relocation, position_indep
             raise ValueError(f"unexpected AArch64 instruction {word:#010x} for this relocation")
     absolute = relocation.symbol.section == "SHN_ABS"
     if position_independent and kind not in _LOW_FIELDS and relative == absolute:
-        raise ValueError("requires a load-time relocation in a position-independent ELF")
+        raise LoadTimeRelocationError()
     return (width if not relative else None), False
 
 

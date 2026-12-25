@@ -145,9 +145,11 @@ def test_saved_import_bindings(pe: bool) -> None:
         dll_imports=bindings if pe else {},
     )
     assert result.references == {0x102, 0x120} and result.local_jumps == {0x103}
-    assert set(result.declarations) == {"compute", "data", "imported"}
+    assert set(result.declarations) == {"compute", "data", "imported", "split"}
     assert result.address("compute") == 0x100 and result.address("data") == 0x1ff
-    assert ("split", 0x120) in result.function_declarations and "split" not in result.addresses
+    assert "conflicting declarations" in result.declaration_error("conflict", manifest=False)
+    assert result.address("conflict") == 0x180
+    assert ("split", 0x120) in result.function_declarations and result.address("split") == 0x120
     assert result.hook_type_assumptions["compute", 0x100] == {("undefined4", "uint32_t")}
     name = "__imp_imported" if pe else "imported"
     assert result.address(name) == 0x170

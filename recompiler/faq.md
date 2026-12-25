@@ -209,6 +209,26 @@ through a supported PLT entry. On PE, check the import address table.
 A header alone cannot add a new dynamic dependency. Additional object
 files and static archives must match the target and fit in the image.
 
+### Call a split function
+
+Use the plain function name for a call or function pointer. A helper
+with a cold block below its entry can still be called. For example, if
+Ghidra records ranges at 0x28aa and 0x92d0 and the entry is 0x92d0,
+recr resolves the call to 0x92d0. No entry patch or trampoline is needed.
+Use `--template` to check the recorded prototype. If it is missing,
+verify the ABI against callers and supply an ordinary C declaration.
+
+Recr checks that the declared entry starts a body range, the ranges do
+not overlap, and the entry range is file-backed and executable. The
+entry must meet the ISA alignment and its first instruction must decode
+within that range. Verify the entry against the binary's call sites.
+These checks cannot establish that Ghidra picked the intended function.
+Recr protects the imported fragments individually and keeps possible
+fallthrough targets alive during compaction. For a saved Ghidra thunk
+chain, these checks apply to each split function along the way.
+A raw free range may occupy an unused gap but must stay clear of every
+fragment.
+
 ### Check the ABI
 
 Recr follows Ghidra typedefs and translates pointer types, including
@@ -252,8 +272,12 @@ options to let recr add sections.
 
 Recr checks alignment NOPs between Ghidra ranges. When it can verify
 every gap and decode the whole function, it can rejoin the ranges.
-It preserves remaining split bodies and their gaps, import stubs and
-protected or overlapping extents. A startup routine, interrupt handler
+For forced split hooks it preserves the fragments and gaps from the
+entry to the highest range end. Earlier fragments are protected
+individually unless a branch, fallthrough or unresolved local transfer
+could reach omitted code there. In that case recr preserves the full span.
+For ordinary calls it protects the actual body ranges.
+A startup routine, interrupt handler
 or callback may run without any call from main. Never replace one with
 an empty hook merely to make room.
 
@@ -490,9 +514,24 @@ source prototype and issues `-Wmissing-prototype`. Use
 
 Recr first attempts to rejoin verified alignment gaps. Use the reported
 gap or instruction address to check the remaining ranges in Ghidra.
-If a split is genuine, a forced hook needs a complete entry patch within
-the first range. The remaining body and gaps stay protected. Do not widen
-the function to claim unrelated bytes.
+Use `@@` for a genuine split. The entry can be at the start of any body range.
+The ranges must be disjoint and executable. The entire patch must fit
+in the entry range after any landing pad. A branch from another fragment
+into the patch can still prevent hooking. Use the plain name to call the
+original through a trampoline. Ordinary `@` hooks still reject split bodies.
+
+For example, with a cold block at 0x28aa and an x86-64 entry at 0x92d0,
+recr keeps the four-byte `endbr64` and starts the patch at 0x92d4.
+Leave both ranges in Ghidra. Do not widen the function to cover the gap.
+
+An x86 `je` to a distant block containing `call abort`
+can still use the parent's stack frame. The jump pushes no return
+address. Keep the conditional branch and both ranges in Ghidra. Mark
+`abort` **No Return** if verified. That describes the callee and leaves
+the parent's other path free to return. Do not turn the branch into a
+call or declare a separate tail-called function just to make the ranges
+contiguous. A separate function needs independent evidence of an entry
+with the expected calling convention and stack state.
 
 When the final instruction is a call, check whether the callee can
 return. If it never returns, mark it **No Return** in Ghidra and save
@@ -789,6 +828,11 @@ Supply case-sensitive names or shell patterns after the inputs. Quote
 patterns so the shell leaves them intact. Use the final component of a
 qualified symbol. Each filter must match a usable declaration. Overlapping
 matches appear once. A failed selection leaves an existing header untouched.
+Recr reports all unmatched filters together. For a broad filter it shows
+up to five matching names and why their declarations were unavailable.
+Use an exact name to inspect one symbol. Multiple candidate addresses
+mean the name is ambiguous. Conflicting declarations can occur even when
+the address is unique.
 Omit `-o` to append `.h` to the binary's filename. For a raw manifest
 this uses the referenced binary.
 

@@ -45,6 +45,7 @@ from isa.riscv.encoding import UPPER, relative_immediate
 from isa.x86_64 import X86_64ISA
 from optimizers.outliner import FunctionRewrite
 from parsers.alignment import join_alignment_gaps
+from parsers.base import SplitFunction
 from parsers.ghidra_db import read_program
 from parsers.ghidra_project import locate_database, project_directory
 from parsers.yaml import EXTENSIONS as YAML_EXTENSIONS
@@ -93,6 +94,7 @@ class Hook:
     unwind: bytes = b""
     body_ranges: tuple[tuple[int, int], ...] = ()
     plt_slot: int | None = None
+    preserved_ranges: tuple[tuple[int, int], ...] = ()
 
     @property
     def resume(self) -> int:
@@ -124,14 +126,20 @@ class HookError(ValueError):
 
 def _select_hook_function(
     name: str, functions: list[Function], diagnostics: Diagnostics,
-    *, at: int | None = None, thunk_targets: dict[int, Function | None] | None = None,
+    *, at: int | None = None, thunk_targets: dict[int, Function | None] | None = None, template: bool = False,
 ) -> tuple[Function, Function | None]:
+    def candidates() -> str:
+        if not functions:
+            return "Check the final component of the function name in the export and its executable mapping"
+        entries = ", ".join(f"{f.name!r} at {f.start_address:#x} ({f.length} bytes)" for f in functions)
+        return f"Candidates are {entries}"
+
     if at is not None:
         matches = [function for function in functions if function.start_address == at]
         if len(matches) != 1:
             raise HookError(
                 "ambiguous-name" if matches else "unmatched-name",
-                f"hook {name!r} must match exactly one original function at {at:#x}, found {len(matches)}",
+                f"hook {name!r} must match exactly one original function at {at:#x}, found {len(matches)}. {candidates()}",
             )
         functions = matches
     if thunk_targets is not None:
@@ -158,11 +166,9 @@ def _select_hook_function(
                 IGNORING_THUNK_FUNCTION,
             )
             return longer, shorter
-    if functions:
-        candidates = ", ".join(f"{f.name!r} at {f.start_address:#x} ({f.length} bytes)" for f in functions)
-        detail = f"Candidates are {candidates}. Use @@{name} and --hook-entry {name}=ADDRESS to select an entry"
-    else:
-        detail = "Check the final component of the function name in the export and its executable mapping"
+    detail = candidates()
+    if functions and not template:
+        detail += f". Use @@{name} and --hook-entry {name}=ADDRESS to select an entry"
     raise HookError(
         "ambiguous-name" if functions else "unmatched-name",
         f"hook {name!r} must match exactly one original function, found {len(functions)}. {detail}",
@@ -228,12 +234,20 @@ def _force_hook_hint(name: str) -> str:
     return f"Use @@{name} to override this check. This is risky if a jump or pointer needs the overwritten bytes."
 
 
-def _split_hook_error(name: str, reason: str = "") -> HookError:
-    detail = f" {reason}." if reason else ""
+def _split_hook_error(name: str, split: SplitFunction | None = None) -> HookError:
+    detail = f" {split.join_error}." if split and split.join_error else ""
+    hint = f"Use @@{name} to request a hook within its entry range"
+    if split:
+        ranges = split.hook_ranges
+        if any(hi > lo for (_, hi), (lo, _) in zip(ranges, ranges[1:])):
+            hint = "Even a forced hook requires non-overlapping ranges"
+        elif not any(lo == split.function.start_address for lo, _ in ranges):
+            hint = "Even a forced hook requires the entry at the start of a body range"
+        elif ranges[0][0] != split.function.start_address:
+            hint += ". Keep the earlier cold block in the function. See recr --docs troubleshooting"
     return HookError(
         "ghidra-noncontiguous-function",
-        f"hook {name!r} has a non-contiguous Ghidra body.{detail} "
-        f"Use @@{name} to request a hook within its first range",
+        f"hook {name!r} has a non-contiguous Ghidra body.{detail} {hint}",
     )
 
 
@@ -243,6 +257,65 @@ def _warn_type_assumptions(
     if assumptions:
         substitutions = ", ".join(f"{original} as {replacement}" for original, replacement in sorted(assumptions))
         diagnostics.warn(f"{label} treats Ghidra {substitutions}. Verify the original ABI.", UNDEFINED_TYPE)
+
+
+def _local_successors(instruction: Instruction, uplifter: Uplifter) -> Iterator[int]:
+    if instruction.type is InstructionType.CALL:
+        # A call can reach a different function between the ranges. Its
+        # continuation may coincide with the callee and appear only once.
+        if (continuation := uplifter.extent_fallthrough(instruction)) is not None:
+            yield continuation
+    else:
+        yield from (target.value for target in instruction.flows_to if target.kind is AddressKind.ABSOLUTE)
+
+
+def _split_preservation(
+    function: Function, ranges: tuple[tuple[int, int], ...], uplifter: Uplifter, resume: int,
+) -> tuple[tuple[int, int], ...]:
+    """Keep forward gaps and any earlier gaps that could contain omitted code."""
+    if not ranges:
+        return ()
+    entry = function.start_address
+    first, end = ranges[0][0], ranges[-1][1]
+    if first == entry:
+        return ((first, end),)
+    earlier = tuple((lo, hi) for lo, hi in ranges if lo < entry)
+    # A path through omitted bytes could fall straight into the patched
+    # entry without a branch for the image-wide reference scan to find.
+    decoded = {i.address: i for block in function.basic_blocks for i in block.instructions}
+    targets = {
+        target for instruction in decoded.values() for target in _local_successors(instruction, uplifter)
+        if first <= target < end and target not in decoded
+    }
+    seen: set[int] = set()
+    while targets:
+        address = targets.pop()
+        if address in seen or address in decoded:
+            continue
+        seen.add(address)
+        label = f"hook {function.name!r} at {entry:#x}"
+        if any(lo <= address < hi for lo, hi in ranges):
+            raise HookError("invalid-extent", f"{label} has gap flow to a non-instruction boundary at {address:#x}")
+        try:
+            instruction = uplifter.isa.disassemble(uplifter.binary, address)
+        except (ValueError, NotImplementedError) as exc:
+            raise HookError("invalid-extent", f"{label} cannot verify gap at {address:#x}. {exc}") from exc
+        if uplifter.isa.name == "cortex_m3" and it_mask(
+            int.from_bytes(instruction.original_data, "little"), instruction.length,
+        ):
+            raise HookError("entry-control-flow", f"{label} cannot verify a Thumb IT block in a gap at {address:#x}")
+        if address < entry < address + instruction.length:
+            raise HookError("invalid-extent", f"{label} overlaps an instruction at {address:#x}")
+        if uplifter.extent_fallthrough(instruction) == entry:
+            raise HookError("entry-local-control-flow", f"{label} has a gap that falls through to the entry")
+        for target in instruction.flows_to:
+            if (target.kind is AddressKind.ABSOLUTE and entry <= target.value < resume
+                    and not (instruction.type is InstructionType.CALL and target.value == entry)):
+                raise HookError("entry-local-control-flow", f"{label} has flow from {address:#x} into its entry window")
+        targets.update(target for target in _local_successors(instruction, uplifter) if first <= target < end)
+    if seen or function.has_unk_local_reference():
+        return ((first, end),)
+    return (*earlier, (entry, end))
 
 
 def _hook(
@@ -257,11 +330,13 @@ def _hook(
     if body_ranges:
         if not force:
             raise _split_hook_error(name)
-        if body_ranges[0][0] != entry or any(
-            hi > next_lo for (_, hi), (next_lo, _) in zip(body_ranges, body_ranges[1:])
-        ):
-            raise HookError("invalid-extent", f"{label} has overlapping ranges or does not begin at its first range")
-        entry_limit = body_ranges[0][1]
+        if any(hi > next_lo for (_, hi), (next_lo, _) in zip(body_ranges, body_ranges[1:])):
+            raise HookError("invalid-extent", f"{label} has an invalid extent. Ghidra body ranges overlap")
+        entry_limit = next((hi for lo, hi in body_ranges if lo == entry), None)
+        if entry_limit is None:
+            raise HookError("invalid-extent", f"{label} requires the entry at the start of a body range")
+        if entry % exports.target.alignment:
+            raise HookError("invalid-extent", f"{label} requires {exports.target.alignment}-byte alignment")
     for lo, hi in body_ranges or ((entry, limit),):
         if not any(segment.flags & 1 and segment.start <= lo < hi <= segment.start + segment.size
                    for segment in exports.segments):
@@ -288,7 +363,7 @@ def _hook(
     if body_ranges and entry_limit - start < target.jump_size:
         raise HookError(
             "short-entry-window",
-            f"{label} needs a {target.jump_size}-byte entry window within its first range "
+            f"{label} needs a {target.jump_size}-byte entry window within its entry range "
             f"[{entry:#x}, {entry_limit:#x})",
         )
     try:
@@ -299,7 +374,8 @@ def _hook(
         raise HookError("invalid-extent" if isinstance(exc, FunctionExtentError) else "uplift", str(exc)) from exc
     end = start
     stolen = []
-    first_block = function.basic_blocks[0].instructions
+    entry_index = next(i for i, block in enumerate(function.basic_blocks) if block.start_location.value == entry)
+    first_block = function.basic_blocks[entry_index].instructions
     if not force and function.has_unk_local_reference():
         unresolved = {
             ref.from_.value for ref in function.outgoing_references if ref.to.kind is AddressKind.UNK_LOCAL
@@ -318,7 +394,7 @@ def _hook(
     # A compressed conditional branch can end the first block before there
     # is room for a JAL. Continue along its fallthrough to cover whole instructions.
     across_fallthrough = target.compressed or (force and target.machine == "EM_ARM")
-    blocks = function.basic_blocks if across_fallthrough else function.basic_blocks[:1]
+    blocks = function.basic_blocks[entry_index:] if across_fallthrough else [function.basic_blocks[entry_index]]
     for instruction in chain.from_iterable(block.instructions for block in blocks):
         if instruction.address < start:
             continue
@@ -409,6 +485,9 @@ def _hook(
                 f"hook {function.name!r} has a symbol inside its entry window {window}. {symbol!r} points to {address:#x}",
             )
     for block in function.basic_blocks:
+        if (body_ranges and block.start_location.value < entry
+                and uplifter.extent_fallthrough(block.instructions[-1]) == entry):
+            raise HookError("entry-local-control-flow", f"{label} has an earlier fragment that falls through to the entry")
         for instruction in block.instructions:
             if instruction.type not in (InstructionType.CALL, InstructionType.BRANCH):
                 continue
@@ -427,7 +506,8 @@ def _hook(
         unwind = pe_link.trampoline_unwind(binary, entry, stolen) if isinstance(binary, PE) else b""
     except ValueError as exc:
         raise HookError("unwind", f"{label}. {exc}") from exc
-    return Hook(name, start, tuple(stolen), pad, unwind, body_ranges, plt_slot)
+    return Hook(name, start, tuple(stolen), pad, unwind, body_ranges, plt_slot,
+                _split_preservation(function, body_ranges, uplifter, end))
 
 
 def _verified_instruction_interiors(
@@ -572,7 +652,12 @@ def _hook_reference_errors(
                         continue
                     # Calls to the entry are valid. An omitted fragment that
                     # transfers back to it could unexpectedly re-enter the hook.
-                    if destination <= hook.start and (in_body or not entry <= source < limit):
+                    omitted = any(lo <= source < hi for lo, hi in hook.preserved_ranges) and not in_body
+                    if destination <= hook.start and not omitted:
+                        continue
+                    if (source < entry and destination == entry and kind == "control flow"
+                            and source in _instruction_starts({source}, parsed, image, isa)
+                            and isa.decode_flows(image, source).type is InstructionType.CALL):
                         continue
                 if not hook.start <= source < hook.resume:
                     message = (
@@ -726,6 +811,24 @@ def _trampoline(hook: Hook, space: Space, isa: ISA, target: Target) -> Fragment:
     )
 
 
+def _imported_splits(
+    exports: Exports, imports: Mapping[str, int], hooks: Sequence[Hook], free: Sequence[PermissionRange],
+) -> list[SplitFunction]:
+    """Protect actual fragments, including those below an imported entry."""
+    entries = {address for entry in imports.values() for address in exports.import_path(entry)}
+    splits = [split for split in exports.split_functions if split.function.start_address in entries]
+    for split in splits:
+        for lo, hi in split.hook_ranges:
+            label = f"imported split function {split.function.name!r} in [{lo:#x}, {hi:#x})"
+            for region in free:
+                if region.start < hi and lo < region.end:
+                    raise ValueError(f"freed range [{region.start:#x}, {region.end:#x}) overlaps {label}")
+            for hook in hooks:
+                if hook.start < hi and lo < hook.resume:
+                    raise ValueError(f"hook {hook.name!r} at {hook.start:#x} overlaps {label}")
+    return splits
+
+
 def _freed_overlaps(
     free: list[PermissionRange], functions: list[Function], protected: frozenset[int], imports: dict[str, int],
 ) -> frozenset[int]:
@@ -791,12 +894,9 @@ def _replacement_tails(
     target = exports.target
     candidates = {}
     reserved = list(parsed.switch_case_ranges)
-    selected_ids = {id(f) for f in selected.values()}
+    reserved.extend(span for hook in hooks for span in hook.preserved_ranges)
     for split in parsed.split_functions:
-        if id(split.function) in selected_ids:
-            reserved.append((split.ranges[0][0], split.ranges[-1][1]))
-        else:
-            reserved.extend(split.ranges)
+        reserved.extend(split.hook_ranges)
     addresses = exports.references.union(imports.values())
     if isinstance(image, (ELF, PE)):
         addresses.update(image.loader_metadata.targets)
@@ -1012,33 +1112,39 @@ def _read_hooks(path: Path) -> tuple[str, tuple[str, ...], frozenset[str]]:
         raise ValueError(f"cannot read hook source {path} as UTF-8. Invalid bytes at offset {exc.start:#x}") from exc
 
 
-def _write_template(args: argparse.Namespace, exports: Exports, diagnostics: Diagnostics) -> None:
+def _write_template(args: argparse.Namespace, exports: Exports, diagnostics: Diagnostics, raw: RawInput | None) -> None:
     rewritten, hooks, _ = _read_hooks(args.rec) if args.rec else ("", (), frozenset())
     available = exports.declarations.keys() | set(hooks)
     selected = set()
-    for pattern in args.symbols or ["*"]:
+    errors = []
+    manifest = args.re_file.suffix.lower() in YAML_EXTENSIONS
+    for pattern in dict.fromkeys(args.symbols or ["*"]):
         matches = {name for name in available if fnmatchcase(name, pattern)}
         if not matches:
-            for split in exports.split_functions:
-                if split.join_error and fnmatchcase(split.function.name.rpartition("::")[2], pattern):
-                    raise ValueError(f"no usable import declaration matches {pattern!r}. {split.join_error}")
-            if any(fnmatchcase(name, pattern) for name, _ in exports.missing_hook_prototypes):
-                raise ValueError(
-                    f"no usable import declaration matches {pattern!r}. Ghidra has no committed prototype. "
-                    "Use Commit Params/Return or pass hooks.re.c before the filters. See recr --docs template"
-                )
-            raise ValueError(f"no usable import declaration matches {pattern!r}. Check the symbol and its prototype")
+            known = exports.functions.keys() | exports.addresses.keys()
+            names = sorted(name for name in known if fnmatchcase(name, pattern))
+            # A broad glob over an untyped program can match thousands of functions.
+            details = [
+                exports.declaration_error(name, manifest=manifest or (raw is not None and name in raw.symbols))
+                for name in names[:5]
+            ]
+            if len(names) > 5:
+                details.append(f"Additional matches omitted ({len(names) - 5}). Narrow the filter to inspect them")
+            reason = "\n  ".join(details) or "Check the symbol name and its mapping in the input"
+            errors.append(f"no usable import declaration matches {pattern!r}. {reason}")
         selected.update(matches)
+    if errors:
+        raise ValueError("\n  ".join(errors))
     declarations = {}
     missing = set()
     for name in sorted(selected):
         if name in hooks:
             function, _ = _select_hook_function(
-                name, exports.functions.get(name, []), diagnostics, thunk_targets=exports.thunk_targets,
+                name, exports.functions.get(name, []), diagnostics, thunk_targets=exports.thunk_targets, template=True,
             )
             declaration = _hook_declaration(
                 name, function, exports, diagnostics,
-                manifest=args.re_file.suffix.lower() in YAML_EXTENSIONS, saved=args.saved is not None,
+                manifest=manifest, saved=args.saved is not None,
             )
             if declaration is None:
                 missing.add(name)
@@ -1075,7 +1181,7 @@ def _build(
         parsed = join_alignment_gaps(image.normalize_export(parsed), image)
         exports = read_exports(
             args.binary, args.re_file, parsed.functions, bias=bias, pe=image if isinstance(image, PE) else None,
-            split_functions=parsed.split_functions, saved=args.saved,
+            split_functions=parsed.split_functions, saved=args.saved, image=image,
         )
     else:
         parsed, exports, image = raw.parsed, raw.exports, raw.binary
@@ -1088,7 +1194,7 @@ def _build(
         selection = "--isa" if args.isa else str(args.re_file)
         raise ValueError(f"{selection} selects {isa_name!r}, but {args.binary} uses {target.isa!r}")
     if args.template:
-        _write_template(args, exports, diagnostics)
+        _write_template(args, exports, diagnostics, raw)
         return
     rewritten, names, forced = _read_hooks(args.rec)
     hook_entries = dict(args.hook_entry)
@@ -1112,7 +1218,7 @@ def _build(
                 thunk_targets=exports.thunk_targets,
             )
             if id(function) in split_functions and name not in forced:
-                raise _split_hook_error(name, split_functions[id(function)].join_error)
+                raise _split_hook_error(name, split_functions[id(function)])
             if exports.parameter_storage:
                 for mismatch in exports.parameter_storage.mismatches(function, compiler, flags):
                     diagnostics.warn(f"hook {name!r} at {function.start_address:#x} {mismatch}", PARAMETER_STORAGE)
@@ -1262,9 +1368,24 @@ def _build(
     if args.saved:
         protected |= args.saved.seed_references(parsed.functions, bias)
     splits = [split_functions[id(function)] for function in selected.values() if id(function) in split_functions]
-    split_spans = [(split.ranges[0][0], split.ranges[-1][1]) for split in splits]
-    if splits:
-        diagnostics_to_remove = {split.warning for split in splits}
+    split_spans = [span for hook in hooks for span in hook.preserved_ranges]
+    free = list(raw.freed or ()) if raw is not None else []
+    for hook in hooks:
+        for lo, hi in hook.preserved_ranges:
+            for region in free:
+                if region.start < hi and lo < region.end:
+                    raise ValueError(
+                        f"freed range [{region.start:#x}, {region.end:#x}) overlaps protected function "
+                        f"{selected[hook.name].name!r} in [{lo:#x}, {hi:#x})"
+                    )
+        for lo, hi in hook.body_ranges:
+            for other in hooks:
+                if other is not hook and other.start < hi and lo < other.resume:
+                    raise ValueError(f"hook {other.name!r} at {other.start:#x} overlaps split hook {hook.name!r}")
+    imported_splits = _imported_splits(exports, fixed_imports, hooks, free)
+    split_spans.extend(span for split in imported_splits for span in split.hook_ranges)
+    if splits or imported_splits:
+        diagnostics_to_remove = {split.warning for split in chain(splits, imported_splits)}
         parsed.warnings = [warning for warning in parsed.warnings if warning not in diagnostics_to_remove]
     fallthroughs = {
         function.start_address: continuation
@@ -1273,23 +1394,24 @@ def _build(
             continuation := uplifter.extent_fallthrough(function.basic_blocks[-1].instructions[-1])
         ) is not None
     }
-    if fallthroughs:
+    # Imported fragments have no lifted terminators. Any one can fall through.
+    continuations = set(fallthroughs.values())
+    continuations.update(end for split in imported_splits for _, end in split.hook_ranges)
+    if continuations:
         protected |= {
             function.start_address for function in parsed.functions
             if any(
                 function.start_address <= address < function.start_address + function.length
-                for address in fallthroughs.values()
+                for address in continuations
             )
         }
-    free = list(raw.freed or ()) if raw is not None else []
     original_bytes = image.image_bytes() if args.patchstream or args.yolopatchstream else None
     rewrites = []
     compaction_modified = []
     if args.codezipless:
         for warning in parsed.warnings:
             diagnostics.warn(*warning)
-    functions = [*parsed.functions, *(split.function for split in splits)]
-    preserved = _freed_overlaps(free, functions, protected, imports) if free else frozenset()
+    preserved = _freed_overlaps(free, parsed.functions, protected, imports) if free else frozenset()
     originals = [hook for hook in hooks if hook.name in imports]
     if plan is not None:
         for hook in originals:

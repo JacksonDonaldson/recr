@@ -119,6 +119,8 @@ class Uplifter:
             for lo, hi in body_ranges
             for address, instruction in self._decode_linear(function, lo, hi).items()
         }
+        if start not in instructions:
+            raise FunctionExtentError(f"cannot uplift function {function.name}: missing entry at {start:#x}", end)
         padding = self._alignment_padding(function, instructions) if function.alignment_gaps else set()
         if require_terminator:
             last = instructions[next(reversed(instructions))]
@@ -380,10 +382,11 @@ class Uplifter:
                     continue
 
                 target_address = target.value
-                if not start <= target_address < end or (
-                    body_ranges and target_address not in instructions
-                    and not any(lo <= target_address < hi for lo, hi in body_ranges)
-                ):
+                if body_ranges:
+                    internal = target_address in instructions or any(lo <= target_address < hi for lo, hi in body_ranges)
+                else:
+                    internal = start <= target_address < end
+                if not internal:
                     _append_unique(
                         outgoing_references, Reference(source, target)
                     )

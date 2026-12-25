@@ -134,11 +134,14 @@ def test_live_gap_diagnostic(program, tmp_path: Path, capsys) -> None:
     tables["Property Table"]["Program Information.Executable SHA256"]["Value"] = sha256(data).hexdigest()
     binary.write_bytes(b"original")
     receipt.write_bytes(b"receipt")
-    for options in (args, ["--template", *args[:2], "write_counts", "-o", str(binary)]):
+    for options in (args, ["--plan", *args]):
         assert recr.main(options) == 1
         error = capsys.readouterr().err
         assert "gap [0x100007, 0x100010)" in error and "0x10000a" in error and "NOP" in error
         assert (binary.read_bytes(), receipt.read_bytes()) == (b"original", b"receipt")
+    header = tmp_path / "api.h"
+    assert recr.main(["--template", *args[:2], "write_counts", "-o", str(header)]) == 0
+    assert "extern int write_counts(void);" in header.read_text()
 
 
 def _switch(source: int, flags: int = 0x20, kind: int = 6) -> bytes:

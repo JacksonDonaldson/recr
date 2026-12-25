@@ -45,7 +45,9 @@ recr.py and recompiler/:
       unless emitting fixed-size patch streams. Codezip and raw outputs never grow.
     - retain callable originals using relocated entry instructions and a return jump
     - reuse replacement bodies after the entry jump, rejecting confirmed references and warning on possible matches
-    - rejoin verified alignment gaps when mapping Ghidra exports, preserving remaining split hooks during compaction
+    - rejoin verified alignment gaps when mapping Ghidra exports. Resolve ordinary imports at the declared
+      entry of a split body and preserve its fragments. Forced hooks patch the entry range and
+      preserve forward gaps and any earlier gaps with possible local flow.
     - hook verified AMD64 ELF import stubs while preserving the original GOT slots and resolver paths
 
 codezip.py:

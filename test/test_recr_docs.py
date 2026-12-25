@@ -114,6 +114,14 @@ def test_template_source_workflow(capsys: pytest.CaptureFixture[str]) -> None:
     assert "-Werror=missing-prototype" in page
 
 
+def test_split_entry_guidance(capsys: pytest.CaptureFixture[str]) -> None:
+    page = _show(capsys, "--docs", "imports")
+    assert "recr resolves the call to 0x92d0" in page and "function pointer" in page
+    help_text = _show(capsys, "--docs", "troubleshooting")
+    assert "Use `@@`" in help_text and "start of any body range" in help_text
+    assert "jump pushes no return" in help_text and "`abort` **No Return**" in help_text
+
+
 def test_missing_export_points_to_guide(capsys: pytest.CaptureFixture[str]) -> None:
     assert recr.main(["foo", "hooks.re.c"]) == 1
     error = capsys.readouterr().err

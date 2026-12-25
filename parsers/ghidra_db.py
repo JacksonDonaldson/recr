@@ -60,6 +60,7 @@ class SavedProgram:
     # Keep other candidates until verified joins and the intended use are known.
     pending_jumps: dict[int, _Incoming] = field(default_factory=dict)
     reference_details: dict[int, list[tuple[int | None, str]]] = field(default_factory=dict)
+    thunk_edges: dict[int, int] = field(default_factory=dict)
 
     def check_binary(self, binary: Path) -> None:
         if sha256(binary.read_bytes()).hexdigest() != self.digest:
@@ -331,7 +332,7 @@ def _program(db: Database) -> SavedProgram:
         parsed.thumb_entry_points = frozenset(address & ~1 for address in entries | references)
     saved = SavedProgram(
         db, parsed, symbols, functions, signatures, externals, labels, references, set(), digest.lower(),
-        reference_sources=sources, reference_details=details, thunk_targets=thunk_targets,
+        reference_sources=sources, reference_details=details, thunk_targets=thunk_targets, thunk_edges=thunk_edges,
         language=language, pending_jumps=jumps,
     )
     saved.local_jumps = saved.local_jumps_for(parsed.functions, 0)

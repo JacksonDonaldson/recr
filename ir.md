@@ -76,9 +76,12 @@ Types:
         padding. Each begins after a terminator and ends on an instruction
         boundary. The padding does not establish reachability of later code.
 
-        For split Ghidra hooks, length bounds the declared body ranges.
-        Only the declared ranges own instructions. These functions are
-        kept out of compaction, and gaps keep their original bytes.
+        For split Ghidra hooks, start_address is the callable entry.
+        Length extends from there to the highest range end. Additional
+        ranges may precede the entry. Only the declared ranges own
+        instructions, and edges between them are internal in either
+        direction. The blocks remain in address order. The function
+        stays out of compaction.
 
         Outlining can free a tail or a range between blocks inside the
         declared extent. An unconditional branch skips each interior range.

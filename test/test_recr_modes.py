@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from pathlib import Path
 import subprocess
@@ -10,6 +11,9 @@ import pytest
 import yaml
 
 import recr
+from recompiler.placement import Object, Relocation, Section, Symbol, validate_relocations
+from recompiler.raw import read_raw_input
+from recompiler.target import AARCH64, X86_64, Target
 
 
 @pytest.fixture
@@ -109,6 +113,96 @@ def test_template_invalid_flag(firmware: Path, capsys) -> None:
         recr.main(["--template", str(firmware), "--unknown"])
     assert error.value.code == 2
     assert "unknown options" in capsys.readouterr().err
+
+
+def test_template_missing_manifest_declarations(firmware: Path, capsys) -> None:
+    doc = yaml.safe_load(firmware.read_text())
+    del doc["symbols"]["counter"]["declaration"]
+    del doc["functions"]["spare"]["declaration"]
+    firmware.write_text(yaml.safe_dump(doc))
+    assert recr.main(["--template", str(firmware), "original", "spare", "count*", "unknown"]) == 1
+    message = capsys.readouterr().err
+    assert "'spare' at 0x400040" in message and "'counter' at 0x40003f" in message
+    assert "'declaration' field" in message and "'unknown'" in message and "Ghidra" not in message
+    assert not (firmware.parent / "image.bin.h").exists()
+
+
+def test_template_limits_broad_filter_diagnostics(firmware: Path, capsys) -> None:
+    doc = yaml.safe_load(firmware.read_text())
+    doc["symbols"] = {f"value{i}": {"address": 0x400000 + i} for i in reversed(range(7))}
+    firmware.write_text(yaml.safe_dump(doc))
+    assert recr.main(["--template", str(firmware), "value*", "value*", "value6"]) == 1
+    error = capsys.readouterr().err
+    assert error.count("Additional matches omitted (2)") == 1
+    assert "'value4' at 0x400004" in error and "value5" not in error
+    assert "'value6' at 0x400006" in error
+
+
+def test_template_unavailable_xml_symbols(firmware: Path, tmp_path: Path, capsys) -> None:
+    doc = yaml.safe_load(firmware.read_text())
+    del doc["functions"]
+    doc["symbols"]["untyped"] = {"address": 0x40003e}
+    firmware.write_text(yaml.safe_dump(doc))
+    xml = tmp_path / "export.xml"
+    xml.write_text("""<PROGRAM>
+      <PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default:gcc" />
+      <FUNCTIONS>
+        <FUNCTION NAME="app::odd" ENTRY_POINT="400000">
+          <ADDRESS_RANGE START="400000" END="40003f" />
+          <TYPEINFO_CMT>Unknown odd(void)</TYPEINFO_CMT>
+        </FUNCTION>
+        <FUNCTION NAME="plain" ENTRY_POINT="400040">
+          <ADDRESS_RANGE START="400040" END="40007f" />
+        </FUNCTION>
+      </FUNCTIONS>
+    </PROGRAM>""")
+    args = ["--template", str(firmware), str(xml)]
+    assert recr.main([*args, "o*", "plain", "untyped"]) == 1
+    message = capsys.readouterr().err
+    assert "Unknown odd(void)" in message and "0x400000" in message
+    assert "'plain' at 0x400040" in message and "Commit Params/Return" in message
+    assert "manifest has no declaration for 'untyped' at 0x40003e" in message
+    assert recr.main([*args, "*"]) == 0
+    assert "counter" in (tmp_path / "image.bin.h").read_text()
+
+
+def test_split_xml_function_with_label(firmware: Path, tmp_path: Path, capsys) -> None:
+    doc = yaml.safe_load(firmware.read_text())
+    del doc["functions"]
+    firmware.write_text(yaml.safe_dump(doc))
+    xml = tmp_path / "export.xml"
+    xml.write_text("""<PROGRAM>
+      <PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default:gcc" />
+      <FUNCTIONS>
+        <FUNCTION NAME="app::other" ENTRY_POINT="400040">
+          <ADDRESS_RANGE START="400010" END="400014" />
+          <ADDRESS_RANGE START="400040" END="40007f" />
+          <TYPEINFO_CMT>int other(void)</TYPEINFO_CMT>
+        </FUNCTION>
+      </FUNCTIONS>
+      <SYMBOL_TABLE><SYMBOL NAME="other" ADDRESS="400040" SOURCE_TYPE="IMPORTED" /></SYMBOL_TABLE>
+    </PROGRAM>""")
+    exports = read_raw_input(firmware, xml).exports
+    assert exports.address("other") == 0x400040
+    assert ("other", 0x400040) in exports.function_declarations
+    assert recr.main(["--template", str(firmware), str(xml), "other"]) == 0
+    assert "extern int other(void);" in (tmp_path / "image.bin.h").read_text()
+
+
+@pytest.mark.parametrize(("target", "kind"), [(X86_64, 1), (AARCH64, 257)])
+def test_pie_pointer_table_diagnostics(target: Target, kind: int) -> None:
+    strings = Section(".rodata.strings", b"a\0b\0", 2, 1)
+    table = Section(".data.rel.ro.names", bytes(16), 3, 8, [
+        Relocation(i * 8, kind, Symbol("", 1, 0), i * 2) for i in range(2)
+    ])
+    extension = Object({1: strings, 2: table}, {})
+    assert validate_relocations(extension, {}, target) == []
+    errors = validate_relocations(extension, {}, replace(target, position_independent=True))
+    assert len(errors) == 2
+    for i, error in enumerate(errors):
+        assert f".data.rel.ro.names+{i * 8:#x}" in error and ".rodata.strings" in error
+        assert "requires a load-time relocation" in error
+    assert " ".join(errors).count("static pointer initializers") == 1
 
 
 def test_template_manifest_requires_its_own_declaration(firmware: Path, tmp_path: Path, capsys) -> None:
