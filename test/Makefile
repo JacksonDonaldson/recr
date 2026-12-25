@@ -75,10 +75,10 @@ e2e-aarch64:
 	$(PYTHON) $(CURDIR)/e2e/run_e2e.py --arch aarch64 $(COMPACTNESS_FLAGS)
 
 e2e-powerpc:
-	$(PYTHON) $(CURDIR)/e2e/run_powerpc.py $(COMPACTNESS_FLAGS)
+	$(PYTHON) $(CURDIR)/e2e/run_powerpc.py $(GPU_FLAGS) $(COMPACTNESS_FLAGS)
 
 e2e-recr-powerpc:
-	$(PYTHON) $(CURDIR)/e2e/run_powerpc.py --recr $(COMPACTNESS_FLAGS)
+	$(PYTHON) $(CURDIR)/e2e/run_powerpc.py --recr $(GPU_FLAGS) $(COMPACTNESS_FLAGS)
 
 .PHONY: e2e-outline-audit
 e2e-outline-audit:

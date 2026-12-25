@@ -79,7 +79,22 @@ Outputs go under `test/build/e2e/<isa>/`.
 `make -C test e2e-recr-powerpc` also exports each executable with headless
 Ghidra, hooks `routes` and checks that calling the original twice produces
 two complete copies of the baseline output. Set `GHIDRA_HOME` to override
-the Ghidra location.
+the Ghidra location. Add `VULKAN=1` to either target to require Vulkan
+compaction, including a fresh scan for the hook build.
+
+Run `python test/e2e/benchmark_powerpc.py` from the project root for CPU
+and Vulkan wall times on each graph ELF. The second workload adds 256 KiB
+of deterministic random read-only data to exercise larger reference scans
+with the same functions. Use `--extra-kib 0 64 1024` to vary the data sizes.
+After one warmup per backend, the runner alternates execution order and
+reports medians of seven runs. Each compaction includes parsing, image
+upload where applicable, cross-reference recovery, optimization and output
+writes. The scan time is part of that total. Timings exclude process and
+driver startup, compilation, Ghidra and QEMU. The runner compares images
+and receipts on every run and checks both warmup outputs under QEMU.
+Add `--recr` to measure complete CLI builds with the `routes` hook. This
+mode prepares the Ghidra export once per ELF and starts a fresh process
+for every timed build, including driver startup and hook compilation.
 
 Install Zig and QEMU user mode for ppc, ppc64 and ppc64le. Override `ZIG`
 or set `PPC32_CC`, `PPC64_CC` and `PPC64LE_CC` to compatible compiler

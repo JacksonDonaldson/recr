@@ -122,15 +122,14 @@ def test_codezip_powerpc(firmware, tmp_path):
 
 
 @pytest.mark.parametrize("firmware", ["ppc32"], indirect=True)
-@pytest.mark.parametrize("backend", ["cuda", "vulkan"])
-def test_powerpc_rejects_required_gpu(firmware, backend, tmp_path, capsys):
+def test_powerpc_rejects_required_cuda(firmware, tmp_path, capsys):
     _, _, _, manifest, _, _ = firmware
     source, output, receipt = (tmp_path / part for part in ("test.re.c", "out", "receipt.yaml"))
     source.write_text("int @transform(int value) { return value + 1; }")
     output.write_bytes(b"existing image")
     receipt.write_bytes(b"existing receipt")
-    assert main([str(manifest), str(source), f"--{backend}", "-o", str(output), "-r", str(receipt)]) == 1
-    assert f"PowerPC compaction does not support --{backend}" in capsys.readouterr().err
+    assert main([str(manifest), str(source), "--cuda", "-o", str(output), "-r", str(receipt)]) == 1
+    assert "PowerPC compaction does not support --cuda" in capsys.readouterr().err
     assert output.read_bytes() == b"existing image"
     assert receipt.read_bytes() == b"existing receipt"
 

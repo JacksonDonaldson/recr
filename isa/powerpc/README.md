@@ -15,7 +15,14 @@ and PPC64 traceback tables from function extents. Both tools accept raw
 images and static, non-PIE executables. Codezip also accepts big-endian
 ELFv1 executables with an `.opd` section. Export the instruction addresses
 of those functions. The descriptor words supply references to their code.
-Recr requires PPC32 System V or PPC64 ELFv2. PowerPC scans run on the CPU.
+Recr requires PPC32 System V or PPC64 ELFv2. PowerPC scans default to the CPU.
+
+Use `recr --vulkan` for [Vulkan acceleration](../../gpu/vulkan/README.md).
+The device scans pointers in target byte order, classifies aligned words
+and finds possible branch references. The CPU validates candidates with
+Capstone and the PowerPC operand checks, tracks address constructions
+and verifies outline safety. Large outline batches use the shared Vulkan
+matcher. PowerPC does not support `--cuda`.
 
 ## Instruction inventory
 

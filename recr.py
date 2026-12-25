@@ -1187,7 +1187,7 @@ def _build(
         parsed, exports, image = raw.parsed, raw.exports, raw.binary
         bias = 0
     target = exports.target
-    if target.machine in PPC_MACHINES and args.backend:
+    if target.machine in PPC_MACHINES and args.backend == "cuda":
         raise ValueError(f"PowerPC compaction does not support --{args.backend}")
     isa_name = args.isa or parsed.isa
     if isa_name != target.isa:

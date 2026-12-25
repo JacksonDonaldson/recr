@@ -548,7 +548,11 @@ class Device:
         if code != 0:
             raise BackendError(f"CUDA reference target upload failed. {self._library.error(code)}")
 
-    def scan_references(self, start: int, count: int, pointer_size: int, flow_isa: int) -> list[tuple[int, int]]:
+    def scan_references(
+        self, start: int, count: int, pointer_size: int, flow_isa: int, *, big_endian: bool = False,
+    ) -> list[tuple[int, int]]:
+        if big_endian or flow_isa == 4:
+            raise BackendError("PowerPC scans require Vulkan")
         hits = ctypes.POINTER(ctypes.c_uint64)()
         written = ctypes.c_int(0)
         code = self._library.lib.codezip_scan_references(

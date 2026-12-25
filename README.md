@@ -46,7 +46,7 @@ writes the modified binary.
 | `isa/sleigher/` | Direct parser/interpreter for compiled SLEIGH `.sla` files |
 | `isa/x86_32.py`, `isa/x86_64/`, `isa/riscv/` | x86-32, x86-64, RV32, and RV64 backends with pinned SLEIGH specs |
 | `isa/cortex_m3/` | ARMv7-M Thumb-2 backend |
-| `isa/powerpc/` | Classic PPC32 and PPC64 CPU backends |
+| `isa/powerpc/` | Classic PPC32 and PPC64 backends |
 | `isa/aarch64/` | Little-endian AArch64 backend |
 | `optimizers/function_remover.py` | Unreferenced-function removal |
 | `optimizers/outliner.py` | Repeated-region outlining |
@@ -534,8 +534,10 @@ SIMD. See the [AArch64 instruction inventory and rewriting limits](isa/aarch64/R
 ### PowerPC
 
 Use `ppc32` for big-endian PowerPC, `ppc64` for big-endian PowerPC64,
-or `ppc64le` for little-endian PowerPC64. The CPU backend supports raw
-images and static non-PIE ELF. Recr supports System V PPC32 and ELFv2
+or `ppc64le` for little-endian PowerPC64. All three support raw images
+and static non-PIE ELF. Use `recr --vulkan` to accelerate scans and outline
+matching. PowerPC defaults to CPU scans and rejects `--cuda`.
+Recr supports System V PPC32 and ELFv2
 PPC64 hooks with callable originals. Codezip also handles big-endian ELFv1
 function descriptors. See the [PowerPC inventory and ABI limits](isa/powerpc/README.md).
 Run `make -C test e2e-powerpc` to check all three targets under QEMU.

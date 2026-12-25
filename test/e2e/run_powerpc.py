@@ -13,6 +13,8 @@ from elftools.elf.elffile import ELFFile
 import yaml
 
 from run_e2e import BUILD_ROOT, GHIDRA_SCRIPT_DIR, PROJECT_ROOT, _ghidra_headless, _verify_codezipped
+import codezip
+import gpu
 from binary.binary import Binary
 from ir import InstructionType
 from isa import create_isa
@@ -38,46 +40,65 @@ def export(binary: Path, manifest: Path, name: str) -> dict[str, int]:
     return {key: record["start_address"] for key, record in records.items()}
 
 
-def check_recr(name: str, binary: Path, expected: bytes) -> None:
+def prepare_recr(name: str, binary: Path, project: Path, output: Path, receipt: Path) -> list[str | Path]:
+    """Export the graph once and prepare a repeatable hook build."""
     directory = binary.parent
-    hook, output = directory / "routes.re.c", directory / "routes.recr"
+    hook = directory / "routes.re.c"
     hook.write_text("void @routes(void) { routes(); routes(); }\n")
-    with TemporaryDirectory(dir=directory) as project:
-        xml = Path(project) / "routes.xml"
-        with (directory / "ghidra.log").open("wb") as log:
-            subprocess.run([
-                _ghidra_headless(), project, "routes", "-import", binary, "-scriptPath", GHIDRA_SCRIPT_DIR,
-                "-postScript", "ExportGhidraXml.java", xml, "-analysisTimeoutPerFile", "300", "-deleteProject",
-            ], stdout=log, stderr=subprocess.STDOUT, check=True)
+    xml = project / "routes.xml"
+    with (directory / "ghidra.log").open("wb") as log:
         subprocess.run([
-            sys.executable, PROJECT_ROOT / "recr.py", binary, xml, hook, "--cc", shlex.join(compiler(name)),
-            "-o", output, "-r", directory / "recr.yaml",
-        ], check=True)
+            _ghidra_headless(), project, "routes", "-import", binary, "-scriptPath", GHIDRA_SCRIPT_DIR,
+            "-postScript", "ExportGhidraXml.java", xml, "-analysisTimeoutPerFile", "300", "-deleteProject",
+        ], stdout=log, stderr=subprocess.STDOUT, check=True)
+    return [
+        sys.executable, PROJECT_ROOT / "recr.py", binary, xml, hook, "--cc", shlex.join(compiler(name)),
+        "-o", output, "-r", receipt,
+    ]
+
+
+def check_recr(name: str, binary: Path, expected: bytes, *, vulkan: bool) -> None:
+    directory = binary.parent
+    output = directory / "routes.recr"
+    # Ghidra rejects project paths containing hidden directories.
+    with TemporaryDirectory() as project:
+        command = prepare_recr(name, binary, Path(project), output, directory / "recr.yaml")
+        if vulkan:
+            command.extend(["--vulkan", "--cold-cache"])
+        subprocess.run(command, check=True)
     if (binary.stat().st_size != output.stat().st_size
             or subprocess.check_output([emulator(name), output], cwd=directory, timeout=30) != expected * 2):
         raise RuntimeError(f"{name} hook failed to run the original workload twice")
     print(f"{name} verified global entry hook and two calls to the original")
 
 
-def check(name: str, *, recr: bool) -> tuple[Path, int]:
-    directory = BUILD_ROOT / name
-    directory.mkdir(parents=True, exist_ok=True)
+def build_routes(name: str, binary: Path, *extra_sources: Path) -> None:
     source = Path(__file__).parent
-    binary, output, manifest, receipt = (directory / path for path in (
-        "routes", "routes.codezip", "functions.yaml", "receipt.yaml",
-    ))
     subprocess.run([
         *compiler(name), "-fno-pic", "-ffreestanding", "-fno-stack-protector", "-fno-unwind-tables",
         "-fno-asynchronous-unwind-tables", "-fno-builtin", "-Os", "-g", "-nostdlib", "-static",
-        source / "powerpc_routes.c", source / "powerpc_outline.S", "-o", binary,
+        source / "powerpc_routes.c", source / "powerpc_outline.S", *extra_sources, "-o", binary,
     ], check=True)
+
+
+def check(name: str, *, recr: bool, vulkan: bool) -> tuple[Path, int]:
+    directory = BUILD_ROOT / name
+    directory.mkdir(parents=True, exist_ok=True)
+    binary, output, manifest, receipt = (directory / path for path in (
+        "routes", "routes.codezip", "functions.yaml", "receipt.yaml",
+    ))
+    build_routes(name, binary)
     addresses = export(binary, manifest, name)
     expected = subprocess.check_output([emulator(name), binary], cwd=directory, timeout=30)
     if len(expected) != 12 * 48 * 48 * 4:
         raise RuntimeError(f"{name} incomplete baseline output")
-    subprocess.run([
-        sys.executable, PROJECT_ROOT / "codezip.py", binary, manifest, "-o", output, "-r", receipt,
-    ], check=True)
+    options = [str(binary), str(manifest), "-o", str(output), "-r", str(receipt)]
+    if vulkan:
+        with gpu.require_backend("vulkan"):
+            if codezip.main(options):
+                raise RuntimeError(f"{name} Vulkan compaction failed")
+    else:
+        subprocess.run([sys.executable, PROJECT_ROOT / "codezip.py", *options], check=True)
     free, _, modified = _verify_codezipped(binary, output, receipt)
     if not free or not modified:
         raise RuntimeError(f"{name} expected both free and modified ranges")
@@ -102,14 +123,15 @@ def check(name: str, *, recr: bool) -> tuple[Path, int]:
         raise RuntimeError(f"{name} shortest-path results changed")
     print(f"{name} verified {len(expected) // 4} distances, three outline calls and {free} free bytes")
     if recr:
-        check_recr(name, binary, expected)
+        check_recr(name, binary, expected, vulkan=vulkan)
     return binary, free
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--recr", action="store_true", help="also test callable originals with a Ghidra export")
+    parser.add_argument("--vulkan", action="store_true", help="require Vulkan scans for fresh compaction")
     add_raise_minima(parser)
     args = parser.parse_args()
-    results = {f"{name}/routes": check(name, recr=args.recr) for name in TARGETS}
+    results = {f"{name}/routes": check(name, recr=args.recr, vulkan=args.vulkan) for name in TARGETS}
     check_compactness(results, raise_minima=args.raise_minima)

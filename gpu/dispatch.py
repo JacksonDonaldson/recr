@@ -191,11 +191,21 @@ class Device:
         self._record_scan()
         return result
 
+    def decode_ppc(self, start: int, count: int, *, big_endian: bool) -> bytes:
+        if count <= 0:
+            return b""
+        if self._backend != "vulkan":
+            raise BackendError("PowerPC decode requires Vulkan")
+        with self._lock:
+            result = self._image.decode_ppc(start, count, big_endian=big_endian)
+        self._record_scan()
+        return result
+
     def scan_pointers(
-        self, start: int, count: int, entries: Collection[int], *, pointer_size: int = 8,
+        self, start: int, count: int, entries: Collection[int], *, pointer_size: int = 8, big_endian: bool = False,
     ) -> list[tuple[int, int]]:
         """Return ``(address, target)`` for pointer readings of known entries."""
-        return self._scan_references(start, count, entries, pointer_size, flow_isa=0)
+        return self._scan_references(start, count, entries, pointer_size, flow_isa=0, big_endian=big_endian)
 
     def scan_riscv_flow_candidates(
         self, start: int, count: int, entries: Collection[int], pointer_size: int,
@@ -215,11 +225,17 @@ class Device:
         """Return aligned A64 words that could reference an entry."""
         return self._scan_references(start, count, entries, 8, flow_isa=3)
 
+    def scan_ppc_flow_candidates(
+        self, start: int, count: int, entries: Collection[int], pointer_size: int, *, big_endian: bool,
+    ) -> list[tuple[int, int]]:
+        """Return aligned PowerPC words that could reference an entry."""
+        return self._scan_references(start, count, entries, pointer_size, flow_isa=4, big_endian=big_endian)
+
     def _scan_references(
         self, start: int, count: int, entries: Collection[int], pointer_size: int, *,
-        flow_isa: int,
+        flow_isa: int, big_endian: bool = False,
     ) -> list[tuple[int, int]]:
-        alignment = (1, 2, 2, 4)[flow_isa]
+        alignment = (1, 2, 2, 4, 4)[flow_isa]
         if count <= -start % alignment or not entries:
             return []
         if pointer_size not in (4, 8):
@@ -232,7 +248,7 @@ class Device:
                     return []
                 self._image.set_reference_targets(values)
                 self._reference_targets = immutable
-            hits = self._image.scan_references(start, count, pointer_size, flow_isa)
+            hits = self._image.scan_references(start, count, pointer_size, flow_isa, big_endian=big_endian)
         self._record_scan()
         return hits
 

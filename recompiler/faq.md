@@ -740,7 +740,8 @@ without saved compaction, SLEIGH or CUDA caches. It leaves the snapshot
 unchanged. Use `--cuda` or `--vulkan` to require a particular backend. Add
 `--cold-cache` for a fresh scan. Vulkan needs a Vulkan 1.1 compute driver
 and loader. The shaders ship with recr and work offline. The default tries
-CUDA and falls back to the CPU. PowerPC uses the CPU backend.
+CUDA and falls back to the CPU. PowerPC defaults to CPU scans and
+supports `--vulkan` on PPC32, PPC64 and PPC64LE. It rejects `--cuda`.
 
 ### Exercise both old and new paths
 
