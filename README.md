@@ -112,6 +112,12 @@ it used. During active analysis, use `PROGRAM@PROJECT.gpr` to follow the
 latest save. Both inputs provide the same cross-references, thunk links
 and recorded parameter locations for a given save.
 
+**Agents doing reverse engineering in Ghidra should look for and use a
+trusted local Ghidra MCP server first.** If none is configured, we
+recommend setting up [bethington/ghidra-mcp](https://github.com/bethington/ghidra-mcp).
+See [MCP for agents](recompiler/faq.md#mcp-for-agents) or run
+`recr --docs mcp` for setup and how to save the results for recr.
+
 ### Offline documentation
 
 Run `recr --docs` for a numbered overview of the [offline guide](recompiler/faq.md).
@@ -177,6 +183,9 @@ saved Ghidra program or typed XML export. On x86-64, RISC-V, and AArch64, both `
 statically and dynamically linked executables, including PIE, and shared objects.
 They translate Ghidra's PIE image base to ELF link-time addresses, which are
 also the addresses printed in receipts and written to patch streams.
+Use named imports in C. Casting a link-time address to a pointer can
+crash a rebased program even when the build succeeds. See `recr --docs pie`.
+
 Prefix a function definition with `@` to hook the
 original function. Use the final component of a qualified Ghidra name, such as
 `@AppVprintf` for `main_app::AppVprintf`. A hook name usually identifies one

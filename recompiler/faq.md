@@ -4,6 +4,12 @@
 
 Use .gbf for reproducible builds or PROGRAM@PROJECT.gpr for the latest save.
 
+**Agents doing reverse engineering in Ghidra should find and use a trusted
+local Ghidra MCP server first.** If none is available, set up
+[bethington/ghidra-mcp](https://github.com/bethington/ghidra-mcp)
+before writing custom Ghidra scripts. See `recr --docs mcp`. Skip setup
+if the existing analysis already gives you what you need.
+
 ### Choose your inputs
 
 **Prefer a pinned `.gbf` snapshot for reproducible builds.** Extract it
@@ -106,10 +112,8 @@ recr ./program functions.xml hooks.re.c -o ./patched
 ### Verify the analysis
 
 Use the Ghidra listing and decompiler to check callers, function boundaries
-and signatures. Agents with access to a trusted Ghidra MCP server can use
-that for inspection. One third-party option is
-[GhidraMCP](https://github.com/LaurieWired/GhidraMCP). It is independent
-of recr. Keep access local and review edits before saving.
+and signatures. Agents should use a local Ghidra MCP server for this work.
+See `recr --docs mcp` for setup. Export the XML again after any corrections.
 
 Addresses in the export are virtual addresses in Ghidra's image. Recr
 translates the image base for ELF PIE and PE. Use link-time ELF addresses
@@ -328,10 +332,69 @@ recr ./libexample.so libexample.gbf hooks.re.c -o ./libpatched.so
 
 Dynamic executables, PIE and shared objects are supported on x86-64,
 AArch64 and RISC-V. Recr chooses the position-independent compilation
-model for the target. Extension references must stay valid at every
-load address. Static pointer initializers containing addresses of image
-functions or data can require new loader relocations. Recr rejects those
-fixups. Where semantics permit, compute the address when the code runs.
+model for the target.
+
+### Which address do I use?
+
+Suppose the lowest ELF `PT_LOAD` virtual address is zero and Ghidra's
+image base is `0x100000`. For this image, subtract `0x100000` from a
+Ghidra address to get the link-time address. In general the difference
+is Ghidra's image base minus the lowest `PT_LOAD` virtual address.
+
+| Where | Address of the same function |
+| --- | --- |
+| Ghidra listing and MCP | `0x104ae0` |
+| Receipt or `--hook-entry` | `0x4ae0` |
+| Running process | Loader's load bias plus `0x4ae0` |
+
+Recr translates the metadata automatically. Leave Ghidra's generated
+name intact, for example `@FUN_00104ae0`. Use `--hook-entry` only to
+select a verified entry for an `@@` hook. See `recr --docs hooks`.
+
+### Import a global by name
+
+**Never cast a link-time address to a pointer in a PIE hook.** A literal
+such as `*(int *)0x8020` can compile and pass `--plan` because the
+compiler can emit the number without a relocation. The access can crash
+or read unrelated memory when the loader moves the image.
+
+Suppose the original program has an `int` global named `adjustment`.
+Verify its location, type and width in Ghidra. Define the data and give
+it a unique label if needed. Save, refresh the snapshot and check that
+`recr --template ./program program.gbf adjustment -o api.h` produces
+`extern int adjustment;`. Recr supplies the declaration to the hook.
+
+```c
+int @target(int n, int unused)
+{
+    return target(n, unused) + adjustment;
+}
+```
+
+Use `&adjustment` inside the function if you need its address. If the
+template cannot resolve the global, check the saved data definition and
+label before proceeding.
+
+### Fix “requires a load-time relocation”
+
+A static table such as `static const char *const names[] = {"off", "on"};`
+can require the loader to adjust each pointer. Recr rejects fixups that
+need new loader relocations. For a pair of strings, select the address
+at run time instead.
+
+```c
+static const char *state_name(int enabled)
+{
+    return enabled ? "on" : "off";
+}
+```
+
+Run `--plan` with the final compiler flags. Then build and exercise the
+changed paths in separate launches with address randomization enabled.
+Planning checks the compiled relocations. Only execution exercises
+the actual memory accesses.
+
+### Check import and raw image limits
 
 On x86-64 ELF, @@ can select a verified import PLT entry. If Ghidra
 names only the external symbol, recr needs a usable prototype on that
@@ -554,6 +617,9 @@ constraints. Total bytes freed can be misleading. See `recr --docs space`.
 
 ### Compiler or linker error
 
+For PIE pointer tables, load-time relocations or a crash after a
+successful build, see `recr --docs pie`.
+
 Check the first source diagnostic and verify target flags and library
 formats. A missing declaration, unresolved address and unsupported
 relocation are different failures. Check the type, symbol availability
@@ -695,6 +761,9 @@ behavior unverified.
 ## Saved projects and databases
 
 Pin a .gbf with --extract-gbf for reproducible builds or follow the latest save.
+
+For live reverse engineering, agents should use a local Ghidra MCP
+server. See `recr --docs mcp`. Save the program before reading it here.
 
 ### Choose a program
 
@@ -844,6 +913,18 @@ Recr reads the recorded types on disk and does not run the decompiler.
 First check that Ghidra defined a function at the right entry and that
 the name matches. Committing types cannot create a missing function.
 
+If recr reports a unique address and a missing prototype, choose how you
+want to use the function.
+
+- **Call it from another hook.** Verify the ABI and put a matching
+  declaration such as `extern int min_int(int, int);` in your `.re.c` file.
+  Omit that name from the template filters. Recr can resolve the call
+  using the exported address.
+- **Generate a hook template.** Put the prototype on `@min_int` and pass
+  the hook file before the filters as shown below.
+
+To generate the declaration from Ghidra alone, commit the prototype.
+
 - **One function.** Check the signature against its callers, then
   right-click in the Decompiler and choose **Commit Params/Return**.
   Edit the signature if the inferred types are wrong.
@@ -889,7 +970,8 @@ the original name, here `extern int min_int(int a, int b);`. Check the
 return type, arguments and calling convention against the binary.
 Use `-Werror=missing-prototype` to require a recorded prototype.
 Unsupported signatures still fail. A raw manifest used alone still needs
-its own hook declarations. Unmarked helpers do not supply missing imports.
+its own hook declarations. Recr does not copy ordinary `extern`
+declarations from the source into the template.
 
 Template generation reads the source without running the C preprocessor.
 Write each marked prototype separately and use `(void)` for no parameters.
@@ -931,3 +1013,69 @@ are integers in bytes. Check the exit status before using the result.
 On failure a partial plan shows how far the build reached. Input and
 option errors can occur before a plan exists. A successful plan cannot
 verify runtime behavior. Test the finished program separately.
+
+## MCP for agents
+
+Use a local Ghidra MCP server for reverse engineering, then save the program for recr.
+
+**Check your MCP client's configured servers and search its tools for
+Ghidra before writing a script.** Reuse a trusted local server if one
+is available. If you need to set one up, we recommend
+[bethington/ghidra-mcp v7.2.0](https://github.com/bethington/ghidra-mcp/releases/tag/v7.2.0)
+for Ghidra 12.2. It supports GUI and headless analysis, including
+defining missing functions, correcting prototypes and saving the program.
+Recr itself reads saved files offline.
+
+### Connect to a local server
+
+Choose one setup. Work on a copy when an upgrade or analysis edits could
+change a shared project.
+
+- **Desktop with Ghidra 12.2 and JDK 25.** Download the extension ZIP and
+  bridge wheel from the same release. In the project window, install the
+  ZIP via **File → Install Extensions**. Restart Ghidra and enable
+  **GhidraMCPPlugin** in that window under **File → Configure → Utility →
+  Configure**. Save the tool configuration when prompted on exit.
+  Open the program in Ghidra.
+  Run `uv tool install ./ghidra_mcp_bridge-7.2.0-py3-none-any.whl`.
+  Register the absolute path returned by `command -v bridge-mcp-ghidra`
+  as your MCP client's stdio command. The extension must match the exact
+  Ghidra version. See the [installation guide](https://github.com/bethington/ghidra-mcp/blob/v7.2.0/docs/INSTALL_GUI.md).
+- **Headless.** Follow the [Docker guide](https://github.com/bethington/ghidra-mcp/blob/v7.2.0/docker/README.md)
+  for the same release. Before starting Compose, bind both published
+  ports to `127.0.0.1`, mount the binary directory read-only and share
+  a writable project directory with recr. Keep the `.gpr` and its
+  `.rep` directory together. Connect the MCP client to
+  `http://127.0.0.1:8081/mcp` using Streamable HTTP with the stack's
+  `GHIDRA_MCP_AUTH_TOKEN` as a bearer token. Port 8089 serves the Ghidra
+  API. Use `open_project` and `open_program` for an existing project or
+  `create_project` and `import_file` for a fresh import. Use container
+  paths in these tools and host paths in recr.
+
+### Verify the target and save the analysis
+
+1. Reconnect the client. Use `list_open_programs` and `get_metadata` to
+   confirm the program and image base. If a tool is missing, try
+   `search_tools` and `load_tool_group` before assuming it is unavailable.
+2. Let analysis finish. Use `find_functions` to narrow the search. Call
+   `get_functions` with `fields=decompiled_code,signature,callers,xrefs`
+   for the candidates. Check the signature against the callers.
+   A name like `FUN_00104ae0` works directly in a hook. If only the
+   prototype is missing, verify the ABI and supply it in the marked C
+   definition. See `recr --docs template`.
+3. If a function really is missing, verify its entry and extent before
+   using `create_function`. Use `set_function_prototype` for a verified
+   signature. Review changes and run `save_program`. Wait for the save to
+   finish before extracting a snapshot.
+
+For example, after saving `program` in `analysis.gpr` with a confirmed
+prototype for `min_int`, check what recr can read.
+
+```sh
+recr --extract-gbf program@analysis.gpr program.gbf
+recr --template ./program program.gbf min_int -o api.h
+```
+
+An older snapshot can still match the binary's SHA-256. Extract again
+after adopting edits. If MCP is unavailable, use Ghidra's CodeBrowser
+or `analyzeHeadless` and follow the same save and extraction steps.

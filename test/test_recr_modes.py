@@ -161,6 +161,7 @@ def test_template_unavailable_xml_symbols(firmware: Path, tmp_path: Path, capsys
     message = capsys.readouterr().err
     assert "Unknown odd(void)" in message and "0x400000" in message
     assert "'plain' at 0x400040" in message and "Commit Params/Return" in message
+    assert message.count("extern declaration") == 1 and "prototype on @plain" in message
     assert "manifest has no declaration for 'untyped' at 0x40003e" in message
     assert recr.main([*args, "*"]) == 0
     assert "counter" in (tmp_path / "image.bin.h").read_text()

@@ -11,6 +11,11 @@ additional references according to the work.
 - For ISA implementation and coverage audits, follow the
   [ISA implementation guide](isa/README.md).
 - For Ghidra XML work, read `parsers/ghidra_xml.py` and the parser conventions below.
+- For reverse engineering in Ghidra, **find and use a trusted local Ghidra
+  MCP server first**. If none is available, prefer setting up
+  [bethington/ghidra-mcp](https://github.com/bethington/ghidra-mcp)
+  before writing custom analysis scripts. See `recr --docs mcp`.
+  Builds from existing metadata work offline without a server.
 
 ## Workflow
 

@@ -13,7 +13,7 @@ endif
 # Keep running independent trials after a failure. Each guest can use 6 GiB.
 MAKEFLAGS += -k
 ifeq ($(filter -j%,$(MAKEFLAGS)),)
-MAKEFLAGS += -j4
+MAKEFLAGS += -j12
 endif
 
 .PHONY: help all $(TESTS) $(AGENTS) $(TRIALS)

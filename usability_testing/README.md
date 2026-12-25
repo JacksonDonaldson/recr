@@ -51,7 +51,7 @@ make -j2 all        # Limit concurrency to two trials
 make -n all         # Preview the commands without running trials
 ```
 
-Bare `make` lists the available targets. GNU Make runs up to four trials
+Bare `make` lists the available targets. GNU Make runs up to 12 trials
 at once by default. Each guest can use two CPUs and 6 GiB of memory.
 Trials share a lock while staging inputs, fetching OpenCode and building
 the image. Each session gets its own container and run directory.

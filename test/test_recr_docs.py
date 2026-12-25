@@ -105,9 +105,28 @@ def test_snapshot_workflow(capsys: pytest.CaptureFixture[str]) -> None:
     assert "recr ./program program.gbf hooks.re.c" in page
 
 
+def test_agent_analysis_workflow(capsys: pytest.CaptureFixture[str]) -> None:
+    page = _show(capsys, "--docs", "mcp")
+    assert page == _show(capsys, "--docs", "ghidra", "mcp")
+    assert "bethington/ghidra-mcp" in page
+    assert "save_program" in page and "recr --extract-gbf" in page
+    for topic in ("quickstart", "xml", "project"):
+        assert "recr --docs mcp" in _show(capsys, "--docs", topic)
+
+
+def test_pie_address_guidance(capsys: pytest.CaptureFixture[str]) -> None:
+    page = _show(capsys, "--docs", "pie")
+    assert page == _show(capsys, "--docs", "elf")
+    assert "0x104ae0" in page and "0x4ae0" in page and "load bias" in page
+    assert "extern int adjustment;" in page and "target(n, unused) + adjustment" in page
+    assert "requires a load-time relocation" in page
+    assert "recr --docs pie" in _show(capsys, "--docs", "troubleshooting")
+
+
 def test_template_source_workflow(capsys: pytest.CaptureFixture[str]) -> None:
     assert "[hooks.re.c] [SYMBOL ...]" in _show(capsys, "--help")
     page = _show(capsys, "--docs", "template")
+    assert "extern int min_int(int, int);" in page and "Omit that name from the template filters" in page
     assert "recr --template ./program program.gbf hooks.re.c min_int -o selected.h" in page
     assert "extern int min_int(int a, int b);" in page
     assert "Commit Params/Return" in page and "Decompiler Parameter ID" in page

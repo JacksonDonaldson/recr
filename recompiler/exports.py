@@ -207,8 +207,12 @@ class Exports:
         key = name, body.start_address if body is not None else address
         if key in self.missing_hook_prototypes:
             return (
-                f"Ghidra has no committed prototype for {label}. Use Commit Params/Return or pass "
-                "hooks.re.c before the filters for a marked hook. See recr --docs template"
+                f"Ghidra has no committed prototype for {label}.\n"
+                "    To call it, verify the ABI and add a matching extern declaration to your .re.c file. "
+                "Omit this name from the template filters.\n"
+                f"    For a hook template, put the prototype on @{name} and pass hooks.re.c before the filters.\n"
+                "    In Ghidra, use Commit Params/Return and save. Refresh any snapshot or XML export. "
+                "See recr --docs template"
             )
         if convention := self.unsupported_hook_conventions.get(key):
             return f"{label} uses unsupported i386 calling convention {convention!r}"

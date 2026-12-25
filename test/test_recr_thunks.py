@@ -169,7 +169,9 @@ def test_template_source_prototypes(program, tmp_path: Path, capsys) -> None:
     header, source = tmp_path / "api.h", tmp_path / "hooks.re.c"
     args = ["--template", str(tmp_path / "input"), "input@saved.gpr"]
     assert recr.main([*args, "alias", "-o", str(header)]) == 1
-    assert "hooks.re.c" in capsys.readouterr().err
+    message = capsys.readouterr().err
+    assert "prototype on @alias" in message and "hooks.re.c before the filters" in message
+    assert "Commit Params/Return" in message and "recr --docs template" in message
     source.write_text("""
         #include "api.h"
         /* int @ignored(void) { } */
@@ -375,7 +377,8 @@ def test_thunk_import_preserves_unrelated_duplicates(program, tmp_path: Path, ca
     detail = f"ambiguous exported symbol 'middle'. Candidate addresses are {program.middle:#x}, {program.other:#x}"
     assert detail in capsys.readouterr().err
     assert recr.main(["--template", str(tmp_path / "input"), "input@saved.gpr", "middle"]) == 1
-    assert detail in capsys.readouterr().err
+    message = capsys.readouterr().err
+    assert detail in message and "extern declaration" not in message
 
 
 @pytest.mark.parametrize("committed", [True, False])
@@ -390,7 +393,10 @@ def test_saved_split_import(program, tmp_path: Path, capsys, committed: bool) ->
     if committed:
         assert "extern int other(void);" in header.read_text()
     else:
-        assert "no committed prototype" in capsys.readouterr().err
+        message = capsys.readouterr().err
+        assert f"no committed prototype for 'other' at {program.other:#x}" in message
+        assert "verify the ABI" in message and "extern declaration" in message and ".re.c file" in message
+        assert "Omit this name from the template filters" in message and "For a hook template" in message
     source = ("" if committed else "extern int other(void); ") + "int @body(void) { return other(); }"
     assert _build(tmp_path, source, "--plan") == 0
     report = json.loads(capsys.readouterr().out)
