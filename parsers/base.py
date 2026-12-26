@@ -58,3 +58,6 @@ class ParseResult:
     split_functions: list[SplitFunction] = field(default_factory=list)
     thumb_entry_points: frozenset[int] = frozenset()
     noreturn_entries: frozenset[int] = frozenset()
+    generic_arm_language: bool = False
+    arm_ranges: tuple[tuple[int, int, str], ...] = ()  # Half-open TMode or manifest ranges.
+    arm_mixed: bool = False

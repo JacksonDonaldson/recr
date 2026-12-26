@@ -32,7 +32,7 @@ make -C test e2e-aarch64
 
 [compactness.json](compactness.json) records the minimum verified savings in
 bytes per target, workload and input build. The codezip runners check each
-binary's freed ranges independently, including the Cortex-M3 firmware and
+binary's freed ranges independently, including the ARM firmware and
 PowerPC graph workloads. The outlining audit checks each ISA's net savings
 after charging for shared bodies. A gain in one binary cannot offset a loss
 in another.
@@ -43,7 +43,7 @@ minimum. The default run leaves the file unchanged.
 
 To accept an improvement, repeat the target with `RAISE_MINIMA=1` or pass
 `--raise-minima` directly to its Python runner. For example, to accept
-improvements across all nine outlining targets or just the RV64 PCRE2 build,
+improvements across all outlining targets or just the RV64 PCRE2 build,
 run the corresponding command and review the diff.
 
 ```sh
@@ -151,14 +151,14 @@ make -C test e2e-recr
 make -C test e2e-recr ARCH=x86
 make -C test e2e-recr ARCH=riscv32
 make -C test e2e-recr ARCH=aarch64
+make -C test e2e-recr ARCH=armv7a_mixed
 ```
 
-By default the target builds the pinned release's upstream `pcre2test` for
-x86-32, x86-64, RV32, RV64, Cortex-M3 and AArch64. Select a MIPS target
-with `ARCH` or run `e2e-recr-mips-pcre2` for all four MIPS variants.
-It runs natively on x86-64, under QEMU
-user mode on x86-32, RISC-V, MIPS and AArch64, and under Unicorn with newlib stdin/stdout
-adapters on Cortex-M3.
+The target builds the pinned release's upstream `pcre2test` for x86-32, x86-64,
+RV32, RV64, AArch64 and the eight [ARM firmware configurations](#arm-pcre2-firmware).
+Select a MIPS target with `ARCH` or run `e2e-recr-mips-pcre2` for all four MIPS variants.
+It runs natively on x86-64, under QEMU user mode on x86-32, RISC-V, MIPS and AArch64,
+and under Unicorn with newlib stdin/stdout adapters on 32-bit ARM.
 The separate PE target runs three AMD64 Windows variants under Wine.
 The runner links `pcre2test` directly and disables CMake's optional Readline
 support so a development library in the sysroot cannot change the link.
@@ -175,7 +175,7 @@ The extension imports a function by pointer and an initialized data symbol,
 uses a read-only string, and links one standalone object and one static
 archive using GCC arguments after `--`. The test compares the receipt with
 the patch-stream records and requires replay to reconstruct the patched image
-byte for byte. Cortex-M3 also runs the same hook with two raw-image
+byte for byte. Each 32-bit ARM build also runs the hooks with two raw-image
 manifests. Normal compaction must reclaim the spares itself. The
 `--codezipless` manifest declares them in `freed` with the permissions
 of their ELF segments. Only newly reclaimed space gets filled with `0xff`.
@@ -195,9 +195,9 @@ extension. Its typed XML uses ELF symbol extents for the hooks, imported
 function, and spare functions. AArch64 and MIPS use Zig for both builds and
 use ELF symbol extents in their typed XML. The other ELF targets use Ghidra
 analysis.
-Cortex-M3 needs `arm-none-eabi-gcc`, newlib and Unicorn 2.
+The 32-bit ARM builds need `arm-none-eabi-gcc`, newlib and Unicorn 2.
 Set `ZIG`, `RISCV32_CC`, `RISCV32_QEMU`, `RISCV64_CC`, `RISCV64_QEMU`,
-`RISCV64_SYSROOT`, or `CORTEX_M3_CC` to override tool locations.
+`RISCV64_SYSROOT`, or `ARM_CC` to override tool locations.
 Artifacts and logs live under `test/build/e2e/recr-pcre2/<arch>/`.
 
 ### Ghidra hook eligibility audit
@@ -277,35 +277,66 @@ checks the loaded guard table under Wine. Marking the new trampoline as
 suppressed is expected to stop the indirect call. Set `RECR_CFG_CC` to
 override the Windows-targeted Clang command.
 
-## Cortex-M3 pcre2 firmware
+## Cortex-M4, M7, M33 and ARMv7-A
 
-```sh
-python -m pip install 'unicorn>=2,<3'
-make -C test e2e-cortex-m3
-```
+Run `make -C test e2e-recr-arm` with arm-none-eabi GCC and binutils, Zig,
+Unicorn and QEMU user mode. The target checks hooks, calls to originals,
+float arguments, simultaneous ARM and Thumb hooks, cross-state references,
+state-specific outlining, fixed-size patch replay and
+rejected inputs. It runs the [outlining audit](outline_audit.md) on all
+five profiles, including ARM and Thumb separately for ARMv7-A. See
+[ARM validation](arm_validation.md) for the mutation checks and coverage limits.
 
-For both Cortex-M3 workloads the upstream PCRE2 10.49 library build keeps
+## ARM PCRE2 firmware
+
+Run `make -C test e2e-arm-pcre2` for both workloads across the full table.
+To select one configuration, use its codezip target or pass its name to
+`make -C test e2e-recr ARCH=armv7a_mixed`.
+
+| Codezip target | recr ARCH | Instruction state | Float ABI |
+| --- | --- | --- | --- |
+| `e2e-cortex-m3` | `cortex_m3` | Thumb | soft |
+| `e2e-cortex-m4` | `cortex_m4` | Thumb | soft |
+| `e2e-cortex-m4f` | `cortex_m4f` | Thumb | hard, FPv4 single |
+| `e2e-cortex-m7` | `cortex_m7` | Thumb | hard, FPv5 double |
+| `e2e-cortex-m33` | `cortex_m33` | Thumb | hard, FPv5 single |
+| `e2e-armv7a` | `armv7a` | ARM | soft |
+| `e2e-armv7a-thumb` | `armv7a_thumb` | Thumb | soft |
+| `e2e-armv7a-mixed` | `armv7a_mixed` | ARM and Thumb | soft |
+
+Both runners check the linked ELF profile, float ABI and matcher states.
+The ARM-only build selects ARM-state newlib and libgcc via GCC's ARMv4T
+multilib search paths. The mixed build compiles `pcre2_match.c` in ARM
+state and the DFA matcher and harness in Thumb. Both matchers run before
+and after rewriting. The raw mixed manifest records each function's state.
+For ARMv7-A firmware the runner rejoins two one-byte Ghidra aliases only
+when both names and addresses match a two-byte Thumb function in the ELF.
+It keeps the original XML alongside the adjusted copy.
+
+For both workloads the upstream PCRE2 10.49 library build keeps
 the pointer type mismatch in `read_repeat_counts` as a warning on GCC 14+.
 ARM GCC defines `int32_t` as a 32-bit `long`, while `read_number` expects an
 `int *`. The firmware and extension builds retain their normal diagnostics.
 
 This check needs CMake, a native C compiler, `arm-none-eabi-gcc` with
 newlib, and the same Ghidra and JDK setup as the other workload tests.
-Use `CORTEX_M3_CC` to select the ARM compiler. The first run can reuse a
+Install Unicorn with `python -m pip install 'unicorn>=2,<3'`.
+Set `ARM_CC` for all profiles or an architecture-specific variable such as
+`CORTEX_M4F_CC` or `ARMV7A_MIXED_CC` to override it. The first run can reuse a
 pinned x86-64 pcre2 checkout or fetch the pinned release.
 
-The test builds pinned pcre2 into a bare-metal ARMv7-M ELF. The harness runs
+The test builds pinned pcre2 into a bare-metal ARM ELF. The harness runs
 plain and UTF regex cases drawn from upstream `testdata` through the normal
 and DFA matchers. A native build of the same harness supplies the expected
 compile results, match results, and capture offsets. The host comparison
 permits different resource-limit errors because pcre2's 32-bit and 64-bit
 recursion frames use different amounts of memory. Unicorn runs the original
-firmware, then the image compacted using a Cortex Ghidra export. The two ARM
-result streams must match byte for byte. The test also executes three Thumb
+firmware, then the image compacted using a Ghidra export. The two ARM
+result streams must match byte for byte. The test also executes three assembly
 routines that must call a shared outlined body after compaction. It requires
 nonzero freed space and verifies the codezip receipt.
 Build logs, the export, the receipt, and the summary are under
-`test/build/e2e/cortex_m3/`.
+`test/build/e2e/<arch>/`.
 
 Run `python -m pytest -q test/e2e/test_loadable_elf.py` for the Linux loader
 check. It builds dynamically linked x86-64 executables, including PIE

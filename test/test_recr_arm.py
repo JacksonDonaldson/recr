@@ -1,0 +1,663 @@
+"""Exercise ARM hooks and their ABIs through recr, GNU binutils and QEMU."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+import subprocess
+import xml.etree.ElementTree as ET
+
+from elftools.elf.elffile import ELFFile
+import pytest
+import yaml
+
+from binary.binary import Binary
+from binary.permissions import PermissionRange
+import codezip
+from isa import create_isa
+from recr import main
+from recompiler.docs import documentation
+from recompiler.placement import Object, Space, place, validate_relocations
+from recompiler.raw import read_raw_input
+from recompiler.target import arm_target, executable_target
+from test.test_recr import _apply_patchstream
+from test.test_recr_cortex_m3 import _FIRMWARE, _run, _wrap, arm_firmware
+
+
+PROFILES = ("cortex_m4", "cortex_m7", "cortex_m33", "armv7a", "armv7a_thumb")
+
+
+def test_documented_mixed_arm_workflow(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    guide = documentation(["raw-arm"])
+    manifest, source, commands = re.findall(r"```(?:yaml|c|sh)\n(.*?)```", guide, re.S)
+    path = tmp_path / "firmware.yaml"
+    path.write_text(manifest)
+    (tmp_path / "hooks.re.c").write_text(source)
+    # ARM add r0, r0, #1 and Thumb adds r0, #2, each followed by bx lr.
+    image = bytearray(b"\xff" * 4096)
+    image[:8] = bytes.fromhex("010080e2 1eff2fe1")
+    image[16:20] = bytes.fromhex("0230 7047")
+    (tmp_path / "firmware.bin").write_bytes(image)
+    measure, plan, build = [line.removeprefix("recr ").split() for line in commands.splitlines()]
+    doc = yaml.safe_load(manifest)
+    del doc["freed"]
+    path.write_text(yaml.safe_dump(doc))
+    assert main(["--inspect", "--json", str(path), "adjust", "scale"]) == 0
+    entries = json.loads(capsys.readouterr().out)["entries"]
+    assert [(e["name"], e["hook"], e["window"]) for e in entries] == [
+        ("adjust", "@", [0x8000000, 0x8000004]), ("scale", "@", [0x8000010, 0x8000014]),
+    ]
+    assert main(measure) == 0
+    sizes = json.loads(capsys.readouterr().out)
+    assert sizes["success"] and set(sizes["requirements"]) == {"rx"}
+    assert set(sizes["trampolines"]) == {"adjust"}
+    trampoline = sizes["trampolines"]["adjust"]
+    assert trampoline["size"] == 8 and trampoline["alignment"] == 4
+    assert sizes["requirements"]["rx"]["size"] == sum(s["size"] for s in sizes["sections"]) + 8
+    assert all(s["placement_alignment"] >= 4 for s in sizes["sections"])
+    hooks = {h["name"]: h for h in sizes["hooks"]}
+    for name, state, address, reach, pc, step in (
+        ("adjust", "arm", 0x8000000, 1 << 25, 8, 4),
+        ("scale", "thumb", 0x8000010, 1 << 24, 4, 2),
+    ):
+        hook = hooks[name]
+        assert hook["entry"] == hook["patch_address"] == address
+        assert hook["state"] == state and hook["calls_original"] == (name == "adjust")
+        assert hook["destination_bounds"] == [address + pc - reach, address + pc + reach - step]
+        assert hook["section"] in {s["name"] for s in sizes["sections"]}
+    path.write_text(manifest)
+    assert main(plan) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["hooks"] == sizes["hooks"] and report["requirements"] == sizes["requirements"]
+    assert report["space"]["rx"]["used"] == sizes["requirements"]["rx"]["size"]
+    assert not Path("patched").exists() and not Path("receipt.yaml").exists()
+    assert main(build) == 0
+    patched = Path("patched").read_bytes()
+    assert patched[:4] != image[:4] and patched[16:20] != image[16:20]
+
+    for key, value, diagnostic in (("entry_points", [0x8000020], "entry_points[0]"), ("isa", None, "'isa'")):
+        path.write_text(yaml.safe_dump({**doc, key: value}))
+        assert main(measure) == 1
+        error = capsys.readouterr().err
+        assert diagnostic in error and "recr --docs raw-arm" in error
+        assert Path("patched").read_bytes() == patched
+
+
+@pytest.mark.parametrize("isa", PROFILES)
+@pytest.mark.parametrize("raw_input", (True, False))
+def test_arm_hook_and_pointers(tmp_path, isa, raw_input):
+    source = _FIRMWARE.replace("    adds r0,#4", "    sadd16 r0,r0,r0\n    adds r0,#4")
+    elf, xml, raw, manifest, records, _ = arm_firmware(tmp_path, isa, source=source)
+    hook, output, patch, receipt = (tmp_path / name for name in ("hook.re.c", "out", "patch", "receipt"))
+    hook.write_text("int @transform(int x) { int (*volatile p)(int) = helper; return p(transform(x)) + 1; }")
+    assert _run(elf) == 16
+    inputs = [manifest] if raw_input else [elf, xml]
+    assert main([*map(str, inputs), str(hook), "-o", str(output), "-p", str(patch), "-r", str(receipt)]) == 0
+    image = read_raw_input(manifest).binary if raw_input else Binary(elf)
+    assert output.read_bytes() == _apply_patchstream(image, patch.read_bytes(), "I")
+    assert output.stat().st_size == (raw if raw_input else elf).stat().st_size
+    assert _run(_wrap(elf, output, tmp_path / "wrapped") if raw_input else output) == 37
+    assert codezip.main([str(elf), str(xml), "-o", str(output), "--receipt", str(receipt)]) == 0
+    freed = {r["address"] for r in yaml.safe_load(receipt.read_text())["freed"]}
+    assert freed == {records[name]["start_address"] for name in ("spare", "helper")}
+    assert _run(output) == 16
+
+
+@pytest.mark.parametrize("isa", PROFILES)
+@pytest.mark.parametrize("abi", ("softfp", "hard"))
+def test_float_argument_and_return(tmp_path, isa, abi):
+    load = "vmov.f32 s0,#3.0" if abi == "hard" else "mov r0,#0\n    movt r0,#0x4040"
+    transfer = "" if abi == "hard" else "vmov s0,r0"
+    result = "" if abi == "hard" else "vmov r0,s0"
+    source = _FIRMWARE.replace("movs r0,#3\n    bl transform", f"""{load}
+    bl transform
+    {transfer}
+    vcvt.s32.f32 s0,s0
+    vmov r0,s0""")
+    source = source[:source.index("    ldr.n")] + f"""    {transfer}
+    vadd.f32 s0,s0,s0
+    {result}
+    bx lr
+""" + source[source.index("end transform"):]
+    elf, xml, raw, manifest, _, _ = arm_firmware(tmp_path, isa, abi, source)
+    root = ET.parse(xml)
+    node = root.find("FUNCTIONS/FUNCTION[@NAME='transform']")
+    node.find("TYPEINFO_CMT").text = "float transform(float value)"
+    node.find("RETURN_TYPE").set("DATATYPE", "float")
+    node.find("REGISTER_VAR").set("DATATYPE", "float")
+    node.find("REGISTER_VAR").set("REGISTER", "s0" if abi == "hard" else "r0")
+    root.write(xml)
+    document = yaml.safe_load(manifest.read_text())
+    document["functions"]["transform"]["declaration"] = "float transform(float value);"
+    manifest.write_text(yaml.safe_dump(document))
+    with elf.open("rb") as stream:
+        target = executable_target(ELFFile(stream))
+    assert target.isa == isa
+    assert f"-mfloat-abi={abi}" in target.compiler_flags
+    assert read_raw_input(manifest).exports.target.arm.float_abi == abi
+    hook, output = tmp_path / "hook.re.c", tmp_path / "output"
+    hook.write_text("float @transform(float x) { return transform(x) + 1.0f; }")
+    assert _run(elf) == 6
+    for inputs in ([elf, xml], [manifest]):
+        assert main([*map(str, inputs), str(hook), "-o", str(output)]) == 0
+        assert _run(output if inputs[0] == elf else _wrap(elf, output, tmp_path / "wrapped")) == 7
+
+
+@pytest.mark.parametrize("failure", ("flags", "object", "profile", "raw"))
+def test_reject_abi_mismatch_preserves_outputs(tmp_path: Path, capsys, failure):
+    elf, xml, _, manifest, _, _ = arm_firmware(tmp_path, "cortex_m4", "hard")
+    hook, output, receipt = (tmp_path / name for name in ("hook.re.c", "output", "receipt"))
+    hook.write_text("int @transform(int x) { return transform(x) + 1; }")
+    inputs = [str(manifest)] if failure == "raw" else [str(elf), str(xml)]
+    args = [*inputs, str(hook), "-o", str(output), "-r", str(receipt)]
+    assert main(args) == 0
+    before = output.read_bytes(), receipt.read_bytes()
+    if failure == "flags":
+        image = bytearray(elf.read_bytes())
+        image[36:40] = (0x05000200).to_bytes(4, "little")
+        elf.write_bytes(image)
+        expected = "inconsistent ARM"
+    elif failure == "object":
+        args += ["--", "-mfloat-abi=softfp"]
+        expected = "matching the cortex_m4 ABI"
+    elif failure == "profile":
+        args += ["--isa", "cortex_m3"]
+        expected = "selects 'cortex_m3'"
+    else:
+        manifest.write_text(manifest.read_text().replace("float_abi: hard", "float_abi: harder"))
+        expected = "arm.float_abi"
+    assert main(args) == 1
+    assert expected in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == before
+
+
+def _mixed_firmware(tmp_path, thumb_hook=True, *, call_helper=False):
+    source = _FIRMWARE.replace("    ldr.n r1, literal", "    movw r1,#5")
+    source = source.replace("start helper", ".balign 4\n.arm\n.type helper,%function\nhelper:")
+    source = source.replace("end helper", "end helper\n.thumb")
+    if not thumb_hook:
+        source = source.replace("start transform", ".balign 4\n.arm\n.type transform,%function\ntransform:")
+        source = source.replace(".arm\n.type helper,%function\nhelper:", ".thumb\nstart helper")
+    if call_helper:
+        source = source.replace("    movs r7,#1", "    bl helper\n    movs r7,#1")
+    return arm_firmware(tmp_path, "armv7a_thumb", source=source)
+
+
+@pytest.mark.parametrize("thumb_hook", [True, False])
+def test_interworking_hook_calls_other_state(tmp_path, thumb_hook):
+    elf, xml, _, _, records, _ = _mixed_firmware(tmp_path, thumb_hook)
+    hook, output = tmp_path / "hook.re.c", tmp_path / "output"
+    hook.write_text("int @transform(int x) { return helper(transform(x)) + 1; }")
+    args = [str(elf), str(xml), str(hook), "-o", str(output)]
+    assert _run(elf) == 16
+    assert main(args) == 0
+    assert _run(output) == 21
+    spare = records["spare"]
+    assert Binary(output).read(spare["start_address"], spare["length"]) != Binary(elf).read(
+        spare["start_address"], spare["length"])
+    assert codezip.main([str(elf), str(xml), "-o", str(output)]) == 0
+    assert _run(output) == 16
+    assert Binary(output).read(spare["start_address"], spare["length"]) == b"\xff" * spare["length"]
+
+
+def _states(records, thumb_hook):
+    arm = "helper" if thumb_hook else "transform"
+    for name, record in records.items():
+        record["state"] = "arm" if name == arm else "thumb"
+
+
+def _tmode(xml, records):
+    tree = ET.parse(xml)
+    values = ET.SubElement(tree.getroot(), "REGISTER_VALUES")
+    for record in records.values():
+        ET.SubElement(values, "REGISTER_VALUE_RANGE", REGISTER="TMode",
+                      VALUE=hex(int(record["state"] == "thumb")),
+                      START_ADDRESS=hex(record["start_address"]), LENGTH=hex(record["length"]))
+    tree.write(xml)
+
+
+@pytest.mark.parametrize("thumb_hook", [True, False])
+@pytest.mark.parametrize("mode", ["elf", "stripped", "raw", "xml"])
+def test_both_hook_states(tmp_path, thumb_hook, mode):
+    elf, xml, raw, manifest, records, _ = _mixed_firmware(tmp_path, thumb_hook, call_helper=True)
+    _states(records, thumb_hook)
+    document = yaml.safe_load(manifest.read_text())
+    if mode in ("xml", "stripped"):
+        _tmode(xml, records)
+    if mode == "stripped":
+        subprocess.run(["arm-none-eabi-strip", "--strip-all", elf], check=True)
+    if mode == "xml":
+        del document["functions"], document["isa"]
+    else:
+        document["functions"] = records
+    manifest.write_text(yaml.safe_dump(document))
+    raw_input = mode in ("raw", "xml")
+    inputs = {"raw": [manifest], "xml": [manifest, xml]}.get(mode, [elf, xml])
+    hook, output, patch = (tmp_path / name for name in ("hook.re.c", "out", "patch"))
+    hook.write_text("""
+        __attribute__((noinline)) static int adjust(int x) { return x + 7; }
+        int @transform(int x) { return transform(x) + 1; }
+        int @helper(int x) { return adjust(helper(x)); }
+    """)
+    assert _run(elf) == 20
+    assert main([*map(str, inputs), str(hook), "-o", str(output), "-p", str(patch)]) == 0
+    image = read_raw_input(manifest, xml if mode == "xml" else None).binary if raw_input else Binary(elf)
+    assert output.read_bytes() == _apply_patchstream(image, patch.read_bytes(), "I")
+    patched = _wrap(elf, output, tmp_path / "wrapped") if raw_input else output
+    for name in ("transform", "helper"):
+        address = records[name]["start_address"]
+        assert Binary(elf).read(address, 4) != Binary(patched).read(address, 4)
+    assert _run(patched) == 28
+
+
+@pytest.mark.parametrize("isa,flag", [
+    ("cortex_m4", "-mfpu=vfpv4-d16"), ("cortex_m33", "-mfpu=fpv5-d16"),
+    ("armv7a", "-mfpu=neon"), ("armv7a", "-mthumb"),
+])
+def test_disallow_extension_state_upgrade(tmp_path, capsys, isa, flag):
+    elf, xml, _, _, _, _ = arm_firmware(tmp_path, isa, "hard")
+    hook = tmp_path / "hook.re.c"
+    hook.write_text("int @transform(int x) { return transform(x) + 1; }")
+    output = tmp_path / "output"
+    assert main([str(elf), str(xml), str(hook), "-o", str(output), "--", flag]) == 1
+    assert "cannot load compiled extension" in capsys.readouterr().err
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("isa", ["armv7a", "armv7a_thumb"])
+def test_raw_state_must_be_explicit(tmp_path, isa):
+    _, xml, raw, manifest, _, _ = arm_firmware(tmp_path, isa)
+    document = yaml.safe_load(manifest.read_text())
+    del document["functions"]
+    manifest.write_text(yaml.safe_dump(document))
+    assert read_raw_input(manifest, xml).parsed.isa == isa
+    del document["isa"]
+    manifest.write_text(yaml.safe_dump(document))
+    with pytest.raises(ValueError, match="explicit isa"):
+        read_raw_input(manifest, xml)
+
+
+@pytest.mark.parametrize("isa,option,value,flag", [
+    ("cortex_m7", "single_only", True, "-mfpu=fpv5-sp-d16"),
+    ("cortex_m33", "dsp", False, "-mcpu=cortex-m33+nodsp"),
+    ("armv7a", None, None, "-marm"),
+])
+def test_raw_arm_options_and_alignment(tmp_path, capsys, isa, option, value, flag):
+    _, _, _, manifest, _, _ = arm_firmware(tmp_path, isa, "hard")
+    document = yaml.safe_load(manifest.read_text())
+    if option:
+        document["arm"][option] = value
+        manifest.write_text(yaml.safe_dump(document))
+    assert flag in read_raw_input(manifest).exports.target.compiler_flags
+    hook, output, receipt = (tmp_path / name for name in ("hook.re.c", "out", "receipt"))
+    hook.write_text("int @transform(int x) { return transform(x) + 1; }")
+    args = [str(manifest), str(hook), "-o", str(output), "-r", str(receipt)]
+    assert main(args) == 0
+    before = output.read_bytes(), receipt.read_bytes()
+    if option:
+        document["arm"][option] = int(value)
+        diagnostic = f"arm.{option}"
+    else:
+        document["entry_points"][0] += 2
+        diagnostic = "word aligned"
+    manifest.write_text(yaml.safe_dump(document))
+    assert main(args) == 1
+    assert diagnostic in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == before
+
+
+@pytest.mark.parametrize("fault", ["missing", "state", "data"])
+def test_arm_mapping_required(tmp_path, capsys, fault):
+    elf, xml, _, _, _, _ = arm_firmware(tmp_path, "armv7a")
+    hook, output, receipt = (tmp_path / name for name in ("hook.re.c", "out", "receipt"))
+    hook.write_text("int @transform(int x) { return transform(x) + 1; }")
+    args = [str(elf), str(xml), str(hook), "-o", str(output), "-r", str(receipt)]
+    assert main(args) == 0
+    before = output.read_bytes(), receipt.read_bytes()
+    if fault == "missing":
+        subprocess.run(["arm-none-eabi-strip", "--strip-all", elf], check=True)
+        diagnostic = "requires ARM/Thumb mapping symbols"
+    elif fault == "state":
+        data = bytearray(elf.read_bytes())
+        data[24] |= 1  # Tag the A32 entry as Thumb.
+        elf.write_bytes(data)
+        diagnostic = "state conflicts"
+    else:
+        root = ET.parse(xml)
+        extent = root.find("FUNCTIONS/FUNCTION[@NAME='transform']/ADDRESS_RANGE")
+        with elf.open("rb") as stream:
+            literal, = ELFFile(stream).get_section_by_name(".symtab").get_symbol_by_name("literal")
+        extent.set("END", f"{literal['st_value']:x}")
+        root.write(xml)
+        diagnostic = "cannot verify ARM/Thumb state"
+    assert main(args) == 1
+    assert diagnostic in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == before
+
+
+@pytest.mark.parametrize("isa,load", [
+    ("armv7a", "ldr r1,[pc,#-8]"),
+    ("armv7a_thumb", "ldr.w r1,[pc,#-4]"),
+    ("cortex_m4", "vldr d0,[pc,#-8]"),
+])
+def test_original_must_not_read_overwritten_entry(tmp_path, capsys, isa, load):
+    source = _FIRMWARE.replace("ldr.n r1, literal", load)
+    elf, xml, _, _, _, _ = arm_firmware(tmp_path, isa, "hard", source)
+    hook = tmp_path / "hook.re.c"
+    hook.write_text("int @transform(int x) { return transform(x); }")
+    assert main([str(elf), str(xml), str(hook)]) == 1
+    assert "literal overlapping" in capsys.readouterr().err
+
+
+def test_mixed_arm_blx_into_thumb_entry(tmp_path, capsys):
+    source = _FIRMWARE.replace("start helper", ".balign 4\n.arm\n .inst 0xfbfffffc\n.thumb\nstart helper")
+    elf, xml, _, _, records, _ = arm_firmware(tmp_path, "armv7a_thumb", source=source)
+    start = records["transform"]["start_address"]
+    assert Binary(elf).read(start + 8, 4) == bytes.fromhex("fcfffffb")  # BLX start + 2
+    hook = tmp_path / "hook.re.c"
+    hook.write_text("int @transform(int x) { return x; }")
+    assert main([str(elf), str(xml), str(hook)]) == 1
+    assert "into Thumb entry window" in capsys.readouterr().err
+    assert main(["--inspect", "--json", str(elf), str(xml), "transform"]) == 0
+    entry, = json.loads(capsys.readouterr().out)["entries"]
+    assert entry["hook"] is None
+    assert "into Thumb entry window" in entry["forced_error"]["diagnostic"]
+
+
+def test_arm_fixups_against_gnu_ld(tmp_path):
+    base, dest = 0x8001000, 0x8000000
+    source = tmp_path / "fixups.s"
+    source.write_text("""
+.syntax unified
+.arm
+.text
+.global fixture
+fixture:
+    bl remote
+    b remote
+    movw r0,#:lower16:remote+4
+    movt r0,#:upper16:remote+4
+    .word remote
+    .word remote - .
+""")
+    obj, linked = tmp_path / "fixed.o", tmp_path / "output.elf"
+    subprocess.run(["arm-none-eabi-as", "-mcpu=cortex-a9", "-o", obj, source], check=True)
+    subprocess.run(["arm-none-eabi-ld", "-e", "fixture", "-Ttext", hex(base), f"--defsym=remote={dest}",
+                    "-o", linked, obj], check=True)
+    with linked.open("rb") as stream:
+        expected = ELFFile(stream).get_section_by_name(".text").data()
+    target = arm_target("armv7a")
+    extension = Object.read(obj, target)
+    assert not validate_relocations(extension, {"remote": dest}, target)
+    space = Space([PermissionRange(base, base + len(expected), 5)])
+    fragment, = place(extension, space, {"remote": dest}, create_isa("armv7a"), target)
+    assert fragment.data == expected
+
+
+@pytest.mark.parametrize("isa", ["cortex_m4", "cortex_m7", "cortex_m33"])
+def test_microcontroller_cpu_models(tmp_path, isa):
+    import unicorn
+    from unicorn import arm_const as arm
+
+    # Execute on the selected M-profile core as well as QEMU's Linux user-mode CPU.
+    source = _FIRMWARE.replace("ldr.n r1, literal", "sadd16 r1,r0,r0")
+    _, _, raw, manifest, records, _ = arm_firmware(tmp_path, isa, source=source)
+    hook, output = tmp_path / "hook.re.c", tmp_path / "out"
+    hook.write_text("int @transform(int x) { return transform(x) + 1; }")
+    assert main([str(manifest), str(hook), "-o", str(output)]) == 0
+    start = records["_start"]["start_address"]
+    for path, expected in ((raw, 18), (output, 19)):
+        machine = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_THUMB | unicorn.UC_MODE_MCLASS)
+        machine.ctl_set_cpu_model(getattr(arm, "UC_CPU_ARM_" + isa.upper()))
+        machine.mem_map(start, 4096)
+        machine.mem_write(start, path.read_bytes())
+        machine.mem_map(0x20000000, 4096)
+        machine.reg_write(arm.UC_ARM_REG_SP, 0x20001000)
+        machine.reg_write(arm.UC_ARM_REG_R0, 3)
+        machine.reg_write(arm.UC_ARM_REG_LR, start | 1)
+        machine.emu_start(records["transform"]["start_address"] | 1, start, count=200)
+        assert machine.reg_read(arm.UC_ARM_REG_PC) == start
+        assert machine.reg_read(arm.UC_ARM_REG_R0) == expected
+
+
+@pytest.mark.parametrize("fault,diagnostic", [
+    ("overlap", "conflicting ARM/Thumb state"),
+    ("incomplete", "invalid Ghidra ARM TMode"),
+    ("conflict", "conflicts with TMode"),
+    ("short", "cannot verify ARM/Thumb state"),
+    ("missing", "cannot verify ARM/Thumb state"),
+    ("tag", "Thumb-tagged entry point"),
+    ("state", "state must be arm or thumb"),
+    ("override", "disagrees with the hook instruction state"),
+])
+def test_mixed_metadata_rejection(tmp_path, capsys, fault, diagnostic):
+    elf, xml, _, manifest, records, _ = _mixed_firmware(tmp_path, call_helper=True)
+    _states(records, True)
+    _tmode(xml, records)
+    hook, output, receipt = (tmp_path / name for name in ("hook.re.c", "out", "receipt"))
+    hook.write_text("int @transform(int x) { return x; } int @helper(int x) { return x; }")
+    document = yaml.safe_load(manifest.read_text())
+    document["functions"] = records
+    manifest.write_text(yaml.safe_dump(document))
+    raw = fault in ("tag", "missing", "state")
+    if fault in ("short", "overlap"):
+        subprocess.run(["arm-none-eabi-strip", "--strip-all", elf], check=True)
+    args = ([str(manifest)] if raw else [str(elf), str(xml)]) + [str(hook), "-o", str(output), "-r", str(receipt)]
+    assert main(args) == 0
+    before = output.read_bytes(), receipt.read_bytes()
+    if raw:
+        helper = records["helper"]
+        if fault == "missing":
+            del helper["state"]
+        elif fault == "tag":
+            document["entry_points"].append(helper["start_address"] | 1)
+        else:
+            helper["state"] = "unknown"
+        manifest.write_text(yaml.safe_dump(document))
+    elif fault == "override":
+        args.extend(["--isa", "armv7a_thumb"])
+    else:
+        tree = ET.parse(xml)
+        values = tree.find("REGISTER_VALUES")
+        transform = values[1]
+        if fault == "overlap":
+            ET.SubElement(values, "REGISTER_VALUE_RANGE", {**transform.attrib, "VALUE": "0"})
+        elif fault == "incomplete":
+            del transform.attrib["LENGTH"]
+        elif fault == "short":
+            transform.set("LENGTH", hex(records["transform"]["length"] - 1))
+        else:
+            transform.set("VALUE", "0")
+        tree.write(xml)
+    assert main(args) == 1
+    assert diagnostic in capsys.readouterr().err
+    assert before == (output.read_bytes(), receipt.read_bytes())
+
+
+@pytest.mark.parametrize("thumb,offset", [(True, 0), (True, 2), (False, 0), (False, 2)])
+def test_interworking_call_fixup(tmp_path, thumb, offset):
+    from dataclasses import replace
+
+    base, destination = 0x8001000, 0x8000000
+    if not thumb:
+        destination += offset
+    mode, other = ("thumb", "arm") if thumb else ("arm", "thumb")
+    source = tmp_path / "exchange.s"
+    prefix = "nop" if thumb and offset else ""
+    source.write_text(f"""
+.syntax unified
+.{mode}
+.text
+.global fixture
+.type fixture,%function
+fixture:
+    {prefix}
+    bl remote
+    bx lr
+""")
+    remote = tmp_path / "remote.s"
+    remote.write_text(f"""
+.syntax unified
+.{other}
+.section .remote,"ax"
+.global remote
+.type remote,%function
+remote: bx lr
+""")
+    obj, target_obj, linked = (tmp_path / name for name in ("local.o", "remote.o", "linked"))
+    for name, path in ((source, obj), (remote, target_obj)):
+        subprocess.run(["arm-none-eabi-as", "-mcpu=cortex-a9", "-o", path, name], check=True)
+    subprocess.run(["arm-none-eabi-ld", "-e", "fixture", "-Ttext", hex(base),
+                    f"--section-start=.remote={destination:#x}", "-o", linked, obj, target_obj], check=True)
+    with linked.open("rb") as stream:
+        expected = ELFFile(stream).get_section_by_name(".text").data()
+    target = replace(arm_target("armv7a_thumb" if thumb else "armv7a"), arm_mixed=True)
+    extension = Object.read(obj, target)
+    assert not validate_relocations(extension, {"remote": destination}, target)
+    space = Space([PermissionRange(base, base + len(expected), 5)])
+    fragment, = place(extension, space, {"remote": destination}, create_isa(target.isa), target,
+                      thumb_imports=frozenset() if thumb else frozenset({"remote"}))
+    assert fragment.data == expected
+
+
+def test_mixed_outline_groups_and_references(tmp_path, monkeypatch):
+    from optimizers import outliner
+
+    build_index = outliner._build_instruction_index
+
+    def check_group(functions, isa, cache):
+        assert all(f.arm_state == isa.name for f in functions)
+        return build_index(functions, isa, cache)
+
+    monkeypatch.setattr(outliner, "_build_instruction_index", check_group)
+    from ir import InstructionType
+    from test.test_recr_cortex_m3 import build
+
+    # The Thumb entry calls ARM functions and an ARM driver. Only that
+    # driver calls the other Thumb functions. Each set shares an ALU body.
+    names = [f"{mode}{n}" for mode in ("arm", "thumb") for n in range(3)]
+    source = [".syntax unified", ".text", ".global _start"]
+    def function(name, mode, body):
+        source.extend([f".{mode}", ".balign 4", f".type {name},%function", f"{name}:", body,
+                       f".size {name},.-{name}"])
+
+    function("_start", "thumb", "movs r0,#1; bl arm0; bl arm1; bl arm2; bl driver; movs r7,#1; svc #0; bx lr")
+    function("driver", "arm", "push {r4,lr}; bl thumb0; bl thumb1; bl thumb2; pop {r4,pc}")
+    for name in names:
+        mode = name[:-1]
+        add = "add" if mode == "arm" else "adds"
+        body = "; ".join(f"{add} r0,r0,#{n}" for n in range(1, 10))
+        function(name, mode, "push {r4,lr}; " + body + "; pop {r4,pc}")
+    function("unused", "arm", ".rept 64\nadd r0,r0,#1\n.endr\nbx lr")
+    elf = build(tmp_path, "\n".join(source) + "\n", "cortex-a9")
+    document = {"isa": "armv7a", "functions": {}}
+    with elf.open("rb") as stream:
+        symbols = ELFFile(stream).get_section_by_name(".symtab")
+        for name in [*names, "_start", "driver", "unused"]:
+            symbol, = symbols.get_symbol_by_name(name)
+            document["functions"][name] = dict(start_address=symbol["st_value"] & ~1,
+                                                file_offset=-1, length=symbol["st_size"])
+    metadata, out = tmp_path / "mixed.yml", tmp_path / "compacted"
+    metadata.write_text(yaml.safe_dump(document))
+    assert _run(elf) == 15
+    assert codezip.main([str(elf), str(metadata), "-o", str(out)]) == 0
+    shared = {"arm": set(), "thumb": set()}
+    image = Binary(out)
+    for name in names:
+        mode = name[:-1]
+        decoder = create_isa("armv7a" if mode == "arm" else "armv7a_thumb")
+        site = document["functions"][name]["start_address"] + (4 if mode == "arm" else 2)
+        call = decoder.decode_flows(image, site)
+        assert call.type is InstructionType.CALL
+        shared[mode].add(call.flows_to[0].value)
+    assert len(shared["arm"]) == len(shared["thumb"]) == 1
+    assert shared["arm"].isdisjoint(shared["thumb"])
+    assert _run(out) == 15
+
+
+@pytest.mark.parametrize("transfer", [".inst 0xfbfffffb", ".word transform+2", ".inst 0xe320f000"])
+def test_mixed_alternate_halfword(tmp_path, transfer):
+    source = _FIRMWARE.replace("bl transform", "movw r0,#16").replace("ldr.n r1, literal", "movw r1,#5")
+    source = source.replace(
+        "start helper", f".balign 4\n.arm\n{transfer}\n.arm\nbx lr\n.thumb\nstart helper")
+    elf, xml, _, _, records, _ = arm_firmware(tmp_path, "armv7a_thumb", source=source)
+    output = tmp_path / "out"
+    start = records["transform"]["start_address"]
+    assert codezip.main([str(elf), str(xml), "-o", str(output)]) == 0
+    assert create_isa("armv7a_thumb").decode_flows(Binary(elf), start).length == 4
+    original = Binary(elf).read(start, 10)
+    assert Binary(output).read(start, 10) == (b"\xff" * 10 if "e320f000" in transfer else original)
+
+
+@pytest.mark.parametrize("transfer", [".inst 0xfafffffc", ".inst 0xfbfffffb", "movw r1,#5", "nop"])
+def test_mixed_movt_bypass(tmp_path, transfer):
+    from binary.raw import RawBinary, Region
+    from test.isa.test_arm_profiles import _assemble
+    from ir import Function
+    from uplifter import Uplifter
+
+    data = _assemble(tmp_path, "armv7a_thumb", f"""
+        movw r3,#0x6d00
+        movt r3,#0x217b
+        bx lr
+        nop
+        .arm
+        {transfer}
+    """)
+    base = 0x8000000
+    path = tmp_path / "pair.bin"
+    path.write_bytes(data)
+    image = RawBinary(path, [Region(base, 0, len(data), 5)])
+    up = Uplifter("armv7a_thumb", image)
+    function = Function("pair", -1, base, 10)
+    up.uplift_function(function)
+    inputs = up.isa.movt_inputs(image, [function], set(), arm_decoder=create_isa("armv7a"))
+    assert inputs == ({base + 4: 0x6d00} if transfer == "nop" else {})
+
+
+def test_mixed_literal_in_another_hook(tmp_path, capsys):
+    source = _FIRMWARE.replace("start transform", "literal_entry:\nstart transform")
+    source = source.replace("start helper", ".balign 4\n.arm\n.type helper,%function\nhelper:")
+    source = source.replace("adds r0,#4", "ldr r0, literal_entry").replace("end helper", "end helper\n.thumb")
+    elf, xml, _, _, _, _ = arm_firmware(tmp_path, "armv7a_thumb", source=source)
+    hook, output, receipt = (tmp_path / name for name in ("hook.re.c", "output", "receipt"))
+    args = [str(elf), str(xml), str(hook), "-o", str(output), "-r", str(receipt)]
+    hook.write_text("int @helper(int x) { return helper(x); }")
+    assert main(args) == 0
+    before = output.read_bytes(), receipt.read_bytes()
+    hook.write_text("int @helper(int x) { return helper(x); } int @@transform(int x) { return x; }")
+    assert main(args) == 1
+    assert "literal overlapping the entry window of 'transform'" in capsys.readouterr().err
+    assert before == (output.read_bytes(), receipt.read_bytes())
+
+
+@pytest.mark.parametrize("thumb,opcode,delta", [
+    (True, "bl", 2), (False, "bl", 1), (False, "b", 0), (True, "b.w", 0),
+])
+def test_reject_unsafe_exchange(tmp_path, thumb, opcode, delta):
+    from dataclasses import replace
+
+    source, obj = tmp_path / "call.s", tmp_path / "call.o"
+    source.write_text(f".syntax unified\n.{'thumb' if thumb else 'arm'}\n.text\n{opcode} remote\n")
+    subprocess.run(["arm-none-eabi-as", "-mcpu=cortex-a9", "-o", obj, source], check=True)
+    target = replace(arm_target("armv7a_thumb" if thumb else "armv7a"), arm_mixed=True)
+    extension = Object.read(obj, target)
+    imports = {"remote": 0x1000 + delta}
+    assert not validate_relocations(extension, imports, target)
+    with pytest.raises(ValueError, match="word-aligned ARM|ARM-state destination|halfword-aligned Thumb"):
+        place(extension, Space([PermissionRange(0x2000, 0x2100, 5)]), imports, create_isa(target.isa), target,
+              thumb_imports=frozenset() if thumb else frozenset({"remote"}))
+
+
+def test_mixed_extension_requires_separate_code_sections(tmp_path):
+    from dataclasses import replace
+
+    source, obj = tmp_path / "two.s", tmp_path / "two.o"
+    source.write_text(".syntax unified\n.arm\n.text\nbx lr\n.thumb\nbx lr\n")
+    subprocess.run(["arm-none-eabi-as", "-mcpu=cortex-a9", "-o", obj, source], check=True)
+    with pytest.raises(ValueError, match="incompatible instruction state"):
+        Object.read(obj, replace(arm_target("armv7a"), arm_mixed=True))

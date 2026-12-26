@@ -8,11 +8,47 @@
   "aarch64/pcre2test": {
     "9bd07c0d3ddd6b9be0b6af097b91fdaec6f1520b26c906ec37f10e8c25e3fc9f": 60320
   },
+  "armv7a/outline": {
+    "5664e591d24e38f0cfe0f9a0a49e40d626df79cfa80e36cdbf66bbf605c5fed5": 732
+  },
+  "armv7a/pcre2-firmware": {
+    "6854265d0635addb910dcf900070b3f36aa5707d7e08220effda5269e15b2b05": 4468
+  },
+  "armv7a_mixed/pcre2-firmware": {
+    "068f53ec3045313a3c3fbcb2af616a62527d0723b9f1fd474ec77b1ebaf3876d": 1238
+  },
+  "armv7a_thumb/outline": {
+    "5cd0d1d64360280ce0d196cffbda97eb95edc75ef450aa90db692288a1507e4a": 706
+  },
+  "armv7a_thumb/pcre2-firmware": {
+    "04a001bc4dfbb1b3adef4bf55750840aeaa995c449589aa869016a375ec09dad": 2652
+  },
   "cortex_m3/outline": {
     "b3d0df78623c71cc832ec03c7094640f7f1886e4ebd48e359e4792103b927082": 746
   },
   "cortex_m3/pcre2-firmware": {
     "a61ea48221100874a4cf15af160988c3d4364a1681910f19ee82c3505a0dc6e4": 2510
+  },
+  "cortex_m33/outline": {
+    "cac995b6b02bf7ad4c56736167201f056c0a49de21127c96efead2e2adb5c693": 696
+  },
+  "cortex_m33/pcre2-firmware": {
+    "af1ece3a8ef85d85cd900fa927952977421fcb1adc5eb750db71c4cc3ce0871a": 2518
+  },
+  "cortex_m4/outline": {
+    "b3d0df78623c71cc832ec03c7094640f7f1886e4ebd48e359e4792103b927082": 746
+  },
+  "cortex_m4/pcre2-firmware": {
+    "ef1298ee092bc144e864720e85c175c421b7fd50e1ba04507cd15240ea4af82e": 2510
+  },
+  "cortex_m4f/pcre2-firmware": {
+    "752e72514bf5d5a007776aab1a31ab90c2f255a7a1da80db33e25d84d0bfcb0f": 2510
+  },
+  "cortex_m7/outline": {
+    "3aca87b101eaff6d2d1dad57659b920dcd2023619e546bb7d22c2d26655349a3": 746
+  },
+  "cortex_m7/pcre2-firmware": {
+    "9277a42a8f12f8fa369bd18241516426a1d41c74d1a98db6e0a0965442deb440": 2522
   },
   "mips32/outline": {
     "160d7cad3e69e739fa8396938d133023be2e6c60a48158944c5dddd3ce16ba4c": 480

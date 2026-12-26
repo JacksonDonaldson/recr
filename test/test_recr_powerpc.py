@@ -366,7 +366,13 @@ def test_local_and_global_entries_share_hook(name, tmp_path, separate, capsys):
     assert row["window"] == [entry + 8, entry + 12]
     hook, output = tmp_path / "test.re.c", tmp_path / "out"
     hook.write_text("int @transform(int value) { return transform(value) + 7; }")
-    assert main([str(elf), str(xml), str(hook), "--cc", shlex.join(compiler(name)), "-o", str(output)]) == 0
+    args = [str(elf), str(xml), str(hook), "--cc", shlex.join(compiler(name)), "-o", str(output)]
+    for mode in ("--requirements", "--plan"):
+        assert main([mode, *args]) == 0
+        resolved, = json.loads(capsys.readouterr().out)["hooks"]
+        assert resolved["entry"] == entry and resolved["patch_address"] == entry + 8
+        assert resolved["calls_original"]
+    assert main(args) == 0
     assert Binary(output).read(entry, 8) == image.read(entry, 8)
     assert run(name, output) == 65
     if separate:

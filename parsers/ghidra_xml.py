@@ -71,7 +71,7 @@ def parse_with_program(
         raise ParseError(f"cannot identify the ISA in Ghidra XML {filename}. {exc}") from exc
 
     elements = root.findall("./FUNCTIONS/FUNCTION")
-    thumb_aliases, thumb_markers = _thumb_aliases(elements) if isa == "cortex_m3" else (set(), set())
+    thumb_aliases, thumb_markers = _thumb_aliases(elements) if isa in ("cortex_m3", "armv7a") else (set(), set())
     for element in elements:
         name = element.get("NAME", "")
         if element in thumb_aliases:
@@ -121,9 +121,31 @@ def parse_with_program(
     result = ParseResult(
         isa=isa, functions=functions, warnings=warnings,
         switch_case_ranges=switch_case_ranges, image_base=image_base, split_functions=split_functions,
-        thumb_entry_points=_thumb_entry_points(root) if isa == "cortex_m3" else frozenset(),
+        arm_ranges=_arm_ranges(root) if isa == "armv7a" else (),
+        generic_arm_language=isa in ("cortex_m3", "armv7a"),
+        thumb_entry_points=_thumb_entry_points(root) if isa in ("cortex_m3", "armv7a") else frozenset(),
     )
     return result, root
+
+
+def _arm_ranges(root: ET.Element) -> tuple[tuple[int, int, str], ...]:
+    ranges = []
+    for node in root.iterfind("REGISTER_VALUES/REGISTER_VALUE_RANGE"):
+        register = node.get("REGISTER", "").lower()
+        if register not in ("tmode", "t", "contextreg"):
+            continue
+        try:
+            start = _parse_hex(node.get("START_ADDRESS", ""))
+            length = _parse_hex(node.get("LENGTH", ""))
+            value = _parse_hex(node.get("VALUE", ""))
+            if register == "contextreg":
+                value >>= 63
+            if value not in (0, 1) or not 0 <= start < start + length <= 1 << 32:
+                raise ValueError
+        except ValueError as exc:
+            raise ParseError("invalid Ghidra ARM TMode register range") from exc
+        ranges.append((start, start + length, "$t" if value else "$a"))
+    return tuple(ranges)
 
 
 def _thumb_entry_points(root: ET.Element) -> frozenset[int]:
@@ -241,6 +263,8 @@ def processor_isa(processor: Mapping[str, str]) -> str:
             if parts[2] in ("32", "64"):
                 return f"riscv{parts[2]}"
         raise ParseError(f"unsupported Ghidra processor: {language!r}")
+    if parts[:4] == ["ARM", "LE", "32", "V7"]:
+        return "armv7a"
     if parts[:4] == ["ARM", "LE", "32", "CORTEX"]:
         return "cortex_m3"
     if parts[:4] == ["AARCH64", "LE", "64", "V8A"]:

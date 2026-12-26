@@ -1431,10 +1431,26 @@ __device__ A64Flow a64_flow(const Env &env, int64_t address) {
     return {word, kind, (uint64_t)address + displacement};
 }
 
-__global__ void decode_a64_kernel(const Env env, int64_t start, int count, A64Flow *out) {
+// A32 uses the same packed rows as A64. Defer non-branches to Capstone.
+__device__ A64Flow a32_flow(const Env &env, int64_t address) {
+    uint8_t bytes[4];
+    if (!read_bytes(&env, address, 4, bytes)) {
+        return {};
+    }
+    uint32_t word = little_endian_word(bytes);
+    if ((word >> 28) == 15 || (word & 0x0e000000) != 0x0a000000) {
+        return {word, A64_DEFER, 0};
+    }
+    A64Kind kind = word & 0x01000000 ? A64_CALL : (word >> 28) < 14 ? A64_CONDITIONAL : A64_BRANCH;
+    uint32_t target = (uint32_t)address + 8 + sign_extend(word & 0xffffff, 24) * 4;
+    return {word, kind, target};
+}
+
+__global__ void decode_arm_kernel(const Env env, int64_t start, int count, A64Flow *out, bool a32) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
-        out[i] = a64_flow(env, start + (int64_t)i * 4);
+        int64_t address = start + (int64_t)i * 4;
+        out[i] = a32 ? a32_flow(env, address) : a64_flow(env, address);
     }
 }
 
@@ -2326,7 +2342,7 @@ extern "C" int codezip_decode_thumb(
     return (int)error;
 }
 
-extern "C" int codezip_decode_a64(void *opaque, int64_t start, int count, A64Flow *out) {
+extern "C" int codezip_decode_arm(void *opaque, int64_t start, int count, A64Flow *out, int a32) {
     Handle *handle = (Handle *)opaque;
     if (handle == nullptr || start & 3 || count <= 0 || out == nullptr) {
         return (int)cudaErrorInvalidValue;
@@ -2339,7 +2355,7 @@ extern "C" int codezip_decode_a64(void *opaque, int64_t start, int count, A64Flo
     int blocks, threads;
     launch_1d(count, &blocks, &threads);
     auto *device = reinterpret_cast<A64Flow *>(handle->scan_scratch);
-    decode_a64_kernel<<<blocks, threads>>>(make_env(handle), start, count, device);
+    decode_arm_kernel<<<blocks, threads>>>(make_env(handle), start, count, device, a32 != 0);
     error = cudaGetLastError();
     if (error == cudaSuccess) {
         error = cudaMemcpy(out, device, bytes, cudaMemcpyDeviceToHost);

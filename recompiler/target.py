@@ -8,10 +8,12 @@ import re
 from elftools.elf.elffile import ELFFile
 
 from isa.aarch64 import encoding as a64
+from isa.armv7a import arm_jump
 from isa.cortex_m3 import encoding as thumb
 from isa.mips import encoding as mips
 from isa.powerpc import encoding as ppc
 from isa.riscv.encoding import JUMP
+from recompiler.arm_target import ARM_ISAS, ArmABI, elf_arm_abi, matches_arm_object, raw_arm_abi
 
 
 PPC_MACHINES = ("EM_PPC", "EM_PPC64")
@@ -33,6 +35,12 @@ class Target:
     position_independent: bool = False
     pe_image_base: int | None = None
     guard_cf: bool = False
+    arm: ArmABI = ArmABI()
+    arm_mixed: bool = False
+
+    @property
+    def thumb(self) -> bool:
+        return self.machine == "EM_ARM" and self.isa != "armv7a"
 
     @property
     def byteorder(self) -> str:
@@ -60,7 +68,7 @@ class Target:
     def alignment(self) -> int:
         if self.machine in X86_MACHINES:
             return 1
-        return 2 if self.machine == "EM_ARM" or self.compressed else 4
+        return 2 if self.thumb or self.compressed else 4
 
     @property
     def jump_size(self) -> int:
@@ -79,7 +87,7 @@ class Target:
         if self.machine in X86_MACHINES:
             return ("-m64",) if self.bits == 64 else ("-m32", "-ffreestanding")
         if self.machine == "EM_ARM":
-            return ("-mcpu=cortex-m3", "-mthumb", "-mfloat-abi=soft", "-ffreestanding")
+            return self.arm.compiler_flags(self.isa)
         if self.machine == "EM_AARCH64":
             return ("-ffreestanding", "-mno-outline-atomics")
         if self.machine == "EM_MIPS":
@@ -109,7 +117,7 @@ class Target:
         if self.machine in X86_MACHINES:
             return True
         if self.machine == "EM_ARM":
-            return _is_armv7m(elf)
+            return matches_arm_object(elf, self.isa, self.arm)
         if self.machine == "EM_AARCH64":
             return elf.header.e_flags == 0
         flags = elf.header.e_flags
@@ -123,6 +131,8 @@ class Target:
         if self.machine == "EM_AARCH64":
             return a64.jump(source, destination)
         if self.machine == "EM_ARM":
+            if not self.thumb:
+                return arm_jump(source, destination)
             try:
                 return thumb.jump(source, destination)
             except ValueError as exc:
@@ -149,6 +159,10 @@ class Target:
         if self.machine in X86_MACHINES:
             return b"\x90" * size
         if self.machine == "EM_ARM":
+            if not self.thumb:
+                if size % 4:
+                    raise ValueError(f"cannot emit {size} bytes of ARM hook padding")
+                return bytes.fromhex("00f020e3") * (size // 4)
             if size % 2:
                 raise ValueError(f"cannot emit {size} bytes of Thumb hook padding")
             return b"\x00\xbf" * (size // 2)
@@ -184,28 +198,11 @@ PPC_TARGETS = {target.isa: target for target in (PPC32, PPC64, PPC64LE)}
 AARCH64 = Target("aarch64", "EM_AARCH64", 64)
 
 
-def _is_armv7m(elf: ELFFile) -> bool:
-    flags = elf.header.e_flags
-    if flags & 0xFF800400 != 0x05000000:  # EABI5, little-endian instructions, no hard-float ABI.
-        return False
-    section = elf.get_section_by_name(".ARM.attributes")
-    if not hasattr(section, "iter_subsections"):
-        return False
-    attributes = {
-        attribute.tag: attribute.value
-        for subsection in section.iter_subsections() if subsection.header.vendor_name == "aeabi"
-        for scope in subsection.iter_subsubsections() if scope.header.tag == "TAG_FILE"
-        for attribute in scope.iter_attributes()
-    }
-    return (
-        attributes.get("TAG_CPU_ARCH") == 10
-        and attributes.get("TAG_CPU_ARCH_PROFILE") == ord("M")
-        and attributes.get("TAG_THUMB_ISA_USE") == 2
-        and not any(attributes.get(tag, 0) for tag in ("TAG_ARM_ISA_USE", "TAG_FP_ARCH", "TAG_ABI_VFP_ARGS"))
-    )
+def arm_target(isa: str, abi: ArmABI = ArmABI()) -> Target:
+    return Target(isa, "EM_ARM", 32, 0x05000400 if abi.float_abi == "hard" else 0x05000200, arm=abi)
 
 
-def raw_target(isa: str, riscv: object) -> Target:
+def raw_target(isa: str, riscv: object, arm: object = None) -> Target:
     """Select an extension ABI for an image with no executable header."""
     if isa in MIPS_TARGETS:
         return MIPS_TARGETS[isa]
@@ -215,8 +212,8 @@ def raw_target(isa: str, riscv: object) -> Target:
         return X86_32
     if isa == X86_64.isa:
         return X86_64
-    if isa == CORTEX_M3.isa:
-        return CORTEX_M3
+    if isa in ARM_ISAS:
+        return arm_target(isa, raw_arm_abi(isa, arm))
     if isa == AARCH64.isa:
         return AARCH64
     if isa not in ("riscv32", "riscv64"):
@@ -271,7 +268,7 @@ def _mips_abi(elf: ELFFile) -> bool:
             and data[8:16] == bytes(8))
 
 
-def executable_target(elf: ELFFile) -> Target:
+def executable_target(elf: ELFFile, *, arm_ranges: tuple[tuple[int, int, str], ...] = ()) -> Target:
     if elf.header.e_machine == "EM_MIPS":
         if elf.header.e_type != "ET_EXEC" or any(elf.iter_segments("PT_DYNAMIC")):
             raise ValueError("MIPS requires a static non-PIE executable")
@@ -299,10 +296,8 @@ def executable_target(elf: ELFFile) -> Target:
         return replace(AARCH64, position_independent=True) if pie else AARCH64
     if elf.header.e_machine == "EM_ARM" and elf.elfclass == 32:
         if pie:
-            raise ValueError("position-independent Cortex-M3 ELF is unsupported")
-        if not _is_armv7m(elf):
-            raise ValueError("Cortex-M3 requires ARMv7-M Thumb-2 ELF attributes and the soft-float EABI")
-        return CORTEX_M3
+            raise ValueError("position-independent ARM ELF is unsupported")
+        return arm_target(*elf_arm_abi(elf, ranges=arm_ranges))
     if elf.header.e_machine != "EM_RISCV" or elf.elfclass not in (32, 64):
         raise ValueError(f"unsupported ELF ABI. Received ELF{elf.elfclass} {elf.header.e_machine} with flags {elf.header.e_flags:#x}")
 

@@ -228,6 +228,7 @@ def compile_rec(
     source: Path, rewritten: str, hooks: tuple[str, ...],
     declarations: dict[str, str], flags: list[str], compiler: str, directory: Path,
     target: Target, *, shadowed_imports: set[str] | None = None,
+    arm_states: dict[str, str] | None = None,
 ) -> Path:
     header = directory / "imports.h"
     translation_unit = directory / "extension.c"
@@ -275,6 +276,13 @@ def compile_rec(
     protected = {*hooks, *(HOOK_PREFIX + name for name in hooks)}
     # The placed object binds imports directly to this image or its PLT.
     visibility = ' __attribute__((visibility("hidden")))' if not pe and direct_pie else ""
+    if arm_states:
+        # Keep a single translation unit so that static helpers and globals are shared.
+        for start, match, names in reversed(list(_hook_declarators(rewritten, set(arm_states)))):
+            if match[0] == "{":
+                mode = "thumb" if arm_states[names[0]] == "armv7a_thumb" else "arm"
+                attribute = f' __attribute__((target("{mode}"))) '
+                rewritten = rewritten[:start] + attribute + rewritten[start:]
     if missing := set(hooks) - declarations.keys():
         rewritten = _declare_originals(rewritten, missing, visibility)
     translation_unit.write_text(f"#line 1 {json.dumps(str(source))}\n{rewritten}", encoding="utf-8")

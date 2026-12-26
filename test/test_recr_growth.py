@@ -73,8 +73,14 @@ def test_growth(small_image, tmp_path, capsys):
     original = binary.read_bytes()
     output, receipt = tmp_path / "out", tmp_path / "receipt"
     args = [str(binary), str(xml), str(source), "-o", str(output), "-r", str(receipt)]
+    assert main(["--requirements", *args]) == 0
+    sizes = json.loads(capsys.readouterr().out)
+    assert sizes["success"] and not output.exists() and not receipt.exists()
+    assert set(sizes["requirements"]) == {"r", "rw", "rx"}
     assert main(["--plan", *args]) == 0
     report = json.loads(capsys.readouterr().out)
+    assert sizes["requirements"] == report["requirements"]
+    assert sizes["hooks"] == report["hooks"]
     assert report["success"] and not output.exists() and not receipt.exists()
     assert main(args) == 0
     stderr = capsys.readouterr().err

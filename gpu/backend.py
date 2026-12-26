@@ -192,10 +192,10 @@ class Library:
             ctypes.c_void_p, ctypes.c_int64, ctypes.c_int, ctypes.POINTER(ctypes.c_uint32),
         ]
         lib.codezip_decode_thumb.restype = ctypes.c_int
-        lib.codezip_decode_a64.argtypes = [
-            ctypes.c_void_p, ctypes.c_int64, ctypes.c_int, ctypes.POINTER(ctypes.c_uint64),
+        lib.codezip_decode_arm.argtypes = [
+            ctypes.c_void_p, ctypes.c_int64, ctypes.c_int, ctypes.POINTER(ctypes.c_uint64), ctypes.c_int,
         ]
-        lib.codezip_decode_a64.restype = ctypes.c_int
+        lib.codezip_decode_arm.restype = ctypes.c_int
 
         lib.codezip_open_outline_matcher.argtypes = [
             ctypes.POINTER(ctypes.c_uint32), ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -534,11 +534,17 @@ class Device:
         return bytes(result)
 
     def decode_a64(self, start: int, count: int) -> bytes:
-        """Return a (word, kind, target) record per aligned A64 instruction."""
+        return self._decode_arm(start, count, False)
+
+    def decode_a32(self, start: int, count: int) -> bytes:
+        return self._decode_arm(start, count, True)
+
+    def _decode_arm(self, start: int, count: int, a32: bool) -> bytes:
+        """Return a (word, kind, target) record per word-aligned instruction."""
         result = (ctypes.c_uint64 * (2 * count))()
-        code = self._library.lib.codezip_decode_a64(self._handle, start, count, result)
+        code = self._library.lib.codezip_decode_arm(self._handle, start, count, result, a32)
         if code != 0:
-            raise BackendError(f"CUDA AArch64 decode failed from {start:#x}. {self._library.error(code)}")
+            raise BackendError(f"CUDA ARM decode failed from {start:#x}. {self._library.error(code)}")
         return bytes(result)
 
     def set_reference_targets(self, values: array) -> None:

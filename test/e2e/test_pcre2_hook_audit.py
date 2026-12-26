@@ -14,7 +14,7 @@ import run_e2e
 
 
 def test_prototype_export_has_its_own_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    layout = run_e2e.Layout(tmp_path, tmp_path, tmp_path, tmp_path, tmp_path, tmp_path)
+    layout = run_e2e.Layout(tmp_path, tmp_path, tmp_path, tmp_path, tmp_path)
     (tmp_path / "fixture").write_bytes(b"binary")
     script = tmp_path / "ExportGhidraPrototypes.java"
     script.write_text("original")
@@ -22,6 +22,8 @@ def test_prototype_export_has_its_own_cache(tmp_path: Path, monkeypatch: pytest.
     scripts_run = []
 
     def export(command: list[str], **_kwargs: object) -> None:
+        assert Path(command[1]).is_dir()
+        assert tmp_path not in Path(command[1]).parents
         script_index = command.index("-postScript") + 1
         scripts_run.append(command[script_index])
         Path(command[script_index + 1]).write_text("<PROGRAM/>")

@@ -5,10 +5,13 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 import shlex
+import subprocess
+import xml.etree.ElementTree as ET
 from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from arm_pcre2 import PROFILES, arm_compiler, join_thumb_aliases
 import run_cortex_m3
 import run_e2e
 import run_recr_pcre2
@@ -88,8 +91,8 @@ def test_only_musl_skips_run_test_french_locale(
 
 
 @pytest.mark.parametrize(("runner", "arch"), [
-    (run_cortex_m3, "x86_64"), (run_cortex_m3, "cortex_m3"),
-    (run_recr_pcre2, "x86_64"), (run_recr_pcre2, "cortex_m3"), (run_recr_pcre2, "riscv64"),
+    *((runner, arch) for runner in (run_cortex_m3, run_recr_pcre2) for arch in ("x86_64", *PROFILES)),
+    (run_recr_pcre2, "riscv64"),
 ])
 def test_pcre2_library_build_flags(
     runner: ModuleType, arch: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -101,10 +104,16 @@ def test_pcre2_library_build_flags(
         commands.append(command)
 
     monkeypatch.setattr(runner, "_run", record)
-    cortex = arch == "cortex_m3"
+    arm = arch in PROFILES
+    if arch == "armv7a":
+        def runtime(command: list[str], **kwargs: object) -> str:
+            assert "-march=armv4t" in command and "-marm" in command
+            return "/runtime/" + command[-1].split("=")[1]
+
+        monkeypatch.setattr(subprocess, "check_output", runtime)
     layout = run_e2e._layout(arch)
     if runner is run_cortex_m3:
-        runner._build(layout, "arm-none-eabi-gcc" if cortex else "cc", cortex=cortex)
+        runner._build(layout, "arm-none-eabi-gcc" if arm else "cc", arch=arch if arm else None)
     else:
         _, _, target_flags = runner._build(layout, arch)
         assert "-Wno-error=incompatible-pointer-types" not in target_flags
@@ -113,9 +122,74 @@ def test_pcre2_library_build_flags(
     flag = "-Wno-error=incompatible-pointer-types"
     config = next(arg for arg in commands[0] if arg.startswith("-DCMAKE_C_FLAGS="))
     flags = shlex.split(config.split("=", 1)[1])
-    assert (flag in flags) == cortex
-    assert ("-mcpu=cortex-m3" in flags) == cortex
+    assert (flag in flags) == arm
+    if arm:
+        assert set(PROFILES[arch].flags) <= set(flags)
+        assert ("-marm" in flags) == (arch == "armv7a")
+        assert ("-mpure-code" in flags) == arch.startswith("cortex_")
+        assert ("-mfloat-abi=hard" in flags) == (arch in {"cortex_m4f", "cortex_m7", "cortex_m33"})
+        assert any(arg.endswith("/arm_mixed.cmake") for arg in commands[0]) == (arch == "armv7a_mixed")
+        assert ("-L/runtime" in commands[-1]) == (arch == "armv7a")
     assert all(flag not in command for command in commands[1:])
+
+
+def test_arm_make_targets_cover_both_runners() -> None:
+    def commands(*targets: str) -> list[tuple[str, str]]:
+        output = subprocess.check_output(
+            ["make", "-s", "--no-print-directory", "-C", str(run_e2e.TEST_DIR), "PYTHON=echo", *targets],
+            text=True,
+        )
+        return [(Path(script).name, arch) for script, _, arch, *_ in map(shlex.split, output.splitlines())]
+
+    corpus = [("run_cortex_m3.py", arch) for arch in PROFILES]
+    assert commands(*(f"e2e-{arch.replace('_', '-')}" for arch in PROFILES)) == corpus
+    assert commands("e2e-arm-pcre2") == [
+        (script, arch) for arch in PROFILES for script in ("run_cortex_m3.py", "run_recr_pcre2.py")
+    ]
+
+
+def test_mixed_matchers_and_thumb_extent(tmp_path: Path) -> None:
+    firmware = tmp_path / "firmware"
+    source = tmp_path / "fixture.S"
+    source.write_text("""
+        .syntax unified
+        .arm
+        .global pcre2_match_8
+        .type pcre2_match_8, %function
+        pcre2_match_8: bx lr
+        .size pcre2_match_8, . - pcre2_match_8
+        .thumb
+        .global pcre2_dfa_match_8
+        .thumb_func
+        pcre2_dfa_match_8: bx lr
+        .size pcre2_dfa_match_8, . - pcre2_dfa_match_8
+    """)
+    profile = PROFILES["armv7a_mixed"]
+    subprocess.run([arm_compiler("armv7a_mixed"), *profile.flags, "-nostdlib", "-Ttext=0x8000",
+                    "-Wl,-e,pcre2_dfa_match_8", str(source), "-o", str(firmware)], check=True)
+    profile.verify(firmware)
+    with pytest.raises(ValueError, match="matcher states"):
+        PROFILES["armv7a_thumb"].verify(firmware)
+    with pytest.raises(ValueError, match="ABI"):
+        replace(profile, abi="hard").verify(firmware)
+
+    export = tmp_path / "fixture.xml"
+    root = ET.Element("PROGRAM")
+    functions = ET.SubElement(root, "FUNCTIONS")
+    for address, name in (("8000", "pcre2_match_8"), ("8001", "pcre2_match_8"),
+                          ("8004", "pcre2_dfa_match_8"), ("8005", "alias")):
+        node = ET.SubElement(functions, "FUNCTION", NAME=name, ENTRY_POINT=address)
+        ET.SubElement(node, "ADDRESS_RANGE", START=address, END=address)
+    ET.ElementTree(root).write(export)
+    assert join_thumb_aliases(export, firmware) == export
+    node.set("NAME", "pcre2_dfa_match_8")
+    ET.ElementTree(root).write(export)
+    joined = join_thumb_aliases(export, firmware)
+    assert joined != export and len(ET.parse(export).find("FUNCTIONS")) == 4
+    ranges = ET.parse(joined).findall("FUNCTIONS/FUNCTION/ADDRESS_RANGE")
+    assert [(item.get("START"), item.get("END")) for item in ranges] == [
+        ("8000", "8000"), ("8001", "8001"), ("8004", "8005"),
+    ]
 
 
 def test_cortex_spares_inherit_their_elf_permissions() -> None:
@@ -133,7 +207,7 @@ def test_pe_export_resolves_get_last_error_from_the_iat(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     base = 0x140000000
-    layout = run_e2e.Layout(tmp_path, tmp_path, tmp_path, tmp_path, tmp_path, tmp_path)
+    layout = run_e2e.Layout(tmp_path, tmp_path, tmp_path, tmp_path, tmp_path)
     names = (
         *run_recr_pcre2.HOOKS, *run_recr_pcre2.SPARES, run_recr_pcre2.PERIOD,
         run_recr_pcre2.OVECTOR_COUNT, "recr_pcre2_spare_tables",

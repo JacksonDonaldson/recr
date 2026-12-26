@@ -21,6 +21,7 @@ from run_e2e import (
     Layout, PCRE2_COMMIT, PROJECT_ROOT, X86_LAYOUT, Target, _checkout, _fail, _ghidra_export,
     _git_head, _layout, _prepare_dirs, _read_receipt, _run, _target, _verify_codezipped, mips_flags, pcre2_cmake_flags,
 )
+from arm_pcre2 import PROFILES, arm_compiler, join_thumb_aliases
 from binary.binary import Binary
 from binary.pe import GUARD_CF, GUARD_FUNCTION_TABLE, LOAD_CONFIG, GuardCF, PE
 from binary.permissions import format_permissions
@@ -31,9 +32,8 @@ HERE = Path(__file__).resolve().parent
 PE_CFG = "pe-x86_64-cfg"
 PE_DLLS = ("pe-x86_64-dll", PE_CFG)
 PE_ARCHES = ("pe-x86_64", "pe-x86_64-aslr", *PE_DLLS)
-ELF_ARCHES = ("x86_64", "x86", "riscv32", "riscv64", "cortex_m3", "aarch64")
+ELF_ARCHES = ("x86_64", "x86", "riscv32", "riscv64", *PROFILES, "aarch64")
 ARCHES = (*ELF_ARCHES, *mips_toolchain.TARGETS, *PE_ARCHES)
-ARM_FLAGS = ("-mcpu=cortex-m3", "-mthumb", "-mfloat-abi=soft", "-mpure-code")
 RV32_FLAGS = ("-march=rv32imafdc", "-mabi=ilp32d")
 QEMU_RUNNERS = {
     **{arch: (f"{arch.upper()}_QEMU", f"qemu-{cpu}") for arch, cpu in mips_toolchain.TARGETS.items()},
@@ -97,7 +97,7 @@ def _pcre2test(layout: Layout, arch: str) -> Path:
 
 
 def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]:
-    arm = arch == "cortex_m3"
+    arm = arch in PROFILES
     x86 = arch == "x86"
     rv32 = arch == "riscv32"
     rv64 = arch == "riscv64"
@@ -109,8 +109,8 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
         target_flags = ()
         cmake_compiler = compiler
     elif arm:
-        compiler = shlex.split(os.environ.get("CORTEX_M3_CC", "arm-none-eabi-gcc"))
-        target_flags = ARM_FLAGS
+        compiler = shlex.split(arm_compiler(arch))
+        target_flags = PROFILES[arch].flags
         cmake_compiler = compiler
     elif rv32:
         compiler = shlex.split(os.environ.get("RISCV32_CC", "riscv64-linux-gnu-gcc"))
@@ -143,7 +143,7 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
     if arch != "x86_64":
         options += ["-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY"]
     if arm:
-        options += ["-DCMAKE_SYSTEM_NAME=Generic"]
+        options += ["-DCMAKE_SYSTEM_NAME=Generic", *PROFILES[arch].cmake_options()]
     elif pe:
         options += ["-DCMAKE_SYSTEM_NAME=Windows", "-DCMAKE_SYSTEM_PROCESSOR=x86_64"]
     elif arch != "x86_64":
@@ -152,7 +152,7 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
     _run([
         "cmake", "-S", str(layout.source), "-B", str(build),
         f"-DCMAKE_C_COMPILER={';'.join(cmake_compiler)}",
-        pcre2_cmake_flags(build_flags, cortex_m3=arm), *options,
+        pcre2_cmake_flags(build_flags, arm=arm), *options,
         "-DPCRE2_BUILD_TESTS=OFF", "-DPCRE2_BUILD_PCRE2GREP=OFF",
         # We link pcre2test ourselves, without the optional interactive shell.
         "-DPCRE2_SUPPORT_LIBREADLINE=OFF",
@@ -164,9 +164,11 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
     ], cwd=layout.root, log_name="build.log", logs=layout.logs)
 
     spare = build / "space.o"
+    has_arm_state = arch in ("armv7a", "armv7a_mixed")
     assembly = "recr_pcre2_pe_space.S" if pe else "recr_pcre2_space.S"
     _run([
-        *compiler, *target_flags, "-c", str(HERE / assembly), "-o", str(spare),
+        *compiler, *target_flags, *(["-DRECR_A32"] if has_arm_state else []),
+        "-c", str(HERE / assembly), "-o", str(spare),
     ], cwd=layout.root, log_name="space.log", logs=layout.logs)
     output = _pcre2test(layout, arch)
     link = ["-no-pie"]
@@ -188,9 +190,11 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
             link.append(str(HERE / "recr_pcre2_pe_cfg.S"))
     elif arm:
         link += [
-            "-nostartfiles", "--specs=nosys.specs", f"-Wl,-T,{HERE / 'cortex_m3.ld'}",
+            *PROFILES[arch].runtime(compiler), "-nostartfiles", "--specs=nosys.specs", f"-Wl,-T,{HERE / 'cortex_m3.ld'}",
             str(HERE / "recr_pcre2_cortex_io.c"),
         ]
+        if has_arm_state:
+            link += ["-Wl,--section-start,.recrx=0x080cfc60"]
     elif rv32 or aarch64 or x86 or mips:
         link += ["-static"]
         if x86 and Path(cmake_compiler[0]).name == "zig":
@@ -262,7 +266,7 @@ def _symbols(binary: Path) -> dict[str, tuple[int, int]]:
 
 def _typed_export(layout: Layout, binary: Path, arch: str, compiler: list[str],
                   flags: tuple[str, ...]) -> Path:
-    arm = arch == "cortex_m3"
+    arm = arch in PROFILES
     pe = arch in PE_ARCHES
     bias = 0x10000000 if pe else 0
     symbols = _pe_symbols(binary, compiler) if pe else _symbols(binary)
@@ -292,7 +296,9 @@ def _typed_export(layout: Layout, binary: Path, arch: str, compiler: list[str],
         export = path
     else:
         target = Target(arch, None, "", None, None, True)
-        export = _ghidra_export(layout, target, binary.name, processor="ARM:LE:32:Cortex" if arm else None)
+        export = _ghidra_export(layout, target, binary.name, processor=PROFILES[arch].processor if arm else None)
+        if arm and PROFILES[arch].isa == "armv7a_thumb":
+            export = join_thumb_aliases(export, binary)
         root = ET.parse(export).getroot()
         # The spare functions' exact extents include the entire NOP run.
         symbol_extents = SPARES
@@ -332,7 +338,7 @@ def _typed_export(layout: Layout, binary: Path, arch: str, compiler: list[str],
         ET.SubElement(function, "ADDRESS_RANGE", START=address(name), END=f"{start + bias + length - 1:x}")
 
     # Recr resolves typedefs globally while Ghidra exports multiple size_t
-    # typedefs on Cortex-M3. Use the compiler's concrete ABI types here.
+    # typedefs on ARM. Use the compiler's concrete ABI types here.
     size_type, uint32_type = "size_t", "uint32_t"
     if not pe:
         macros = subprocess.run(
@@ -380,17 +386,14 @@ def _typed_export(layout: Layout, binary: Path, arch: str, compiler: list[str],
     return path
 
 
-def _cortex_output(binary: Path, source: bytes) -> tuple[int, bytes, bytes]:
-    from unicorn import Uc, UC_ARCH_ARM, UC_HOOK_CODE, UC_MODE_MCLASS, UC_MODE_THUMB
+def _arm_output(binary: Path, source: bytes, arch: str) -> tuple[int, bytes, bytes]:
+    from unicorn import UC_HOOK_CODE
     from unicorn.arm_const import (
         UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2,
-        UC_ARM_REG_R3, UC_ARM_REG_SP, UC_CPU_ARM_CORTEX_M3,
+        UC_ARM_REG_R3, UC_ARM_REG_SP,
     )
 
-    machine = Uc(UC_ARCH_ARM, UC_MODE_MCLASS | UC_MODE_THUMB)
-    machine.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_M3)
-    machine.mem_map(0x08000000, 16 * 1024 * 1024)
-    machine.mem_map(0x20000000, 32 * 1024 * 1024)
+    machine = PROFILES[arch].machine()
     with binary.open("rb") as stream:
         elf = ELFFile(stream)
         for segment in elf.iter_segments():
@@ -417,7 +420,7 @@ def _cortex_output(binary: Path, source: bytes) -> tuple[int, bytes, bytes]:
             streams[fd].extend(cpu.mem_read(address, size))
             count = size
         else:
-            _fail(f"unexpected Cortex-M3 I/O operation {operation} on fd {fd}")
+            _fail(f"unexpected {arch} I/O operation {operation} on fd {fd}")
         cpu.reg_write(UC_ARM_REG_R0, count)
         cpu.reg_write(UC_ARM_REG_PC, cpu.reg_read(UC_ARM_REG_LR))
 
@@ -425,13 +428,13 @@ def _cortex_output(binary: Path, source: bytes) -> tuple[int, bytes, bytes]:
     machine.reg_write(UC_ARM_REG_SP, symbols["__stack_top"][0])
     machine.emu_start(entry, done, timeout=30_000_000)
     if machine.reg_read(UC_ARM_REG_PC) != done:
-        _fail(f"{binary} did not finish the Cortex-M3 workload")
+        _fail(f"{binary} did not finish the {arch} workload")
     return machine.reg_read(UC_ARM_REG_R0), bytes(streams[1]), bytes(streams[2])
 
 
 def _execute(binary: Path, arch: str, source: bytes, *, expected_status: int = 0) -> bytes:
-    if arch == "cortex_m3":
-        status, stdout, stderr = _cortex_output(binary, source)
+    if arch in PROFILES:
+        status, stdout, stderr = _arm_output(binary, source, arch)
     else:
         runner = []
         if arch in QEMU_RUNNERS:
@@ -544,6 +547,8 @@ def _run_recr(
 
 def _check(layout: Layout, arch: str, *, backend: str | None) -> None:
     binary, compiler, flags = _build(layout, arch)
+    if arch in PROFILES:
+        PROFILES[arch].verify(binary)
     _check_output(binary, arch, patched=False)
     control = (layout.source / "testdata/testinput1").read_bytes()
     expected = _execute(binary, arch, control)
@@ -584,7 +589,7 @@ def _check(layout: Layout, arch: str, *, backend: str | None) -> None:
             _fail(f"{full} changed the upstream control output")
     _run_recr(layout, inputs, extension, output, receipt, backend=backend, log_name="recr.log", patch=patch)
     _verify_codezipped(binary, output, receipt)
-    bits = 32 if arch in ("x86", "riscv32", "cortex_m3", "mips32", "mips32le") else 64
+    bits = 32 if arch in ("x86", "riscv32", *PROFILES, "mips32", "mips32le") else 64
     _replay(binary, output, patch, receipt, bits)
     if arch in PE_ARCHES:
         original, hooked = PE(binary), PE(output)
@@ -615,8 +620,8 @@ def _check(layout: Layout, arch: str, *, backend: str | None) -> None:
     _check_output(output, arch, patched=True)
     if _execute(output, arch, control) != expected:
         _fail(f"{output} changed the upstream control output")
-    if arch == "cortex_m3":
-        _check_raw(layout, binary, compiler, extension, backend=backend)
+    if arch in PROFILES:
+        _check_raw(layout, binary, compiler, extension, arch=arch, backend=backend)
     print(f"PASS: {arch} upstream pcre2test stdout and patch replay")
 
 
@@ -643,8 +648,11 @@ def _spare_ranges(symbols: dict[str, tuple[int, int]], regions: list[Region]) ->
     return ranges
 
 
-def _check_raw(layout: Layout, binary: Path, compiler: list[str], extension: list[str], *, backend: str | None) -> None:
-    """Feed recr a headerless Cortex image, then rewrap its segments for Unicorn."""
+def _check_raw(
+    layout: Layout, binary: Path, compiler: list[str], extension: list[str], *, arch: str, backend: str | None,
+) -> None:
+    """Feed recr a headerless ARM image, then rewrap its segments for Unicorn."""
+    profile = PROFILES[arch]
     symbols = _symbols(binary)
     image = bytearray()
     regions = []
@@ -673,14 +681,17 @@ def _check_raw(layout: Layout, binary: Path, compiler: list[str], extension: lis
     signatures = {name: f"int {name}({parameters});" for name, parameters in HOOKS.items()}
     signatures[OVECTOR_COUNT] = f"uint32_t {OVECTOR_COUNT}(void *);"
     # Include the code that materializes the heap limit in both input formats.
-    for name in (*signatures, *SPARES, "_sbrk"):
+    for name in (*signatures, *SPARES, "_sbrk", *(("cortex_entry",) if profile.mixed else ())):
         address, length = symbols[name]
         functions[name] = dict(start_address=address & ~1, length=length)
+        if profile.mixed:
+            functions[name]["state"] = "thumb" if address & 1 else "arm"
         if name in signatures:
             functions[name]["declaration"] = signatures[name]
     document = {
         "binary": raw.name,
-        "isa": "cortex_m3",
+        "isa": profile.isa,
+        "arm": {"float_abi": profile.abi},
         "regions": regions,
         "entry_points": [symbols["cortex_entry"][0]],
         "functions": functions,
@@ -718,7 +729,7 @@ def _check_raw(layout: Layout, binary: Path, compiler: list[str], extension: lis
             wrapped[elf_offset:elf_offset + size] = patched[raw_offset:raw_offset + size]
         executable = output.with_suffix(".elf")
         executable.write_bytes(wrapped)
-        _check_output(executable, "cortex_m3", patched=True)
+        _check_output(executable, arch, patched=True)
 
 
 

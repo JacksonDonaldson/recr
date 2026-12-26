@@ -17,3 +17,8 @@ RUN if [ -f /mnt/ghidra.zip ]; then cp /mnt/ghidra.zip /tmp/ghidra.zip; \
     && unzip -q /tmp/ghidra.zip -d /opt \
     && mv /opt/ghidra_12.2_PUBLIC "$GHIDRA_HOME" \
     && rm /tmp/ghidra.zip
+
+# The firmware trial runs a complete Cortex-M board with a UART on stdio.
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        binutils-arm-none-eabi gcc-arm-none-eabi gcc-aarch64-linux-gnu libnewlib-arm-none-eabi qemu-system-arm \
+    && rm -rf /var/lib/apt/lists/*

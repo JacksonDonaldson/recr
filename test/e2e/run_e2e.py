@@ -98,7 +98,6 @@ class Layout:
     source: Path
     logs: Path
     results: Path
-    ghidra: Path
     baseline: Path
 
     @property
@@ -117,7 +116,6 @@ def _layout(arch: str) -> Layout:
         source=root / "pcre2",
         logs=root / "logs",
         results=root / "results",
-        ghidra=root / "ghidra",
         baseline=root / "baseline",
     )
 
@@ -135,9 +133,9 @@ SOURCE_DIR = X86_LAYOUT.source
 RESULT_DIR = X86_LAYOUT.results
 
 
-def pcre2_cmake_flags(flags: tuple[str, ...], *, cortex_m3: bool) -> str:
+def pcre2_cmake_flags(flags: tuple[str, ...], *, arm: bool) -> str:
     """Set C flags for the upstream library build only."""
-    if cortex_m3:
+    if arm:
         # PCRE2 10.49 passes int32_t* to read_number(int*). ARM GCC uses
         # 32-bit long for int32_t and GCC 14+ treats this warning as an error.
         flags += ("-Wno-error=incompatible-pointer-types",)
@@ -352,7 +350,6 @@ def _prepare_dirs(layout: Layout) -> None:
         layout.root,
         layout.logs,
         layout.results,
-        layout.ghidra,
     ):
         directory.mkdir(parents=True, exist_ok=True)
 
@@ -640,9 +637,8 @@ def _ghidra_export(
         output.unlink()
 
     print(f"exporting {key} functions with Ghidra")
-    # Ghidra rejects project paths with hidden components, including .codex.
-    parent = None if any(part.startswith(".") for part in layout.ghidra.parts) else layout.ghidra
-    with TemporaryDirectory(dir=parent) as project:
+    # Ghidra rejects project paths containing a hidden directory such as .codex.
+    with TemporaryDirectory(prefix="codezip-ghidra-") as project:
         _run(
             [
                 str(_ghidra_headless()),
@@ -673,16 +669,17 @@ def _ghidra_export(
     return output
 
 
-def _parse_export(path: Path, target: Target) -> int:
+def _parse_export(path: Path, target: Target, *, expected_isa: str | None = None) -> int:
     """Parse ``path`` with the production parser and return its function count."""
     try:
         result = parse_re_file(str(path))
     except ParseError as exc:
         _fail(f"cannot parse Ghidra export {path}: {exc}")
-    if result.isa != target.name:
+    expected_isa = expected_isa or target.name
+    if result.isa != expected_isa:
         _fail(
             f"Ghidra export {path} was parsed as ISA {result.isa!r}, "
-            f"expected {target.name!r}"
+            f"expected {expected_isa!r}"
         )
     return len(result.functions)
 

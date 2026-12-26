@@ -109,11 +109,20 @@ def _build(tmp_path: Path, text: str, *options: str) -> int:
     ("alias", "alias", False), ("alias", "body", False), ("body", "middle", False),
     ("body", "body", True), ("alias", None, False),
 ])
-def test_thunk_build(program, tmp_path: Path, hook: str, original: str | None, same_name: bool) -> None:
+def test_thunk_build(
+    program, tmp_path: Path, hook: str, original: str | None, same_name: bool, capsys: pytest.CaptureFixture[str],
+) -> None:
     if same_name:
         program.symbols[1]["Name"] = program.symbols[2]["Name"] = "body"
     result = f"{original}() + 1" if original else "4"
-    assert _build(tmp_path, f"int @{hook}(void) {{ return {result}; }}", "-Werror=ignoring-thunk-function") == 0
+    source = f"int @{hook}(void) {{ return {result}; }}"
+    assert _build(tmp_path, source, "--requirements") == 0
+    report = json.loads(capsys.readouterr().out)
+    resolved, = report["hooks"]
+    assert resolved["name"] == hook and resolved["entry"] == program.body
+    assert resolved["calls_original"] is (original is not None)
+    assert list(report["trampolines"]) == ([hook] if original else [])
+    assert _build(tmp_path, source, "-Werror=ignoring-thunk-function") == 0
     before, after = tmp_path / "input", tmp_path / "out"
     assert Binary(after).read(program.alias, 4) == Binary(before).read(program.alias, 4)
     assert Binary(after).read(program.body, 1) == b"\xe9"

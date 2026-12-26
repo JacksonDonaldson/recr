@@ -25,7 +25,7 @@ links and recorded parameter locations for a given save. See
 Use a typed XML export if the database is unavailable or unsupported.
 See `recr --docs xml`. Recr reads all three formats without Java or a
 running Ghidra. For a raw image, also supply a YAML manifest for the
-memory map. See `recr --docs raw`.
+memory map. See `recr --docs raw` or `recr --docs raw-arm` for ARM.
 
 Install recr in a Python 3.10+ environment and make a target C compiler
 available. Check the installed version and its options with
@@ -64,12 +64,14 @@ int @min_int(int a, int b)
 ```
 
 ```sh
+recr --requirements ./program program.gbf hooks.re.c
 recr --plan ./program program.gbf hooks.re.c
 recr ./program program.gbf hooks.re.c -o ./patched -r receipt.yaml
 ```
 
-The first command checks placement without writing build outputs.
-The second writes a patched copy and a receipt. Without `-o`, the default is the
+The first command measures the compiled extension. The second checks
+placement. Both print JSON without writing build outputs.
+The last command writes a patched copy and a receipt. Without `-o`, the default is the
 binary's name with `.recr` appended. Use distinct paths for every input,
 output, receipt and patch stream. Check that the new behavior works with
 equal arguments and that both orders of unequal arguments still work.
@@ -265,7 +267,9 @@ Estimate what fits and diagnose placement or relocation failures.
 Normal builds compact the image automatically. If a hook completely
 replaces a function, recr can also reuse its remaining bytes after the
 landing pad and entry jump. Keep the full function extent in the export.
-No manual freed range is needed.
+No manual freed range is needed for that reuse. Mixed ARM/Thumb images
+preserve replacement bodies and use other compacted space or declared
+raw ranges.
 
 When existing space cannot accommodate an extension section, a trampoline
 or a rebuilt PE loader table, recr can grow ELF and PE outputs. It groups
@@ -304,6 +308,8 @@ fragments. Each data section and each PE COFF section needs a contiguous
 range. A large help string, lookup table or writable buffer can dominate
 the size even when the hook itself is tiny.
 
+Use `recr --requirements` with your build inputs to measure sections
+and trampolines before choosing free ranges. See `recr --docs requirements`.
 First remove unused dependencies and share behavior with existing
 functions. Compare the compiled section sizes and the reported limits.
 A complete replacement can save a trampoline but must implement the
@@ -447,7 +453,8 @@ as well as code when diagnosing a placement failure.
 
 Map file regions, declare external entries and supply known free ranges.
 
-Use a .yaml or .yml manifest for a fixed-address raw image. Relative
+Use a .yaml or .yml manifest for a fixed-address raw image. For a mixed
+ARM/Thumb example and a short workflow, run `recr --docs raw-arm`. Relative
 binary paths are resolved from the manifest directory. This example
 assumes the stated addresses, sizes and free space have been verified
 for a particular image. Replace them with your own measurements.
@@ -473,6 +480,7 @@ freed:
 ```
 
 ```sh
+recr --requirements firmware.yaml hooks.re.c
 recr firmware.yaml hooks.re.c -o patched.bin
 recr --codezipless firmware.yaml hooks.re.c -o patched.bin
 ```
@@ -494,9 +502,12 @@ alignment. Use `-Wfunction-outside-executable-range` and
 architecture and ABI, for example `riscv: {march: rv64gc, abi: lp64d}`.
 
 With a saved program, GBF snapshot or matching Ghidra XML export, omit
-isa and functions from the manifest. Ghidra supplies the architecture,
-functions and types.
-Keep the mappings and target-specific ABI information.
+`functions` from the manifest. Ghidra supplies the functions and types.
+Keep the mappings and target-specific ABI information. You can usually
+omit `isa`. For Ghidra's generic Cortex language, specify the profile
+if it differs from the default `cortex_m3`. For generic ARMv7-A without
+TMode coverage, specify `armv7a` or `armv7a_thumb` for single-state
+images. Mixed ARMv7-A exports need complete TMode coverage.
 
 ```sh
 recr firmware.yaml firmware.gbf hooks.re.c -o patched.bin
@@ -513,6 +524,8 @@ Normal builds combine those ranges with recovered space. Compaction
 preserves functions overlapping declared ranges, and placement can use
 the declared bytes. With `--codezipless`, only the declared ranges are
 available. This option requires a raw manifest and excludes `--cuda` and `--vulkan`.
+You can omit `freed` while measuring with `--requirements`, even with
+`--codezipless`. A plan or build with `--codezipless` needs the list.
 Verify that nothing uses those bytes before declaring them free.
 
 ## Compilers and targets
@@ -538,11 +551,22 @@ recr --cc aarch64-linux-gnu-gcc ./program program.gbf hooks.re.c -o ./patched
 - **RV32 and RV64** use little-endian RISC-V. The default compiler is
   riscv64-linux-gnu-gcc. Hook and fragment jumps must reach with a
   single JAL. Check the architecture extensions and floating-point ABI.
-- **Cortex-M3** uses arm-none-eabi-gcc for little-endian Thumb-2 with
-  soft float. Function records use even code addresses. Raw entry_points
+- **Cortex-M3, M4, M7 and M33** use arm-none-eabi-gcc for little-endian Thumb-2.
+  Use cortex_m3, cortex_m4, cortex_m7 or cortex_m33 in raw manifests.
+  Set arm.float_abi to soft (default), softfp or hard to match the firmware.
+  M3 requires soft float. M33 excludes TrustZone transitions.
+  Function records use even code addresses. Raw entry_points
   can also use Thumb pointers. Keep literal pools out of code extents.
   B.W must reach the hook. Calls, indirect branches and IT blocks in the
   entry window can prevent relocation.
+- **ARMv7-A** supports little-endian non-PIE ELF and raw images. Use
+  armv7a or armv7a_thumb for a single state. For mixed binaries, omit
+  the CLI override `--isa`. A standalone YAML manifest still needs
+  `isa: armv7a` and a `state` of `arm` or `thumb` on each function.
+  Alternatively supply ELF mapping symbols or complete Ghidra TMode
+  ranges. See `recr --docs raw-arm`. One extension can
+  hook and call functions in both states. Each function must stay in
+  one state across its entire extent, including split ranges.
 - **AArch64** uses little-endian LP64 and aarch64-linux-gnu-gcc. A single
   B must reach the entry target and trampoline return. ELF branch
   protection properties and context-dependent instructions can prevent
@@ -556,7 +580,7 @@ recr --cc aarch64-linux-gnu-gcc ./program program.gbf hooks.re.c -o ./patched
   big-endian System V, ppc64 or ppc64le for ELFv2 hooks. Recr needs
   four-byte branches and cannot create a new TOC.
 
-On Cortex-M3, AArch64, MIPS and PowerPC, budget one contiguous range per
+On 32-bit ARM, AArch64, MIPS and PowerPC, budget one contiguous range per
 extension section. An ISA override cannot change the input binary's ABI.
 
 ## Troubleshooting
@@ -1013,8 +1037,14 @@ Remove `--plan` to run the build and write those files.
 
 Read JSON from stdout and diagnostics from stderr. Addresses and sizes
 are integers in bytes. Check the exit status before using the result.
+Use `--requirements` first if you still need to identify free space.
 
 - `success` indicates that placement and the requested build checks passed.
+- `hooks` gives the resolved entries, instruction states, original
+  references and jump ranges. Compare these with your function table.
+  A valid address can still have the wrong name in a manifest.
+- `requirements` summarizes the unplaced extension by permission.
+  See `recr --docs requirements` for field definitions.
 - `sections` lists compiled sizes, alignments, permissions and, on success,
   the addresses and sizes of the fragments placed.
 - `space` groups available bytes by permission. Compare each section with
@@ -1157,3 +1187,126 @@ empty. Each populated `normal_error` or `forced_error` provides a short
 A successful report exits zero even when individual queries are absent
 or rejected. Check each result. Invalid inputs or options fail the
 command and write diagnostics to stderr.
+
+## Storage requirements
+
+Measure compiled sections, original trampolines and branch reach before choosing space.
+
+```sh
+recr --requirements firmware.yaml hooks.re.c
+recr --requirements ./program program.gbf hooks.re.c -- -Os
+```
+
+Use the same inputs, compiler flags and extra objects as the build. A raw
+manifest needs the image map and function metadata. You can omit `freed`
+even with `--codezipless`. If you supply free ranges, recr still validates
+the declarations. Output, receipt and patch stream files stay untouched.
+
+Recr checks the hook entries, compiles the extension, resolves imports
+and calculates the trampoline windows. It stops before compaction, growth
+or placement. A zero exit status and `success: true` mean that measurement
+finished. Run `--plan` to check whether everything actually fits.
+
+### Read the JSON
+
+- `requirements` groups the payload by required permissions. Each group
+  reports `size` in bytes including any trampolines, `largest` for the
+  largest intact section or trampoline, and `alignment` for the strictest
+  alignment in the group. Count zero-initialized storage as writable data.
+- `sections` gives each section's name, size, permissions, compiler
+  `alignment` and effective `placement_alignment` for intact placement.
+- `hooks` gives each `name`, resolved function `entry`, actual jump site
+  `patch_address` and instruction `state` (`arm` or `thumb` for 32-bit
+  ARM, otherwise the ISA name). `calls_original` means the compiled
+  extension references the original, including by address or alias.
+  `destination_bounds` applies to the hook symbol at `offset` in its
+  compiled `section`. A preserved landing pad or PowerPC64 TOC setup
+  can move the jump site past the exported entry.
+- `trampolines` lists only the originals the extension needs. Recr first
+  searches within `bounds` for starts satisfying
+  `start % alignment == residue`. It can try a fallback within return
+  jump reach if no such candidate exists. Every placement must pass the
+  relocation checks. The trampoline size includes the return jump.
+
+Addresses are integer virtual addresses. Bounds are inclusive and express
+branch constraints. Instruction alignment, other relocations and available
+mappings can further restrict placement. The totals exclude in-place entry
+patches, placement padding, bridges between split fragments, image growth
+overhead and PE loader tables. Splittable sections can sometimes fit in
+smaller pieces. The totals describe demand before any space is reclaimed.
+
+The report goes to stdout and diagnostics go to stderr. On failure the
+report can be partial. Invalid inputs can fail before a report exists.
+
+## ARM workflow
+
+Use a standalone raw manifest to hook ARM and Thumb code in one build.
+
+### Map the image
+
+This example assumes a little-endian ARMv7-A image loaded at `0x8000000`,
+two verified function extents and a verified executable gap. Replace the
+addresses and lengths with measurements from your image. Save this as
+`firmware.yaml`.
+
+```yaml
+binary: firmware.bin
+isa: armv7a
+arm: {float_abi: soft}
+regions:
+  - {start_address: 0x8000000, file_offset: 0, length: 0x1000, permissions: rx}
+entry_points: [0x8000000, 0x8000011]
+functions:
+  adjust:
+    start_address: 0x8000000
+    length: 8
+    state: arm
+    declaration: "extern int adjust(int value);"
+  scale:
+    start_address: 0x8000010
+    length: 4
+    state: thumb
+    declaration: "extern int scale(int value);"
+freed:
+  - {address: 0x8000800, length: 0x800, permissions: rx}
+```
+
+- Keep the YAML `isa: armv7a` for mixed code. Omit the CLI `--isa`
+  override. Supply `state` on every function, including imported helpers.
+  Use word-aligned ARM entries and even Thumb code addresses. Exclude
+  literal pools from function extents.
+- List external entries such as reset and interrupt handlers in
+  `entry_points`. A Thumb pointer may carry bit zero, as in `0x8000011`
+  above. Its code address is `0x8000010`. Every listed entry in a mixed
+  image needs state coverage. If recr flags a reset entry, verify the
+  function at that address and add its record or supply Ghidra TMode
+  coverage. An entry point alone does not declare instruction state.
+- For Thumb-only Cortex-M firmware, use the matching profile such as
+  `isa: cortex_m3` and omit per-function states. Match the float ABI to
+  the firmware. See `recr --docs compilers` for the supported profiles.
+- With a Ghidra export, omit `functions` and provide TMode ranges for
+  mixed code. See `recr --docs raw` for generic ARM language defaults.
+
+### Measure, place and verify
+
+Save the two hooks as `hooks.re.c`. The first wraps the original and
+the second replaces it.
+
+```c
+int @adjust(int value) { return adjust(value) + 1; }
+int @scale(int value) { return value * 2; }
+```
+
+```sh
+recr --requirements firmware.yaml hooks.re.c
+recr --plan --codezipless firmware.yaml hooks.re.c
+recr --codezipless firmware.yaml hooks.re.c -o patched -r receipt.yaml
+```
+
+1. If you have yet to identify space, omit `freed` for the first command.
+   Compare `requirements` with the runtime memory map. Check permissions
+   and references before adding ranges. Fill bytes can cover live RAM.
+2. Run the plan with verified ranges. Check each hook name against its
+   entry and state. Here only `adjust` needs a trampoline.
+3. Build, then compare original and patched behavior on the target or
+   emulator. Exercise both states, unchanged paths and error responses.

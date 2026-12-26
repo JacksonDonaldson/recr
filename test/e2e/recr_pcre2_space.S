@@ -1,5 +1,5 @@
 /* Uncalled functions supply reclaimable code and initialized writable space. */
-#if defined(__arm__)
+#if defined(__thumb__)
 .syntax unified
 .thumb
 #elif defined(__mips__)
@@ -11,7 +11,7 @@
     .balign 16
     .global \name
     .type \name,%function
-#if defined(__arm__)
+#if defined(__thumb__)
     .thumb_func
 #endif
 \name:
@@ -29,6 +29,23 @@
     .size \name, . - \name
 .endm
 
+#if defined(RECR_A32)
+/* Keep spares in separate gaps between potential MOVW address references.
+   The mixed build assembles these functions in Thumb state. */
+#ifdef __thumb__
+#define WORDS(n) ((n) / 2 - 1)
+#else
+#define WORDS(n) ((n) / 4 - 1)
+#endif
+spare recr_pcre2_spare_code, .recrx, ax, WORDS(640)
+.section .recr_storage,"awx",%progbits
+.org 0x6a0
+spare recr_pcre2_spare_data_a, .recr_storage, awx, WORDS(48)
+.org 0x8c0
+spare recr_pcre2_spare_data_b, .recr_storage, awx, WORDS(48)
+.org 0x940
+spare recr_pcre2_spare_data_c, .recr_storage, awx, WORDS(80)
+#else
 #if defined(__i386__)
 /* Separate the spare from short branches decoded in adjacent code. */
 .section .recrx,"ax",%progbits
@@ -46,6 +63,7 @@ spare recr_pcre2_spare_data_a, .recr_storage, awx, 89
 spare recr_pcre2_spare_data_b, .recr_storage, awx, 113
 .space 23, 0
 spare recr_pcre2_spare_data_c, .recr_storage, awx, 137
+#endif
 
 .section .data,"aw",%progbits
 .balign 4

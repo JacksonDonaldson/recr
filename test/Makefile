@@ -24,7 +24,7 @@ GHIDRA_PROJECT_DIR ?= /tmp/opencode/ghidra_projects
 GHIDRA_PROJECT ?= codezip_sample
 GHIDRA_XML := $(BUILD_DIR)/sample_ghidra.xml
 
-.PHONY: all run ghidra-xml e2e e2e-x86 e2e-riscv e2e-riscv32 e2e-cortex-m3 e2e-aarch64 e2e-powerpc e2e-recr-powerpc e2e-recr e2e-recr-pe e2e-recr-pe-cfg e2e-hook-audit e2e-mutation clean
+.PHONY: all run ghidra-xml e2e e2e-x86 e2e-riscv e2e-riscv32 e2e-aarch64 e2e-powerpc e2e-recr-powerpc e2e-recr e2e-recr-pe e2e-recr-pe-cfg e2e-hook-audit e2e-mutation clean
 
 all: $(TARGET) $(RED_ZONE_OBJECT)
 
@@ -68,8 +68,17 @@ e2e-riscv:
 e2e-riscv32:
 	$(CURDIR)/e2e/run_e2e.py --arch riscv32 $(COMPACTNESS_FLAGS)
 
-e2e-cortex-m3:
-	$(PYTHON) $(CURDIR)/e2e/run_cortex_m3.py $(COMPACTNESS_FLAGS)
+ARM_PCRE2_ARCHES := cortex_m3 cortex_m4 cortex_m4f cortex_m7 cortex_m33 armv7a armv7a_thumb armv7a_mixed
+ARM_PCRE2_TARGETS := $(addprefix e2e-,$(subst _,-,$(ARM_PCRE2_ARCHES)))
+.PHONY: $(ARM_PCRE2_TARGETS) e2e-arm-pcre2
+$(ARM_PCRE2_TARGETS):
+	$(PYTHON) $(CURDIR)/e2e/run_cortex_m3.py --arch $(subst -,_,$(@:e2e-%=%)) $(COMPACTNESS_FLAGS)
+
+e2e-arm-pcre2:
+	@set -e; for arch in $(ARM_PCRE2_ARCHES); do \
+		$(PYTHON) $(CURDIR)/e2e/run_cortex_m3.py --arch $$arch $(COMPACTNESS_FLAGS); \
+		$(PYTHON) $(CURDIR)/e2e/run_recr_pcre2.py --arch $$arch $(GPU_FLAGS); \
+	done
 
 e2e-aarch64:
 	$(PYTHON) $(CURDIR)/e2e/run_e2e.py --arch aarch64 $(COMPACTNESS_FLAGS)
@@ -94,6 +103,11 @@ e2e-powerpc:
 
 e2e-recr-powerpc:
 	$(PYTHON) $(CURDIR)/e2e/run_powerpc.py --recr $(GPU_FLAGS) $(COMPACTNESS_FLAGS)
+
+.PHONY: e2e-recr-arm
+e2e-recr-arm:
+	cd .. && $(PYTHON) -m pytest -q test/test_recr_arm.py test/isa/test_arm_profiles.py
+	cd .. && $(PYTHON) -m test.e2e.audit_outlining cortex_m4 cortex_m7 cortex_m33 armv7a armv7a_thumb $(COMPACTNESS_FLAGS)
 
 .PHONY: e2e-outline-audit
 e2e-outline-audit:

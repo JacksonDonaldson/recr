@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 import cache
 from diagnostics import Warning
 from optimizers.outliner import FunctionRewrite
+from recompiler.arm_target import ARM_ISAS
 
 if TYPE_CHECKING:
     from binary.raw import RawBinary
@@ -49,7 +50,8 @@ def entry_path(
     digest = sha256(binary.image_bytes())
     metadata = (
         sys.implementation.cache_tag, raw.parsed.isa, sorted(protected), sorted(preserved), raw.parsed.warnings,
-        [(f.name, f.start_address, f.file_offset, f.length, f.alignment_gaps) for f in raw.parsed.functions],
+        raw.parsed.arm_ranges, raw.parsed.arm_mixed,
+        [(f.name, f.start_address, f.file_offset, f.length, f.alignment_gaps, f.arm_state) for f in raw.parsed.functions],
         sorted((f.start_address, ref.to.value, ref.from_.kind.name, ref.from_.value)
                for f in raw.parsed.functions for ref in f.incoming_references),
         raw.parsed.switch_case_ranges, sorted(raw.parsed.thumb_entry_points),
@@ -58,7 +60,7 @@ def entry_path(
         sorted(raw.symbols.items()),
     )
     digest.update(json.dumps(metadata).encode())
-    if raw.parsed.isa in ("aarch64", "cortex_m3", "ppc32", "ppc64", "ppc64le"):
+    if raw.parsed.isa in ("aarch64", *ARM_ISAS, "ppc32", "ppc64", "ppc64le"):
         digest.update(version("capstone").encode())
 
     # Editable and installed builds both include these sources and decoder tables.

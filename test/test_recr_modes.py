@@ -74,6 +74,9 @@ def test_plan(firmware: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     assert report["space"]["rx"]["largest"] == size
     assert report["trampolines"]["original"]["size"] > 1
     assert report["sections"][0]["size"] > 0
+    hook, = report["hooks"]
+    assert hook["entry"] == hook["patch_address"] == 0x400000
+    assert hook["name"] == "original" and hook["state"] == "x86_64" and hook["calls_original"]
     assert status == recr.main(args)
     if size == 1:
         assert status == 1 and "trampoline" in out.err
@@ -93,7 +96,58 @@ def test_plan_replacement(firmware: Path, tmp_path: Path, capsys: pytest.Capture
     result = json.loads(capsys.readouterr().out)
     assert result["replacements"]["spare"] == {"address": 0x400045, "size": 59}
     assert result["trampolines"] == {}
+    assert result["hooks"][0]["calls_original"] is False
     assert not (tmp_path / "image.bin.recr").exists()
+
+
+@pytest.mark.parametrize("options", [[], ["--codezipless"]])
+def test_requirements_without_space(
+    firmware: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], options: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    doc = yaml.safe_load(firmware.read_text())
+    del doc["freed"]
+    firmware.write_text(yaml.safe_dump(doc))
+    source = tmp_path / "hooks.re.c"
+    source.write_text("""
+        volatile unsigned int counts[20] __attribute__((aligned(32)));
+        const unsigned char labels[16] = {1, 2, 3};
+        int @original(int n) { return original(n) + ++counts[n & 15] + labels[n & 15]; }
+    """)
+    args = [str(firmware), str(source), *options]
+    outputs = []
+    for option in ("-o", "-r", "-p", "--yolopatchstream"):
+        path = tmp_path / option.lstrip("-")
+        path.write_bytes(b"before")
+        outputs.append(path)
+        args.extend([option, str(path)])
+    monkeypatch.setattr(recr, "place", lambda *a, **kw: pytest.fail("unexpected placement"))
+    monkeypatch.setattr(recr, "_compact", lambda *a, **kw: pytest.fail("unexpected compaction"))
+    assert recr.main(["--requirements", *args]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["success"] and "space" not in report and "replacements" not in report
+    assert all("placements" not in s for s in report["sections"])
+    totals = report["requirements"]
+    assert set(totals) == {"r", "rx", "rw"}
+    assert totals["rw"] == {"size": 80, "alignment": 32, "largest": 80}
+    assert totals["r"]["size"] == totals["r"]["largest"] == 16
+    trampoline = report["trampolines"]["original"]
+    assert trampoline["size"] == 10 and "address" not in trampoline
+    assert trampoline["bounds"][0] == 0 and trampoline["residue"] == 0
+    code = [s["size"] for s in report["sections"] if s["permissions"] == "rx"]
+    assert totals["rx"]["size"] == sum(code) + 10
+    assert totals["rx"]["largest"] == max(*code, 10)
+    if options:
+        assert recr.main(["--plan", *args]) == 1
+        assert "requires a 'freed' list" in capsys.readouterr().err
+    assert all(path.read_bytes() == b"before" for path in outputs)
+
+
+def test_requirements_modes(firmware: Path, tmp_path: Path) -> None:
+    for mode in ("--template", "--plan"):
+        with pytest.raises(SystemExit) as error:
+            recr.main(["--requirements", mode, str(firmware), str(tmp_path / "a.re.c")])
+        assert error.value.code == 2
 
 
 def test_header_filter(firmware: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -228,10 +282,11 @@ def test_template_manifest_requires_its_own_declaration(firmware: Path, tmp_path
     assert header.read_text() == contents
 
 
-def test_plan_compiler_failure(firmware: Path, tmp_path: Path, capsys) -> None:
+@pytest.mark.parametrize("mode", ["--plan", "--requirements"])
+def test_plan_compiler_failure(firmware: Path, tmp_path: Path, capsys, mode: str) -> None:
     source = tmp_path / "hooks.re.c"
     source.write_text("int @original(int x) { return x; }")
-    assert recr.main(["--plan", str(firmware), str(source), "--cc", "sh -c 'echo compiler-message && exit 1'"]) == 1
+    assert recr.main([mode, str(firmware), str(source), "--cc", "sh -c 'echo compiler-message && exit 1'"]) == 1
     output = capsys.readouterr()
     assert not json.loads(output.out)["success"]
     assert "compiler-message" in output.err

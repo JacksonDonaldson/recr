@@ -1,4 +1,10 @@
-# Cortex-M3 Thumb-2
+# Cortex-M and ARMv7-A
+
+The shared decoder handles Thumb-2 on Cortex-M3, M4, M7, M33 and ARMv7-A.
+[ARM state](../armv7a.py) shares the register model and implements separate
+word-aligned A32 flow, reference recovery, relocation and outlining.
+
+## Cortex-M3 base instructions
 
 The backend decodes little-endian ARMv7-M Thumb instructions with Capstone.
 The [GNU-assembled inventory](../../test/isa/cortex_m3_cases.py) follows the
@@ -17,7 +23,7 @@ the other halfword alignment and rejection of context-dependent moves.
 
 ARM-state changes, post-v7-M instructions, DSP and floating-point extensions,
 coprocessor instructions, and reserved operand combinations are outside the
-supported decoder. The malformed suite covers rejected encodings and invalid
+M3 decoder. The malformed suite covers rejected encodings and invalid
 IT sequences. IT predicates are applied when lifting a contiguous function.
 
 References use even code addresses. Pointer reads consider every mapped byte
@@ -73,3 +79,52 @@ back to scalar scans on ordinary runs when CUDA is unavailable.
 Run the [Cortex-M3 pcre2 workload](../../test/e2e/README.md#cortex-m3-pcre2-firmware)
 with `make -C test e2e-cortex-m3`. It executes three calls to an outlined
 body on Unicorn and compares the original and compacted result streams.
+
+
+## Additional profiles
+
+The [profile tests](../../test/isa/test_arm_profiles.py) assemble DSP,
+VFP, acquire/release and A32 examples. The compiler and extension object
+must agree with the selected profile and float ABI. Raw declarations must
+match the hardware. The disassembler recognizes the profile's optional
+instructions independently of the calling convention.
+
+- ARMv7E-M adds parallel arithmetic, saturation, multiply-accumulate and
+  selection. GE and sticky Q alias xPSR. M4F supports single precision.
+  M7 additionally supports FPv5 and double precision.
+- M33 supports ARMv8-M Mainline including the stack-limit registers. Acquire
+  and release operations are system barriers. Security transitions and
+  nonsecure register access remain excluded.
+- FP operations include arithmetic, transfers, scalar loads and stores,
+  multiple-register stack operations and status transfers. Each S register
+  aliases its D register. FP operations conservatively depend on FPSCR.
+  Literal VLDR uses a signed, word-scaled offset of up to 1020 bytes.
+  NEON and generic coprocessor instructions are excluded.
+- A32 handles integer data processing, register and immediate shifts,
+  multiply, loads/stores, stack and multiple transfers, B, BL, BLX,
+  BX and stack returns. A32 B uses PC + 8 and a signed 24-bit word offset.
+  Relocation supports direct branches, encodable ADR, LDR/B and VLDR
+  literals. The reference scan also checks split-immediate literals,
+  MOVW low halves and rotated MOV/MVN constants. Predicated data processing
+  and calls stay fixed. Existing A32 calls and ADRs keep their PCs across
+  outlining. Windows use register-only ALU instructions or a tail branch
+  to a shared stack suffix ending in BX LR.
+- ELF mapping symbols distinguish A32, Thumb and literal data. Ghidra XML
+  REGISTER_VALUE_RANGE records for TMode and saved context register ranges
+  can supply state when symbols are absent. Mixed raw manifests can declare
+  state per function. A split hook requires the same state in every range.
+- Both decoders scan all mapped bytes against shared targets, including
+  alternate halfword entries. Thumb MOVW/MOVT proofs check A32 references
+  too. Each outliner pass sees only candidates of its own state. Both
+  passes draw from the same remaining space.
+- Mixed builds use GCC per-function target attributes and long calls.
+  Function pointers carry the destination state. Direct interworking
+  calls require a checked BLX, including the A32 H bit and aligned Thumb
+  PC base. Cross-state direct jumps are rejected. Extension code sections
+  must each contain one instruction state. Recr preserves the tails of
+  replaced functions in mixed builds. ELF32 PIE is unsupported.
+
+Run `make -C test e2e-recr-arm` for the ARM workloads. The end-to-end tests
+use QEMU user mode for Linux-compatible code and Unicorn M-profile models
+for the DSP hook. CUDA can batch A32 direct branches. Vulkan uses scalar
+A32 flow recovery with accelerated pointer scans and outline matching.

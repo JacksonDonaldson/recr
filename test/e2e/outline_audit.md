@@ -74,7 +74,7 @@ cases against regression. Extend it as additional families start passing.
 
 ## Results with RISC-V link selection
 
-Zig 0.17.1 built 1,368 measured functions. All thirteen rewritten images
+Zig 0.17.1 built 1,818 measured functions. All 18 rewritten images
 reproduced the original outputs under QEMU.
 
 | Target | Full windows | Accepted | Unsafe intact | C rewrites | Net bytes |
@@ -84,6 +84,11 @@ reproduced the original outputs under QEMU.
 | riscv32 | 87/87 | 87 | 90/90 | 9/9 | 1,876 |
 | riscv64 | 87/87 | 87 | 90/90 | 9/9 | 1,876 |
 | cortex_m3 | 39/39 | 39 | 42/42 | 7/9 | 746 |
+| cortex_m4 | 39/39 | 39 | 42/42 | 7/9 | 746 |
+| cortex_m7 | 39/39 | 39 | 42/42 | 7/9 | 746 |
+| cortex_m33 | 39/39 | 39 | 42/42 | 6/9 | 696 |
+| armv7a | 39/39 | 39 | 42/42 | 9/9 | 732 |
+| armv7a_thumb | 39/39 | 39 | 42/42 | 8/9 | 706 |
 | aarch64 | 39/39 | 39 | 42/42 | 9/9 | 860 |
 | mips32 | 39/39 | 39 | 42/42 | 9/9 | 480 |
 | mips32le | 39/39 | 39 | 42/42 | 9/9 | 480 |
@@ -93,10 +98,10 @@ reproduced the original outputs under QEMU.
 | ppc64 | 39/39 | 39 | 42/42 | 9/9 | 796 |
 | ppc64le | 39/39 | 39 | 42/42 | 9/9 | 796 |
 
-Of 1,360 functions in profitable matches, 766 were rewritten using 260
-shared bodies, saving 10,728 bytes. All 609 positive windows were extracted
-and all 642 unsafe windows stayed intact. The compiler scan identified 103
-candidates and all 103 were rewritten.
+Of 1,803 functions in profitable matches, 998 were rewritten using 339
+shared bodies, saving 14,354 bytes. All 804 positive windows were extracted
+and all 852 unsafe windows stayed intact. The compiler scan identified 140
+candidates and all 140 were rewritten.
 
 ### What changed
 

@@ -15,19 +15,22 @@ from test.powerpc_toolchain import assemble as powerpc
 from uplifter import Uplifter
 
 
-TARGETS = ("aarch64", "cortex_m3", "ppc32", "ppc64", "ppc64le")
+TARGETS = ("armv7a", "aarch64", "cortex_m3", "ppc32", "ppc64", "ppc64le")
 
 
 def _assemble(tmp_path, name, text):
     text = text.replace("; ", "\n")
     if name == "aarch64":
         return section(build(tmp_path, text, "site", "-c"))
+    if name == "armv7a":
+        return thumb(tmp_path, ".arm\n" + text, "cortex-a9")
     if name == "cortex_m3":
         return thumb(tmp_path, text)
     return powerpc(tmp_path, name, text)
 
 
 @pytest.mark.parametrize("name,allowed,rejected", [
+    ("armv7a", "str r8,[sp,#4092]; ldr r0,[sp]", "str lr,[sp]; ldr r1,[sp],#4; ldr r0,[r2]"),
     ("aarch64", "str x1,[sp,#32760]; ldr w0,[sp]", "ldr x30,[sp]; str x1,[sp,#8]!; ldr w1,[x0]"),
     ("cortex_m3", "str.w r8,[sp,#4092]; ldr r0,[sp]", "str.w lr,[sp]; ldr.w r1,[sp],#4; ldr r0,[r2]"),
     ("ppc32", "stw 3,32764(1); lwz 4,0(1)", "stwu 3,4(1); lwz 2,0(1); lwz 4,0(3)"),
@@ -83,7 +86,7 @@ def test_stack_tail(tmp_path, name, case, monkeypatch):
     for index in range(3):
         access = t.stack
         if case == "offset":
-            offset = {"aarch64": 16, "cortex_m3": 8}.get(name, 24)
+            offset = {"aarch64": 16, "cortex_m3": 8, "armv7a": 8}.get(name, 24)
             access = access.replace(str(offset), str(offset + 4 * index))
         after = t.live[1] if case == "live" else ""
         body = [t.add.format(index + 1), t.add.format(7), access, t.add.format(7), after, t.restore, t.ret]

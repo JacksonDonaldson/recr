@@ -72,10 +72,17 @@ class Section:
     instruction_addresses: dict[int, int] = field(default_factory=dict)
     pc_bias: dict[int, int] = field(default_factory=dict)
     promoted_branches: dict[int, int] = field(default_factory=dict)
+    arm_thumb: bool | None = None
 
     @property
     def permissions(self) -> int:
         return 4 | (2 if self.flags & 1 else 0) | (1 if self.flags & 4 else 0)
+
+    def placement_alignment(self, target: Target) -> int:
+        if not self.flags & 4:
+            return self.alignment
+        minimum = 16 if target.guard_cf else 4 if target.machine == "EM_ARM" else target.alignment
+        return max(self.alignment, minimum)
 
     def address(self, offset: int) -> int:
         if not self.instruction_addresses:
@@ -169,8 +176,15 @@ class Object:
                         local_entries.setdefault(entry["st_shndx"], set()).add(entry["st_value"])
                     elif local > 1:
                         raise ValueError(f"unsupported PowerPC64 local entry for {entry.name!r}")
-                if target.machine == "EM_ARM" and entry.name.split(".")[0] == "$a":
-                    raise ValueError("Cortex-M3 extension contains ARM-state code")
+                if target.machine == "EM_ARM" and entry["st_shndx"] in sections:
+                    code = sections[entry["st_shndx"]]
+                    marker = entry.name.split(".")[0]
+                    if marker in ("$a", "$t") or entry["st_info"]["type"] == "STT_FUNC":
+                        thumb = marker == "$t" if marker in ("$a", "$t") else bool(entry["st_value"] & 1)
+                        if (not target.arm_mixed and thumb != target.thumb
+                                or code.arm_thumb is not None and code.arm_thumb != thumb):
+                            raise ValueError(f"{target.isa} extension contains incompatible instruction state")
+                        code.arm_thumb = thumb
                 if entry.name and entry["st_shndx"] in sections:
                     symbols[entry.name] = _symbol(entry, target)
             for section in elf.iter_sections():
@@ -278,7 +292,9 @@ def validate_relocations(object_: Object, imports: dict[str, int], target: Targe
                     riscv.validate_relocation(object_, relocation, value, target.bits)
                     width, signed = riscv.ABSOLUTE_WIDTHS.get(relocation.kind), False
                 elif target.machine == "EM_ARM":
-                    arm.validate_relocation(section, relocation)
+                    arm.validate_relocation(
+                        section, relocation, thumb=target.thumb if section.arm_thumb is None else section.arm_thumb,
+                    )
                     continue
                 elif target.machine == "EM_MIPS":
                     mips.validate(section, relocation, target)
@@ -605,7 +621,11 @@ def place(
     entry_bounds: dict[int | str, dict[int, tuple[int, int]]] = {}
     for symbol, source in (hook_entries or {}).items():
         sites = entry_bounds.setdefault(symbol.section, {})
-        lower, upper = jump.destinations(source)
+        reach = jump
+        if target.arm_mixed:
+            from isa import create_isa
+            reach = create_isa("armv7a_thumb" if symbol.thumb else "armv7a").jump_displacement_range()
+        lower, upper = reach.destinations(source)
         if symbol.offset in sites:
             old_lower, old_upper = sites[symbol.offset]
             lower, upper = max(lower, old_lower), min(upper, old_upper)
@@ -655,9 +675,7 @@ def place(
             upper = min(end - offset for offset, (_, end) in sites.items())
             bounds = lower, upper
             near = (lower + upper) // 2
-        alignment = section.alignment
-        if section.flags & 4:
-            alignment = max(alignment, 16 if target.guard_cf else 4 if target.machine == "EM_ARM" else target.alignment)
+        alignment = section.placement_alignment(target)
         region = space.allocate(len(section.data), alignment, section.permissions, bounds=bounds, near=near)
         if region is not None:
             section.fragments.append(Fragment(region.start, bytearray(section.data), permissions=region.flags))
@@ -703,7 +721,7 @@ def place(
                 elif target.machine == "EM_RISCV":
                     riscv.apply(object_, section, relocation, resolve, target.bits)
                 elif target.machine == "EM_ARM":
-                    arm.apply(object_, section, relocation, imports, thumb_imports)
+                    arm.apply(object_, section, relocation, imports, thumb_imports, interwork=target.arm_mixed)
                 elif target.machine == "EM_MIPS":
                     mips.apply(section, relocation, resolve, target)
                 elif target.machine in PPC_MACHINES:

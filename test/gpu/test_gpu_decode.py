@@ -594,10 +594,15 @@ def test_thumb_gpu_crosses_mappings_and_resumes_on_failure(
     assert list(isa.iter_pointer_references(image, base + 2, base + 14, {target})) == [(base + 6, target)]
 
 
-def test_thumb_gpu_outline_matcher(tmp_path: Path, gpu_backend: str, monkeypatch) -> None:
-    code = assemble_thumb(tmp_path, f"push {{r4,lr}}\n{THUMB_OUTLINE_BODY}\npop {{r4,pc}}")
+@pytest.mark.parametrize("name", ["cortex_m3", "cortex_m4", "cortex_m7", "cortex_m33", "armv7a_thumb", "armv7a"])
+def test_arm_gpu_outline_matcher(tmp_path: Path, gpu_backend: str, monkeypatch, name: str) -> None:
+    if name == "armv7a":
+        body = "\n".join(f"add r0,r0,#{i}" for i in range(10))
+        code = assemble_thumb(tmp_path, f".arm\npush {{r4,lr}}\n{body}\npop {{r4,pc}}", "cortex-a9")
+    else:
+        code = assemble_thumb(tmp_path, f"push {{r4,lr}}\n{THUMB_OUTLINE_BODY}\npop {{r4,pc}}")
     image = _ImageBinary(code * 3, 0x08001000)
-    uplifter = Uplifter("cortex_m3", image)
+    uplifter = Uplifter(name, image)
     isa = uplifter.isa
     for index in range(3):
         offset = index * len(code)
@@ -1380,3 +1385,28 @@ def test_thumb_scan_does_not_carry_vector_predicates_between_addresses(gpu_backe
     assert expected[10].type is InstructionType.PC_RELATIVE
     with gpu.require_backend(gpu_backend):
         assert list(isa.decode_range(image, image.base, end)) == expected
+
+
+def test_arm_state_gpu_flow_and_pointers(tmp_path, gpu_backend, monkeypatch):
+    data = assemble_thumb(tmp_path, ".arm\nb .+64\nbl .-16\nbne .+12\n.word 0xffffffff\n.word 0x1040\n", "cortex-a9")
+    image = _ImageBinary(data, 0x1000)
+    isa = create_isa("armv7a")
+    start, end = 0xFFF, 0x1017
+    expected = list(ISA.decode_range(isa, image, start, end))
+    device = isa.device(image)
+    assert device is not None
+    launches = []
+    if gpu_backend == "cuda":
+        decode = device.decode_a32
+
+        def track(address, count):
+            launches.append(address)
+            return decode(address, count)
+
+        monkeypatch.setattr(device, "decode_a32", track)
+    assert list(isa.decode_range(image, start, end)) == expected
+    assert list(isa.iter_pointer_references(image, start, end, {0x1040})) == [(0x1010, 0x1040)]
+    assert list(isa.iter_control_flow_references(image, start, end, {0x1040, 0xFF4, 0x1014})) == [
+        (0x1000, 0x1040), (0x1004, 0xFF4), (0x1008, 0x1014)]
+    if gpu_backend == "cuda":
+        assert launches == [0x1000, 0x1000]

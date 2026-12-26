@@ -9,6 +9,7 @@ from elftools.elf.elffile import ELFFile
 import pytest
 
 from isa import ISA_REGISTRY
+from arm_pcre2 import PROFILES
 import run_e2e
 from test import mips_toolchain, powerpc_toolchain
 from test.e2e import audit_outlining, compactness
@@ -27,7 +28,7 @@ def test_committed_minima_cover_all_workloads() -> None:
     expected = {f"{name}/outline" for name in ISA_REGISTRY}
     expected.update(f"{name}/routes" for name in (*powerpc_toolchain.TARGETS, *mips_toolchain.TARGETS))
     expected.update(f"{name}/{binary}" for name in run_e2e.ARCHES for binary in run_e2e.BINARIES)
-    expected.add("cortex_m3/pcre2-firmware")
+    expected.update(f"{name}/pcre2-firmware" for name in PROFILES)
     assert expected <= floors.keys()
     for key in expected:
         assert floors[key]

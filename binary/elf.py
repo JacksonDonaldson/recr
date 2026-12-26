@@ -124,6 +124,7 @@ class ELF(Binary):
         return replace(
             parsed,
             image_base=min(segment.virtual_address for segment in self._segments),
+            arm_ranges=tuple((lo - bias, hi - bias, state) for lo, hi, state in parsed.arm_ranges),
             thumb_entry_points=frozenset(address - bias for address in parsed.thumb_entry_points),
             functions=[
                 replace(function, start_address=function.start_address - bias)

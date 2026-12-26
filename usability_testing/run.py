@@ -21,6 +21,7 @@ from typing import TextIO
 from urllib.request import urlretrieve
 import uuid
 
+import firmware
 from gateway import RequestUsage, gateway
 
 ROOT = Path(__file__).resolve().parent
@@ -105,11 +106,14 @@ def install_recr(container: str, wheel: Path) -> str:
     return podman("exec", container, "recr", "--version")
 
 
-def build(task: Path) -> list[Path]:
-    staging = task / "build"
-    subprocess.run(["make", "-C", str(task)], check=True)
+def build(task: Path, arch: str = firmware.DEFAULT) -> list[Path]:
+    arm = task.name in firmware.TASKS
+    staging = firmware.staging(task, arch) if arm else task / "build"
+    options = [f"ARCH={arch}"] if arm else []
+    subprocess.run(["make", "-C", str(task), *options], check=True)
     inputs = sorted(staging.iterdir())
-    expected = [] if task.name == "wordcount" else [staging / task.name]
+    filename = "firmware.bin" if arm else task.name
+    expected = [] if task.name == "wordcount" else [staging / filename]
     if inputs != expected or any(p.is_symlink() or not p.is_file() for p in inputs):
         raise ValueError(f"Unexpected build contents in {staging}")
     return inputs
@@ -205,17 +209,24 @@ def execute(container: str, run: Path, model: str, prompt: str, timeout: int, po
     return "error" if failed else "finished"
 
 
-def trial(agent: str, task: Path, timeout: int, key: str) -> Path:
+def trial_prompt(task: Path, arch: str) -> str:
+    prompt = (task / "prompt.txt").read_text().strip()
+    if task.name in firmware.TASKS:
+        prompt = prompt.format(cpu=firmware.TARGETS[arch][0], qemu=shlex.join(firmware.qemu(arch)))
+    return prompt + "\n" + HANDOFF
+
+
+def trial(agent: str, task: Path, timeout: int, key: str, *, arch: str = firmware.DEFAULT) -> Path:
     if podman("info", "--format", "{{.Host.Security.Rootless}}") != "true":
         raise RuntimeError("Use rootless Podman")
     model = AGENTS[agent]
-    prompt = (task / "prompt.txt").read_text().strip() + "\n" + HANDOFF
+    prompt = trial_prompt(task, arch)
     # Parallel trials share the staged executables, client download and image tag.
     cache = ROOT / ".cache"
     cache.mkdir(exist_ok=True)
     with (cache / "setup.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        staged = build(task)
+        staged = build(task, arch)
         executable = client()
         image = trial_image()
         now = datetime.now(timezone.utc)
@@ -233,6 +244,8 @@ def trial(agent: str, task: Path, timeout: int, key: str) -> Path:
         "inputs": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs},
         "status": "setup_error",
     }
+    if task.name in firmware.TASKS:
+        record["arch"] = arch
     manifest = run / "run.json"
     manifest.write_text(json.dumps(record, indent=2))
     requests: list[RequestUsage] = []
@@ -291,8 +304,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--agent", choices=AGENTS, default="deepseek-flash")
     parser.add_argument("--test", choices=sorted(p.parent.name for p in TESTS.glob("*/prompt.txt")), required=True)
+    parser.add_argument("--arch", choices=firmware.TARGETS, help="Zephyr firmware target (default cortex_m3)")
     parser.add_argument("--timeout", type=int, default=1800, metavar="SECONDS")
     args = parser.parse_args()
+    if args.arch and args.test not in firmware.TASKS:
+        parser.error("--arch only applies to the Zephyr firmware trials")
     if args.timeout < 1:
         parser.error("--timeout must be positive")
     try:
@@ -301,7 +317,7 @@ def main() -> int:
         parser.error(f"Invalid usability_testing/.env: {exc}")
     if not key:
         parser.error("set OPENROUTER_API_KEY in usability_testing/.env or the host environment")
-    run = trial(args.agent, TESTS / args.test, args.timeout, key)
+    run = trial(args.agent, TESTS / args.test, args.timeout, key, arch=args.arch or firmware.DEFAULT)
     return int(json.loads((run / "run.json").read_text())["status"] != "finished")
 
 

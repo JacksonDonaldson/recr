@@ -45,7 +45,8 @@ writes the modified binary.
 | [`isa/README.md`](isa/README.md) | ISA implementation guide |
 | `isa/sleigher/` | Direct parser/interpreter for compiled SLEIGH `.sla` files |
 | `isa/x86_32.py`, `isa/x86_64/`, `isa/riscv/` | x86-32, x86-64, RV32, and RV64 backends with pinned SLEIGH specs |
-| `isa/cortex_m3/` | ARMv7-M Thumb-2 backend |
+| `isa/cortex_m3/` | Thumb-2 backends for Cortex-M and ARMv7-A |
+| `isa/armv7a.py` | ARMv7-A ARM-state backend |
 | `isa/mips/` | Classic MIPS32 and MIPS64 backends |
 | `isa/powerpc/` | Classic PPC32 and PPC64 backends |
 | `isa/aarch64/` | Little-endian AArch64 backend |
@@ -140,6 +141,7 @@ the build. Extract again only when you want to adopt a new save.
 recr --extract-gbf bin/program@analysis.gpr program.gbf
 recr --inspect ./program program.gbf min_int 'global_*'
 recr --template ./program program.gbf min_int 'global_*' -o api.h
+recr --requirements ./program program.gbf hooks.re.c
 recr --plan ./program program.gbf hooks.re.c
 recr ./program program.gbf hooks.re.c -o ./patched
 ```
@@ -152,8 +154,9 @@ The optional header contains reusable C declarations. Omit the filters for
 all usable imports. To supply missing Ghidra prototypes from marked hooks,
 run `recr --template ./program program.gbf hooks.re.c -o api.h`.
 See `recr --docs template` for filters and how to commit prototypes in bulk.
-The plan runs placement and prints JSON without writing build outputs.
-Both modes also accept XML and raw manifests.
+`--requirements` measures extension storage before placement. `--plan`
+checks actual placement. Both report resolved hooks as JSON without
+writing build outputs. For raw ARM images, see `recr --docs raw-arm`.
 Recr reads the snapshot without the project, Ghidra or Java.
 
 ### Follow the latest save during analysis
@@ -184,7 +187,7 @@ Reuse the XML when only the hook source changes.
 
 ### Writing hooks
 
-`recr` compiles a C extension for an x86-32, x86-64, RV32, RV64, Cortex-M3, AArch64, MIPS, or PowerPC ELF using a
+`recr` compiles a C extension for an x86-32, x86-64, RV32, RV64, Cortex-M, ARMv7-A, AArch64, MIPS, or PowerPC ELF using a
 saved Ghidra program or typed XML export. On x86-64, RISC-V, and AArch64, both `codezip` and `recr` accept
 statically and dynamically linked executables, including PIE, and shared objects.
 They translate Ghidra's PIE image base to ELF link-time addresses, which are
@@ -203,7 +206,8 @@ normally from the extension invokes the selected original through a trampoline.
 If the compiled extension never references the original, recr skips the
 trampoline. With compaction enabled, recr automatically checks whether it
 can reuse the body after the entry jump while keeping any landing pad.
-Keep the full function extent. No manual `freed` range is needed.
+Keep the full function extent. Mixed ARM/Thumb builds preserve replacement
+bodies and can use other compacted space or declared raw ranges.
 Confirmed references into space being reclaimed stop the build. Uncertain
 matches produce a `-Wreplacement-reference` warning and recr reuses the
 whole body after the jump. Use `-v` to see every match or
@@ -450,9 +454,13 @@ functions whose full extent falls outside a single file-backed executable
 region. Enable `-Wfunction-outside-executable-range` to report these skips.
 Recr also skips functions shorter than the target's instruction alignment.
 Enable `-Wskip-short-functions` to report these skips. Recr derives the file
-offset of each retained function from the mapping. If you pass a saved program or XML export,
-it supplies the ISA, functions, and C types, so omit `isa` and `functions`
-from the manifest. `symbols` binds additional names to fixed virtual addresses.
+offset of each retained function from the mapping. With a saved program
+or XML export, omit `functions`. Ghidra supplies the types and normally the
+ISA. For generic ARM languages, set the Cortex-M profile or the single
+ARMv7-A instruction state in `isa` when the export lacks that information.
+Mixed ARMv7-A exports need complete TMode coverage. See `recr --docs raw-arm`.
+
+`symbols` binds additional names to fixed virtual addresses.
 An optional `declaration` supplies the C declaration implicitly visible in
 the `.re.c` file. Raw RISC-V manifests must include the original architecture
 and ABI, for example `riscv: {march: rv64gc, abi: lp64d}` with `isa: riscv64`.
@@ -495,13 +503,32 @@ compaction and place the extension using only the declared ranges. Hook
 metadata can come from a saved program or XML in either mode. Both
 `--cuda` and `--vulkan` require compaction and exclude `--codezipless`.
 
-### Cortex-M3 firmware
+### Cortex-M firmware
 
-Use `isa: cortex_m3` in YAML or the Ghidra language `ARM:LE:32:Cortex`.
-ELFs must identify little-endian ARMv7-M Thumb-2 with the soft-float EABI.
-Recr uses `arm-none-eabi-gcc` with `-mcpu=cortex-m3 -mthumb -mfloat-abi=soft`.
-Function records use even code addresses. Raw `entry_points` also accept
-Thumb pointers with bit 0 set.
+Use the Ghidra language `ARM:LE:32:Cortex` for little-endian Thumb-2.
+Recr selects the profile and float ABI from non-PIE ELF attributes.
+M4 and M7 share the ARMv7E-M tag. Recr targets their common subset unless
+FPv5 identifies an M7. M33 support excludes TrustZone transitions.
+
+| Raw YAML `isa` | Architecture | `arm.float_abi` |
+| --- | --- | --- |
+| `cortex_m3` | ARMv7-M | `soft` |
+| `cortex_m4` | ARMv7E-M, including M4F | `soft`, `softfp`, `hard` |
+| `cortex_m7` | ARMv7E-M with optional FPv5 | `soft`, `softfp`, `hard` |
+| `cortex_m33` | ARMv8-M Mainline | `soft`, `softfp`, `hard` |
+
+Raw manifests default to soft float. For M4F firmware that passes floats
+in VFP registers, use the following settings.
+
+```yaml
+isa: cortex_m4
+arm:
+  float_abi: hard
+```
+
+Use `arm.single_only: true` for a single-precision M7 FPU and `arm.dsp: false`
+for an M33 without DSP. Recr uses `arm-none-eabi-gcc`. Function records use
+even code addresses. Raw `entry_points` also accept tagged Thumb pointers.
 
 Codezip reclaims unreferenced function extents and outlines repeated Thumb
 instructions when the link register is dead at the continuation. It can
@@ -514,6 +541,40 @@ Each extension section needs one contiguous range. Hook jumps use Thumb `B.W` wi
 encoding range. Recr can relocate checked direct branches and ordinary
 returns from an entry window. Calls, indirect branches, and IT blocks
 remain ineligible.
+
+### ARMv7-A
+
+Use Ghidra language `ARM:LE:32:v7` for little-endian non-PIE ELF32
+executables, including Linux EABI programs. Recr can hook ARM and Thumb
+functions in one `.re.c` file. It checks ELF mapping symbols (`$a`, `$t`,
+`$d`) against any Ghidra TMode ranges. For a stripped executable, keep
+the EABI attributes and supply complete TMode ranges in the export or saved
+program. Omit `--isa` when hooking both states.
+
+For single-state raw images use `isa: armv7a` or `isa: armv7a_thumb`. For a
+mixed raw image, supply Ghidra TMode ranges or set `state` on every function.
+This example shows the function records in a raw manifest.
+
+```yaml
+isa: armv7a
+functions:
+  decode:
+    state: arm
+    start_address: 0x1000
+    length: 32
+    declaration: "int decode(int x);"
+  transform:
+    state: thumb
+    start_address: 0x1020
+    length: 18
+    declaration: "int transform(int x);"
+```
+
+Use the same `arm.float_abi` options as M4. Function addresses are even
+and ARM entries are word aligned. Each function must execute in a single
+state. Both states can reuse reclaimed space. Raw images and patch streams
+require enough space within the original image.
+See [ARM instruction coverage](isa/cortex_m3/README.md).
 
 ### x86-32
 

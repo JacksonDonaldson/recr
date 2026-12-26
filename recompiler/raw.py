@@ -20,6 +20,7 @@ from parsers.base import UNKNOWN_FILE_OFFSET, ParseResult
 from parsers.ghidra_db import SavedProgram
 from parsers.yaml import load_document, parse_functions
 from recompiler.exports import IDENTIFIER, Exports, Segment, read_ghidra_exports
+from recompiler.arm_target import A_PROFILE, bind_states, context_mapping, specialize_arm
 from recompiler.target import raw_target
 
 
@@ -210,7 +211,9 @@ def _check_functions(
     binary: RawBinary, functions: list[Function], alignment: int, warn: Callable[[str, str], None] | None,
 ) -> list[Function]:
     accepted = []
+    default_alignment = alignment
     for function in functions:
+        alignment = {"armv7a": 4, "armv7a_thumb": 2}.get(function.arm_state, default_alignment)
         start = function.start_address
         if function.length < alignment:
             if warn is not None:
@@ -278,16 +281,42 @@ def read_raw_input(
             parsed, program = ghidra_xml.parse_with_program(str(xml))
         else:
             parsed = parse_re_file(str(xml))
+        if parsed.generic_arm_language and parsed.isa == "armv7a" and "isa" not in document and not parsed.arm_ranges:
+            raise ValueError("raw ARMv7-A requires an explicit isa of armv7a or armv7a_thumb")
+        parsed = specialize_arm(parsed, document.get("isa", parsed.isa))
         if "isa" in document and document["isa"] != parsed.isa:
             raise ValueError(f"the manifest ISA {document['isa']!r} disagrees with the {parsed.isa} Ghidra export {xml}")
-    target = raw_target(parsed.isa, document.get("riscv"))
+    mapping = None
+    if parsed.isa in A_PROFILE and parsed.arm_ranges:
+        mapping = context_mapping(parsed.arm_ranges, parsed.isa)
+        if mapping.default != parsed.isa and "isa" in document:
+            raise ValueError("manifest ISA disagrees with ARM/Thumb state records")
+        parsed.isa = mapping.default
+        parsed = bind_states(parsed, mapping)
+    target = raw_target(parsed.isa, document.get("riscv"), document.get("arm"))
     address_limit = 1 << target.bits
     file_regions, segments = _regions(document.get("regions"), address_limit)
     symbol_records = document.get("symbols", {})
     symbols = _symbols(symbol_records, address_limit)
     binary = RawBinary(manifest.parent / path, file_regions, symbols)
-    parsed = join_alignment_gaps(parsed, binary)
-    entries = _entry_points(binary, document.get("entry_points", []), thumb=target.machine == "EM_ARM")
+    if not mapping:
+        parsed = join_alignment_gaps(parsed, binary)
+    points = document.get("entry_points", [])
+    entries = _entry_points(binary, points, thumb=target.thumb or parsed.arm_mixed)
+    if mapping:
+        for index, point in enumerate(points):
+            try:
+                state = mapping.state(point & ~1)
+            except ValueError as exc:
+                raise ValueError(
+                    f"entry_points[{index}] ({point:#x}): {exc}. "
+                    "Cover the entry with a verified function state or Ghidra TMode range. "
+                    "See recr --docs raw-arm"
+                ) from exc
+            if point & 1 and state != "armv7a_thumb":
+                raise ValueError(f"entry_points[{index}] ({point:#x}): Thumb-tagged entry point in ARM state")
+    elif target.isa == "armv7a" and any(entry % 4 for entry in entries):
+        raise ValueError("ARM-state entry points must be word aligned")
     declared_references = entries | set(symbols.values())
     if target.machine == "EM_ARM":
         parsed.thumb_entry_points |= frozenset(address & ~1 for address in declared_references)

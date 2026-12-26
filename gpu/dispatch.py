@@ -183,6 +183,14 @@ class Device:
         self._record_scan()
         return result
 
+    def decode_a32(self, start: int, count: int) -> bytes:
+        if count <= 0:
+            return b""
+        with self._lock:
+            result = self._image.decode_a32(start, count)
+        self._record_scan()
+        return result
+
     def decode_a64(self, start: int, count: int) -> bytes:
         if count <= 0:
             return b""

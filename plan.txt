@@ -39,6 +39,8 @@ Overall project structure:
 
 recr.py and recompiler/:
     - compile .re.c C extensions against typed Ghidra symbols or declarations in a raw-image manifest
+    - report resolved hooks and unplaced section and trampoline requirements with --requirements
+      or continue through placement with --plan. Both modes leave build outputs untouched.
     - invoke codezip with the original functions needed by the extension protected
     - combine declared raw-image free ranges with compaction output, preserving overlapping function extents
     - map linked sections into cleared ranges and install function hooks
@@ -162,6 +164,9 @@ uplifter.py:
     class Uplifter:
     
         function_map = map [entrypoint -> Function]
+        For mixed ARMv7-A, ARM and Thumb uplifters share this map.
+        Dispatch functions by verified state, scan all targets in both
+        states, and partition outline candidates by state before matching.
         isa = ISA
 
         function __init__(string isa, Binary binary):

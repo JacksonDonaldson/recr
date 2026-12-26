@@ -73,7 +73,8 @@ class StateSpace:
     full VSX registers and all condition fields share CR. MIPS floating
     conditions share FCSR. MIPS FPR state covers the full 64-bit register.
     O32 scalar doubles cover an aligned pair. FR=1-only operations name
-    individual registers. CP0 and CP2 each use one shared state.
+    individual registers. CP0 and CP2 each use one shared state. On 32-bit ARM,
+    each pair of S registers aliases a D register and GE and Q share xPSR.
     """
 
     kind: StateSpaceKind
@@ -167,6 +168,7 @@ class Function:
     incoming_references: list["Reference"] = field(default_factory=list)
     outgoing_references: list["Reference"] = field(default_factory=list)
     alignment_gaps: tuple[tuple[int, int], ...] = ()
+    arm_state: str | None = None  # Verified ARMv7-A decoder for this function.
 
     def has_unk_local_reference(self) -> bool:
         """Return whether any outgoing reference is :attr:`AddressKind.UNK_LOCAL`."""

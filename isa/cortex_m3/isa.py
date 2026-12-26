@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import replace
+from heapq import merge
 from itertools import chain, pairwise
 from struct import Struct
 from typing import TYPE_CHECKING, AbstractSet, Iterator, Mapping, Sequence
@@ -15,10 +16,10 @@ import gpu
 from binary.elf import reference_ranges
 from ir import Address, AddressKind, Instruction, InstructionType, JumpRange, StateSpace, StateSpaceKind
 from isa.cortex_m3.encoding import (
-    B16, BC16, BC32, BL, BLX_REGISTER, CB, JUMP_RANGE, adr_offset, branch_encoding, check_address,
+    B16, B32, BC16, BC32, BL, BLX_REGISTER, CB, JUMP_RANGE, adr_offset, branch_encoding, check_address,
     encode_pc_data, it_mask, jump, pc_data_offset, wide_move,
 )
-from isa.isa import DecodedFlow
+from isa.isa import DecodedFlow, ISA
 from isa.link_liveness import LinkRegisterISA, TailOperation, arm_needs_outline_skip
 
 if TYPE_CHECKING:
@@ -38,6 +39,15 @@ _NO_M3_GROUPS = {
     arm.ARM_FEATURE_HASNEON, arm.ARM_FEATURE_HASVFP2, arm.ARM_FEATURE_HASVFP3, arm.ARM_FEATURE_HASVFP4,
     arm.ARM_FEATURE_HASDPVFP, arm.ARM_FEATURE_HASFPARMV8, arm.ARM_FEATURE_HASCRC,
 }
+_FP_GROUPS = {
+    arm.ARM_FEATURE_HASVFP2, arm.ARM_FEATURE_HASVFP3, arm.ARM_FEATURE_HASVFP4,
+    arm.ARM_FEATURE_HASDPVFP, arm.ARM_FEATURE_HASFPARMV8, arm.ARM_FEATURE_HASFPREGS,
+    arm.ARM_FEATURE_HASFPREGS16, arm.ARM_FEATURE_HASFPREGS64,
+}
+_NO_M3_GROUPS.update(_FP_GROUPS)
+_FP_STATUS = StateSpace(StateSpaceKind.REGISTER, "fpscr", 4)
+_FP_REGS = tuple(StateSpace(StateSpaceKind.REGISTER, f"d{i}", 8) for i in range(32))
+_FP_CALL = {*_FP_REGS[:8], *_FP_REGS[16:], _FP_STATUS}
 _EXCEPTIONS = {
     arm.ARM_INS_SVC, arm.ARM_INS_BKPT, arm.ARM_INS_UDF,
     arm.ARM_INS___BRKDIV0,  # Capstone's ID for the Thumb UDF #249 encoding.
@@ -80,6 +90,10 @@ def _state(insn, reg: int) -> StateSpace:
     name = insn.reg_name(reg)
     aliases = {"sb": "r9", "sl": "r10", "fp": "r11", "ip": "r12"}
     name = aliases.get(name, name)
+    if name.startswith(("s", "d")) and name[1:].isdigit():
+        return _FP_REGS[int(name[1:]) // (2 if name[0] == "s" else 1)]
+    if name.startswith("fpscr"):
+        return _FP_STATUS
     if name.startswith("r") and name[1:].isdigit():
         return _REGISTERS[int(name[1:])]
     if name in ("sp", "lr", "pc"):
@@ -191,8 +205,13 @@ def _valid_operands(insn) -> bool:
     return kind not in (arm.ARM_INS_PLDW, arm.ARM_INS_SG)
 
 
-class CortexM3ISA(LinkRegisterISA):
-    name = "cortex_m3"
+class ArmISA(LinkRegisterISA):
+    """Shared ARM state and Thumb-2 operations."""
+
+    thumb = True
+    m_class = True
+    excluded = _NO_M3_GROUPS
+    architecture = "ARMv7-M"
     pointer_size = 4
     track_interior_references = True
     supports_outlining = True
@@ -202,9 +221,9 @@ class CortexM3ISA(LinkRegisterISA):
         self._decoder = self._new_decoder()
         self._gpu_image: tuple[Binary, int, str, gpu.Device | None] | None = None
 
-    @staticmethod
-    def _new_decoder() -> Cs:
-        decoder = Cs(CS_ARCH_ARM, CS_MODE_THUMB | CS_MODE_MCLASS)
+    @classmethod
+    def _new_decoder(cls) -> Cs:
+        decoder = Cs(CS_ARCH_ARM, CS_MODE_THUMB | (CS_MODE_MCLASS if cls.m_class else 0))
         decoder.detail = True
         return decoder
 
@@ -222,13 +241,25 @@ class CortexM3ISA(LinkRegisterISA):
                     self._decoder = self._new_decoder()
                 if (
                     insn is not None and not insn.illegal and insn.size == length and insn.id not in _COPROCESSOR
-                    and not _NO_M3_GROUPS.intersection(insn.groups)
+                    and not self.excluded.intersection(insn.groups)
                 ):
                     if insn.id == arm.ARM_INS_BLX and insn.operands[0].type != arm.ARM_OP_REG:
-                        raise ValueError(f"Cortex-M3 cannot switch to ARM state at {address:#x}")
+                        if not self.m_class:
+                            return insn
+                        raise ValueError(f"{self.architecture} cannot switch to ARM state at {address:#x}")
+                    if insn.mnemonic.startswith("v") and (
+                        self.name == "cortex_m3" or not _FP_GROUPS.intersection(insn.groups)
+                        or self.name in ("cortex_m4", "cortex_m33") and ".f64" in insn.mnemonic
+                        or self.m_class and any(arm.ARM_REG_D16 <= r <= arm.ARM_REG_D31
+                                                 for r in chain(*insn.regs_access()))
+                    ):
+                        raise ValueError(f"invalid {self.architecture} FP instruction at {address:#x}")
+                    if (self.name == "cortex_m33" and insn.id in (arm.ARM_INS_MRS, arm.ARM_INS_MSR)
+                            and insn.bytes[2] in (10, 11)):  # MSPLIM and PSPLIM
+                        return insn
                     if _valid_operands(insn):
                         return insn
-        raise ValueError(f"invalid or truncated ARMv7-M instruction at {address:#x}")
+        raise ValueError(f"invalid or truncated {self.architecture} instruction at {address:#x}")
 
     def _read(self, binary: Binary, address: int):
         check_address(address)
@@ -251,6 +282,9 @@ class CortexM3ISA(LinkRegisterISA):
             else:
                 kind = InstructionType.BRANCH
                 flows = (target, next_address) if branch in (BC16, BC32, CB) else (target,)
+        elif insn.id == arm.ARM_INS_BLX and insn.operands[0].type == arm.ARM_OP_IMM:
+            kind = InstructionType.CALL
+            flows = (Address.absolute(insn.operands[0].imm & _ADDRESS_MASK), next_address)
         elif insn.id == arm.ARM_INS_BLX or insn.id in _EXCEPTIONS:
             kind, flows = InstructionType.CALL_INDIRECT, (Address.unknown_nonlocal(), next_address)
         elif _is_return(insn):
@@ -341,11 +375,18 @@ class CortexM3ISA(LinkRegisterISA):
             # Capstone reports a CPSR write for every MSR. Use SYSm below.
             update_flags = False
             modifies.discard(_FLAGS)
-        elif insn.id in (arm.ARM_INS_ADC, arm.ARM_INS_SBC) and insn.size == 4:
+        elif self.thumb and insn.id in (arm.ARM_INS_ADC, arm.ARM_INS_SBC) and insn.size == 4:
             # The encoding's S bit determines whether ADC/SBC writes flags.
             update_flags = bool(insn.bytes[0] & 0x10)
             if not update_flags:
                 modifies.discard(_FLAGS)
+        if insn.group(arm.ARM_FEATURE_HASDSP) or not self.thumb and insn.mnemonic.startswith((
+            "q", "sadd", "ssub", "sasx", "ssax", "uadd", "usub", "uasx", "usax", "smla", "smu", "sel",
+        )):
+            # Parallel arithmetic updates GE, saturation and some MACs update sticky Q.
+            depends.add(_FLAGS)
+            if insn.id != arm.ARM_INS_SEL:
+                modifies.add(_FLAGS)
         if insn.id in _SATURATES:
             depends.add(_state(insn, operands[2].reg))
             update_flags = True  # SSAT and USAT can set the sticky Q bit.
@@ -359,6 +400,23 @@ class CortexM3ISA(LinkRegisterISA):
         ):
             depends.add(_FLAGS)
         mnemonic = insn.mnemonic
+        if mnemonic.startswith("v"):
+            depends.add(_FP_STATUS)
+            modifies.add(_FP_STATUS)
+            if mnemonic.startswith(("vldr", "vldm", "vpop")):
+                depends.add(_MEMORY)
+            if mnemonic.startswith(("vstr", "vstm", "vpush")):
+                modifies.add(_MEMORY)
+            # A single-register write preserves the other half of Dn.
+            depends.update(modifies.intersection(_FP_REGS))
+        if insn.group(arm.ARM_FEATURE_HASACQUIRERELEASE):
+            depends.update((_MEMORY, _SYSTEM))
+            modifies.add(_SYSTEM)
+            if mnemonic.startswith("st"):
+                modifies.add(_MEMORY)
+            if "ex" in mnemonic:
+                depends.add(_RESERVATION)
+                modifies.add(_RESERVATION)
         if mnemonic.startswith(("ldr", "ldm", "pop")) or insn.id in _TABLE_BRANCHES:
             depends.add(_MEMORY)
         if mnemonic.startswith(("str", "stm", "push")):
@@ -374,6 +432,9 @@ class CortexM3ISA(LinkRegisterISA):
                 depends.add(_RESERVATION)
             modifies.add(_RESERVATION)
         if flow.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT):
+            if self.name != "cortex_m3":
+                depends.update(_FP_CALL)
+                modifies.update(_FP_CALL)
             depends.update(_CALL_INPUTS | {_MEMORY, _PC})
             modifies.update(_CALLER_SAVED | {_FLAGS, _MEMORY, _RESERVATION})
         if flow.type in (InstructionType.BRANCH, InstructionType.RET, InstructionType.CALL, InstructionType.CALL_INDIRECT):
@@ -405,10 +466,32 @@ class CortexM3ISA(LinkRegisterISA):
             bytes(insn.bytes), flow.type, flow.length, flow.address,
             modifies=sorted(modifies, key=order), depends_on=sorted(depends, key=order),
             flows_to=list(flow.flows_to),
+            context_dependent=insn.id == arm.ARM_INS_BLX and operands[0].type == arm.ARM_OP_IMM,
         )
 
     def disassemble(self, binary: Binary, address: int) -> Instruction:
         return self._instruction(self._read(binary, address))
+
+    def literal_span(self, instruction: Instruction) -> tuple[int, int] | None:
+        """Locate a PC-based memory operand that could read patched entry bytes."""
+        if _PC not in instruction.depends_on or _MEMORY not in instruction.depends_on:
+            return None
+        insn = self._decode(instruction.original_data, instruction.address)
+        for operand in insn.operands:
+            if operand.type != arm.ARM_OP_MEM or operand.mem.base != arm.ARM_REG_PC or operand.mem.index:
+                continue
+            base = (instruction.address + 4) & ~3 if self.thumb else instruction.address + 8
+            offset = -abs(operand.mem.disp) if operand.subtracted else operand.mem.disp
+            start = (base + offset) & _ADDRESS_MASK
+            size = 4
+            if insn.id == arm.ARM_INS_LDRD or insn.id == arm.ARM_INS_VLDR and insn.op_str.startswith("d"):
+                size = 8
+            elif insn.id in (arm.ARM_INS_LDRB, arm.ARM_INS_LDRSB):
+                size = 1
+            elif insn.id in (arm.ARM_INS_LDRH, arm.ARM_INS_LDRSH):
+                size = 2
+            return start, start + size
+        return None
 
     def apply_decode_context(self, instructions: Sequence[Instruction]) -> None:
         remaining = 0
@@ -589,7 +672,7 @@ class CortexM3ISA(LinkRegisterISA):
         if new_base_address == instruction.address:
             return replace(instruction, flows_from=[])
         if instruction.context_dependent:
-            raise ValueError("cannot relocate an instruction inside a Thumb IT block")
+            raise ValueError("cannot relocate an instruction inside a Thumb IT block or a state-changing BLX")
         if instruction.type is InstructionType.OUTLINE_RESULT_CALL:
             relocated = replace(instruction, address=new_base_address, flows_from=[])
             if instruction.flows_to:
@@ -747,6 +830,7 @@ class CortexM3ISA(LinkRegisterISA):
 
     def movt_inputs(
         self, binary: Binary, functions: Sequence[Function], entries: AbstractSet[int],
+        *, arm_decoder: ISA | None = None,
     ) -> dict[int, int]:
         """Restrict a MOVT only after checking alternate entries across the original image."""
         candidates = {
@@ -761,13 +845,14 @@ class CortexM3ISA(LinkRegisterISA):
         # Use the unrestricted scanner here so one proof never relies on another.
         targets = frozenset(address for at in candidates for address in (at - 2, at))
         for start, end in reference_ranges(binary):
-            for _, dest in chain(
-                self.iter_pointer_references(binary, start, end, targets),
-                self.iter_control_flow_references(binary, start, end, targets),
-                self.iter_address_references(binary, start, end, targets),
-            ):
-                candidates.pop(dest, None)
-                candidates.pop(dest + 2, None)
+            for decoder in (self, arm_decoder) if arm_decoder is not None else (self,):
+                for _, dest in chain(
+                    decoder.iter_pointer_references(binary, start, end, targets) if decoder is self else (),
+                    decoder.iter_control_flow_references(binary, start, end, targets),
+                    decoder.iter_address_references(binary, start, end, targets),
+                ):
+                    candidates.pop(dest, None)
+                    candidates.pop(dest + 2, None)
         return candidates
 
     def iter_address_references(
@@ -818,3 +903,43 @@ class CortexM3ISA(LinkRegisterISA):
                         yield source, target
                     if high in highs and highs[high] < end:
                         yield highs[high], target
+
+
+class CortexM3ISA(ArmISA):
+    name = "cortex_m3"
+
+
+class CortexM4ISA(ArmISA):
+    name = "cortex_m4"
+    architecture = "ARMv7E-M"
+    excluded = (_NO_M3_GROUPS - _FP_GROUPS - {arm.ARM_FEATURE_HASDSP}) | {arm.ARM_FEATURE_HASFPARMV8}
+
+
+class CortexM7ISA(CortexM4ISA):
+    name = "cortex_m7"
+    excluded = CortexM4ISA.excluded - {arm.ARM_FEATURE_HASFPARMV8}
+
+
+class CortexM33ISA(CortexM7ISA):
+    name = "cortex_m33"
+    architecture = "ARMv8-M Mainline"
+    excluded = CortexM7ISA.excluded - {arm.ARM_FEATURE_HASV8MMAINLINE, arm.ARM_FEATURE_HASACQUIRERELEASE}
+
+
+class ARMv7AThumbISA(ArmISA):
+    name = "armv7a_thumb"
+    architecture = "ARMv7-A Thumb"
+    m_class = False
+    excluded = CortexM4ISA.excluded - {arm.ARM_FEATURE_ISNOTMCLASS}
+
+    def iter_control_flow_references(
+        self, binary: Binary, start: int, end: int, targets: AbstractSet[int],
+    ) -> Iterator[tuple[int, int]]:
+        # M-profile candidate scans omit BLX immediate, whose PC is word aligned.
+        exchanges = (
+            (address, target)
+            for address, word, length in _scan_halfwords(binary, start, end)
+            if length == 4 and word & 0xD001F800 == 0xC000F000
+            and (target := (((address + 4) & ~3) + B32.displacement(word)) & _ADDRESS_MASK) in targets
+        )
+        yield from merge(super().iter_control_flow_references(binary, start, end, targets), exchanges)

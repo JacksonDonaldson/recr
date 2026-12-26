@@ -59,7 +59,7 @@ When in doubt, be conservative: reject an optimization rather than risk changing
 | `ir.py` | IR data model |
 | `cache.py` | Shared on-disk cache root for the CUDA build and SLA parse |
 | `uplifter.py` | Bytes → instructions → basic blocks → CFG |
-| `isa/` | ISA interface, SLEIGH support, and x86, RISC-V, Cortex-M3, AArch64, MIPS, and PowerPC backends |
+| `isa/` | ISA interface, SLEIGH support, and x86, RISC-V, Cortex-M, ARMv7-A, AArch64, MIPS, and PowerPC backends |
 | `gpu/` | Optional CUDA and Vulkan backends for range scans and outline matching |
 | `optimizers/` | Function removal and outlining |
 | `binary/` | ELF, PE, and raw binary access |
@@ -77,6 +77,8 @@ Run the listed end-to-end targets with `make -C test <target>`.
 | Little-endian RV32 ELF and raw | Function removal and outlining around fixed calls, including proven JALR and C.JALR targets. Each shared body uses one proven dead link register. All registers are live at returns. Optional CUDA or Vulkan. | Fixed-width jumps must reach their targets. Compressed entry windows may span a conditional branch and its fallthrough. Raw manifests declare the ISA and ABI. | `e2e-riscv32`, `e2e-recr` |
 | Little-endian RV64 ELF and raw | Same as RV32 | Same hook and placement limits as RV32. | `e2e-riscv`, `e2e-recr` |
 | Cortex-M3 soft-float ELF and raw | Function removal and LR-safe Thumb outlining, optional CUDA or Vulkan | Thumb B.W hooks require contiguous extension sections. Direct branches and returns can be relocated. Calls, indirect branches, and IT blocks are rejected in entry windows. | `e2e-cortex-m3`, `e2e-recr` |
+| Cortex-M4/M4F, M7 and M33 non-PIE ELF and raw | Thumb-2 removal and LR-safe outlining as on M3 | Soft, softfp or hard float. M33 excludes TrustZone transitions. | `e2e-recr-arm`, `e2e-arm-pcre2` |
+| ARMv7-A little-endian non-PIE ELF and raw | ARM and Thumb share reference scans and free space. Outlining stays within each state. | Simultaneous ARM and Thumb hooks with interworking. Verify each function using ELF mapping symbols, Ghidra TMode ranges or raw function states. | `e2e-recr-arm`, `e2e-arm-pcre2` |
 | Little-endian AArch64 LP64 ELF and raw | Function removal and X30-safe A64 outlining, optional CUDA or Vulkan | A64 B hooks require contiguous extension sections. Direct branches and returns can be relocated. GNU branch protection properties and context-dependent entry instructions are rejected. | `e2e-aarch64`, `e2e-recr ARCH=aarch64` |
 | MIPS32 O32 and MIPS64 N64, both byte orders, static non-PIC ELF and raw | Classic integer, floating-point, privileged and coprocessor decoding, function removal and link-safe outlining with indivisible delay slots, optional Vulkan | Eight-byte J and NOP hooks, contiguous sections, direct transfers within the PC + 4 region. | `e2e-mips-pcre2`, `e2e-recr-mips-pcre2`, `e2e-mips`, `e2e-recr-mips` |
 | Big-endian PPC32 and either byte order PPC64, static non-PIE ELF and raw | Function removal and LR-safe outlining around fixed calls and synchronization barriers, optional Vulkan. ELFv2 supports verified eight-byte TOC setup. Big-endian ELFv1 descriptors preserve code. | System V PPC32 and ELFv2 PPC64. Four-byte B hooks, contiguous extension sections, no new TOC. | `e2e-powerpc`, `e2e-recr-powerpc` |
@@ -97,7 +99,8 @@ Run the listed end-to-end targets with `make -C test <target>`.
   `--codezipless` excludes both options.
 - Recr allocates trampolines only for originals imported by the extension.
   With compaction enabled, recr reuses contiguous replacement bodies
-  after the landing pad and entry jump. Confirmed interior references
+  after the landing pad and entry jump except on mixed ARM/Thumb images.
+  Confirmed interior references
   stop reclamation with an error. Uncertain matches warn by default.
 - Raw writes and placement use file-backed regions. Raw manifests can declare
   free ranges with explicit permissions. Normal builds combine them with
@@ -117,10 +120,10 @@ Run the listed end-to-end targets with `make -C test <target>`.
   flow. Hooks using `@@`
   can select an exact exported entry with `--hook-entry`. On x86 they can
   discard entry-reference scan hits verified to start inside another instruction.
-- Cortex-M3 compaction recognizes adjacent MOVW/MOVT pairs in lifted code.
+- Thumb compaction recognizes adjacent MOVW/MOVT pairs in lifted code.
   Unresolved transfers in the containing function or possible entries that
   bypass MOVW keep the conservative scan. See [Thumb reference recovery](isa/cortex_m3/README.md).
-- Cortex-M3 forced hooks can rejoin a Ghidra entry halfword split by its
+- Thumb forced hooks can rejoin a Ghidra entry halfword split by its
   Thumb address marker and can cover a narrow conditional branch and its
   fallthrough within a verified entry range.
 - Ghidra hook declarations resolve typedef chains, target-specific scalars,
@@ -129,10 +132,10 @@ Run the listed end-to-end targets with `make -C test <target>`.
 - The shared outliner tries profitable contiguous subsets of failed
   matches after assigning blocks to successful full matches. Subsets
   pass the same ISA safety, layout and placement checks.
-- Cortex-M3 and AArch64 can outline around recursive BLs to the entry
+- 32-bit ARM and AArch64 can outline around recursive BLs to the entry
   and ADRs targeting addresses outside the function. Both stay at their
   original PCs. Calls into the function interior exclude it from outlining.
-- Cortex-M3, AArch64, MIPS and PowerPC can share identical endings containing
+- 32-bit ARM, AArch64, MIPS and PowerPC can share identical endings containing
   selected stack loads and stores in single-block functions. A non-linking
   branch preserves the original stack and link registers.
 - `e2e-outline-audit` measures CPU outlining by function family on all
@@ -142,6 +145,15 @@ Run the listed end-to-end targets with `make -C test <target>`.
   [compactness minima](test/e2e/README.md#compactness-minima) per input build.
   Regressions fail. Improvements and new builds warn. Use `RAISE_MINIMA=1`
   to record verified gains and review the changes to `test/e2e/compactness.json`.
+- `e2e-arm-pcre2` runs the PCRE2 firmware and recr workloads on Cortex-M3,
+  M4, M4F, M7, M33 and ARMv7-A in ARM, Thumb and mixed states. It needs
+  newlib, arm-none-eabi GCC, Unicorn 2 and Ghidra. See the
+  [ARM PCRE2 targets](test/e2e/README.md#arm-pcre2-firmware).
+- The [Zephyr shell trials](usability_testing/README.md#build-the-other-arm-variants)
+  use raw firmware and QEMU serial I/O on nine ARM configurations. In
+  `usability_testing/`, build them with `make -C tests/cortex-m3 variants`.
+  The `cortex-m3` trial modifies ping. `cortex-m3-counts` requires four
+  cooperating hooks and has a separate `check_counts.py` checker.
 - `e2e-hook-audit` reports `@` and `@@` eligibility and rejection reasons for
   Ghidra's auto-analyzed recr pcre2test builds after committing decompiler
   prototypes.
@@ -178,7 +190,10 @@ Run the listed end-to-end targets with `make -C test <target>`.
   filters. A `.re.c` file before the filters supplies missing Ghidra hook
   prototypes. Unmatched filters are reported together. Templates, plans and
   builds explain invalid split entries and list ambiguous addresses.
-  `--plan` reports actual placement as JSON without writing build outputs.
+  `--requirements` measures compiled sections and trampolines before
+  placement. `--plan` checks actual placement. Both report resolved hooks
+  as JSON without writing build outputs. See `recr --docs raw-arm` for
+  mixed ARM/Thumb manifests.
 - Verification passes remain stubs.
 
 ## Setup and checks
@@ -222,7 +237,7 @@ The RISC-V recompilation tests also require the cross GCC, QEMU for both word
 sizes, and the RV64 sysroot. The tests accept `RISCV64_CC`, `RISCV64_QEMU`,
 `RISCV32_QEMU`, and `RISCV64_SYSROOT` overrides.
 The ARM decoders use Capstone 6.0.0 Alpha 11, pinned while the v6 API is in
-prerelease. The Cortex-M3 tests use GCC and GNU binutils from the
+prerelease. The 32-bit ARM tests use GCC and GNU binutils from the
 `arm-none-eabi` toolchain and QEMU user mode (`qemu-arm-static` or `qemu-arm`).
 The AArch64 tests use Zig and QEMU user mode (`qemu-aarch64-static` or
 `qemu-aarch64`). Set `AARCH64_CC` to use a different cross-compiler or

@@ -120,6 +120,10 @@ def adr_offset(word: int, length: int) -> int | None:
     return None
 
 
+def _scaled_literal(word: int) -> bool:
+    return word & 0xFF7F == 0xE95F or word & 0x0E00FF3F == 0x0A00ED1F  # LDRD or VLDR
+
+
 def pc_data_offset(word: int, length: int) -> int | None:
     """Offset from the word-aligned Thumb PC for supported literal and ADR forms."""
     if length == 2:
@@ -128,7 +132,7 @@ def pc_data_offset(word: int, length: int) -> int | None:
     elif word & 0xFF7F in (0xF81F, 0xF83F, 0xF85F, 0xF91F, 0xF93F):
         offset = (word >> 16) & 0xFFF
         return offset if word & 0x80 else -offset
-    elif word & 0xFF7F == 0xE95F:  # LDRD literal encodes a scaled imm8.
+    elif _scaled_literal(word):
         offset = ((word >> 16) & 255) * 4
         return offset if word & 0x80 else -offset
     return adr_offset(word, length)
@@ -137,7 +141,7 @@ def pc_data_offset(word: int, length: int) -> int | None:
 def pc_data_displacement_range(word: int, length: int) -> tuple[int, int]:
     if length == 2:
         return 0, 1020
-    if word & 0xFF7F == 0xE95F:
+    if _scaled_literal(word):
         return -1020, 1020
     return -4095, 4095
 
@@ -152,7 +156,7 @@ def encode_pc_data(word: int, length: int, offset: int) -> bytes:
         return ((word & ~255) | (offset // 4)).to_bytes(2, "little")
     if length != 4:
         raise ValueError(f"invalid Thumb PC-relative instruction width {length}")
-    if word & 0xFF7F == 0xE95F:
+    if _scaled_literal(word):
         if offset % 4:
             raise ValueError(f"Thumb LDRD literal offset {offset:+#x} must be word aligned")
         word = (word & ~0x00FF0080) | ((abs(offset) // 4) << 16) | (0x80 if offset >= 0 else 0)

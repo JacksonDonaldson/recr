@@ -95,6 +95,8 @@ def _locations(
             # The hard-float ABI falls back to integer slots once fa0..fa7 are used.
             is_float = is_float and (target.flags & 6) >= (4 if wide else 2) and fp < len(floating)
         if target.machine == "EM_ARM":
+            if is_float and not variadic and target.arm.float_abi == "hard":
+                return  # VFP register allocation and backfilling are not modelled.
             is_float = False
         if windows:
             gp = fp = i

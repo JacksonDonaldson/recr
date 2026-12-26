@@ -208,6 +208,25 @@ def _references(
     return dict(incoming), {t: k for t, k in kinds.items() if k != _Incoming.PROTECTED}
 
 
+def _arm_ranges(db: Database, addresses: _Addresses) -> tuple[tuple[int, int, str], ...]:
+    table = "Range Map - Register_contextreg"
+    if not db.has_table(table):
+        return ()
+    ranges = []
+    for key, row in db.rows(table, (0,)).items():
+        start, end = addresses.decode(key), addresses.decode(row["To"])
+        if start is None and end is None:
+            continue
+        value = row["Value"]
+        # RegisterValue stores a big-endian mask followed by its value.
+        # ARM:LE:32:v7 defines TMode at context bit zero (the high bit).
+        if start is None or end is None or start > end or not isinstance(value, bytes) or len(value) != 16:
+            raise ParseError("invalid saved ARM context register range")
+        if value[0] & 0x80:
+            ranges.append((start, end + 1, "$t" if value[8] & 0x80 else "$a"))
+    return tuple(ranges)
+
+
 def _program(db: Database) -> SavedProgram:
     info = db.rows("Program", (0,))
     language = info["Language ID"]["Value"]
@@ -215,6 +234,8 @@ def _program(db: Database) -> SavedProgram:
     base = int(info["Image Offset"]["Value"], 16)
     parsed = ParseResult(isa, image_base=base)
     addresses = _Addresses(db, base, int(language.split(":")[2]))
+    if isa == "armv7a":
+        parsed.arm_ranges = _arm_ranges(db, addresses)
     properties = db.rows("Property Table", (0,))
     digest = properties.get("Program Information.Executable SHA256", {}).get("Value")
     if not digest:
@@ -327,7 +348,8 @@ def _program(db: Database) -> SavedProgram:
         jumps.pop(direct, None)
     sources = {target: {source for source, _ in refs} for target, refs in details.items()}
     references = set(sources)
-    if isa == "cortex_m3":
+    if isa in ("cortex_m3", "armv7a"):
+        parsed.generic_arm_language = True
         entries.update(address for _, address, _ in labels)
         parsed.thumb_entry_points = frozenset(address & ~1 for address in entries | references)
     saved = SavedProgram(

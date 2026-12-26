@@ -9,8 +9,9 @@ from pathlib import Path
 from xml.etree.ElementTree import Element
 
 from run_e2e import PCRE2_COMMIT, Target, _ghidra_export, _git_head, _layout, _sha256, _write_json
-from run_recr_pcre2 import ARCHES, _build, _pcre2test, _source
+from run_recr_pcre2 import PE_ARCHES, _build, _pcre2test, _source
 
+from test import mips_toolchain
 from binary.binary import Binary
 from binary.elf import ELF
 from binary.pe import PE
@@ -29,6 +30,8 @@ from recompiler.placement import Space
 from uplifter import Uplifter
 
 
+# The audit uses a single decoder selected from the Ghidra processor.
+ARCHES = ("x86_64", "x86", "riscv32", "riscv64", "cortex_m3", "aarch64", *mips_toolchain.TARGETS, *PE_ARCHES)
 PROCESSORS = {"cortex_m3": "ARM:LE:32:Cortex", "riscv32": "RISCV:LE:32:default"}
 
 

@@ -13,7 +13,7 @@ from elftools.elf.elffile import ELFFile
 from binary.binary import Binary
 from codezip import _protected_interiors
 from ir import Address, FreeSpace, Function, InstructionType
-from isa import ISA, ISA_REGISTRY, RISCV32ISA, RISCV64ISA
+from isa import ArmISA, ISA, ISA_REGISTRY, RISCV32ISA, RISCV64ISA
 from optimizers import outliner
 from test.e2e.compactness import add_raise_minima, check_compactness
 from test.e2e.outline_corpus import LEVELS, SPACE, families, run_original, target_for
@@ -125,8 +125,8 @@ def audit_family(
     fixed = [
         i for fn in functions for b in fn.basic_blocks for i in b.instructions
         if i.context_dependent
-        or isa.name in ("x86", "riscv32", "riscv64") and i.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT)
-        or isa.name in ("cortex_m3", "aarch64") and (
+        or isa.name in ("armv7a", "x86", "riscv32", "riscv64") and i.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT)
+        or (isinstance(isa, ArmISA) or isa.name == "aarch64") and (
             i.type is InstructionType.PC_RELATIVE
             or i.type is InstructionType.CALL and i.flows_to[0].value == fn.start_address
         )
@@ -143,7 +143,7 @@ def audit_family(
     matched = {b.containing_function.start_address for m in result.matches for b in m.blocks}
     rewrites = result.function_rewrites()
     live = family.startswith("live_") or (
-        family == "bare" and isa.name.startswith(("aarch64", "cortex_m3", "ppc", "mips"))
+        family == "bare" and (isinstance(isa, ArmISA) or isa.name.startswith(("aarch64", "ppc", "mips")))
     )
     targets = {}
     for layout in result.layouts.values():
@@ -219,7 +219,7 @@ def audit(name: str) -> list[dict]:
     groups = [*families(target), *LEVELS]
     with original.open("rb") as stream:
         symbols = list(ELFFile(stream).get_section_by_name(".symtab").iter_symbols())
-        addresses = {s.name: s["st_value"] & (~1 if name == "cortex_m3" else -1) for s in symbols}
+        addresses = {s.name: s["st_value"] & (~1 if target.triple == "thumb" else -1) for s in symbols}
         lengths = {s.name: s["st_size"] for s in symbols}
 
     uplifter = Uplifter(name, image)

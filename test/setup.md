@@ -45,7 +45,7 @@ tests, respectively.
 | Native ELF and raw tests | GNU Make, GCC, glibc headers, GNU binutils including ELF32 support, and NASM 2.16.02 or newer. The x86-32 fixtures compile with `-m32`. The loader tests need GNU ld and glibc with RELR support. |
 | Headless exports | [Ghidra 12.2](https://github.com/NationalSecurityAgency/ghidra/releases/tag/Ghidra_12.2_build) and a full JDK 25, including `javac`. |
 | RV32 and RV64 | RISC-V GNU binutils for both XLENs, cross GCC, an RV64 glibc sysroot with development files and loader, and Zig for the static RV32 musl workload. |
-| Cortex-M3 | `arm-none-eabi` GCC, assembler, linker, objdump and newlib with `nosys.specs`. The firmware workloads run in Unicorn. |
+| Cortex-M and ARMv7-A | `arm-none-eabi` GCC, assembler, linker, objdump and newlib with `nosys.specs`. The [PCRE2 firmware workloads](e2e/README.md#arm-pcre2-firmware) use Unicorn 2 and require ARM-state and Thumb multilibs. |
 | AArch64, MIPS and PowerPC | Zig with cross-target support. Set `MIPS_AS=mips64-linux-gnu-as` for the full MIPS manual assembler cross-check. PowerPC ELFv1 also uses `powerpc64-linux-gnu-as` and `powerpc64-linux-gnu-ld`. |
 | Cross-execution and outlining audit | QEMU user mode for i386, x86_64, arm, aarch64, riscv32, riscv64, mips, mipsel, mips64, mips64el, ppc, ppc64 and ppc64le. The runners accept either `qemu-<cpu>-static` or `qemu-<cpu>`. |
 | PCRE2 end-to-end tests and audits | Git, Autoconf, Automake, Libtool, Perl, pkg-config and CMake. The first build fetches the pinned upstream source. |
@@ -57,9 +57,10 @@ tests, respectively.
 
 - The installer uses an explicit `GHIDRA_HOME` or reuses Ghidra 12.2 in
   `~/opt/ghidra`. Otherwise it installs the verified release in
-  `~/opt/ghidra_12.2_PUBLIC`. Put the checkout in a path without hidden
-  directories for end-to-end runs. Ghidra rejects project paths containing
-  components that begin with a dot.
+  `~/opt/ghidra_12.2_PUBLIC`. The PCRE2 runners create disposable Ghidra
+  projects in the system temporary directory. Ghidra rejects project paths
+  containing components that begin with a dot. If needed, set `TMPDIR` to a
+  directory such as `/tmp`. The checkout can stay in a hidden directory.
 - Fedora's distribution cross GCC handles freestanding RISC-V builds. For RV64
   Linux the installer uses the [Bootlin LP64D glibc SDK](https://toolchains.bootlin.com/downloads/releases/toolchains/riscv64-lp64d/tarballs/)
   under `~/opt`. Debian and Ubuntu use the packaged cross GCC and

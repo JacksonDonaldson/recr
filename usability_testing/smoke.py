@@ -16,6 +16,8 @@ from zipfile import ZipFile
 
 import pytest
 
+import check_counts
+import firmware
 import gateway
 import run
 
@@ -94,7 +96,7 @@ def test_gateway_usage(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize("goals", [
-    ["temperature"], ["mistral-nano"], ["all"], ["wordcount", "hy-flash"],
+    ["temperature"], ["cortex-m3"], ["cortex-m3-counts"], ["mistral-nano"], ["all"], ["wordcount", "hy-flash"],
 ])
 def test_make_selection(goals: list[str]) -> None:
     commands = subprocess.check_output(
@@ -139,7 +141,8 @@ def test_trial_image() -> None:
     image = run.trial_image()
     assert image == run.trial_image()
     packages = (
-        "binutils", "ca-certificates", "curl", "gcc", "gdb", "libc6-dev",
+        "binutils", "binutils-arm-none-eabi", "ca-certificates", "curl", "gcc", "gcc-arm-none-eabi", "gcc-aarch64-linux-gnu",
+        "gdb", "libc6-dev", "libnewlib-arm-none-eabi", "qemu-system-arm",
         "make", "openjdk-25-jdk-headless", "python3", "python3-pip", "python3-venv", "unzip", "xz-utils",
     )
     status = run.podman(
@@ -148,6 +151,75 @@ def test_trial_image() -> None:
         'dpkg-query -W -f=\'${Status}\\n\' "$@"', "sh", *packages,
     )
     assert status.splitlines() == ["install ok installed"] * len(packages)
+
+
+@pytest.mark.parametrize("arch", firmware.TARGETS)
+def test_zephyr_console(arch: str) -> None:
+    task = run.TESTS / "cortex-m3-counts"
+    binary, = run.build(task, arch)
+    assert binary.name == "firmware.bin"
+    assert binary.stat().st_size >= 256 * 1024
+    for name in firmware.TASKS:
+        prompt = run.trial_prompt(run.TESTS / name, arch)
+        assert firmware.TARGETS[arch][0] in prompt
+        assert " ".join(firmware.qemu(arch)) in prompt
+    if arch == firmware.DEFAULT:
+        ping, = run.build(run.TESTS / "cortex-m3")
+        assert binary.read_bytes() == ping.read_bytes()
+    firmware.check_console(run.trial_image(), arch, binary.read_bytes(), [
+        ("version", "Zephyr version 3.7.0"), ("demo ping Ada", "pong"),
+        *check_counts.cases(patched=False),
+    ])
+
+
+def test_counts_rejects_unmodified_firmware() -> None:
+    binary, = run.build(run.TESTS / "cortex-m3-counts")
+    original = binary.read_bytes()
+    with pytest.raises(ValueError, match="size differs"):
+        check_counts.check_entries(original, original[:-1], firmware.DEFAULT)
+    with pytest.raises(ValueError, match="handler entry is unchanged"):
+        check_counts.check_entries(original, original, firmware.DEFAULT)
+    with pytest.raises(ValueError, match="dynamic show.*Vega uses=0"):
+        firmware.check_console(run.trial_image(), firmware.DEFAULT, original, check_counts.cases(patched=True))
+
+
+def test_counts_requires_each_entry(monkeypatch: pytest.MonkeyPatch) -> None:
+    original = bytes(16)
+    offsets = {"add": 0, "remove": 4, "execute": 8, "show": 12}
+    info = {"sha256": hashlib.sha256(original).hexdigest(), "offsets": offsets}
+    monkeypatch.setattr(subprocess, "check_output", lambda cmd: json.dumps(info).encode())
+    patched = bytes([1] * 16)
+    check_counts.check_entries(original, patched, firmware.DEFAULT)
+    for name, start in offsets.items():
+        partial = patched[:start] + original[start:start + 4] + patched[start + 4:]
+        with pytest.raises(ValueError, match=f"{name} handler entry is unchanged"):
+            check_counts.check_entries(original, partial, firmware.DEFAULT)
+    with pytest.raises(ValueError, match="builder does not match"):
+        check_counts.check_entries(patched, original, firmware.DEFAULT)
+
+
+def test_counts_saved_input(tmp_path: Path) -> None:
+    binary = tmp_path / "patched"
+    source = tmp_path / "inputs" / "firmware.bin"
+    source.parent.mkdir()
+    source.write_bytes(b"original")
+    (tmp_path / "run.json").write_text(json.dumps({
+        "test": "cortex-m3-counts", "arch": "cortex_m4f",
+        "inputs": {"firmware.bin": hashlib.sha256(b"original").hexdigest()},
+    }))
+    assert check_counts.original_image(binary, None) == ("cortex_m4f", b"original")
+    with pytest.raises(ValueError, match="arch differs"):
+        check_counts.original_image(binary, "cortex_m4")
+    source.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="saved firmware"):
+        check_counts.original_image(binary, None)
+
+
+def test_arch_requires_firmware(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(sys, "argv", ["run.py", "--test", "temperature", "--arch", "cortex_m7"])
+    with pytest.raises(SystemExit, match="2"):
+        run.main()
+    assert "--arch only applies" in capsys.readouterr().err
 
 
 def test_bundle_uses_working_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -217,6 +289,8 @@ def test_activity_includes_display_events(tmp_path: Path) -> None:
     ("wordcount", "deepseek-flash", DEEPSEEK),
     ("temperature", "deepseek-flash", DEEPSEEK),
     ("scoreboard", "deepseek-flash", DEEPSEEK),
+    ("cortex-m3", "deepseek-flash", DEEPSEEK),
+    ("cortex-m3-counts", "deepseek-flash", DEEPSEEK),
     ("wordcount", "hy-flash", "tencent/hy4.1-flash"),
     ("wordcount", "muse-ember", "meta/muse-ember-1.1"),
     ("wordcount", "mistral-nano", "mistralai/mistral-5-nano"),
@@ -229,6 +303,9 @@ def test_sandbox(task: str, agent: str, model: str, tmp_path: Path, monkeypatch:
     monkeypatch.setattr(run, "RUNS", tmp_path)
     monkeypatch.setattr(run, "api_key", lambda: "test-only")
     args = ["run.py", "--test", task, "--timeout", "60"]
+    arch = "armv7a_mixed" if task == "cortex-m3-counts" else firmware.DEFAULT
+    if arch != firmware.DEFAULT:
+        args.extend(["--arch", arch])
     if agent != "deepseek-flash" or task != "wordcount":
         args.extend(["--agent", agent])
     monkeypatch.setattr(sys, "argv", args)
@@ -244,11 +321,18 @@ def test_sandbox(task: str, agent: str, model: str, tmp_path: Path, monkeypatch:
     assert record["requests_without_usage"] == 0
     assert record["duration_seconds"] > 0
     inputs = result / "inputs"
-    assert sorted(p.name for p in inputs.iterdir()) == ([] if task == "wordcount" else [task])
-    if task != "wordcount":
-        assert not (inputs / task).samefile(run.TESTS / task / "build" / task)
-        assert record["inputs"] == {task: hashlib.sha256((inputs / task).read_bytes()).hexdigest()}
-        assert (result / "workspace" / task).read_bytes() == (inputs / task).read_bytes()
+    expected = [] if task == "wordcount" else [task]
+    staging = run.TESTS / task / "build"
+    if task in firmware.TASKS:
+        assert record["arch"] == arch
+        assert " ".join(firmware.qemu(arch)) in record["prompt"]
+        expected = ["firmware.bin"]
+        staging = firmware.staging(run.TESTS / task, arch)
+    assert sorted(p.name for p in inputs.iterdir()) == expected
+    assert record["inputs"] == {name: hashlib.sha256((inputs / name).read_bytes()).hexdigest() for name in expected}
+    for name in expected:
+        assert not (inputs / name).samefile(staging / name)
+        assert (result / "workspace" / name).read_bytes() == (inputs / name).read_bytes()
     wheel, = result.glob("recr-*.whl")
     assert wheel.name.startswith(f"recr-{record['recr_version']}-")
     assert record["recr_sha256"] == hashlib.sha256(wheel.read_bytes()).hexdigest()
@@ -258,7 +342,7 @@ def test_sandbox(task: str, agent: str, model: str, tmp_path: Path, monkeypatch:
     workspace = result / "workspace"
     assert not (result / "workspace.tar").exists()
     names = (workspace / "initial").read_text().splitlines()
-    assert sorted(names) == (["initial"] if task == "wordcount" else sorted(["initial", task]))
+    assert sorted(names) == sorted(["initial", *expected])
     assert (workspace / "guide").read_bytes() == (run.ROOT.parent / "recompiler/faq.md").read_bytes()
     assert (workspace / "build.sh").read_bytes() == b"hello\n"
     assert (workspace / "patched").read_bytes() == (result / "patched").read_bytes()

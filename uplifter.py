@@ -18,7 +18,7 @@ from ir import (
     InstructionType,
     Reference,
 )
-from isa import ISA, CortexM3ISA, MIPS32ISA, RISCV32ISA, RISCV64ISA, create_isa
+from isa import ISA, ArmISA, MIPS32ISA, RISCV32ISA, RISCV64ISA, create_isa
 from isa.riscv.call_targets import indirect_targets
 
 if TYPE_CHECKING:
@@ -107,6 +107,8 @@ class Uplifter:
         A transfer into an omitted range stays at its original address, and
         decoded code beyond the gap can have additional entry regions.
         """
+        if function.arm_state and function.arm_state != self.isa.name:
+            raise ValueError(f"cannot decode {function.name} in {self.isa.name}, expected {function.arm_state}")
         if function.length <= 0:
             raise ValueError(
                 f"cannot uplift function {function.name}: "
@@ -211,7 +213,7 @@ class Uplifter:
 
     def build_xrefs(
         self, *, include_interior: bool = False, include_interior_pointers: bool = False,
-        thumb_entries: AbstractSet[int] = frozenset(),
+        thumb_entries: AbstractSet[int] = frozenset(), arm_decoder: ISA | None = None,
     ) -> None:
         """Recover cross-references across the full binary.
 
@@ -241,6 +243,9 @@ class Uplifter:
                         starts = (instruction.address,)
                         if isinstance(self.isa, MIPS32ISA) and instruction.length == 8:
                             starts = (instruction.address, instruction.address + 4)
+                        # A Thumb alternate entry can start in the second half of a wide instruction.
+                        elif arm_decoder is not None and instruction.length == 4:
+                            starts = (instruction.address, instruction.address + 2)
                         for address in starts:
                             if address not in entries:
                                 entries[address] = Address.absolute(address), function.incoming_references
@@ -250,8 +255,9 @@ class Uplifter:
         # Searching the raw image for those small offsets finds unrelated data.
         pointer_targets = targets if include_interior_pointers or self.isa.track_interior_references else entry_targets
         address_references = self.isa.iter_address_references
-        if isinstance(self.isa, CortexM3ISA):
-            inputs = self.isa.movt_inputs(self.binary, tuple(self.function_map.values()), thumb_entries)
+        if isinstance(self.isa, ArmISA) and self.isa.thumb:
+            functions = tuple(f for f in self.function_map.values() if not f.arm_state or f.arm_state == self.isa.name)
+            inputs = self.isa.movt_inputs(self.binary, functions, thumb_entries, arm_decoder=arm_decoder)
             address_references = partial(self.isa.iter_address_references, movt_inputs=inputs)
         seen: dict[int, set[Reference]] = {}
         for start, end in sorted(reference_ranges(self.binary)):

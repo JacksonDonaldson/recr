@@ -68,8 +68,13 @@ static int run_cases(void)
 }
 
 #ifdef CORTEX_M3
+#ifdef MIXED_ARM
+#define OUTLINE_SECTION __attribute__((section(".outline")))
+#else
+#define OUTLINE_SECTION
+#endif
 #define OUTLINE_SITE(name)                                            \
-    __attribute__((naked, noinline)) uint32_t name(uint32_t value)     \
+    OUTLINE_SECTION __attribute__((naked, noinline)) uint32_t name(uint32_t value) \
     {                                                                 \
         __asm__ volatile ("push {r4,lr}\n"                             \
                           "adds r0,#3\n"                              \

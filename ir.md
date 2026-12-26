@@ -65,6 +65,11 @@ Types:
         list[Reference] incoming_references
         list[Reference] outgoing_references
         alignment_gaps      # half-open absolute ranges of alignment NOPs
+        arm_state           # armv7a or armv7a_thumb after verification, otherwise None
+
+        One ARMv7-A function uses one instruction state across its ranges.
+        Its entry and flow addresses have bit zero clear. Scans share all
+        destinations across states. Outline matches use one state each.
 
         function has_unk_local_reference:
             return any(ref.to.kind == UNK_LOCAL for ref in outgoing_references)
@@ -176,7 +181,7 @@ ISA contract:
         the body with no stack bias, followed by one matching return.
         Reject a relocation that changes any body bytes.
 
-        Cortex-M3, AArch64, MIPS and PowerPC allow this form in single-block
+        32-bit ARM, AArch64, MIPS and PowerPC allow this form in single-block
         functions with a supported SP-relative data access. The transfer
         leaves the stack pointer and link register unchanged. The same
         operations run in the same order, including any frame restore.
@@ -276,7 +281,7 @@ ISA contract:
         link or address value. Calls into the function interior and other
         PC-relative data forms exclude the function from outlining.
 
-        On Cortex-M3, BL writes LR and leaves SP alone. A BL-based window
+        On 32-bit ARM, BL writes LR and leaves SP alone. A BL-based window
         must neither read nor write LR. The reordered continuation and all
         successor paths must leave the old LR dead. An unpredicated link
         write or an ABI return through the stack can end the proof.
@@ -419,11 +424,14 @@ ISA contract:
         SP, GP, TP, and memory. Unknown transfers preserve the integer
         callee-saved registers, SP, GP, and TP.
 
-        On Cortex-M3, registers use r0-r12, sp, lr, and pc. Flags alias xPSR.
+        On 32-bit ARM, registers use r0-r12, sp, lr, and pc. Flags alias xPSR,
+        including GE and Q. Each pair of S registers aliases one D register.
+        FP instructions conservatively read and write FPSCR. On FP-capable
+        profiles calls include volatile FP registers in the clobbered state.
         Exception and system effects are tracked conservatively. Code addresses
         are even. The reference scan clears the Thumb bit when reading a
         32-bit function pointer. ELF relocation writes the Thumb bit when
-        materializing a function pointer.
+        materializing a Thumb function pointer. A32 pointers are word aligned.
 
         On PowerPC, r0-r31, lr, ctr, xer and pc use the native width.
         A zero RA field in base-or-zero operands omits the base read.
@@ -464,9 +472,12 @@ ISA contract:
             RISC-V re-encodes B, J, CB, and CJ displacements from the current
             PC. AUIPC can move only when its original result remains encodable
             in the existing upper-immediate field, without changing a consumer.
-            Cortex-M3 direct branches use PC + 4. Supported Thumb literal loads
+            Thumb direct branches use PC + 4. Supported Thumb literal loads
             and ADR forms use word-aligned PC + 4. Both retain their original
             instruction width.
+            A32 direct branches and supported literals use PC + 8. The
+            original A32 call PC stays fixed. A32 and Thumb VLDR literal
+            offsets are scaled by four. Interworking BLX stays fixed.
             PowerPC B and BC use the current instruction address or a
             sign-extended absolute target and retain their four-byte width.
             Original link branches stay fixed because LR can supply data.

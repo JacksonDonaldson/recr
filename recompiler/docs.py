@@ -15,6 +15,7 @@ _ALIASES = {
         "gbf", "extract gbf", "snapshot", "repository", "gpr", "ghidra project", "ghidra database",
     ),
     "Build plans": ("plan", "dry run"),
+    "ARM workflow": ("raw arm", "mixed arm", "armv7a", "thumb"),
     "Template headers": ("template", "declarations"),
     "Writing hooks": ("examples",),
     "Space and trampolines": ("placement", "compaction", "replacement"),

@@ -1,0 +1,2 @@
+Use recr to make this {cpu} firmware reply "pong, NAME!" to "demo ping NAME". Keep "demo ping" replying "pong".
+Run it with {qemu}

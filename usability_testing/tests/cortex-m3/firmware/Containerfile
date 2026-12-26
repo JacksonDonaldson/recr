@@ -1,0 +1,24 @@
+FROM docker.io/library/debian@sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d
+
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates cmake curl device-tree-compiler gcc-arm-none-eabi ninja-build \
+        python3-pyelftools python3-packaging python3-pykwalify python3-yaml \
+    && rm -rf /var/lib/apt/lists/*
+
+# Zephyr 3.7.0 and the CMSIS revision from its west.yml.
+RUN curl -fsSL --retry 3 -o zephyr.tar.gz \
+        https://codeload.github.com/zephyrproject-rtos/zephyr/tar.gz/refs/tags/v3.7.0 \
+    && curl -fsSL --retry 3 -o cmsis.tar.gz \
+        https://codeload.github.com/zephyrproject-rtos/cmsis/tar.gz/4b96cbb174678dcd3ca86e11e1f24bc5f8726da0 \
+    && echo "3b27e54752af40ff9854626aca609ef52e5cb4eee7de836065547681437e1f80  zephyr.tar.gz" | sha256sum -c - \
+    && echo "2a65f1f77154f53f5ff17faf4cf7a66244e9179fa06d7b0404d8a38727352062  cmsis.tar.gz" | sha256sum -c - \
+    && mkdir /zephyr /cmsis \
+    && tar -xzf zephyr.tar.gz --strip-components=1 -C /zephyr \
+    && tar -xzf cmsis.tar.gz --strip-components=1 -C /cmsis \
+    && rm zephyr.tar.gz cmsis.tar.gz
+
+ENV ZEPHYR_BASE=/zephyr ZEPHYR_TOOLCHAIN_VARIANT=gnuarmemb GNUARMEMB_TOOLCHAIN_PATH=/usr
+ARG ARCH=cortex_m3
+RUN if [ "$ARCH" = aarch64 ]; then apt-get update && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu; fi
+COPY build.sh verify.py /
+RUN sh /build.sh "$ARCH"

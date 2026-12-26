@@ -1,0 +1,2 @@
+Use separate recr hooks for this {cpu} shell's dynamic add, remove, execute and show handlers. Append " uses=N" to successful execute replies and each show row. Count successful executions per name since its last successful add, starting at zero. Preserve sorting, completion and errors.
+Run it with {qemu}

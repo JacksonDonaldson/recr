@@ -31,6 +31,7 @@ class Target:
     xor: str
     ret: str
     context: str
+    cpu: str = ""
 
 
 def target_for(name: str) -> Target:
@@ -115,9 +116,20 @@ def target_for(name: str) -> Target:
             ret="ret",
             context="adr x10,noop",
         )
-    if name == "cortex_m3":
+    if name == "armv7a":
         return Target(
-            triple="thumb",
+            triple="arm", cpu="cortex_a9", qemu="arm", header=".syntax unified\n.arm",
+            entry="bl drive; mov r1,r0; movw r2,#{size}; mov r0,#1; mov r7,#4; svc 0; mov r0,#0; mov r7,#1; svc 0",
+            setup="", save="push {r4,lr}; sub sp,#24", restore="add sp,#24; pop {r4,lr}",
+            register=("mov r3,lr", "mov lr,r3"), large=("sub sp,sp,#1024", "add sp,sp,#1024"),
+            stack="str r0,[sp,#8]; ldr r0,[sp,#8]", direct="bl noop", indirect="blx r1",
+            recursive="cmp r0,#0; beq 1f; mov r0,#0; bl {site}; 1:", branch="cmp r0,#0; beq 1f",
+            loop=("mov r2,#3", "subs r2,#1; bne 1b"), live=("", "eor r0,r0,lr"),
+            add="add r0,r0,#{}", xor="eor r0,r0,#{}", ret="bx lr", context="add r3,pc,#8192",
+        )
+    if name.startswith("cortex_m") or name == "armv7a_thumb":
+        return Target(
+            triple="thumb", cpu="cortex_a9" if name == "armv7a_thumb" else name,
             qemu="arm",
             header=".syntax unified\n.thumb",
             entry="bl drive; mov r1,r0; movw r2,#{size}; movs r0,#1; movs r7,#4; svc 0; movs r0,#0; movs r7,#1; svc 0",
@@ -285,7 +297,7 @@ def build(directory: Path, t: Target) -> tuple[Path, int]:
         "unsigned inputs[] = {0, 11, 0xffffffcc};",
         "for (unsigned k = 0; k < 3; ++k) {", *calls, "} return out; }",
     ]))
-    target = [t.triple + "-linux-musl"] if t.triple != "thumb" else ["thumb-linux-musleabi", "-mcpu=cortex_m3"]
+    target = [t.triple + "-linux-musleabi", "-mcpu=" + t.cpu] if t.cpu else [t.triple + "-linux-musl"]
     cc = [os.environ.get("ZIG", "zig"), "cc", "-target", *target, "-g", "-fno-pic",
           "-fno-stack-protector", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables"]
     for level, flags in LEVELS.items():

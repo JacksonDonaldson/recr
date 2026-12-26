@@ -229,3 +229,24 @@ def test_out_of_line_and_incomplete_sources(tables, tmp_path: Path) -> None:
     assert not saved.local_jumps
     tables[f"BigRefList_{REL + 0x24:x}"].pop(2)
     assert ghidra_db.read_program(tmp_path).reference_sources[0x100024] == {0x41, None}
+
+
+def test_saved_arm_tmode(tables, tmp_path):
+    from recompiler.arm_target import bind_states, context_mapping
+
+    tables["Program"]["Language ID"]["Value"] = "ARM:LE:32:v7"
+    path = tmp_path / "arm.gbf"
+    assert not ghidra_db.read_program(path).parsed.arm_ranges
+    mask = 1 << 63
+    tables["Range Map - Register_contextreg"] = {
+        REL + 0x24: {"To": REL + 0x27, "Value": pack(">QQ", mask, mask)},
+        REL + 0x28: {"To": REL + 0x2b, "Value": pack(">QQ", mask, 0)},
+        REL + 0x2c: {"To": REL + 0x2f, "Value": pack(">QQ", 1, mask)},
+    }
+    parsed = ghidra_db.read_program(path).parsed
+    assert parsed.arm_ranges == ((0x100024, 0x100028, "$t"), (0x100028, 0x10002c, "$a"))
+    bound = bind_states(parsed, context_mapping(parsed.arm_ranges, parsed.isa))
+    assert bound.arm_mixed and bound.functions[0].arm_state == "armv7a_thumb"
+    tables["Range Map - Register_contextreg"][REL + 0x24]["Value"] = bytes(15)
+    with pytest.raises(ParseError, match="ARM context"):
+        ghidra_db.read_program(path)

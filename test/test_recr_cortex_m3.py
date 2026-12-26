@@ -87,11 +87,11 @@ vector:
 """
 
 
-def build(directory: Path, source: str, cpu: str = "cortex-m3") -> Path:
+def build(directory: Path, source: str, cpu: str = "cortex-m3", *, state="thumb", abi="soft") -> Path:
     assembly, elf = directory / "firmware.S", directory / "firmware.elf"
-    assembly.write_text(source)
+    assembly.write_text((".eabi_attribute 28, 1\n" if abi == "hard" else "") + source)
     subprocess.run([
-        "arm-none-eabi-gcc", f"-mcpu={cpu}", "-mthumb", "-nostdlib", f"-Wl,-Ttext={_BASE:#x}",
+        "arm-none-eabi-gcc", f"-mcpu={cpu}", f"-m{state}", f"-mfloat-abi={abi}", "-nostdlib", f"-Wl,-Ttext={_BASE:#x}",
         assembly, "-o", elf,
     ], check=True, capture_output=True)
     return elf
@@ -99,10 +99,19 @@ def build(directory: Path, source: str, cpu: str = "cortex-m3") -> Path:
 
 @pytest.fixture
 def firmware(tmp_path):
-    elf = build(tmp_path, _FIRMWARE)
+    return arm_firmware(tmp_path)
+
+
+def arm_firmware(tmp_path, isa="cortex_m3", abi="soft", source=_FIRMWARE):
+    cpu = "cortex-a9" if isa.startswith("armv7a") else isa.replace("_", "-")
+    language = "v7" if isa.startswith("armv7a") else "Cortex"
+    state = "arm" if isa == "armv7a" else "thumb"
+    if state == "arm":
+        source = source.replace(".thumb_func", "").replace(".thumb", ".arm").replace("ldr.n", "ldr")
+    elf = build(tmp_path, source, cpu, state=state, abi=abi)
     xml, manifest, raw = (tmp_path / name for name in ("functions.xml", "firmware.yaml", "firmware.bin"))
     program = ET.Element("PROGRAM")
-    ET.SubElement(program, "PROCESSOR", LANGUAGE_PROVIDER="ARM:LE:32:Cortex:default", ENDIAN="little")
+    ET.SubElement(program, "PROCESSOR", LANGUAGE_PROVIDER=f"ARM:LE:32:{language}:default", ENDIAN="little")
     functions = ET.SubElement(program, "FUNCTIONS")
     records = {}
     with elf.open("rb") as stream:
@@ -126,9 +135,10 @@ def firmware(tmp_path):
     raw.write_bytes(text)
     manifest.write_text(yaml.safe_dump({
         "binary": raw.name,
-        "isa": "cortex_m3",
+        "isa": isa,
+        "arm": {"float_abi": abi},
         "regions": [{"start_address": _BASE, "file_offset": 0, "length": len(text)}],
-        "entry_points": [_BASE | 1],
+        "entry_points": [_BASE | (state == "thumb")],
         "functions": records,
     }))
     return elf, xml, raw, manifest, records, vector_address
@@ -457,15 +467,15 @@ def test_thumb_conditional_branch_trampoline_bounds_match_the_encoder(tmp_path):
             _trampoline_at(hook, address, isa, CORTEX_M3)
 
 
-def test_rejects_armv7em_elf(tmp_path, capsys):
+def test_rejects_incompatible_arm_profile(tmp_path, capsys):
     elf = build(tmp_path, _FIRMWARE, "cortex-m4")
     source = tmp_path / "hook.re.c"
     source.write_text("")
-    # The export is parsed before the ABI is checked.
+    # A-profile metadata cannot describe an M-profile image.
     xml = tmp_path / "functions.xml"
-    xml.write_text('<PROGRAM><PROCESSOR LANGUAGE_PROVIDER="ARM:LE:32:Cortex:default"/></PROGRAM>')
+    xml.write_text('<PROGRAM><PROCESSOR LANGUAGE_PROVIDER="ARM:LE:32:v7:default"/></PROGRAM>')
     assert main([str(elf), str(xml), str(source)]) == 1
-    assert "requires ARMv7-M" in capsys.readouterr().err
+    assert "ARM ELF uses 'cortex_m4'" in capsys.readouterr().err
 
 
 def test_arm_static_relocations_match_gnu_linker(tmp_path):

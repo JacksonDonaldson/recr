@@ -120,8 +120,9 @@ class Exports:
         """Check the exported entry independently of which fragment sorts first."""
         if not self.split_functions:
             return
-        isa = create_isa(self.target.isa) if image is not None else None
         for split in self.split_functions:
+            target = replace(self.target, isa=split.function.arm_state) if split.function.arm_state else self.target
+            isa = create_isa(target.isa) if image is not None else None
             entry = split.function.start_address
             ranges = split.hook_ranges
             reason = ""
@@ -130,8 +131,8 @@ class Exports:
                 reason = "entry is not the start of a body range"
             elif any(hi > lo for (_, hi), (lo, _) in zip(ranges, ranges[1:])):
                 reason = "body ranges overlap"
-            elif entry % self.target.alignment:
-                reason = f"entry requires {self.target.alignment}-byte alignment"
+            elif entry % target.alignment:
+                reason = f"entry requires {target.alignment}-byte alignment"
             elif not any(s.flags & 1 and s.start <= entry < end <= s.start + s.size for s in self.segments):
                 reason = "entry range is outside file-backed executable memory"
             elif isa is not None and image is not None:
@@ -353,7 +354,7 @@ def _signature(
 def read_exports(
     binary: Path, xml: Path, functions: list[Function], *, bias: int = 0,
     pe: PE | None = None, image: Binary | None = None, split_functions: Sequence[SplitFunction] = (),
-    saved: SavedProgram | None = None,
+    saved: SavedProgram | None = None, arm_ranges: tuple[tuple[int, int, str], ...] = (),
 ) -> Exports:
     if pe is not None:
         target = replace(
@@ -368,7 +369,7 @@ def read_exports(
     with binary.open("rb") as stream:
         try:
             elf = ELFFile(stream)
-            target = executable_target(elf)
+            target = executable_target(elf, arm_ranges=arm_ranges)
             if target.machine == "EM_AARCH64":
                 aarch64.require_rewritable(elf)
             plt_hooks = {}

@@ -87,12 +87,18 @@ def parse_functions(
     """Parse function records with optional map-derived offsets and empty extents."""
     isa = document.get("isa")
     if not isinstance(isa, str) or not isa.strip():
-        raise ValueError("'isa' must be a nonempty string")
+        hint = (
+            ". Set the top-level 'isa' in a standalone raw manifest. For mixed ARM/Thumb, "
+            "use 'isa: armv7a' with a state on each function. See recr --docs raw-arm"
+            if mapped_offsets else ""
+        )
+        raise ValueError("'isa' must be a nonempty string" + hint)
     records = document.get("functions")
     if not isinstance(records, dict):
         raise ValueError("'functions' must be a mapping")
 
     functions: list[Function] = []
+    arm_ranges = []
     for name, record in records.items():
         if not isinstance(name, str) or not name.strip():
             raise ValueError("function names must be nonempty strings")
@@ -105,11 +111,16 @@ def parse_functions(
         length = _read_integer(record, "length", name, 0 if allow_empty else 1)
         if start + length > _ADDRESS_LIMIT:
             raise ValueError(f"function {name!r} extends past the 64-bit address space. Its extent is [{start:#x}, {start + length:#x})")
+        if "state" in record and isa.strip() in ("armv7a", "armv7a_thumb"):
+            state = record["state"]
+            if state not in ("arm", "thumb"):
+                raise ValueError(f"function {name!r} state must be arm or thumb")
+            arm_ranges.append((start, start + length, "$a" if state == "arm" else "$t"))
         functions.append(
             Function(name=name, start_address=start, file_offset=offset, length=length)
         )
 
-    return ParseResult(isa=isa.strip(), functions=functions)
+    return ParseResult(isa=isa.strip(), functions=functions, arm_ranges=tuple(arm_ranges))
 
 
 def _read_integer(record: dict, field: str, function: str, minimum: int) -> int:

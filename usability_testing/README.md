@@ -2,8 +2,8 @@
 
 Can an agent use the current checkout of recr to modify an executable and
 leave a reproducible build from a terse request? Each trial runs one task
-in a new rootless Podman container. The runner records the attempt. Grading
-and replay are future work.
+in a new rootless Podman container. The runner records the attempt. The dynamic command
+trial also has a separate [output checker](#check-the-dynamic-command-trial).
 
 ## Run a trial
 
@@ -21,6 +21,8 @@ file or key is missing or blank. Live runs incur OpenRouter charges.
 ```sh
 cd usability_testing
 python run.py --test temperature
+python run.py --test cortex-m3
+python run.py --test cortex-m3-counts --arch armv7a_mixed
 python run.py --agent mistral-nano --test scoreboard
 python run.py --agent deepseek-flash --test wordcount --timeout 1800
 ```
@@ -45,8 +47,8 @@ Make target. Each pair runs once, even when targets overlap.
 
 ```sh
 make wordcount      # All seven models on wordcount
-make mistral-nano   # Mistral Nano on all three tests
-make all            # All 21 trials
+make mistral-nano   # Mistral Nano on all five tests
+make all            # All 35 trials
 make -j2 all        # Limit concurrency to two trials
 make -n all         # Preview the commands without running trials
 ```
@@ -97,6 +99,8 @@ and copies only those files into the guest's working directory, `/work`.
 | [temperature](tests/temperature/prompt.txt) | One ELF with symbols and DWARF | Add Fahrenheit to Celsius readings |
 | [scoreboard](tests/scoreboard/prompt.txt) | One stripped ELF | Sort tied names in both display and CSV modes |
 | [wordcount](tests/wordcount/prompt.txt) | Empty | Count nonblank lines using a new option |
+| [cortex-m3](tests/cortex-m3/prompt.txt) | One raw flash image, `firmware.bin` | Personalize `demo ping NAME` on the serial console |
+| [cortex-m3-counts](tests/cortex-m3-counts/prompt.txt) | One raw image, `firmware.bin` | Coordinate four hooks to track executions per dynamic command |
 
 Wordcount relies on GNU coreutils `wc` in the base image. The prompt leaves
 the target discovery to the agent. GNU `wc` already implements `--chars`, so
@@ -105,6 +109,7 @@ to give recr room for extensions.
 
 [OpenCode](https://opencode.ai/docs/cli/) runs outside the workspace at
 `/opencode`. The agent gets the contents of `prompt.txt` and two shared lines.
+For the firmware trials the runner fills in the CPU and QEMU command.
 
 > Use the local build of recr already on PATH.
 >
@@ -113,9 +118,11 @@ to give recr room for extensions.
 Ghidra 12.2 and OpenJDK 25 are ready for headless analysis. The image sets
 `GHIDRA_HOME=/opt/ghidra` and `JAVA_HOME` and puts `analyzeHeadless` on
 `PATH`. It also includes Python 3, pip, venv, GCC, libc development headers,
-Make, binutils, GDB, curl, CA certificates, unzip and xz-utils. The runner
-keeps target source, sample solutions and the rest of the checkout out of
-the container. The agent can install packages as root
+Make, binutils, GDB, curl, CA certificates, unzip and xz-utils. The image
+includes `qemu-system-arm`, `qemu-system-aarch64`, ARM bare-metal GCC and
+binutils, newlib and AArch64 cross GCC.
+The runner keeps target source, sample solutions and the rest of the
+checkout out of the container. The agent can install packages as root
 inside the disposable container. Internet access is enabled for discovery
 and downloads. [OpenCode web search](https://opencode.ai/docs/websearch/)
 uses TinyFish without a separate API key. Searches run without a confirmation
@@ -128,6 +135,113 @@ trial token. The OpenRouter key stays on the host. Each guest gets two CPUs,
 appropriate egress controls and a spending-limited key. The runner allows
 unattended tool execution, does not restrict outbound downloads to a list of
 sites, and does not enforce a disk or dollar budget.
+
+## Try the Cortex-M3 serial console
+
+The [firmware builder](tests/cortex-m3/firmware/Containerfile) compiles the
+[Zephyr 3.7.0 shell sample](https://github.com/zephyrproject-rtos/zephyr/tree/v3.7.0/samples/subsys/shell/shell_module)
+for the [QEMU Cortex-M3 board](https://github.com/zephyrproject-rtos/zephyr/tree/v3.7.0/boards/qemu/cortex_m3).
+The first build downloads Zephyr and its pinned CMSIS headers and checks both
+SHA-256 hashes. A separate Podman image keeps the sources, ELF and symbols
+out of the trial. The Cortex-M3 file covers all 256 KiB of flash starting at zero,
+with unused bytes set to `0xff`.
+
+From `usability_testing/`, preview the original firmware without an API key
+or a host QEMU installation.
+
+```sh
+make -C tests/cortex-m3
+podman build --layers --pull=missing -t localhost/recr-usability image
+podman run --rm -it --network=none -w /work \
+    -v "$PWD/tests/cortex-m3/build/firmware.bin:/work/firmware.bin:ro,Z" \
+    localhost/recr-usability qemu-system-arm -M lm3s6965evb -nographic -kernel firmware.bin
+```
+
+Inside the trial, the same console starts with
+`qemu-system-arm -M lm3s6965evb -nographic -kernel firmware.bin`.
+Wait for `uart:~$`, type a command and press Enter. Press Ctrl+A, then X
+to exit QEMU. To test the modified image, replace `firmware.bin` after
+`-kernel` with `./patched` in the trial.
+
+| Command | Original | Requested |
+| --- | --- | --- |
+| `demo ping` | `pong` | `pong` |
+| `demo ping Ada` | `pong` | `pong, Ada!` |
+| `demo ping Linus` | `pong` | `pong, Linus!` |
+| `version` | `Zephyr version 3.7.0` | `Zephyr version 3.7.0` |
+
+## Build the other ARM variants
+
+Both firmware trials accept `--arch` and default to `cortex_m3`. The trial
+records the selected architecture in `run.json`. The default Make trial
+matrix still runs one architecture per firmware task. To build all nine
+images or one specific image without starting a paid trial, run these
+commands from `usability_testing/`.
+
+```sh
+make -C tests/cortex-m3 variants
+make -C tests/cortex-m3 ARCH=armv7a_mixed
+```
+
+The default image is in the task's `build/` directory. The other targets
+share `.cache/firmware/<arch>/firmware.bin` across both trials.
+
+| `--arch` | QEMU machine | Shell code |
+| --- | --- | --- |
+| `cortex_m3` | lm3s6965evb | Thumb, soft float |
+| `cortex_m4` | mps2-an386 | Thumb, soft float |
+| `cortex_m4f` | mps2-an386 | Thumb, hard float |
+| `cortex_m7` | mps2-an500 | Thumb, hard float |
+| `cortex_m33` | mps2-an505 | Thumb, hard float |
+| `armv7a` | xilinx-zynq-a9 | ARM handlers |
+| `armv7a_thumb` | xilinx-zynq-a9 | Thumb C code with ARM startup assembly |
+| `armv7a_mixed` | xilinx-zynq-a9 | Thumb add and execute, ARM remove and show |
+| `aarch64` | virt, Cortex-A53 | A64 |
+
+The [build script](tests/cortex-m3/firmware/build.sh) adapts Zephyr 3.7's
+AN385 and AN521 board descriptions to the other MPS2 CPU configurations.
+On Cortex-A targets it reserves 4 KiB inside executable memory for extensions.
+The [builder checks](tests/cortex-m3/firmware/verify.py) cover CPU selection,
+float ABI and the actual instruction state of each dynamic handler. The
+[QEMU arguments](firmware.py) vary by machine. Use the command in the trial
+prompt and replace `firmware.bin` with `patched` to test the result.
+
+## Check the dynamic command trial
+
+The agent must hook `dynamic add`, `dynamic remove`, `dynamic execute` and
+`dynamic show` separately. Each successful add creates a zero counter.
+The count follows the case-sensitive name through sorting and removal of
+other entries. Duplicate adds and failed executions leave it unchanged.
+
+For example, add Vega, execute it twice, then add Ace. The expected console
+exchange ends with
+
+```text
+uart:~$ dynamic execute Vega
+dynamic command: Vega uses=2
+uart:~$ dynamic add Ace
+command added successfully
+uart:~$ dynamic show
+Dynamic command list:
+[  0] Ace uses=0
+[  1] Vega uses=2
+```
+
+Replace `RUN_NAME` with the saved run directory name. The checker reads the
+architecture from `run.json` and verifies the saved input against its digest.
+
+```sh
+python check_counts.py runs/RUN_NAME/patched
+```
+
+For standalone files, pass `--arch` to select the local reference build
+(default `cortex_m3`). The checker compares image size and all four entry
+windows with the original after verifying the builder has the same input.
+It runs 61 commands in a single network-disabled QEMU
+container, including tab completion, rejected commands, long names, a full
+table, removal, re-addition and a plain ping. Review the saved hook sources
+and build files as well. Changed entry bytes alone cannot establish how a
+submission was built.
 
 ## Inspect a run
 
@@ -170,8 +284,9 @@ python -m pytest -q smoke.py
 These opt-in checks run real OpenCode and Podman with a simulated model
 response. They check Make target selection and parallel execution, model
 selection for every agent, headless Ghidra analysis of `/usr/bin/wc` with
-networking disabled, local wheel packaging and installation, initial files, activity
-capture, artifact collection, and cleanup after setup failure or timeout.
+networking disabled, boot and UART replies on all nine ARM targets, wheel packaging
+and installation, initial files, activity capture, artifact collection,
+and cleanup after setup failure or timeout.
 The web search check makes a live query for the GNU
 `wc` manual. Use `-k 'not websearch'` to omit that query. These tests require
 no API key and do not grade submissions.

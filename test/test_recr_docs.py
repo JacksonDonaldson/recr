@@ -26,7 +26,7 @@ def test_offline_index_and_all_pages(
     monkeypatch.delenv("GHIDRA_HOME", raising=False)
     monkeypatch.setenv("PATH", "")
     help_text = _show(capsys, "--help")
-    for option in ("--docs", "--extract-gbf", "--inspect", "--template", "--plan"):
+    for option in ("--docs", "--extract-gbf", "--inspect", "--template", "--requirements", "--plan"):
         assert option in help_text
     assert "OUTPUT.gbf" in _show(capsys, "--extract-gbf", "--help")
     index = _show(capsys, "--docs")
@@ -58,6 +58,10 @@ def test_page_lookup(words: list[str], capsys: pytest.CaptureFixture[str]) -> No
 @pytest.mark.parametrize(("query", "title"), [
     ("plan", "Build plans"),
     ("inspect", "Inspect symbols"),
+    ("requirements", "Storage requirements"),
+    ("raw", "Raw firmware"),
+    ("raw-arm", "ARM workflow"),
+    ("thumb", "ARM workflow"),
     ("template", "Template headers"),
     ("project", "Saved projects and databases"),
     ("ghidra project", "Saved projects and databases"),

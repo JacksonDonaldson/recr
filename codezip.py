@@ -40,8 +40,9 @@ from optimizers import function_remover, outliner
 from parsers.alignment import join_alignment_gaps
 from parsers.base import ParseResult
 from recompiler.aarch64 import has_branch_protection
+from recompiler.arm_target import A_PROFILE, ARM_ISAS, application_mapping, bind_states, specialize_arm
 from recompiler.target import (
-    AARCH64, CORTEX_M3, MIPS_TARGETS, PPC_MACHINES, PPC_TARGETS, X86_32, executable_target, powerpc_target,
+    AARCH64, MIPS_TARGETS, PPC_MACHINES, PPC_TARGETS, X86_32, arm_target, executable_target, powerpc_target,
 )
 from uplifter import FunctionExtentError, FunctionFallthroughError, Uplifter
 
@@ -193,6 +194,19 @@ def _render_receipt(
     return "\n".join(lines) + "\n"
 
 
+def arm_export(image: ELF, parsed: ParseResult) -> ParseResult:
+    parsed = image.normalize_export(parsed)
+    with image.path.open("rb") as stream:
+        elf = ELFFile(stream)
+        target = executable_target(elf, arm_ranges=parsed.arm_ranges)
+        if target.isa in A_PROFILE:
+            parsed = bind_states(parsed, application_mapping(elf, parsed.arm_ranges))
+    result = specialize_arm(parsed, target.isa)
+    if result.isa != target.isa:
+        raise ValueError(f"export selects {result.isa!r}, but ARM ELF uses {target.isa!r}")
+    return result
+
+
 def run_pipeline(
     args: argparse.Namespace, *, protected_entries: frozenset[int] = frozenset(),
     preserved_entries: frozenset[int] = frozenset(),
@@ -242,7 +256,13 @@ def run_pipeline(
                 binary.require_rewritable()
                 if isa_name != "x86_64":
                     raise ValueError(f"the PE image uses x86_64, but the export selects {isa_name!r}")
-            parsed = join_alignment_gaps(binary.normalize_export(parsed), binary)
+            if isinstance(binary, ELF) and binary.machine == "EM_ARM":
+                parsed = arm_export(binary, parsed)
+                if args.isa and args.isa != parsed.isa:
+                    raise ValueError(f"--isa {args.isa} disagrees with ARM ELF profile {parsed.isa}")
+                isa_name = parsed.isa
+            if not parsed.arm_mixed:
+                parsed = join_alignment_gaps(binary.normalize_export(parsed), binary)
             metadata = binary.loader_metadata
             executable = binary.executable_file_ranges()
             for function in parsed.functions:
@@ -262,7 +282,7 @@ def run_pipeline(
                 f.start_address for f in parsed.functions
                 if metadata.protects(f.start_address, f.start_address + f.length)
             }
-        except ValueError as exc:
+        except (ELFError, ValueError) as exc:
             diagnostics.error("cannot use %s %s. %s", type(binary).__name__, args.binary, exc)
             return 1
 
@@ -282,8 +302,8 @@ def run_pipeline(
         if fixed_target is None or isinstance(binary, ELF) and binary.machine != fixed_target.machine:
             diagnostics.error("PowerPC ELF machine and selected ISA %r disagree", isa_name)
             return 1
-    elif isa_name == CORTEX_M3.isa:
-        fixed_target = CORTEX_M3
+    elif isa_name in ARM_ISAS:
+        fixed_target = arm_target(isa_name)
     elif isa_name == X86_32.isa or isinstance(binary, ELF) and binary.machine == X86_32.machine:
         fixed_target = X86_32
     elif isa_name == AARCH64.isa or isinstance(binary, ELF) and binary.machine == AARCH64.machine:
@@ -292,7 +312,7 @@ def run_pipeline(
         try:
             with args.binary.open("rb") as stream:
                 elf = ELFFile(stream)
-                actual = powerpc_target(elf, compaction=True) if binary.machine in PPC_MACHINES else executable_target(elf)
+                actual = powerpc_target(elf, compaction=True) if binary.machine in PPC_MACHINES else executable_target(elf, arm_ranges=parsed.arm_ranges)
                 if actual.isa != fixed_target.isa and binary.machine in PPC_MACHINES:
                     raise ValueError(f"expected an ELF for {fixed_target.isa}, received {actual.isa}")
                 if actual.isa != fixed_target.isa or isa_name != fixed_target.isa:
@@ -302,17 +322,21 @@ def run_pipeline(
                         local_entries = binary.ppc64_local_entries
                     else:
                         protected_entries |= frozenset(binary.ppc64_local_entries)
-                entry = elf.header.e_entry & (~1 if fixed_target == CORTEX_M3 else -1)
-                if fixed_target == CORTEX_M3:
+                entry = elf.header.e_entry & (~1 if fixed_target.machine == "EM_ARM" else -1)
+                if actual.isa in A_PROFILE:
+                    mapping = application_mapping(elf, parsed.arm_ranges)
+                    for fn in parsed.functions:
+                        fn.arm_state = mapping.state(fn.start_address, fn.length)
+                if fixed_target.machine == "EM_ARM":
                     thumb_entries.update(binary.loader_metadata.targets)
                     thumb_entries.update(
                         symbol["st_value"] & ~1 for section in elf.iter_sections()
                         if isinstance(section, SymbolTableSection)
                         for symbol in section.iter_symbols() if symbol["st_shndx"] != "SHN_UNDEF"
                     )
-                if fixed_target == CORTEX_M3 and _has_arm_unwind(elf):
+                if fixed_target.machine == "EM_ARM" and _has_arm_unwind(elf):
                     outline_image = False
-                    LOGGER.info("skipping Thumb outlining for an ELF with EHABI unwind recipes")
+                    LOGGER.info("skipping ARM outlining for an ELF with EHABI unwind recipes")
                 if fixed_target in (AARCH64, X86_32) or binary.machine in ("EM_MIPS", *PPC_MACHINES):
                     unwind = binary.unwind_info.coverage
                     outline_image = unwind is not None and (fixed_target != AARCH64 or not has_branch_protection(elf))
@@ -347,7 +371,12 @@ def run_pipeline(
     elif parsed.functions and isa_name in ISA_REGISTRY and ISA_REGISTRY[isa_name].supports_outlining:
         prepare_cuda()
     try:
-        uplifter = Uplifter(isa_name, binary, noreturn_entries=parsed.noreturn_entries)
+        states = A_PROFILE if parsed.arm_mixed else (isa_name,)
+        lifters = {state: Uplifter(state, binary, noreturn_entries=parsed.noreturn_entries) for state in states}
+        uplifter = lifters[isa_name]
+        # Both scans must see every destination, including opposite-state interiors.
+        for decoder in lifters.values():
+            decoder.function_map = uplifter.function_map
     except (OSError, ValueError) as exc:
         diagnostics.error("cannot initialize ISA %r for %s (export %s). %s", isa_name, args.binary, args.re_file, exc)
         return 1
@@ -372,7 +401,8 @@ def run_pipeline(
             functions.append(function)
     if isinstance(uplifter.isa, MIPS32ISA):
         protected_entries |= {f.start_address for f in functions if uplifter.isa.in_delay_slot(binary, f.start_address)}
-    uplifter.isa.prepare_disassembly(binary, functions)
+    for state, decoder in lifters.items():
+        decoder.isa.prepare_disassembly(binary, [f for f in functions if (f.arm_state or isa_name) == state])
     failures = 0
     rejected_ranges: list[tuple[int, int]] = []
     for function in functions:
@@ -383,7 +413,7 @@ def run_pipeline(
             function.length,
         )
         try:
-            uplifter.uplift_function(function, require_terminator=True)
+            lifters[function.arm_state or isa_name].uplift_function(function, require_terminator=True)
         except FunctionExtentError as exc:
             if isinstance(exc, FunctionFallthroughError):
                 fallthrough_targets.add(exc.target)
@@ -423,10 +453,12 @@ def run_pipeline(
 
     LOGGER.info("recovering cross-references")
     try:
-        uplifter.build_xrefs(
-            include_interior=scan_interior, include_interior_pointers=isinstance(binary, PE),
-            thumb_entries=thumb_entries,
-        )
+        for decoder in lifters.values():
+            decoder.build_xrefs(
+                include_interior=scan_interior, include_interior_pointers=isinstance(binary, PE),
+                thumb_entries=thumb_entries,
+                arm_decoder=lifters["armv7a"].isa if parsed.arm_mixed else None,
+            )
     except (ValueError, BackendError) as exc:
         if isinstance(exc, BackendError):
             fail_on_fallback(exc)
@@ -446,9 +478,10 @@ def run_pipeline(
         # A switch case can continue into the bytes after its declared body.
         fallthrough_targets.update(end for _, end in parsed.switch_case_ranges)
     try:
-        protected_entries |= uplifter.entries_to_preserve(
-            ranges_to_preserve, fallthrough_targets=fallthrough_targets,
-        )
+        for decoder in lifters.values():
+            protected_entries |= decoder.entries_to_preserve(
+                ranges_to_preserve, fallthrough_targets=fallthrough_targets,
+            )
     except (ValueError, BackendError) as exc:
         if isinstance(exc, BackendError):
             fail_on_fallback(exc)
@@ -491,12 +524,39 @@ def run_pipeline(
     def warn_outlining(message: str) -> None:
         warn(message, OUTLINING_UNSUPPORTED)
 
+    def outline(*, report: bool) -> outliner.ExtractionResult | None:
+        if not outline_image:
+            return None
+        combined = None
+        for state, decoder in lifters.items():
+            excluded = outline_entries
+            if parsed.arm_mixed:
+                excluded = excluded.union(
+                    fn.start_address for fn in decoder.function_map.values() if fn.arm_state != state
+                )
+            if report:
+                result = outliner.extract_instruction_regions(
+                    binary, decoder, decoder.isa, protected_entries=excluded, warn=warn_outlining,
+                )
+            else:
+                result = outliner.run_optimizer(
+                    binary, decoder, decoder.isa, outline_space, protected_entries=excluded, warn=warn_outlining,
+                )
+            if result is None:
+                continue
+            if combined is None:
+                combined = result
+            else:
+                combined.matches.extend(result.matches)
+                combined.selected_matches.extend(result.selected_matches)
+                combined.modified_ranges.extend(result.modified_ranges)
+                combined.layouts.update(result.layouts)
+        return combined
+
     if args.report_outline_matches:
         LOGGER.info("searching for profitable outline matches")
         try:
-            outline_result = None if not outline_image else outliner.extract_instruction_regions(
-                binary, uplifter, uplifter.isa, protected_entries=outline_entries, warn=warn_outlining,
-            )
+            outline_result = outline(report=True)
         except (ValueError, NotImplementedError) as exc:
             diagnostics.error("cannot report outline matches in %s using %s. %s", args.binary, isa_name, exc)
             return 1
@@ -516,9 +576,7 @@ def run_pipeline(
 
     LOGGER.info("outlining repeated instruction regions")
     try:
-        outline_result = None if not outline_image else outliner.run_optimizer(
-            binary, uplifter, uplifter.isa, outline_space, protected_entries=outline_entries, warn=warn_outlining,
-        )
+        outline_result = outline(report=False)
     except (ValueError, NotImplementedError) as exc:
         diagnostics.error("outlining failed for %s using %s. %s", args.binary, isa_name, exc)
         return 1
