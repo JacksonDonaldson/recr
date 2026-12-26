@@ -117,6 +117,8 @@ Run the listed end-to-end targets with `make -C test <target>`.
   freed-range permissions, and all three formats support replayable patch streams
   with CRC32 checks by default. `--yolopatchstream` writes the original diff-only
   format and can be used alongside `--patchstream`.
+- Before building, recr checks that it can write the binary, requested patch
+  streams and receipt. A later I/O failure can still leave partial outputs.
 - PE rejects CLR images and load configuration features outside classic CFG.
 - Builds, plans and requirements reports discover hooks after target C
   preprocessing. All active declarations and the definition of a hook must

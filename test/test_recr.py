@@ -263,6 +263,20 @@ def test_recr_rejects_patchstreams_aliasing_each_other(input_image, tmp_path: Pa
     assert all(path.read_bytes() == b"existing contents" for path in (output, receipt, checked))
 
 
+def test_patchstream_ranges_cross_segments_and_gaps(tmp_path: Path) -> None:
+    path = tmp_path / "image.bin"
+    before = bytes(16)
+    path.write_bytes(before)
+    regions = [Region(0x10, 12, 4, 6), Region(0x14, 0, 4, 6), Region(0x20, 4, 8, 6)]
+    image = RawBinary(path, regions)
+    for region in regions:
+        image.write(region.start_address, b"x" * region.length)
+    ranges = [(0x26, 0x30), (0x14, 0x22), (0x08, 0x10), (0x12, 0x15), (0x24, 0x25)]
+    patched = build_patch_output(before, image, 4, ranges)
+    assert patched.changed_ranges == [(0x12, 2), (0x14, 4), (0x20, 2), (0x24, 1), (0x26, 2)]
+    assert _apply_patchstream(RawBinary(path, regions), patched.stream, "I") == patched.image
+
+
 def test_patchstream_reserves_the_all_ones_address(tmp_path: Path) -> None:
     path = tmp_path / "image.bin"
     before = bytes(2)

@@ -11,12 +11,15 @@ once when its findings have different priorities. The ranking weighs the
 consequence of a successful run, the conditions needed to trigger it, and how
 far the reported reproduction went. Trigger frequency in real builds is unknown.
 
-**Addressed since the review** · #13, #16, #21, #24, #27, #35, #40, #42, #44, #52, #81, #82 and #91.
+**Addressed since the review** · #13, #16, #21, #24, #27, #35, #40, #42, #44, #52, #54, #81, #82 and #91.
 Compaction preserves overlapping functions. x86 decoding enforces the 15-byte limit and includes
 the XBEGIN abort edge. x86-64 keeps EIP-relative LEA in place and rejects
 outline sites exposed to escaped stack addresses. Codezip requires separate
 binary and receipt destinations. Both tools reject overlapping ELF load
-segments in virtual memory. Recr discovers hooks after preprocessing
+segments in virtual memory. Recr checks output destinations before building
+and skips expired patch ranges as it walks the segments. Output writes
+remain separate, so a later I/O failure can still leave partial results.
+Recr discovers hooks after preprocessing
 and rejects conflicting active markers for the same name. XML imports and
 hooks use the entry's formal prototype and honor explicit non-root typedefs
 that share a Ghidra scalar name. Raw RISC-V targets distinguish compressed
@@ -38,7 +41,6 @@ All release blockers from this review have been addressed.
 | #9 inflated extent, #17 duplicate entries, #19 ISA mismatch | Inconsistent metadata can give compaction the wrong bytes or decoder. Check these inputs before lifting or reclaiming space. |
 | #92 split length | The thunk heuristic can choose the wrong function. |
 | #78 second LEA | The scan misses a possible live target. Promote to P0 if a live target reaches the free list. |
-| #54 partial output installation | A reported failure can still leave a new binary paired with an old receipt. |
 
 ### P2 · Schedule after rewrite and output risks
 
@@ -57,7 +59,7 @@ All release blockers from this review have been addressed.
 | --- | --- |
 | Error handling and diagnostics | #7 IR equality, #9 XML encoding, #11 ELF offset, #59 CUDA probe, #68 space report, #76 outline report, #80 warning column, #121 home expansion |
 | Compatibility and workarounds | #121 saved label type, #123 project suffix, #128 inline enum, #131 parenthesized name, #137 raw symbol queries |
-| Optimization and specialized scaling cases | #105 missed tail savings, #54 patch spans, #82 permission scans, #126 reference descriptions, #130 Vulkan staging, #133 thunk chains, #137 address lookup |
+| Optimization and specialized scaling cases | #105 missed tail savings, #82 permission scans, #126 reference descriptions, #130 Vulkan staging, #133 thunk chains, #137 address lookup |
 | Test infrastructure and accounting | #67 truncated results, #107 SDK path, #108 locale coverage, #113 sectionless baseline, #115 and #132 multiline usage events |
 
 ## Findings

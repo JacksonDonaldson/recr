@@ -46,8 +46,14 @@ def _mapped_spans(
             merged[-1] = lower, max(upper, end)
         else:
             merged.append((start, end))
+    first = 0
     for address, file_offset, size, _ in sorted(image.mapped_segments()):
-        for start, end in merged:
+        # A range can span multiple segments. Retire it only once its end
+        # is behind the next segment's start.
+        while first < len(merged) and merged[first][1] <= address:
+            first += 1
+        for index in range(first, len(merged)):
+            start, end = merged[index]
             if start >= address + size:
                 break
             lower, upper = max(start, address), min(end, address + size)

@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -65,7 +66,7 @@ from recompiler.inspection import Entry, Inspection, Rejection, select_entries
 from recompiler.patchstream import build_patch_output, select_patch_ranges
 from recompiler.placement import Fragment, Object, Space, place, validate_relocations
 from recompiler.plan import BuildPlan, address_bounds
-from recompiler.raw import FUNCTION_OUTSIDE_EXECUTABLE_RANGE, SKIP_SHORT_FUNCTIONS, RawInput, read_raw_input
+from recompiler.raw import FUNCTION_OUTSIDE_EXECUTABLE_RANGE, SKIP_SHORT_FUNCTIONS, RawInput, RawManifest, read_raw_input
 from recompiler.target import PPC_MACHINES, Target, X86_MACHINES
 from uplifter import FunctionExtentError, FunctionFallthroughError, Uplifter
 
@@ -1900,6 +1901,37 @@ class _ShowDocs(argparse.Action):
         parser.exit()
 
 
+def _check_writable_output(path: Path, *, replace: bool = True) -> None:
+    # Binary and patch files are staged beside the destination. Receipts
+    # are written in place, following any symlink to its target.
+    try:
+        entry = path.lstat() if replace else path.stat()
+    except FileNotFoundError:
+        # Preserve missing components such as missing/.. in a link target.
+        target = path
+        while not replace and target.is_symlink():
+            link = os.readlink(target)
+            if link.endswith(os.sep):
+                raise ValueError(f"cannot write receipt to {path}. Link points to a directory")
+            target = target.parent / link
+        parent = target.parent
+    else:
+        if stat.S_ISDIR(entry.st_mode) or (stat.S_ISLNK(entry.st_mode) and path.is_dir()):
+            raise ValueError(f"cannot write recr output to {path}. Destination is a directory")
+        if not (stat.S_ISREG(entry.st_mode) or stat.S_ISLNK(entry.st_mode)):
+            raise ValueError(f"cannot write recr output to {path}. Expected a regular file")
+        if not replace:
+            if not os.access(path, os.W_OK):
+                raise ValueError(f"cannot write receipt to {path}. File is not writable")
+            return
+        parent = path.parent
+        directory = parent.stat()
+        if directory.st_mode & stat.S_ISVTX and os.geteuid() not in (0, directory.st_uid, entry.st_uid):
+            raise ValueError(f"cannot replace recr output at {path} in sticky directory {parent}")
+    if not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK):
+        raise ValueError(f"cannot write recr output to {path}. Expected a writable directory at {parent}")
+
+
 def _check_project_output(project: Path, path: Path) -> None:
     # Replacing a symlink changes its directory entry, while writing through
     # one changes its target. Neither may be part of the source project.
@@ -2049,8 +2081,25 @@ def main(argv: list[str] | None = None) -> int:
                 args.rec = Path(args.symbols.pop(0)) if args.symbols and args.symbols[0].endswith(".re.c") else None
         if args.codezipless and args.backend:
             raise ValueError(f"--codezipless cannot be combined with --{args.backend}")
-        if args.codezipless and args.input.suffix.lower() not in YAML_EXTENSIONS:
+        is_raw = args.input.suffix.lower() in YAML_EXTENSIONS
+        if args.codezipless and not is_raw:
             raise ValueError("--codezipless requires a raw-image YAML manifest with a 'freed' list")
+        building = not (args.inspect or args.template or args.plan or args.requirements)
+        if building:
+            for path in (args.patchstream, args.yolopatchstream):
+                if path is not None:
+                    _check_writable_output(path)
+            if args.receipt is not None:
+                _check_writable_output(args.receipt, replace=False)
+        manifest = None
+        if not args.inspect and args.output is None:
+            if is_raw:
+                manifest = RawManifest.load(args.input)
+            binary = manifest.binary if manifest else args.input
+            suffix = ".h" if args.template else ".recr"
+            args.output = binary.with_name(binary.name + suffix)
+        if building:
+            _check_writable_output(args.output)
         if args.cold_cache and os.environ.get("_RECR_COLD_CACHE") != "1":
             # Start with fresh process state, and keep the rebuilt CUDA
             # library in a directory removed when the command exits.
@@ -2081,10 +2130,10 @@ def main(argv: list[str] | None = None) -> int:
                 args.re_file = locate_database(selector)
                 project = project_directory(selector.partition("@")[2])
             args.saved = read_program(args.re_file)
-        if args.input.suffix.lower() in YAML_EXTENSIONS:
+        if is_raw:
             try:
                 raw = read_raw_input(
-                    args.input, args.re_file, warn=diagnostics.warn,
+                    manifest or args.input, args.re_file, warn=diagnostics.warn,
                     codezipless=args.codezipless and not args.requirements, saved=args.saved,
                 )
             except (OSError, ValueError) as exc:
@@ -2105,8 +2154,6 @@ def main(argv: list[str] | None = None) -> int:
                 report = _inspect(args, raw)
             print(report.render(args.json))
             return 0
-        suffix = ".h" if args.template else ".recr"
-        args.output = args.output or args.binary.with_name(args.binary.name + suffix)
         inputs = {path.resolve() for path in (args.input, args.binary, args.re_file)}
         if args.rec is not None:
             inputs.add(args.rec.resolve())

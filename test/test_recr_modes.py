@@ -102,6 +102,94 @@ def test_header(firmware: Path, tmp_path: Path, capsys: pytest.CaptureFixture[st
     assert header.read_text() == contents
 
 
+@pytest.mark.parametrize("bad", ["-o", "-r", "-p", "--yolopatchstream"])
+def test_output_directory_preserves_other_files(firmware: Path, tmp_path: Path, capsys, bad: str) -> None:
+    source = tmp_path / "extra.re.c"
+    source.write_text("int extra(void) { return 3; }")
+    args = [str(firmware), str(source), "--codezipless"]
+    paths = {flag: tmp_path / flag.lstrip("-") for flag in ("-o", "-r", "-p", "--yolopatchstream")}
+    for flag, path in paths.items():
+        args.extend([flag, str(path)])
+        if flag == bad:
+            path.mkdir()
+        else:
+            path.write_text(flag)
+    assert recr.main(args) == 1
+    assert all(path.read_bytes() == flag.encode() for flag, path in paths.items() if flag != bad)
+    error = capsys.readouterr().err
+    assert str(paths[bad]) in error and "is a directory" in error
+
+
+@pytest.mark.parametrize("bad", [
+    "default", "missing", "symlink", "directory-link", "patch-dir-link", "fifo", "sticky", "sticky-link",
+])
+def test_output_preflight_before_input_processing(
+    firmware: Path, tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch, bad: str,
+) -> None:
+    args = [str(firmware), str(tmp_path / "extra.re.c")]
+    path = tmp_path / "image.bin.recr"
+    if bad == "default":
+        path.mkdir()
+    elif bad == "missing":
+        path = tmp_path / "missing" / "patch"
+        args.extend(["-p", str(path)])
+    elif bad == "patch-dir-link":
+        path = tmp_path / "patch"
+        path.symlink_to(tmp_path)
+        args.extend(["-p", str(path)])
+    elif bad in ("symlink", "directory-link"):
+        path = tmp_path / "receipt"
+        path.symlink_to("missing/../receipt.yaml" if bad == "symlink" else "absent/")
+        args.extend(["-r", str(path)])
+    elif bad == "fifo":
+        os.mkfifo(path)
+    else:
+        if bad == "sticky-link":
+            path.symlink_to("absent")
+        else:
+            path.touch()
+        tmp_path.chmod(0o1700)
+        monkeypatch.setattr(os, "geteuid", lambda: path.lstat().st_uid + 1)
+    monkeypatch.setattr(recr, "read_raw_input", lambda *a, **kw: pytest.fail("started processing the input"))
+    assert recr.main(args) == 1
+    assert str(path) in capsys.readouterr().err
+
+
+def test_output_replaces_patch_link_and_follows_receipt_link(firmware: Path, tmp_path: Path) -> None:
+    source = tmp_path / "extra.re.c"
+    source.write_text("int extra(void) { return 3; }")
+    patch, receipt = tmp_path / "patch", tmp_path / "receipt"
+    patch.symlink_to("old.patch")
+    receipt.symlink_to("new.yaml")
+    assert recr.main([str(firmware), str(source), "--codezipless", "-p", str(patch), "-r", str(receipt)]) == 0
+    assert patch.is_file() and not patch.is_symlink() and not (tmp_path / "old.patch").exists()
+    assert receipt.is_symlink() and yaml.safe_load((tmp_path / "new.yaml").read_text())["modified"]
+
+
+@pytest.mark.parametrize("flag", ["-o", "-r", "-p", "--yolopatchstream"])
+def test_output_permissions(
+    firmware: Path, tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch, flag: str,
+) -> None:
+    path = tmp_path / "dest" / "output"
+    path.parent.mkdir()
+    path.write_bytes(b"before")
+    # Model access denial even when running pytest as root.
+    denied = path if flag == "-r" else path.parent
+    access = os.access
+    monkeypatch.setattr(os, "access", lambda p, mode: False if p == denied and mode & os.W_OK else access(p, mode))
+    monkeypatch.setattr(recr, "read_raw_input", lambda *a, **kw: pytest.fail("started processing the input"))
+    assert recr.main([str(firmware), str(tmp_path / "extra.re.c"), flag, str(path)]) == 1
+    assert str(path) in capsys.readouterr().err
+    assert path.read_bytes() == b"before"
+
+
+@pytest.mark.parametrize("mode", ["--plan", "--requirements"])
+def test_reports_do_not_require_writable_outputs(firmware: Path, tmp_path: Path, mode: str) -> None:
+    source = tmp_path / "extra.re.c"
+    source.write_text("int extra(void) { return 3; }")
+    assert recr.main([mode, str(firmware), str(source), "--codezipless", "-p", str(tmp_path)]) == 0
+
+
 @pytest.mark.parametrize("size", [128, 1])
 def test_plan(firmware: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], size: int) -> None:
     doc = yaml.safe_load(firmware.read_text())

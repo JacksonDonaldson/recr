@@ -260,14 +260,27 @@ def _check_functions(
     return accepted
 
 
+@dataclass(frozen=True)
+class RawManifest:
+    binary: Path
+    document: dict
+
+    @classmethod
+    def load(cls, manifest: Path) -> RawManifest:
+        document = {"functions": {}, **load_document(manifest)}
+        path = document.get("binary")
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError(f"'binary' must name the raw image file in {manifest}")
+        return cls(manifest.parent / path, document)
+
+
 def read_raw_input(
-    manifest: Path, xml: Path | None = None, *, warn: Callable[[str, str], None] | None = None,
+    manifest: Path | RawManifest, xml: Path | None = None, *, warn: Callable[[str, str], None] | None = None,
     codezipless: bool = False, saved: SavedProgram | None = None,
 ) -> RawInput:
-    document = {"functions": {}, **load_document(manifest)}
-    path = document.get("binary")
-    if not isinstance(path, str) or not path.strip():
-        raise ValueError("'binary' must name the raw image file")
+    if isinstance(manifest, Path):
+        manifest = RawManifest.load(manifest)
+    document = manifest.document
     program = None
     if xml is None:
         parsed = parse_functions(document, mapped_offsets=True, allow_empty=True)
@@ -275,7 +288,7 @@ def read_raw_input(
         if document["functions"] != {}:
             raise ValueError("supply function records in either the manifest or the Ghidra XML export")
         if saved is not None:
-            saved.check_binary(manifest.parent / path)
+            saved.check_binary(manifest.binary)
             parsed = saved.parsed
         elif xml.suffix.lower() == ".xml" and xml.is_file():
             parsed, program = ghidra_xml.parse_with_program(str(xml))
@@ -298,7 +311,7 @@ def read_raw_input(
     file_regions, segments = _regions(document.get("regions"), address_limit)
     symbol_records = document.get("symbols", {})
     symbols = _symbols(symbol_records, address_limit)
-    binary = RawBinary(manifest.parent / path, file_regions, symbols)
+    binary = RawBinary(manifest.binary, file_regions, symbols)
     if not mapping:
         parsed = join_alignment_gaps(parsed, binary)
     points = document.get("entry_points", [])

@@ -750,6 +750,11 @@ compaction rewrites needed for placement. The output binary is still
 written. When a stream is requested the receipt records changed ranges
 under modified and leaves freed empty.
 
+Before building, recr checks that it can create or replace the binary
+and each requested patch stream, and create or write the receipt.
+It writes the files separately. If permissions change or the disk fills
+up during the build, some files may already have been updated.
+
 ### Stream layout
 
 The first section contains checksums and the second contains diffs.
