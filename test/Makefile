@@ -74,6 +74,21 @@ e2e-cortex-m3:
 e2e-aarch64:
 	$(PYTHON) $(CURDIR)/e2e/run_e2e.py --arch aarch64 $(COMPACTNESS_FLAGS)
 
+MIPS_ARCHES := mips32 mips32le mips64 mips64le
+MIPS_PCRE2 := $(addprefix e2e-,$(MIPS_ARCHES))
+.PHONY: e2e-mips e2e-recr-mips e2e-mips-pcre2 e2e-recr-mips-pcre2 $(MIPS_PCRE2)
+
+e2e-mips-pcre2: $(MIPS_PCRE2)
+
+$(MIPS_PCRE2):
+	$(PYTHON) $(CURDIR)/e2e/run_e2e.py --arch $(@:e2e-%=%) $(GPU_FLAGS) $(COMPACTNESS_FLAGS)
+
+e2e-recr-mips-pcre2:
+	$(PYTHON) $(CURDIR)/e2e/run_recr_pcre2.py $(foreach arch,$(MIPS_ARCHES),--arch $(arch)) $(GPU_FLAGS)
+
+e2e-mips e2e-recr-mips:
+	$(PYTHON) $(CURDIR)/e2e/run_powerpc.py --mips $(if $(filter e2e-recr-mips,$@),--recr) $(GPU_FLAGS) $(COMPACTNESS_FLAGS)
+
 e2e-powerpc:
 	$(PYTHON) $(CURDIR)/e2e/run_powerpc.py $(GPU_FLAGS) $(COMPACTNESS_FLAGS)
 

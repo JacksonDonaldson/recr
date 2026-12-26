@@ -52,11 +52,19 @@ void routes(void)
         graph(edges, seed * 147);
         for (u32 i = 0; i < N; ++i) {
             shortest(edges, i, dist);
+#ifdef __mips__
+            register long nr __asm__("$2") = sizeof(long) == 8 ? 5001 : 4004;
+            register long fd __asm__("$4") = 1;
+            register u32 *buf __asm__("$5") = dist;
+            register long size __asm__("$6") = sizeof(dist);
+            __asm__ volatile ("syscall" : "+r"(nr) : "r"(fd), "r"(buf), "r"(size) : "$7", "memory");
+#else
             register long nr __asm__("r0") = 4;
             register long fd __asm__("r3") = 1;
             register u32 *buf __asm__("r4") = dist;
             register long size __asm__("r5") = sizeof(dist);
             __asm__ volatile ("sc" : "+r"(fd) : "r"(nr), "r"(buf), "r"(size) : "memory", "cr0");
+#endif
         }
     }
 }

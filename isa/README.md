@@ -5,7 +5,7 @@ Read the rewriting constraints in [AGENTS.md](../AGENTS.md) and the normative
 `isa/__init__.py` so the CLI can select them.
 
 See the backend instruction inventories and rewriting limits.
-[x86-32](x86_32.md), [Cortex-M3](cortex_m3/README.md) [AArch64](aarch64/README.md), and [PowerPC](powerpc/README.md).
+[x86-32](x86_32.md), [Cortex-M3](cortex_m3/README.md) [AArch64](aarch64/README.md), [MIPS](mips/README.md), and [PowerPC](powerpc/README.md).
 
 ## Decoder implementation
 
@@ -19,9 +19,9 @@ See the backend instruction inventories and rewriting limits.
   malformed and truncated encodings, and relocation checks against an
   independent assembler where available. Judge parity by the instruction
   forms and behaviors exercised, regardless of how pytest groups the cases.
-- Maintain an explicit inventory of supported instruction forms and operand
-  variants. Check corpus coverage against the inventory and document any
-  exclusions.
+- Implement and test every instruction form in the requested ISA scope.
+  Complete the [manual coverage audit](#manual-coverage-audit) before
+  shipping a new backend.
 - Canonicalize registers at the parser/IR boundary according to `ir.md`.
   Keep a corpus-wide state-effect golden and hand-check representative cases.
   Derive expectations from independent tools or hand-computed cases.
@@ -46,6 +46,32 @@ See the backend instruction inventories and rewriting limits.
   and execution failures are test failures.
 - Add the failure-path test in the same change as the feature. A decoder change
   without malformed-input coverage is incomplete.
+
+### Manual coverage audit
+
+1. Before implementing the decoder, identify the requested ISA revisions,
+   modes and extensions. Cite the authoritative instruction manuals and
+   editions. Build a checked-in inventory from their instruction indexes
+   and encoding tables, independently of the decoder, assembler and
+   instructions observed in pcre2.
+2. Map each manual entry to its concrete forms and applicable targets.
+   Expand grouped formats, condition codes and operand variants. Include
+   privileged, system, floating-point and coprocessor instructions within
+   scope. Record aliases and explain any exclusions by reference to the
+   requested scope.
+3. Test at least one independently verified encoding of every form on each
+   applicable word size, ABI and byte order. If the default assembler lacks
+   a mnemonic, use another assembler or pin bytes verified against the
+   manual. Check full and flow-only decoding, state effects and relocation
+   behavior. Instructions that must stay fixed still need a successful
+   decode and a test that rejects moving them.
+4. Make the suite fail if a manual entry lacks a case or an in-scope form
+   fails to decode. Check the inventory against the manual entry and form
+   totals per target. Report missing and rejected forms by name. A skip,
+   expected failure or rejection test cannot satisfy positive coverage.
+
+See the [MIPS inventory](../test/isa/mips_manual.txt) and its
+[decoder tests](../test/isa/test_mips_manual.py) for an example.
 
 ### x86-64
 
@@ -240,12 +266,18 @@ Keep correctness checks mandatory regardless of the measured savings.
 
 ## End-to-end checks and coverage audits
 
-- Ship a runnable end-to-end workload for every new ISA. Use the x86-64 and
-  RV64 pcre2 checks as the baseline. Build and run a substantial workload on
-  the target hardware or a suitable emulator before and after rewriting,
-  compare its observable results, and verify the freed and modified ranges
-  against the receipt. Include a case that successfully outlines code.
-  Expose the check as a documented test target.
+- Ship and run a documented [pcre2 end-to-end test](../test/e2e/README.md)
+  for every new ISA, covering each supported word size, ABI and byte order.
+  Use the pinned release and the x86-64 and RV64 runners as the baseline.
+  Export functions with Ghidra, compact both `pcre2test` and `pcre2grep`,
+  and run the upstream suite and grep corpus on hardware or under emulation
+  before and after rewriting. Verify equivalent results, check the freed
+  and modified ranges against each receipt and record compactness minima
+  for each binary. For bare-metal targets, run the pinned pcre2 library
+  in firmware with the Cortex-M3 workload as the baseline.
+- Include a verified successful outline. A focused fixture can demonstrate
+  the rewrite alongside the required pcre2 test. Keep synthetic spare
+  functions out of the pcre2 compaction measurements.
 - When asked whether an ISA's tests match the x86-64 baseline, audit the
   coverage and close concrete test gaps in the same turn unless the user
   explicitly asks for an assessment only. Add the missing tests, run the

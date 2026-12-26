@@ -176,7 +176,7 @@ ISA contract:
         the body with no stack bias, followed by one matching return.
         Reject a relocation that changes any body bytes.
 
-        Cortex-M3, AArch64 and PowerPC allow this form in single-block
+        Cortex-M3, AArch64, MIPS and PowerPC allow this form in single-block
         functions with a supported SP-relative data access. The transfer
         leaves the stack pointer and link register unchanged. The same
         operations run in the same order, including any frame restore.
@@ -285,6 +285,24 @@ ISA contract:
         must neither read nor write X30. Every continuation must overwrite
         the old value before reading it or return through a different
         register.
+
+        On MIPS, a delayed transfer and its four-byte slot form one
+        eight-byte IR instruction. The continuation is PC + 8. Slot
+        effects are included conservatively, even for likely branches.
+        A separate scan includes possible external entries at PC + 4.
+        Original calls stay fixed. Synthesized JAL, J and JR transfers
+        use a NOP slot. JAL can borrow ra only when the old value is
+        dead on every path. J and JAL take their high bits from PC + 4,
+        so JumpRange.sources and destinations use the corresponding
+        256 MiB region. Conditional displacements use signed word offsets
+        from PC + 4. GPRs use full-width ABI names and zero has no state.
+        Each floating-point register has a canonical 64-bit state. Ordinary
+        O32 doubles alias an even/odd pair. N64 and FR=1-only operations
+        use individual registers. CP0 and CP2 each use one shared state.
+        Exception returns ERET and DERET are fixed four-byte RETs without
+        a delay slot. ERET also clears the reservation. All floating
+        condition codes and exception flags alias FCSR. Calls include
+        hard-float argument and caller-saved register effects.
 
         On PowerPC, BL writes LR without changing r1. Every continuation
         must overwrite LR before a read. The shared body ends in BLR.

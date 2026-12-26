@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 
 _MODULES = {
     "scan": ("checkAddresses", "scanPointers", "scanRiscv", "scanThumb", "scanA64", "decodeThumb", "decodeA64"),
+    "mips": ("decodeMips", "scanMips"),
     "powerpc": ("scanPointersBE", "decodePpc", "scanPpc"),
     "decode": ("decodeRange", "riscvStates"),
     "outline": ("intersections", "conflicts", "stackSlots", "linkLiveness"),

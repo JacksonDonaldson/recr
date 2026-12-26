@@ -46,6 +46,7 @@ writes the modified binary.
 | `isa/sleigher/` | Direct parser/interpreter for compiled SLEIGH `.sla` files |
 | `isa/x86_32.py`, `isa/x86_64/`, `isa/riscv/` | x86-32, x86-64, RV32, and RV64 backends with pinned SLEIGH specs |
 | `isa/cortex_m3/` | ARMv7-M Thumb-2 backend |
+| `isa/mips/` | Classic MIPS32 and MIPS64 backends |
 | `isa/powerpc/` | Classic PPC32 and PPC64 backends |
 | `isa/aarch64/` | Little-endian AArch64 backend |
 | `optimizers/function_remover.py` | Unreferenced-function removal |
@@ -183,7 +184,7 @@ Reuse the XML when only the hook source changes.
 
 ### Writing hooks
 
-`recr` compiles a C extension for an x86-32, x86-64, RV32, RV64, Cortex-M3, AArch64, or PowerPC ELF using a
+`recr` compiles a C extension for an x86-32, x86-64, RV32, RV64, Cortex-M3, AArch64, MIPS, or PowerPC ELF using a
 saved Ghidra program or typed XML export. On x86-64, RISC-V, and AArch64, both `codezip` and `recr` accept
 statically and dynamically linked executables, including PIE, and shared objects.
 They translate Ghidra's PIE image base to ELF link-time addresses, which are
@@ -535,6 +536,15 @@ and ordinary returns are eligible when they can be encoded at the trampoline.
 Recr rejects ELF branch protection properties and entry instructions that
 depend on their original execution context. The decoder supports Advanced
 SIMD. See the [AArch64 instruction inventory and rewriting limits](isa/aarch64/README.md).
+
+### MIPS
+
+Use `mips32` or `mips32le` for O32 and `mips64` or `mips64le` for N64.
+The `le` suffix selects little-endian. All four support static non-PIC
+ELF and raw images, callable originals and delay-slot-aware compaction.
+Scans default to the CPU. Use `--vulkan` for GPU acceleration. See the
+[MIPS inventory and ABI limits](isa/mips/README.md) for compiler examples
+and the eight-byte hook requirements.
 
 ### PowerPC
 

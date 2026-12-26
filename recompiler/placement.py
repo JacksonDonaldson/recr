@@ -16,7 +16,7 @@ from ir import Address, Instruction, InstructionType, JumpRange
 from isa.isa import ISA
 from isa.riscv.encoding import UPPER, relative_immediate
 from isa.x86_64 import X86ISA
-from recompiler import aarch64, arm, coff, powerpc, riscv
+from recompiler import aarch64, arm, coff, mips, powerpc, riscv
 from recompiler.growth import Growth
 from recompiler.target import PPC_MACHINES, X86_64, LoadTimeRelocationError, Target
 
@@ -146,6 +146,10 @@ class Object:
                     continue
                 if section.name in (".eh_frame", ".note.gnu.property"):
                     continue
+                if target.machine == "EM_MIPS" and section["sh_type"] in (
+                    "SHT_MIPS_ABIFLAGS", "SHT_MIPS_REGINFO", "SHT_MIPS_OPTIONS",
+                ):
+                    continue
                 if flags & 0x400 or section["sh_type"] not in ("SHT_PROGBITS", "SHT_NOBITS"):
                     raise ValueError(
                         f"unsupported loadable extension section {section.name!r} "
@@ -173,15 +177,23 @@ class Object:
                 if not isinstance(section, RelocationSection) or section["sh_info"] not in sections:
                     continue
                 explicit = section.is_RELA()
-                if not explicit and target.machine not in ("EM_ARM", "EM_386"):
+                if target.machine == "EM_MIPS" and explicit != (target.bits == 64):
+                    raise ValueError("MIPS requires O32 REL or N64 RELA relocations")
+                if not explicit and target.machine not in ("EM_ARM", "EM_386", "EM_MIPS"):
                     raise ValueError(f"extension relocations require explicit addends. Section {section.name!r} uses REL")
                 destination = sections[section["sh_info"]]
                 for entry in section.iter_relocations():
+                    if target.machine == "EM_MIPS" and target.bits == 64 and (
+                        entry["r_info_type2"] or entry["r_info_type3"] or entry["r_info_ssym"]
+                    ):
+                        raise ValueError(f"unsupported compound MIPS relocation in {section.name}")
                     kind = entry["r_info_type"]
                     if kind and not (target.machine == "EM_RISCV" and kind == riscv.RELAX):
                         offset = entry["r_offset"]
                         if explicit:
                             addend = entry["r_addend"]
+                        elif target.machine == "EM_MIPS":
+                            addend = 0  # Pair implicit addends after reading the section.
                         elif target.machine == "EM_386":
                             if offset + 4 > len(destination.data):
                                 raise ValueError(f"truncated i386 relocation field at {destination.name}+{offset:#x}")
@@ -191,6 +203,9 @@ class Object:
                         destination.relocations.append(Relocation(
                             offset, kind, _symbol(symtab.get_symbol(entry["r_info_sym"]), target), addend,
                         ))
+            if target.machine == "EM_MIPS" and target.bits == 32:
+                for destination in sections.values():
+                    mips.implicit_addends(destination, target)
             for index, entries in local_entries.items():
                 powerpc.use_local_entries(sections[index], entries, target)
         return cls(sections, symbols)
@@ -205,6 +220,8 @@ class Object:
 def _relocation_name(kind: int, target: Target) -> str:
     if target.pe_image_base is not None:
         return coff.relocation_name(kind)
+    if target.machine == "EM_MIPS":
+        return mips.relocation_name(kind)
     if target.machine in PPC_MACHINES:
         return powerpc.relocation_name(kind, target.bits)
     if target.machine == "EM_RISCV":
@@ -263,6 +280,9 @@ def validate_relocations(object_: Object, imports: dict[str, int], target: Targe
                 elif target.machine == "EM_ARM":
                     arm.validate_relocation(section, relocation)
                     continue
+                elif target.machine == "EM_MIPS":
+                    mips.validate(section, relocation, target)
+                    width, signed = {mips.ABS32: 4, mips.ABS64: 8}.get(relocation.kind), False
                 elif target.machine in PPC_MACHINES:
                     width, signed = powerpc.validate_relocation(section, relocation, target)
                 elif target.machine == "EM_AARCH64":
@@ -684,6 +704,8 @@ def place(
                     riscv.apply(object_, section, relocation, resolve, target.bits)
                 elif target.machine == "EM_ARM":
                     arm.apply(object_, section, relocation, imports, thumb_imports)
+                elif target.machine == "EM_MIPS":
+                    mips.apply(section, relocation, resolve, target)
                 elif target.machine in PPC_MACHINES:
                     powerpc.apply(section, relocation, resolve, target)
                 elif target.machine == "EM_AARCH64":

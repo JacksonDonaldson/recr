@@ -19,22 +19,24 @@ import yaml
 
 from run_e2e import (
     Layout, PCRE2_COMMIT, PROJECT_ROOT, X86_LAYOUT, Target, _checkout, _fail, _ghidra_export,
-    _git_head, _layout, _prepare_dirs, _read_receipt, _run, _target, _verify_codezipped, pcre2_cmake_flags,
+    _git_head, _layout, _prepare_dirs, _read_receipt, _run, _target, _verify_codezipped, mips_flags, pcre2_cmake_flags,
 )
 from binary.binary import Binary
 from binary.pe import GUARD_CF, GUARD_FUNCTION_TABLE, LOAD_CONFIG, GuardCF, PE
 from binary.permissions import format_permissions
 from binary.raw import RawBinary, Region
+from test import mips_toolchain
 
 HERE = Path(__file__).resolve().parent
 PE_CFG = "pe-x86_64-cfg"
 PE_DLLS = ("pe-x86_64-dll", PE_CFG)
 PE_ARCHES = ("pe-x86_64", "pe-x86_64-aslr", *PE_DLLS)
 ELF_ARCHES = ("x86_64", "x86", "riscv32", "riscv64", "cortex_m3", "aarch64")
-ARCHES = (*ELF_ARCHES, *PE_ARCHES)
+ARCHES = (*ELF_ARCHES, *mips_toolchain.TARGETS, *PE_ARCHES)
 ARM_FLAGS = ("-mcpu=cortex-m3", "-mthumb", "-mfloat-abi=soft", "-mpure-code")
 RV32_FLAGS = ("-march=rv32imafdc", "-mabi=ilp32d")
 QEMU_RUNNERS = {
+    **{arch: (f"{arch.upper()}_QEMU", f"qemu-{cpu}") for arch, cpu in mips_toolchain.TARGETS.items()},
     "x86": ("X86_QEMU", "qemu-i386"),
     "riscv32": ("RISCV32_QEMU", "qemu-riscv32"),
     "riscv64": ("RISCV64_QEMU", "qemu-riscv64"),
@@ -100,6 +102,7 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
     rv32 = arch == "riscv32"
     rv64 = arch == "riscv64"
     aarch64 = arch == "aarch64"
+    mips = arch in mips_toolchain.TARGETS
     pe = arch in PE_ARCHES
     if pe:
         compiler = shlex.split(os.environ.get("MINGW64_CC", "x86_64-w64-mingw32-gcc"))
@@ -113,6 +116,9 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
         compiler = shlex.split(os.environ.get("RISCV32_CC", "riscv64-linux-gnu-gcc"))
         target_flags = RV32_FLAGS
         cmake_compiler = [os.environ.get("ZIG", "zig"), "cc", "-target", "riscv32-linux-musl"]
+    elif mips:
+        compiler = cmake_compiler = mips_toolchain.compiler(arch)
+        target_flags = mips_flags(arch)
     elif x86:
         compiler = ["gcc"]
         target_flags = ("-m32",)
@@ -131,14 +137,16 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
         build_flags = (*flags, "-mno-relax", "-fno-stack-protector", "-fno-sanitize=all")
     elif aarch64 or x86:
         build_flags = (*flags, "-fno-stack-protector", "-fno-sanitize=all")
+    elif mips:
+        build_flags = (*build_flags, "-fno-stack-protector", "-fno-sanitize=all")
     options = []
-    if arm or rv32 or rv64 or aarch64 or pe or x86:
+    if arch != "x86_64":
         options += ["-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY"]
     if arm:
         options += ["-DCMAKE_SYSTEM_NAME=Generic"]
     elif pe:
         options += ["-DCMAKE_SYSTEM_NAME=Windows", "-DCMAKE_SYSTEM_PROCESSOR=x86_64"]
-    elif rv32 or rv64 or aarch64 or x86:
+    elif arch != "x86_64":
         options += ["-DCMAKE_SYSTEM_NAME=Linux", f"-DCMAKE_SYSTEM_PROCESSOR={arch}"]
     build = layout.root / "build"
     _run([
@@ -183,7 +191,7 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
             "-nostartfiles", "--specs=nosys.specs", f"-Wl,-T,{HERE / 'cortex_m3.ld'}",
             str(HERE / "recr_pcre2_cortex_io.c"),
         ]
-    elif rv32 or aarch64 or x86:
+    elif rv32 or aarch64 or x86 or mips:
         link += ["-static"]
         if x86 and Path(cmake_compiler[0]).name == "zig":
             link += ["-Wl,--image-base=0x8048000"]
@@ -220,7 +228,7 @@ def _source(arch: str) -> Layout:
     layout = _layout(f"recr-pcre2/{arch}")
     _prepare_dirs(layout)
     if not layout.source.exists():
-        for cached in (_layout("recr-pcre2/x86_64"), X86_LAYOUT):
+        for cached in (_layout(arch), _layout("recr-pcre2/x86_64"), X86_LAYOUT):
             if not (cached.source / ".git").is_dir() or _git_head(cached) != PCRE2_COMMIT:
                 continue
             _run([
@@ -259,7 +267,7 @@ def _typed_export(layout: Layout, binary: Path, arch: str, compiler: list[str],
     bias = 0x10000000 if pe else 0
     symbols = _pe_symbols(binary, compiler) if pe else _symbols(binary)
     path = layout.results / "pcre2test.typed.xml"
-    if arch in ("x86", "riscv32", "aarch64") or pe:
+    if arch in ("x86", "riscv32", "aarch64") or arch in mips_toolchain.TARGETS or pe:
         # Use exact symbol extents for the hooks and spares. This avoids
         # decompiling the several megabytes of statically linked Zig runtime.
         root = ET.Element("PROGRAM")
@@ -268,6 +276,9 @@ def _typed_export(layout: Layout, binary: Path, arch: str, compiler: list[str],
             "riscv32": "RISCV:LE:32:default:gcc",
             "aarch64": "AARCH64:LE:64:v8A:default",
         }.get(arch, "x86:LE:64:default:windows")
+        if arch in mips_toolchain.TARGETS:
+            endian = "LE" if arch.endswith("le") else "BE"
+            language = f"MIPS:{endian}:{arch[4:6]}:default:gcc"
         ET.SubElement(root, "PROCESSOR", LANGUAGE_PROVIDER=language)
         if pe:
             # Exercise exports analyzed at a different image base.
@@ -573,7 +584,8 @@ def _check(layout: Layout, arch: str, *, backend: str | None) -> None:
             _fail(f"{full} changed the upstream control output")
     _run_recr(layout, inputs, extension, output, receipt, backend=backend, log_name="recr.log", patch=patch)
     _verify_codezipped(binary, output, receipt)
-    _replay(binary, output, patch, receipt, 32 if arch in ("x86", "riscv32", "cortex_m3") else 64)
+    bits = 32 if arch in ("x86", "riscv32", "cortex_m3", "mips32", "mips32le") else 64
+    _replay(binary, output, patch, receipt, bits)
     if arch in PE_ARCHES:
         original, hooked = PE(binary), PE(output)
         relocatable = arch != "pe-x86_64"
@@ -713,7 +725,7 @@ def _check_raw(layout: Layout, binary: Path, compiler: list[str], extension: lis
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", choices=ARCHES, action="append",
-                        help="target to test (repeatable, defaults to the ELF targets)")
+                        help=f"target to test (repeatable, defaults to {', '.join(ELF_ARCHES)})")
     backends = parser.add_mutually_exclusive_group()
     for name in ("CUDA", "Vulkan"):
         backends.add_argument(f"--{name.lower()}", action="store_const", dest="backend", const=name.lower(),

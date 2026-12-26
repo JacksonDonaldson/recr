@@ -2,6 +2,8 @@
 #if defined(__arm__)
 .syntax unified
 .thumb
+#elif defined(__mips__)
+.set noreorder
 #endif
 
 .macro spare name, section, flags, count
@@ -18,6 +20,9 @@
     .endr
 #if defined(__arm__)
     bx lr
+#elif defined(__mips__)
+    jr $ra
+    nop
 #else
     ret
 #endif

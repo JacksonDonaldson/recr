@@ -10,7 +10,8 @@ make -C test e2e-outline-audit ARCH=ppc64le
 The [runner](audit_outlining.py) uses Zig and QEMU user mode. Set `ZIG`
 or the uppercased ISA name followed by `_QEMU` to override a tool.
 The emulator names are `qemu-i386`, `qemu-x86_64`, `qemu-arm`, `qemu-aarch64`,
-`qemu-riscv32`, `qemu-riscv64`, `qemu-ppc`, `qemu-ppc64` and `qemu-ppc64le`.
+`qemu-riscv32`, `qemu-riscv64`, `qemu-mips`, `qemu-mipsel`, `qemu-mips64`,
+`qemu-mips64el`, `qemu-ppc`, `qemu-ppc64` and `qemu-ppc64le`.
 The runner tries the static variants first. It writes sources, input and
 rewritten ELFs and `results.json` under `test/build/outline-audit/<isa>/`.
 After verifying the rewritten images, the audit checks the
@@ -51,7 +52,7 @@ runs Thumb code in QEMU user mode.
   must reach its assigned body and continuation. A tail branch must have
   a single target containing the exact original suffix. The runner checks fixed
   instructions, file size, and output words from three inputs under QEMU.
-  Fixed instructions include original x86-32, RISC-V and PowerPC calls, PowerPC
+  Fixed instructions include original x86-32, RISC-V, MIPS and PowerPC calls, PowerPC
   barriers and TOC setup, recursive ARM calls and ARM PC-relative data.
 - **C rewrites** count functions with any extraction out of nine C
   functions per target. Each set of three uses `-O2`, `-Os` or `-Os -fPIC`.
@@ -73,7 +74,7 @@ cases against regression. Extend it as additional families start passing.
 
 ## Results with RISC-V link selection
 
-Zig 0.17.1 built 1,008 measured functions. All nine rewritten images
+Zig 0.17.1 built 1,368 measured functions. All thirteen rewritten images
 reproduced the original outputs under QEMU.
 
 | Target | Full windows | Accepted | Unsafe intact | C rewrites | Net bytes |
@@ -84,14 +85,18 @@ reproduced the original outputs under QEMU.
 | riscv64 | 87/87 | 87 | 90/90 | 9/9 | 1,876 |
 | cortex_m3 | 39/39 | 39 | 42/42 | 7/9 | 746 |
 | aarch64 | 39/39 | 39 | 42/42 | 9/9 | 860 |
+| mips32 | 39/39 | 39 | 42/42 | 9/9 | 480 |
+| mips32le | 39/39 | 39 | 42/42 | 9/9 | 480 |
+| mips64 | 39/39 | 39 | 42/42 | 9/9 | 528 |
+| mips64le | 39/39 | 39 | 42/42 | 9/9 | 528 |
 | ppc32 | 39/39 | 39 | 42/42 | 6/9 | 732 |
 | ppc64 | 39/39 | 39 | 42/42 | 9/9 | 796 |
 | ppc64le | 39/39 | 39 | 42/42 | 9/9 | 796 |
 
-Of 1,002 functions in profitable matches, 574 were rewritten using 196
-shared bodies, saving 8,712 bytes. All 453 positive windows were extracted
-and all 474 unsafe windows stayed intact. The compiler scan identified 67
-candidates and all 67 were rewritten.
+Of 1,360 functions in profitable matches, 766 were rewritten using 260
+shared bodies, saving 10,728 bytes. All 609 positive windows were extracted
+and all 642 unsafe windows stayed intact. The compiler scan identified 103
+candidates and all 103 were rewritten.
 
 ### What changed
 

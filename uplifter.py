@@ -8,6 +8,7 @@ from functools import partial
 from itertools import chain
 from typing import TYPE_CHECKING, AbstractSet
 
+from binary.elf import reference_ranges
 from ir import (
     Address,
     AddressKind,
@@ -17,7 +18,7 @@ from ir import (
     InstructionType,
     Reference,
 )
-from isa import ISA, CortexM3ISA, RISCV32ISA, RISCV64ISA, create_isa
+from isa import ISA, CortexM3ISA, MIPS32ISA, RISCV32ISA, RISCV64ISA, create_isa
 from isa.riscv.call_targets import indirect_targets
 
 if TYPE_CHECKING:
@@ -193,6 +194,7 @@ class Uplifter:
                 if function.start_address < end
                 and start < function.start_address + function.length
             )
+        for start, end in reference_ranges(self.binary, preserved_ranges):
             protected.update(
                 owners[target]
                 for _, target in chain(
@@ -235,9 +237,14 @@ class Uplifter:
             for function in self.function_map.values():
                 for block in function.basic_blocks:
                     for instruction in block.instructions:
-                        if instruction.address not in entries:
-                            entries[instruction.address] = Address.absolute(instruction.address), function.incoming_references
-                            interior_owners[instruction.address] = function
+                        # A MIPS slot can also have a separate external entry.
+                        starts = (instruction.address,)
+                        if isinstance(self.isa, MIPS32ISA) and instruction.length == 8:
+                            starts = (instruction.address, instruction.address + 4)
+                        for address in starts:
+                            if address not in entries:
+                                entries[address] = Address.absolute(address), function.incoming_references
+                                interior_owners[address] = function
         targets = frozenset(entries)
         # ELF loader metadata covers rebased pointers into function bodies.
         # Searching the raw image for those small offsets finds unrelated data.
@@ -247,8 +254,7 @@ class Uplifter:
             inputs = self.isa.movt_inputs(self.binary, tuple(self.function_map.values()), thumb_entries)
             address_references = partial(self.isa.iter_address_references, movt_inputs=inputs)
         seen: dict[int, set[Reference]] = {}
-        for start, size in sorted(self.binary.mapped_ranges()):
-            end = start + size
+        for start, end in sorted(reference_ranges(self.binary)):
             for address, target in chain(
                 self.isa.iter_pointer_references(self.binary, start, end, pointer_targets),
                 address_references(self.binary, start, end, targets),

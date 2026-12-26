@@ -58,13 +58,14 @@ def test_accelerated_recr_requires_identical_outputs(
 
 
 @pytest.mark.parametrize(("arch", "selector"), [
+    ("mips32", "~3"), ("mips64le", "~3"),
     ("x86", "~3"), ("riscv32", "~3"), ("aarch64", "~3"),
     ("x86_64", ""), ("riscv64", ""),
 ])
 def test_only_musl_skips_run_test_french_locale(
     arch: str, selector: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("AARCH64_CC", raising=False)
+    monkeypatch.delenv(f"{arch.upper()}_CC", raising=False)
     monkeypatch.setattr(run_e2e, "BUILD_ROOT", tmp_path)
     layout = run_e2e._layout(arch)
     (layout.source / "testdata").mkdir(parents=True)
@@ -149,3 +150,21 @@ def test_pe_export_resolves_get_last_error_from_the_iat(
         "extern __attribute__((dllimport)) unsigned long GetLastError(void);"
     )
     assert "GetLastError" not in read_ghidra_exports(xml, [], [], target).declarations
+
+@pytest.mark.parametrize("arch,cpu,abi", [
+    ("mips32", "mips", "musleabihf"), ("mips32le", "mipsel", "musleabihf"),
+    ("mips64", "mips64", "muslabi64"), ("mips64le", "mips64el", "muslabi64"),
+])
+def test_mips_pcre2_targets(arch, cpu, abi, monkeypatch):
+    monkeypatch.delenv(f"{arch.upper()}_CC", raising=False)
+    monkeypatch.setenv("ZIG", "zig")
+    monkeypatch.setenv(f"{arch.upper()}_QEMU", f"/bin/qemu-{cpu}")
+    target = run_e2e._target(arch)
+    assert target.compiler == f"zig cc -target {cpu}-linux-{abi}"
+    assert target.runner == run_recr_pcre2._runner(arch) == f"/bin/qemu-{cpu}"
+    assert target.real_name("pcre2grep") == f"pcre2grep.{arch}"
+    assert target.configure_host == f"{cpu}-linux-musl"
+    assert "-static" in target.ldflags
+    assert not any(flag.startswith("-Wl,-T,") for flag in target.ldflags)
+    assert ("-Wl,--image-base=0x1000000" in target.ldflags) == ("32" in arch)
+    assert {"-mno-abicalls", "-fno-pic", "-G0", f"-march={arch[:6]}r2"} <= set(target.cflags)

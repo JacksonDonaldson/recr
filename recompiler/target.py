@@ -9,6 +9,7 @@ from elftools.elf.elffile import ELFFile
 
 from isa.aarch64 import encoding as a64
 from isa.cortex_m3 import encoding as thumb
+from isa.mips import encoding as mips
 from isa.powerpc import encoding as ppc
 from isa.riscv.encoding import JUMP
 
@@ -35,12 +36,15 @@ class Target:
 
     @property
     def byteorder(self) -> str:
-        return "big" if self.isa in ("ppc32", "ppc64") else "little"
+        return "big" if self.isa in ("ppc32", "ppc64", "mips32", "mips64") else "little"
 
     @property
     def compiler(self) -> str:
         if self.pe_image_base is not None:
             return "x86_64-w64-mingw32-gcc"
+        if self.machine == "EM_MIPS":
+            triple = "mips" + ("64" if self.bits == 64 else "") + ("el" if self.byteorder == "little" else "")
+            return triple + ("-linux-gnuabi64-gcc" if self.bits == 64 else "-linux-gnu-gcc")
         return {
             "EM_PPC": "powerpc-linux-gnu-gcc",
             "EM_PPC64": "powerpc64le-linux-gnu-gcc" if self.byteorder == "little" else "powerpc64-linux-gnu-gcc",
@@ -60,6 +64,8 @@ class Target:
 
     @property
     def jump_size(self) -> int:
+        if self.machine == "EM_MIPS":
+            return 8
         return 5 if self.machine in X86_MACHINES else 4
 
     @property
@@ -76,6 +82,8 @@ class Target:
             return ("-mcpu=cortex-m3", "-mthumb", "-mfloat-abi=soft", "-ffreestanding")
         if self.machine == "EM_AARCH64":
             return ("-ffreestanding", "-mno-outline-atomics")
+        if self.machine == "EM_MIPS":
+            return (f"-march={self.march}", f"-mabi={self.bits}", "-mno-abicalls", "-G0", "-ffreestanding")
         if self.machine == "EM_PPC":
             return ("-m32", "-ffreestanding")
         if self.machine == "EM_PPC64":
@@ -94,6 +102,8 @@ class Target:
             or elf.elfclass != self.bits or elf.little_endian != (self.byteorder == "little")
         ):
             return False
+        if self.machine == "EM_MIPS":
+            return _mips_abi(elf) and elf.header.e_flags >> 28 <= self.flags >> 28
         if self.machine in PPC_MACHINES:
             return elf.header.e_flags == self.flags
         if self.machine in X86_MACHINES:
@@ -106,6 +116,8 @@ class Target:
         return flags & 14 == self.flags & 14 and (self.compressed or not flags & 1)
 
     def jump(self, source: int, destination: int) -> bytes:
+        if self.machine == "EM_MIPS":
+            return mips.encode(2 << 26, source, destination, self.bits).to_bytes(4, self.byteorder) + bytes(4)
         if self.machine in PPC_MACHINES:
             return ppc.encode(0x48000000, source, destination, self.bits).to_bytes(4, self.byteorder)
         if self.machine == "EM_AARCH64":
@@ -144,6 +156,10 @@ class Target:
             if size % 4:
                 raise ValueError(f"cannot emit {size} bytes of AArch64 hook padding")
             return a64.NOP * (size // 4)
+        if self.machine == "EM_MIPS":
+            if size % 4:
+                raise ValueError(f"cannot emit {size} bytes of MIPS hook padding")
+            return bytes(size)
         if self.machine in PPC_MACHINES:
             if size % 4:
                 raise ValueError(f"cannot emit {size} bytes of PowerPC hook padding")
@@ -157,6 +173,10 @@ class Target:
 X86_32 = Target("x86", "EM_386", 32)
 X86_64 = Target("x86_64", "EM_X86_64", 64)
 CORTEX_M3 = Target("cortex_m3", "EM_ARM", 32, 0x05000200)
+MIPS_TARGETS = {
+    name: Target(name, "EM_MIPS", bits, 0x70001000 if bits == 32 else 0x80000000, f"mips{bits}r2")
+    for bits in (32, 64) for name in (f"mips{bits}", f"mips{bits}le")
+}
 PPC32 = Target("ppc32", "EM_PPC", 32)
 PPC64 = Target("ppc64", "EM_PPC64", 64, 2)
 PPC64LE = Target("ppc64le", "EM_PPC64", 64, 2)
@@ -187,6 +207,8 @@ def _is_armv7m(elf: ELFFile) -> bool:
 
 def raw_target(isa: str, riscv: object) -> Target:
     """Select an extension ABI for an image with no executable header."""
+    if isa in MIPS_TARGETS:
+        return MIPS_TARGETS[isa]
     if isa in PPC_TARGETS:
         return PPC_TARGETS[isa]
     if isa == X86_32.isa:
@@ -232,7 +254,33 @@ def powerpc_target(elf: ELFFile, *, compaction: bool = False) -> Target:
     raise ValueError(f"unsupported PowerPC ELF class, byte order or ABI flags ({flags:#x})")
 
 
+def _mips_abi(elf: ELFFile) -> bool:
+    flags = elf.header.e_flags
+    # NOREORDER and CPIC are also emitted for direct non-PIC calls.
+    if flags & ~0xf0001005 or flags >> 28 not in ((5, 7) if elf.elfclass == 32 else (6, 8)):
+        return False
+    if elf.elfclass == 64 and flags & 0x1000:
+        return False
+    section = elf.get_section_by_name(".MIPS.abiflags")
+    if section is None:
+        return True
+    data = section.data()
+    return (len(data) == 24 and data[:2] == bytes(2) and data[2] == elf.elfclass
+            and data[3] == (1 if flags >> 28 < 7 else 2)
+            and data[4] == elf.elfclass // 32 and data[7] in (0, 1, 5)
+            and data[8:16] == bytes(8))
+
+
 def executable_target(elf: ELFFile) -> Target:
+    if elf.header.e_machine == "EM_MIPS":
+        if elf.header.e_type != "ET_EXEC" or any(elf.iter_segments("PT_DYNAMIC")):
+            raise ValueError("MIPS requires a static non-PIE executable")
+        if not _mips_abi(elf):
+            raise ValueError(f"unsupported MIPS ISA or ABI flags {elf.header.e_flags:#x}. Expected O32 or N64")
+        target = MIPS_TARGETS[f"mips{elf.elfclass}" + ("le" if elf.little_endian else "")]
+        if elf.header.e_flags >> 28 < 7:
+            return replace(target, flags=elf.header.e_flags, march=f"mips{elf.elfclass}")
+        return target
     if elf.header.e_machine in PPC_MACHINES:
         return powerpc_target(elf)
     pie = elf.header.e_type == "ET_DYN"

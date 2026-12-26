@@ -28,6 +28,7 @@ from ir import (
     Reference,
     StateSpace,
 )
+from isa.mips import MIPS32ISA
 from isa.riscv import RISCV32ISA, RISCV64ISA
 
 if TYPE_CHECKING:
@@ -588,6 +589,7 @@ def _find_indexed_matches(index: _InstructionIndex, isa: ISA) -> Iterator[BasicB
         and len(index.lengths) <= 1 << 24
         and max(index.lengths.values(), default=0) <= 255
         and row_count + 1 + sum(map(len, index.signatures)) < 1 << 31
+        and (not isinstance(isa, MIPS32ISA) or gpu.backend_name() == "vulkan")
         and gpu.available()
     )
     if not use_gpu:
@@ -1387,7 +1389,7 @@ def _prepare_window_conflicts(
     """Compute reusable dependencies for blocks considered by many matches."""
     import gpu
 
-    if len(matches) < 64 or not gpu.available():
+    if len(matches) < 64 or (isinstance(isa, MIPS32ISA) and gpu.backend_name() != "vulkan") or not gpu.available():
         return {}
     eligible = [position for position, block in enumerate(index.blocks) if 8 <= len(block.instructions) <= 64]
     if sum(match.block_count for match in matches) >= 16 * len(index.blocks):

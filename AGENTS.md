@@ -59,7 +59,7 @@ When in doubt, be conservative: reject an optimization rather than risk changing
 | `ir.py` | IR data model |
 | `cache.py` | Shared on-disk cache root for the CUDA build and SLA parse |
 | `uplifter.py` | Bytes → instructions → basic blocks → CFG |
-| `isa/` | ISA interface, SLEIGH support, and x86, RISC-V, Cortex-M3, AArch64, and PowerPC backends |
+| `isa/` | ISA interface, SLEIGH support, and x86, RISC-V, Cortex-M3, AArch64, MIPS, and PowerPC backends |
 | `gpu/` | Optional CUDA and Vulkan backends for range scans and outline matching |
 | `optimizers/` | Function removal and outlining |
 | `binary/` | ELF, PE, and raw binary access |
@@ -78,9 +78,13 @@ Run the listed end-to-end targets with `make -C test <target>`.
 | Little-endian RV64 ELF and raw | Same as RV32 | Same hook and placement limits as RV32. | `e2e-riscv`, `e2e-recr` |
 | Cortex-M3 soft-float ELF and raw | Function removal and LR-safe Thumb outlining, optional CUDA or Vulkan | Thumb B.W hooks require contiguous extension sections. Direct branches and returns can be relocated. Calls, indirect branches, and IT blocks are rejected in entry windows. | `e2e-cortex-m3`, `e2e-recr` |
 | Little-endian AArch64 LP64 ELF and raw | Function removal and X30-safe A64 outlining, optional CUDA or Vulkan | A64 B hooks require contiguous extension sections. Direct branches and returns can be relocated. GNU branch protection properties and context-dependent entry instructions are rejected. | `e2e-aarch64`, `e2e-recr ARCH=aarch64` |
+| MIPS32 O32 and MIPS64 N64, both byte orders, static non-PIC ELF and raw | Classic integer, floating-point, privileged and coprocessor decoding, function removal and link-safe outlining with indivisible delay slots, optional Vulkan | Eight-byte J and NOP hooks, contiguous sections, direct transfers within the PC + 4 region. | `e2e-mips-pcre2`, `e2e-recr-mips-pcre2`, `e2e-mips`, `e2e-recr-mips` |
 | Big-endian PPC32 and either byte order PPC64, static non-PIE ELF and raw | Function removal and LR-safe outlining around fixed calls and synchronization barriers, optional Vulkan. ELFv2 supports verified eight-byte TOC setup. Big-endian ELFv1 descriptors preserve code. | System V PPC32 and ELFv2 PPC64. Four-byte B hooks, contiguous extension sections, no new TOC. | `e2e-powerpc`, `e2e-recr-powerpc` |
 | AMD64 PE32+ EXE and DLL | Function removal outside protected loader and unwind ranges | Unsigned native images, including classic CFG and leaf IAT thunks. COFF sections and replacement tables require contiguous space. CFG extensions use Windows-targeted Clang. | `e2e-recr-pe`, `e2e-recr-pe-cfg` |
 
+- ELF reference scans skip validated plain `.eh_frame` records. Records
+  with personality pointers, exception data or DWARF expressions are
+  still scanned. Unwind coverage continues to constrain outlining.
 - x86-64, RISC-V, and AArch64 support dynamic ELF executables, PIE, and shared
   objects. Extension fixups requiring new loader relocations are rejected.
 - After attempting reclaimed space, recr can add ELF or PE sections for
@@ -89,7 +93,7 @@ Run the listed end-to-end targets with `make -C test <target>`.
   requesting patch streams keep a fixed image size.
 - The `--vulkan` and `--cuda` options require a device scan on fresh
   compaction and check availability on cache hits. Overlapping ELF mappings
-  require scalar scans. PowerPC accepts `--vulkan` and rejects `--cuda`.
+  require scalar scans. MIPS and PowerPC accept `--vulkan` and reject `--cuda`.
   `--codezipless` excludes both options.
 - Recr allocates trampolines only for originals imported by the extension.
   With compaction enabled, recr reuses contiguous replacement bodies
@@ -128,7 +132,7 @@ Run the listed end-to-end targets with `make -C test <target>`.
 - Cortex-M3 and AArch64 can outline around recursive BLs to the entry
   and ADRs targeting addresses outside the function. Both stay at their
   original PCs. Calls into the function interior exclude it from outlining.
-- Cortex-M3, AArch64 and PowerPC can share identical endings containing
+- Cortex-M3, AArch64, MIPS and PowerPC can share identical endings containing
   selected stack loads and stores in single-block functions. A non-linking
   branch preserves the original stack and link registers.
 - `e2e-outline-audit` measures CPU outlining by function family on all
@@ -223,6 +227,13 @@ prerelease. The Cortex-M3 tests use GCC and GNU binutils from the
 The AArch64 tests use Zig and QEMU user mode (`qemu-aarch64-static` or
 `qemu-aarch64`). Set `AARCH64_CC` to use a different cross-compiler or
 `AARCH64_QEMU` to override the emulator.
+
+MIPS tests use Zig and QEMU user mode for mips, mipsel, mips64 and
+mips64el. Set `MIPS_AS=mips64-linux-gnu-as` to assemble the entire manual
+corpus with GNU binutils. Run `make -C test e2e-mips-pcre2 VULKAN=1` for pinned pcre2
+compaction and `make -C test e2e-recr-mips-pcre2 VULKAN=1` for the matcher
+hooks. The separate `e2e-mips` and `e2e-recr-mips` graph tests check shared
+outline calls and a hook from a headless Ghidra export.
 
 PowerPC tests need Zig, QEMU user mode for ppc, ppc64 and ppc64le, and
 `powerpc64-linux-gnu-as` and `powerpc64-linux-gnu-ld` for ELFv1. Run

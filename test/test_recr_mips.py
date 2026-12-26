@@ -1,0 +1,641 @@
+"""MIPS export selection, compaction, placement and original calls."""
+
+from __future__ import annotations
+
+import shlex
+import xml.etree.ElementTree as ET
+
+from elftools.elf.elffile import ELFFile
+import pytest
+import yaml
+
+from binary.binary import Binary
+import codezip
+from input_parser import ParseError, parse_re_file
+from isa import create_isa
+from parsers import ghidra_xml
+from recr import main
+from recompiler.exports import read_exports
+from recompiler.placement import Fragment, Relocation, Section, Symbol
+from recompiler.raw import read_raw_input
+from recompiler.target import MIPS_TARGETS
+from test.mips_toolchain import TARGETS, build, compiler, run
+from test.test_recr import _apply_patchstream
+
+
+_PROGRAM = r"""
+.macro begin name
+.global \name
+.type \name,@function
+\name:
+.endm
+.macro end name
+.size \name, . - \name
+.endm
+
+.option pic0
+begin _start
+    STACK $sp,$sp,-32
+    jal transform
+    addiu $4,$zero,3
+    la $25, indirect
+    jalr $25
+    move $4,$2
+    move $4,$2
+    li $2,EXIT
+    syscall
+    b .
+    nop
+end _start
+
+begin transform
+    addiu $2,$4,5
+    sll $2,$2,1
+    jr $ra
+    addiu $2,$2,1
+end transform
+
+begin indirect
+    jr $ra
+    addiu $2,$4,2
+end indirect
+
+.p2align 12
+begin spare
+    .rept 128
+    nop
+    .endr
+    jr $ra
+    nop
+end spare
+"""
+
+
+@pytest.fixture(params=TARGETS)
+def firmware(request, tmp_path):
+    return _firmware(tmp_path, request.param)
+
+
+def _firmware(tmp_path, isa, extra="", *, program=_PROGRAM):
+    wide = "64" in isa
+    program = (program + extra).replace("STACK", "daddiu" if wide else "addiu").replace("EXIT", "5058" if wide else "4001")
+    elf = build(tmp_path, isa, program.replace(" la ", " dla " if wide else " la "), "fixture.elf", "-Wl,-e,_start")
+    xml, raw, manifest = (tmp_path / x for x in ("functions.xml", "image.bin", "image.yaml"))
+    width, order = isa[4:6], "LE" if isa.endswith("le") else "BE"
+    root = ET.Element("PROGRAM")
+    ET.SubElement(root, "PROCESSOR", NAME="MIPS", LANGUAGE_PROVIDER=f"MIPS:{order}:{width}:default:gcc",
+                  ENDIAN="little" if order == "LE" else "big")
+    functions = ET.SubElement(root, "FUNCTIONS")
+    records = {}
+    with elf.open("rb") as stream:
+        image = ELFFile(stream)
+        text = image.get_section_by_name(".text")
+        raw.write_bytes(text.data())
+        base, offset = text["sh_addr"], text["sh_offset"]
+        for name in ("_start", "transform", "indirect", "spare"):
+            symbol, = image.get_section_by_name(".symtab").get_symbol_by_name(name)
+            start, size = symbol["st_value"], symbol["st_size"]
+            records[name] = {"start_address": start, "length": size}
+            node = ET.SubElement(functions, "FUNCTION", NAME=name, ENTRY_POINT=f"{start:x}")
+            ET.SubElement(node, "ADDRESS_RANGE", START=f"{start:x}", END=f"{start + size - 1:x}")
+            if name == "transform":
+                records[name]["declaration"] = "int transform(int value);"
+                ET.SubElement(node, "TYPEINFO_CMT").text = "int transform(int value)"
+                ET.SubElement(node, "RETURN_TYPE", DATATYPE="int")
+                ET.SubElement(node, "REGISTER_VAR", NAME="value", DATATYPE="int", REGISTER="a0")
+    ET.ElementTree(root).write(xml)
+    manifest.write_text(yaml.safe_dump({
+        "isa": isa, "binary": raw.name, "functions": records, "entry_points": [base],
+        "regions": [{"start_address": base, "file_offset": 0, "length": raw.stat().st_size}],
+    }))
+    return isa, elf, xml, manifest, records, offset
+
+
+def test_codezip_mips(firmware, tmp_path):
+    isa, elf, xml, _, records, _ = firmware
+    assert run(isa, elf) == 19
+    parsed = parse_re_file(str(xml))
+    assert parsed.isa == isa
+    target = read_exports(elf, xml, parsed.functions).target
+    assert target == MIPS_TARGETS[isa]
+    output, receipt = tmp_path / "out", tmp_path / "receipt.yaml"
+    assert codezip.main([str(elf), str(xml), "-o", str(output), "-r", str(receipt)]) == 0
+    assert run(isa, output) == 19
+    assert output.stat().st_size == elf.stat().st_size
+    freed = yaml.safe_load(receipt.read_text())["freed"]
+    assert [(r["address"], r["length"]) for r in freed] == [
+        (records["spare"]["start_address"], records["spare"]["length"])
+    ]
+
+
+@pytest.mark.parametrize("firmware", ["mips32"], indirect=True)
+def test_mips_rejects_required_cuda(firmware, tmp_path, capsys):
+    name, _, _, manifest, _, _ = firmware
+    source, output, receipt = (tmp_path / part for part in ("test.re.c", "out", "receipt.yaml"))
+    source.write_text("int @transform(int value) { return value + 1; }")
+    output.write_bytes(b"existing image")
+    receipt.write_bytes(b"existing receipt")
+    assert main([str(manifest), str(source), "--cuda", "--cc", shlex.join(compiler(name)),
+                 "-o", str(output), "-r", str(receipt)]) == 1
+    assert "MIPS compaction does not support --cuda" in capsys.readouterr().err
+    assert output.read_bytes() == b"existing image"
+    assert receipt.read_bytes() == b"existing receipt"
+
+
+@pytest.mark.parametrize("mode", ["elf", "raw", "codezipless"])
+def test_hook_original(firmware, mode, tmp_path):
+    isa, elf, xml, manifest, records, offset = firmware
+    source, output = tmp_path / "test.re.c", tmp_path / "out"
+    source.write_text("int @transform(int value) { return transform(value) + 7; }")
+    args = [str(elf), str(xml)] if mode == "elf" else [str(manifest)]
+    if mode == "codezipless":
+        doc = yaml.safe_load(manifest.read_text())
+        spare = records["spare"]
+        doc["freed"] = [{"address": spare["start_address"], "length": spare["length"], "permissions": "rx"}]
+        manifest.write_text(yaml.safe_dump(doc))
+        args.append("--codezipless")
+    patch = tmp_path / "stream"
+    assert main([*args, str(source), "--cc", shlex.join(compiler(isa)), "-o", str(output), "-p", str(patch)]) == 0
+    original = Binary(elf) if mode == "elf" else read_raw_input(manifest).binary
+    assert _apply_patchstream(original, patch.read_bytes(), "I" if "32" in isa else "Q") == output.read_bytes()
+    executable = output
+    if mode != "elf":
+        data = bytearray(elf.read_bytes())
+        assert output.stat().st_size == (tmp_path / "image.bin").stat().st_size
+        data[offset:offset + output.stat().st_size] = output.read_bytes()
+        executable = tmp_path / "raw.elf"
+        executable.write_bytes(data)
+        executable.chmod(0o755)
+    assert executable.stat().st_size == elf.stat().st_size
+    assert run(isa, executable) == 26
+
+
+
+@pytest.mark.parametrize("language,order", [
+    ("MIPS:BE:32:16e", "big"), ("MIPS:LE:64:micro", "little"), ("MIPS:LE:32:R6", "little"),
+    ("MIPS:BE:64:64-32addr", "big"), ("MIPS:BE:32:default", "little"), ("MIPS:BE:32:default:eabi", "big"),
+])
+def test_unsupported_export(tmp_path, language, order):
+    xml = tmp_path / "unsupported.xml"
+    xml.write_text(f'<PROGRAM><PROCESSOR NAME="MIPS" LANGUAGE_PROVIDER="{language}" ENDIAN="{order}"/></PROGRAM>')
+    assert not ghidra_xml.is_supported(str(xml))
+    with pytest.raises(ParseError, match="MIPS"):
+        parse_re_file(str(xml))
+
+
+def test_reject_flags(firmware, tmp_path, capsys):
+    name, elf, xml, _, _, _ = firmware
+    isa = create_isa(name)
+    source, output, receipt = (tmp_path / part for part in ("test.re.c", "out", "receipt"))
+    source.write_text("int @transform(int value) { return value + 1; }")
+    args = [str(elf), str(xml), str(source), "--cc", shlex.join(compiler(name)), "-o", str(output), "-r", str(receipt)]
+    assert main(args) == 0
+    saved = output.read_bytes(), receipt.read_bytes()
+    data = bytearray(elf.read_bytes())
+    off = 36 if isa.bits == 32 else 48
+    flags = int.from_bytes(data[off:off + 4], isa.byteorder)
+    for flag in (0x20, 0x02000000, 0x04000000, 0x2, 0x2000):
+        data[off:off + 4] = (flags | flag).to_bytes(4, isa.byteorder)
+        elf.write_bytes(data)
+        assert main(args) == 1
+        assert "MIPS ISA or ABI flags" in capsys.readouterr().err
+        assert (output.read_bytes(), receipt.read_bytes()) == saved
+
+
+def test_raw_jump_region(firmware, tmp_path, capsys):
+    name, _, _, manifest, records, _ = firmware
+    source, output, receipt = (tmp_path / part for part in ("test.re.c", "out", "receipt"))
+    source.write_text("int @transform(int value) { return value + 1; }")
+    doc = yaml.safe_load(manifest.read_text())
+    spare = records["spare"]
+    region, = doc["regions"]
+    region["length"] = spare["start_address"] - region["start_address"]
+    doc["functions"].pop("spare")
+    doc["regions"].append({"file_offset": region["length"], "start_address": 0, "length": spare["length"]})
+    doc["freed"] = [{"address": 0, "length": spare["length"], "permissions": "rx"}]
+    args = [str(manifest), str(source), "--codezipless", "--cc", shlex.join(compiler(name)),
+            "-o", str(output), "-r", str(receipt)]
+    for address in (0xffffff0, 0x10000000):
+        doc["regions"][-1]["start_address"] = doc["freed"][0]["address"] = address
+        manifest.write_text(yaml.safe_dump(doc))
+        if address == 0xffffff0:
+            assert main(args) == 0
+            saved = output.read_bytes(), receipt.read_bytes()
+        else:
+            assert main(args) == 1
+            assert "insufficient cleared space" in capsys.readouterr().err
+            assert (output.read_bytes(), receipt.read_bytes()) == saved
+
+
+@pytest.mark.parametrize("fault,diagnostic", [
+    ("slot", "may start in a MIPS delay slot"), ("call", "cannot move MIPS"), ("slot-target", "entry window"),
+    ("privileged", "cannot move MIPS"), ("reservation", "cannot move MIPS"), ("truncated", "extends past the function end"),
+])
+def test_unsafe_hook(firmware, tmp_path, capsys, fault, diagnostic):
+    name, _, _, manifest, records, _ = firmware
+    isa = create_isa(name)
+    source, output, receipt = (tmp_path / part for part in ("test.re.c", "out", "receipt"))
+    source.write_text("int @transform(int value) { return value + 1; }")
+    path = tmp_path / "image.bin"
+    data = bytearray(path.read_bytes())
+    base = records["_start"]["start_address"]
+    entry = records["transform"]["start_address"]
+    off = entry - base
+
+    def write(address: int, word: int) -> None:
+        data[address:address + 4] = word.to_bytes(4, isa.byteorder)
+
+    if fault == "slot":
+        # The preceding transfer is outside the metadata. Only the hook
+        # entry check can detect that its slot overlaps this function.
+        doc = yaml.safe_load(manifest.read_text())
+        doc["functions"].pop("_start")
+        manifest.write_text(yaml.safe_dump(doc))
+        write(off - 4, 0x03e00008)
+    elif fault == "call":
+        write(off, 0x0c000000 | (entry >> 2))
+    elif fault == "privileged":
+        write(off, 0x41626000)  # DI $2
+    elif fault == "reservation":
+        write(off, 0xc0820000)
+    elif fault == "slot-target":
+        write(4, 0x0c000000 | ((entry + 4) >> 2))
+    else:
+        doc = yaml.safe_load(manifest.read_text())
+        doc["functions"]["transform"]["length"] = 12
+        manifest.write_text(yaml.safe_dump(doc))
+    path.write_bytes(data)
+    output.write_bytes(b"saved")
+    receipt.write_bytes(b"previous")
+    assert main([str(manifest), str(source), "--cc", shlex.join(compiler(name)),
+                 "-o", str(output), "-r", str(receipt)]) == 1
+    assert diagnostic in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == (b"saved", b"previous")
+
+
+@pytest.mark.parametrize("name", TARGETS)
+def test_static_relocations(name):
+    from recompiler import mips
+
+    target = MIPS_TARGETS[name]
+    order = target.byteorder
+    wide = target.bits == 64
+    symbol = Symbol("data", "SHN_UNDEF", 0)
+    base = 0x1234abcd80008000 if wide else 0x12348000
+    fields = [(mips.HI, 0x3c020000), (mips.LO, 0x24420000)]
+    if wide:
+        fields += [(mips.HIGHER, 0x64420000), (mips.HIGHEST, 0x3c020000)]
+    data = b"".join(w.to_bytes(4, order) for _, w in fields) + bytes(8)
+    section = Section(".text", data, 6, 4, fragments=[Fragment(0x1000, bytearray(data))])
+    section.relocations = [Relocation(i * 4, kind, symbol, 0) for i, (kind, _) in enumerate(fields)]
+    for item in section.relocations:
+        mips.apply(section, item, lambda s, a: base + a, target)
+    words = [int.from_bytes(section.fragments[0].data[i:i+4], order) for i in range(0, len(fields)*4, 4)]
+    assert words == ([0x3c028001, 0x24428000, 0x6442abce, 0x3c021235] if wide else [0x3c021235, 0x24428000])
+    item = Relocation(len(fields) * 4, mips.ABS64 if wide else mips.ABS32, symbol, 0)
+    mips.apply(section, item, lambda s, a: base, target)
+    assert section.fragments[0].data[item.offset:item.offset+target.bits//8] == base.to_bytes(target.bits//8, order)
+    for offset, kind in ((1, 5), (0, 4), (len(data)-1, 2), (0, 9), (0, 6)):
+        with pytest.raises(ValueError):
+            mips.validate(section, Relocation(offset, kind, symbol, 0), target)
+    unaligned = Section(".text", b"!" + data, 6, 1)
+    with pytest.raises(ValueError, match="word-aligned"):
+        mips.validate(unaligned, Relocation(1, mips.HI, symbol, 0), target)
+    with pytest.raises(ValueError, match="word-aligned"):
+        mips.validate(Section(".data", data, 3, 4), Relocation(0, mips.HI, symbol, 0), target)
+    if not wide:
+        section.relocations = [Relocation(0, 5, symbol, 0)]
+        with pytest.raises(ValueError, match="unpaired"):
+            mips.implicit_addends(section, target)
+
+
+def test_slot_reference_protects_function(firmware, tmp_path):
+    name, elf, xml, _, records, _ = firmware
+    image = Binary(elf)
+    isa = create_isa(name)
+    spare = records["spare"]
+    slot = spare["start_address"] + spare["length"] - 4
+    address = records["_start"]["start_address"] + 4
+    image.write(address, (0x0c000000 | (slot >> 2)).to_bytes(4, isa.byteorder))
+    elf.write_bytes(image.image_bytes())
+    output, receipt = tmp_path / "out", tmp_path / "receipt"
+    assert codezip.main([str(elf), str(xml), "-o", str(output), "-r", str(receipt)]) == 0
+    assert all(r["address"] != spare["start_address"] for r in yaml.safe_load(receipt.read_text())["freed"])
+
+
+@pytest.mark.parametrize("name", TARGETS)
+@pytest.mark.parametrize("taken", [True, False])
+def test_fp_branch_trampoline(name, taken, tmp_path):
+    # Set FCC0 immediately before the call. The integer hook and its jump
+    # to the trampoline must leave the FP operands and condition intact.
+    program = _PROGRAM.replace("    jal transform", f"""
+    li $4,3
+    mtc1 $4,$f0
+    cvt.d.w $f2,$f0
+    add.d $f4,$f2,$f2
+    c.eq.d $f2,{"$f2" if taken else "$f4"}
+    jal transform""")
+    start = program.index("begin transform")
+    end = program.index("end transform")
+    program = program[:start] + """begin transform
+    bc1tl 1f
+    add.d $f2,$f2,$f2
+    add.d $f2,$f2,$f4
+1:
+    trunc.w.d $f0,$f2
+    jr $ra
+    mfc1 $2,$f0
+""" + program[end:]
+    _, elf, xml, _, _, _ = _firmware(tmp_path, name, program=program)
+    expected = 8 if taken else 11
+    assert run(name, elf) == expected
+    source, output = tmp_path / "hook.re.c", tmp_path / "out"
+    source.write_text("int @transform(int x) { return transform(x) + 7; }")
+    assert main([str(elf), str(xml), str(source), "--cc", shlex.join(compiler(name)), "-o", str(output)]) == 0
+    assert run(name, output) == expected + 7
+
+
+def test_original_with_slot(firmware, tmp_path):
+    name, elf, xml, _, records, _ = firmware
+    image = Binary(elf)
+    isa = create_isa(name)
+    start = records["transform"]["start_address"]
+    # An entry branch with useful work in its slot must relocate as a unit.
+    data = (0x10000001, 0x24820005, 0x03e00008, 0x00021040)
+    image.write(start, b"".join(w.to_bytes(4, isa.byteorder) for w in data))
+    elf.write_bytes(image.image_bytes())
+    assert run(name, elf) == 18
+    source, output = tmp_path / "hook.re.c", tmp_path / "out"
+    source.write_text("int @transform(int x) { return transform(x) + 7; }")
+    assert main([str(elf), str(xml), str(source), "--cc", shlex.join(compiler(name)), "-o", str(output)]) == 0
+    assert run(name, output) == 25
+
+
+@pytest.mark.parametrize("offset", [0, 4])
+@pytest.mark.parametrize("mode", ["direct", "movt", "cop1x"])
+def test_self_read_in_entry(firmware, tmp_path, capsys, offset, mode):
+    name, _, _, manifest, records, _ = firmware
+    order = create_isa(name).byteorder
+    source, output = tmp_path / "hook.re.c", tmp_path / "out"
+    source.write_text("int @transform(int x) { return transform(x); }")
+    entry = records["transform"]["start_address"]
+    pos = entry - records["_start"]["start_address"]
+    image = tmp_path / "image.bin"
+    data = bytearray(image.read_bytes())
+    low = (entry + offset) & 0xffff
+    load = (0x8c420000 | low, 0x03e00008, 0)
+    if mode == "movt":  # movt a0,v0,fcc0 / jr ra / lw v0,lo(a0)
+        load = (0x00412001, 0x03e00008, 0x8c820000 | low)
+    elif mode == "cop1x":  # ori a0,zero,lo / jr ra / lwxc1 f0,a0(v0)
+        load = (0x34040000 | low, 0x03e00008, 0x4c440000)
+    words = (0x3c020000 | (entry >> 16), *load)
+    data[pos:pos+16] = b"".join(word.to_bytes(4, order) for word in words)
+    image.write_bytes(data)
+    assert main([str(manifest), str(source), "--cc", shlex.join(compiler(name)), "-o", str(output)]) == 1
+    assert "entry window" in capsys.readouterr().err
+    assert not output.exists()
+
+
+def test_pic_original(firmware, tmp_path, capsys):
+    name, _, _, manifest, records, _ = firmware
+    source, output = tmp_path / "hook.re.c", tmp_path / "out"
+    source.write_text("int @transform(int x) { return transform(x); }")
+    pos = records["transform"]["start_address"] - records["_start"]["start_address"]
+    image = tmp_path / "image.bin"
+    data = bytearray(image.read_bytes())
+    isa = create_isa(name)
+    word = 0x0059e021 if isa.bits == 32 else 0x0039082d
+    data[pos+4:pos+8] = word.to_bytes(4, isa.byteorder)
+    image.write_bytes(data)
+    assert main([str(manifest), str(source), "--cc", shlex.join(compiler(name)), "-o", str(output)]) == 1
+    assert "$t9" in capsys.readouterr().err
+    assert not output.exists()
+
+
+def test_annulled_slot_address(firmware, tmp_path):
+    name, elf, xml, _, records, _ = firmware
+    image = Binary(elf)
+    isa = create_isa(name)
+    entry = records["_start"]["start_address"]
+    target = records["spare"]["start_address"]
+    high = 0x3c190000 | (target >> 16)
+    words = [high, 0x50800004, high + 1, 0x27390000 | (target & 0xffff), 0x0320f809, 0, 0x03e00008, 0]
+    image.write(entry, b"".join(w.to_bytes(4, isa.byteorder) for w in words))
+    elf.write_bytes(image.image_bytes())
+    tree = ET.parse(xml)
+    tree.find("./FUNCTIONS/FUNCTION/ADDRESS_RANGE").set("END", f"{entry+31:x}")
+    tree.write(xml)
+    output, receipt = tmp_path / "out", tmp_path / "receipt"
+    assert codezip.main([str(elf), str(xml), "-o", str(output), "-r", str(receipt)]) == 0
+    assert all(r["address"] != target for r in yaml.safe_load(receipt.read_text())["freed"])
+    assert (entry+12, target) in isa.iter_address_references(image, entry, entry+32, {target})
+
+
+def test_n64_truncated_high_pair():
+    from recompiler import mips
+
+    section = Section(".text", bytes.fromhex("3c02000064420000"), 6, 4,
+                      fragments=[Fragment(0x1000, bytearray(8))])
+    symbol = Symbol("data", "SHN_UNDEF", 0)
+    section.relocations = [Relocation(0, mips.HI, symbol, 0), Relocation(4, mips.LO, symbol, 0)]
+    with pytest.raises(ValueError, match="N64"):
+        mips.apply(section, section.relocations[0], lambda s, a: 0x100001234, MIPS_TARGETS["mips64"])
+
+
+def test_implicit_high_carry():
+    from recompiler import mips
+
+    target = MIPS_TARGETS["mips32"]
+    symbol = Symbol("data", "SHN_UNDEF", 0)
+    section = Section(".text", bytes.fromhex("3c0100013c02000224218000"), 6, 4)
+    section.relocations = [Relocation(i*4, kind, symbol, 0) for i, kind in enumerate((5, 5, 6))]
+    mips.implicit_addends(section, target)
+    assert [r.addend for r in section.relocations] == [0x8000, 0x18000, -0x8000]
+    section.fragments.append(Fragment(0x1000, bytearray(section.data)))
+    for item in section.relocations:
+        mips.apply(section, item, lambda s, a: 0x18000 + a, target)
+    assert section.fragments[0].data.hex() == "3c0100023c02000324210000"
+
+
+def test_relocation_reach():
+    from recompiler import mips
+
+    target = MIPS_TARGETS["mips32"]
+    symbol = Symbol("data", "SHN_UNDEF", 0)
+    section = Section(".text", bytes.fromhex("0c00000000000000"), 6, 4)
+    section.fragments.append(Fragment(0x1000, bytearray(section.data)))
+    for value in (0x10000000, 1, -4, 1 << 32):
+        with pytest.raises(ValueError):
+            mips.apply(section, Relocation(0, 4, symbol, 0), lambda s, a: value, target)
+    for value in (-1, 1 << 32):
+        with pytest.raises(ValueError, match="address space"):
+            mips.apply(section, Relocation(0, 2, symbol, 0), lambda s, a: value, target)
+
+
+def test_hook_data_fixups(firmware, tmp_path):
+    name, elf, xml, _, _, _ = firmware
+    source, output = tmp_path / "data.re.c", tmp_path / "out"
+    source.write_text("""
+        volatile int values[] = {42, 7};
+        volatile int *volatile delta = &values[1];
+        int @transform(int x) { return transform(x) + *delta; }
+    """)
+    assert main([str(elf), str(xml), str(source), "--cc", shlex.join(compiler(name)), "-o", str(output)]) == 0
+    assert run(name, output) == 26
+
+
+@pytest.mark.parametrize("name", TARGETS)
+def test_address_scan_data_segment(name, tmp_path):
+    # The same words can occur in large constant tables. Absolute pointers
+    # there must remain visible even though the tables do not execute.
+    elf = build(tmp_path, name, """
+.global _start
+_start:
+    lui $2,0x40
+    addiu $2,$2,32
+    jr $ra
+    nop
+.section .rodata
+table:
+    .word 0x3c020040,0x24420020,0x00400020
+""", "table.elf", "-Wl,-e,_start")
+    image = Binary(elf)
+    with elf.open("rb") as stream:
+        linked = ELFFile(stream)
+        code = linked.get_section_by_name(".text")["sh_addr"]
+        table = linked.get_section_by_name(".rodata")["sh_addr"]
+    isa = create_isa(name)
+    targets = {0x400020}
+    assert list(isa.iter_address_references(image, code, code + 8, targets)) == [(code + 4, 0x400020)]
+    assert not list(isa.iter_address_references(image, table, table + 12, targets))
+    assert (table + 8, 0x400020) in isa.iter_pointer_references(image, table, table + 12, targets)
+
+
+def test_pcre2_decodes_coprocessor_function(firmware, tmp_path, monkeypatch, capsys):
+    import sys
+    from test.e2e import codezip_mips
+
+    name, elf, xml, _, records, _ = firmware
+    spare = records["spare"]
+    start, size = spare["start_address"], spare["length"]
+    image = Binary(elf)
+    image.write(start, (0x44020000).to_bytes(4, create_isa(name).byteorder))
+    elf.write_bytes(image.image_bytes())
+    output, receipt = tmp_path / "out", tmp_path / "receipt"
+    monkeypatch.setattr(sys, "argv", ["codezip_mips", str(elf), str(xml), "-o", str(output), "-r", str(receipt)])
+    assert codezip_mips.main() == 0
+    assert Binary(output).read(start, size) == bytes([255]) * size
+    assert [r["address"] for r in yaml.safe_load(receipt.read_text())["freed"]] == [start]
+    saved = output.read_bytes(), receipt.read_bytes()
+
+    # A reserved low bit in the same MFC1 must reach the decoder, too.
+    image.write(start, (0x44020001).to_bytes(4, create_isa(name).byteorder))
+    elf.write_bytes(image.image_bytes())
+    assert codezip_mips.main() == 1
+    assert "0x44020001" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == saved
+
+
+def test_musl_address_recovery(firmware, monkeypatch):
+    name, elf, _, _, records, _ = firmware
+    isa = create_isa(name)
+    image = Binary(elf)
+    gp = image.symbol_address("_gp")
+    monkeypatch.setattr(image, "symbol_address", lambda name: None)
+    assert gp is not None and gp == image.mips_gp
+    width = isa.pointer_size
+    start = records["spare"]["start_address"]
+    target = records["transform"]["start_address"]
+    ra = start + 8
+    literals = (ra - gp, target - gp, -gp)
+    jump = 0x04110004 if width == 4 else 0x04110007
+    image.write(start, jump.to_bytes(4, isa.byteorder) + bytes(4) + b"".join(
+        (v & isa.mask).to_bytes(width, isa.byteorder) for v in literals
+    ))
+    end = ra + 3 * width
+    assert (ra + width, target) in isa.iter_address_references(image, start, end, {target})
+    assert (ra + width * 2, 0) in isa.iter_address_references(image, start, end, {0})
+
+    # A local GOT page address with a negative low half, as in musl vsnprintf.
+    with elf.open("rb") as stream:
+        section = ELFFile(stream).get_section_by_name(".got")
+        slot = section["sh_addr"]
+    assert -32768 <= slot - gp < 0
+    image.write(slot, (target + 32768).to_bytes(width, isa.byteorder))
+    load = (0x8f820000 if width == 4 else 0xdf820000) | ((slot - gp) & 0xffff)
+    add = 0x24428000 if width == 4 else 0x64428000
+    for prefix in (0, 0x03e00008):
+        image.write(start, b"".join(w.to_bytes(4, isa.byteorder) for w in (prefix, load, add)))
+        assert (start + 8, target) in isa.iter_address_references(image, start, start + 12, {target})
+
+
+@pytest.mark.parametrize("delta", [-4, 0])
+def test_got_page_reference_protects_function(firmware, tmp_path, delta):
+    name, elf, xml, _, records, _ = firmware
+    isa = create_isa(name)
+    image = Binary(elf)
+    start = records["_start"]["start_address"]
+    spare = records["spare"]["start_address"]
+    with elf.open("rb") as stream:
+        slot = ELFFile(stream).get_section_by_name(".got")["sh_addr"]
+    image.write(slot, (spare + delta + 32768).to_bytes(isa.pointer_size, isa.byteorder))
+    load = (0x8f820000 if isa.bits == 32 else 0xdf820000) | ((slot - image.mips_gp) & 0xffff)
+    add = 0x24428000 if isa.bits == 32 else 0x64428000
+    image.write(start, b"".join(w.to_bytes(4, isa.byteorder) for w in (load, add)))
+    elf.write_bytes(image.image_bytes())
+    output, receipt = tmp_path / "out", tmp_path / "receipt"
+    assert codezip.main([str(elf), str(xml), "-o", str(output), "-r", str(receipt)]) == 0
+    freed = yaml.safe_load(receipt.read_text())["freed"]
+    assert any(r["address"] == spare for r in freed) == (delta == -4)
+    assert Binary(output).read(spare, 4) == (b"\xff" * 4 if delta else image.read(spare, 4))
+
+
+def test_missing_gp_record(firmware, monkeypatch):
+    name, elf, *_ = firmware
+    image = Binary(elf)
+    expected = image.symbol_address("_gp")
+    assert expected is not None
+    data = bytearray(elf.read_bytes())
+    with elf.open("rb") as stream:
+        linked = ELFFile(stream)
+        if "32" in name:
+            # A missing reginfo section leaves only the linker symbol.
+            data = data.replace(b".reginfo\0", b".unknown\0")
+        else:
+            # An incomplete option must not read into the next record.
+            options = linked.get_section_by_name(".MIPS.options")
+            data[options["sh_offset"] + 1] = 0
+    elf.write_bytes(data)
+    assert Binary(elf).mips_gp == expected
+    stripped = Binary(elf)
+    monkeypatch.setattr(stripped, "symbol_address", lambda name: None)
+    assert stripped.mips_gp is None
+
+
+@pytest.mark.parametrize("name", TARGETS)
+def test_extended_user_code(name: str, tmp_path: Path) -> None:
+    # Keep the fixed operations after the two relocated entry instructions.
+    body = """
+    pref 0,0($sp)
+    teqi $2,0
+"""
+    if "64" in name:
+        body += """
+    daddiu $sp,$sp,-16
+    sd $2,0($sp)
+    li $5,3
+    luxc1 $f0,$5($sp)
+    dmtc1 $zero,$f2
+    suxc1 $f2,$5($sp)
+    ld $2,0($sp)
+    dmfc1 $5,$f0
+    daddu $2,$2,$5
+    daddiu $sp,$sp,16
+"""
+    program = _PROGRAM.replace("    sll $2,$2,1\n", "    sll $2,$2,1\n" + body)
+    _, elf, xml, _, _, _ = _firmware(tmp_path, name, program=program)
+    assert run(name, elf) == 19
+    source, output = tmp_path / "test.re.c", tmp_path / "out"
+    source.write_text("int @transform(int value) { return transform(value) + 7; }")
+    assert main([str(elf), str(xml), str(source), "--cc", shlex.join(compiler(name)), "-o", str(output)]) == 0
+    assert run(name, output) == 26

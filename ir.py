@@ -70,7 +70,10 @@ class StateSpace:
     Registers are canonical (sub-registers map to their parent), all flags are
     one state space, and memory is conservatively aliased until an alias
     analysis exists. On PowerPC64, scalar floating-point views alias their
-    full VSX registers and all condition fields share CR.
+    full VSX registers and all condition fields share CR. MIPS floating
+    conditions share FCSR. MIPS FPR state covers the full 64-bit register.
+    O32 scalar doubles cover an aligned pair. FR=1-only operations name
+    individual registers. CP0 and CP2 each use one shared state.
     """
 
     kind: StateSpaceKind
@@ -96,6 +99,9 @@ class InstructionType(Enum):
 @dataclass
 class Instruction:
     """A single decoded machine instruction with its own mutable state and flows.
+
+    A delayed MIPS transfer owns its delay slot in the same instruction.
+    Length and state effects include both words, with a continuation at PC + 8.
 
     An ISA can allow outlining around a context-dependent instruction when
     its context is preserved, as with a PowerPC call kept at its original PC.

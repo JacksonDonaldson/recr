@@ -19,8 +19,7 @@ import struct
 import sys
 from typing import TypedDict
 
-from elftools.common.exceptions import DWARFError, ELFError
-from elftools.dwarf.callframe import FDE
+from elftools.common.exceptions import ELFError
 from elftools.elf.elffile import ELFFile
 from elftools.elf.sections import SymbolTableSection
 
@@ -34,7 +33,7 @@ from diagnostics import (
 from gpu import BackendError, fail_on_fallback, prepare as prepare_cuda
 from input_parser import ParseError, parse_re_file
 from ir import Address, FreeSpace, Function
-from isa import ISA_REGISTRY
+from isa import ISA_REGISTRY, MIPS32ISA
 from isa.powerpc import PPC64ISA
 from isa.powerpc.encoding import toc_prologue
 from optimizers import function_remover, outliner
@@ -42,7 +41,7 @@ from parsers.alignment import join_alignment_gaps
 from parsers.base import ParseResult
 from recompiler.aarch64 import has_branch_protection
 from recompiler.target import (
-    AARCH64, CORTEX_M3, PPC_MACHINES, PPC_TARGETS, X86_32, executable_target, powerpc_target,
+    AARCH64, CORTEX_M3, MIPS_TARGETS, PPC_MACHINES, PPC_TARGETS, X86_32, executable_target, powerpc_target,
 )
 from uplifter import FunctionExtentError, FunctionFallthroughError, Uplifter
 
@@ -79,23 +78,6 @@ def _has_arm_unwind(elf: ELFFile) -> bool:
             indexes.append(section.data())
     return any(len(data) % 8 or any(recipe != 1 for _, recipe in struct.iter_unpack("<II", data))
                for data in indexes)
-
-
-def _dwarf_unwind_ranges(elf: ELFFile) -> list[tuple[int, int]] | None:
-    section = elf.get_section_by_name(".eh_frame")
-    if section is None:
-        # A stripped section table can still leave runtime CFI discoverable.
-        return None if any(elf.iter_segments("PT_GNU_EH_FRAME")) else []
-    if not section["sh_flags"] & 2:  # SHF_ALLOC
-        return []
-    try:
-        entries = elf.get_dwarf_info(follow_links=False).EH_CFI_entries()
-    except (DWARFError, ELFError, ValueError, struct.error):
-        return None
-    return [
-        (entry["initial_location"], entry["initial_location"] + entry["address_range"])
-        for entry in entries if isinstance(entry, FDE) and entry["address_range"]
-    ]
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -253,7 +235,7 @@ def run_pipeline(
     scan_interior = isinstance(binary, PE) or isinstance(binary, ELF) and binary.position_independent
     # Moving Windows code requires updating its unwind and exception ranges.
     outline_image = not isinstance(binary, PE)
-    unwind_ranges: list[tuple[int, int]] = []
+    unwind_ranges: Sequence[tuple[int, int]] = ()
     if isinstance(binary, (ELF, PE)):
         try:
             if isinstance(binary, PE):
@@ -290,7 +272,12 @@ def run_pipeline(
     local_entries: dict[int, int] = {}
     thumb_entries = set(parsed.thumb_entry_points)
     fixed_target = None
-    if isa_name in PPC_TARGETS or isinstance(binary, ELF) and binary.machine in PPC_MACHINES:
+    if isa_name in MIPS_TARGETS or isinstance(binary, ELF) and binary.machine == "EM_MIPS":
+        fixed_target = MIPS_TARGETS.get(isa_name)
+        if fixed_target is None or isinstance(binary, ELF) and binary.machine != fixed_target.machine:
+            diagnostics.error("MIPS ELF machine and selected ISA %r disagree", isa_name)
+            return 1
+    elif isa_name in PPC_TARGETS or isinstance(binary, ELF) and binary.machine in PPC_MACHINES:
         fixed_target = PPC_TARGETS.get(isa_name)
         if fixed_target is None or isinstance(binary, ELF) and binary.machine != fixed_target.machine:
             diagnostics.error("PowerPC ELF machine and selected ISA %r disagree", isa_name)
@@ -326,8 +313,8 @@ def run_pipeline(
                 if fixed_target == CORTEX_M3 and _has_arm_unwind(elf):
                     outline_image = False
                     LOGGER.info("skipping Thumb outlining for an ELF with EHABI unwind recipes")
-                if fixed_target in (AARCH64, X86_32) or binary.machine in PPC_MACHINES:
-                    unwind = _dwarf_unwind_ranges(elf)
+                if fixed_target in (AARCH64, X86_32) or binary.machine in ("EM_MIPS", *PPC_MACHINES):
+                    unwind = binary.unwind_info.coverage
                     outline_image = unwind is not None and (fixed_target != AARCH64 or not has_branch_protection(elf))
                     unwind_ranges = unwind or []
             for function in parsed.functions:
@@ -351,10 +338,11 @@ def run_pipeline(
         diagnostics.error("x86-32 mappings must fit in the 32-bit address space")
         return 1
 
-    if isa_name in PPC_TARGETS:
+    if isa_name in PPC_TARGETS or isa_name in MIPS_TARGETS:
         limit = 1 << fixed_target.bits
         if any(start < 0 or start + size > limit for start, size in binary.mapped_ranges()):
-            diagnostics.error("PowerPC mappings must fit in the %d-bit address space", fixed_target.bits)
+            arch = "MIPS" if isa_name in MIPS_TARGETS else "PowerPC"
+            diagnostics.error("%s mappings must fit in the %d-bit address space", arch, fixed_target.bits)
             return 1
     elif parsed.functions and isa_name in ISA_REGISTRY and ISA_REGISTRY[isa_name].supports_outlining:
         prepare_cuda()
@@ -382,6 +370,8 @@ def run_pipeline(
             fallthrough_targets.add(end)
         else:
             functions.append(function)
+    if isinstance(uplifter.isa, MIPS32ISA):
+        protected_entries |= {f.start_address for f in functions if uplifter.isa.in_delay_slot(binary, f.start_address)}
     uplifter.isa.prepare_disassembly(binary, functions)
     failures = 0
     rejected_ranges: list[tuple[int, int]] = []

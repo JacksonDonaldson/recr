@@ -192,6 +192,22 @@ def processor_isa(processor: Mapping[str, str]) -> str:
 
     name = (processor.get("NAME") or "").lower()
     address_model = (processor.get("ADDRESS_MODEL") or "").lower()
+    if (parts and parts[0] == "MIPS") or (not parts and name == "mips"):
+        endian = (processor.get("ENDIAN") or "").lower()
+        if parts:
+            if len(parts) < 4 or parts[3] != "DEFAULT" or parts[4:] not in ([], ["DEFAULT"], ["GCC"]):
+                raise ParseError(f"unsupported MIPS processor {language!r}")
+            order = {"BE": "big", "LE": "little"}.get(parts[1])
+            width = parts[2]
+            if endian and endian != order:
+                raise ParseError(f"inconsistent MIPS endianness for {language!r}")
+        else:
+            order = endian
+            width = address_model.removesuffix("-bit")
+        if width in ("32", "64") and order in ("little", "big"):
+            return f"mips{width}" + ("le" if order == "little" else "")
+        raise ParseError(f"unsupported MIPS processor {language or address_model!r}")
+
     if (parts and parts[0] == "POWERPC") or (not parts and name == "powerpc"):
         endian = (processor.get("ENDIAN") or "").lower()
         if parts:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
 from functools import cached_property, lru_cache
 import io
@@ -16,6 +17,7 @@ from elftools.elf.sections import SymbolTableSection
 
 from binary.binary import Binary, LoaderMetadata
 from binary.permissions import PermissionRange
+from binary.unwind import UnwindInfo, read_unwind_info
 from parsers.base import ParseResult
 
 
@@ -236,6 +238,11 @@ class ELF(Binary):
                 return segment
         return None
 
+    @cached_property
+    def unwind_info(self) -> UnwindInfo:
+        with io.BytesIO(self._data) as stream:
+            return read_unwind_info(ELFFile(stream))
+
     def mapped_ranges(self) -> list[tuple[int, int]]:
         return [
             (segment.virtual_address, segment.memory_size)
@@ -275,6 +282,28 @@ class ELF(Binary):
 
     def image_revision(self) -> int:
         return self._revision
+
+    @cached_property
+    def mips_gp(self) -> int | None:
+        """Read the static global pointer even when the symbol table was stripped."""
+        with io.BytesIO(self._data) as stream:
+            elf = ELFFile(stream)
+            order = "little" if elf.little_endian else "big"
+            reginfo = elf.get_section_by_name(".reginfo")
+            if reginfo is not None and reginfo["sh_size"] == 24:
+                return int.from_bytes(reginfo.data()[20:], order)
+            options = elf.get_section_by_name(".MIPS.options")
+            if options is not None:
+                data = options.data()
+                offset = 0
+                while offset + 8 <= len(data):
+                    kind, size = data[offset:offset + 2]
+                    if size < 8 or offset + size > len(data):
+                        break
+                    if kind == 1 and size == 40:  # ODK_REGINFO with Elf64_RegInfo
+                        return int.from_bytes(data[offset + 32:offset + 40], order)
+                    offset += size
+        return self.symbol_address("_gp")
 
     @cached_property
     def ppc64_local_entries(self) -> dict[int, int]:
@@ -380,6 +409,7 @@ class ELF(Binary):
         start = segment.file_offset + offset
         self._data[start : start + len(data)] = data
         self._revision += 1
+        self.__dict__.pop("unwind_info", None)
 
     def write_to_disk(self, path: str | Path) -> None:
         """Apply metadata fixups and write the in-memory image to ``path``.
@@ -391,3 +421,21 @@ class ELF(Binary):
         output = Path(path)
         output.write_bytes(bytes(self._data))
         shutil.copymode(self.path, output)
+
+
+def reference_ranges(
+    image: Binary, ranges: Iterable[tuple[int, int]] | None = None,
+) -> Iterator[tuple[int, int]]:
+    """Yield half-open scan ranges without plain ELF unwind records."""
+    if ranges is None:
+        ranges = ((base, base + size) for base, size in image.mapped_ranges())
+    skip = image.unwind_info.plain_records if isinstance(image, ELF) else ()
+    for start, end in ranges:
+        for lo, hi in skip:
+            if end <= lo:
+                break
+            if start < lo:
+                yield start, lo
+            start = max(start, hi)
+        if start < end:
+            yield start, end

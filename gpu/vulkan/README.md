@@ -31,6 +31,7 @@ The validity map distinguishes zero-filled storage from unmapped bytes.
 | Module | Work |
 | --- | --- |
 | `scan.slang` | Address windows, pointer scans, RISC-V, Thumb and AArch64 flow candidates, Thumb and AArch64 decode |
+| `mips.slang` | MIPS32 and MIPS64 word classification and branch candidates for both byte orders |
 | `powerpc.slang` | Big-endian pointers, PowerPC word classification and flow candidates for both byte orders |
 | `decode.slang` | x86 flow decode and RISC-V scalar effects using the SLEIGH interpreter in `sleigh.slang` |
 | `outline.slang` | Signature intersections, instruction dependencies, x86 stack slots and RISC-V link liveness |
@@ -53,6 +54,7 @@ python -m gpu.vulkan.build
 python -m gpu.vulkan.build --check
 python -m pytest -q test/gpu --gpu-backend=vulkan
 make -C test e2e-recr VULKAN=1
+make -C test e2e-recr-mips VULKAN=1
 make -C test e2e-recr-powerpc VULKAN=1
 ```
 

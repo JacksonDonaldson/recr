@@ -46,8 +46,8 @@ tests, respectively.
 | Headless exports | [Ghidra 12.2](https://github.com/NationalSecurityAgency/ghidra/releases/tag/Ghidra_12.2_build) and a full JDK 25, including `javac`. |
 | RV32 and RV64 | RISC-V GNU binutils for both XLENs, cross GCC, an RV64 glibc sysroot with development files and loader, and Zig for the static RV32 musl workload. |
 | Cortex-M3 | `arm-none-eabi` GCC, assembler, linker, objdump and newlib with `nosys.specs`. The firmware workloads run in Unicorn. |
-| AArch64 and PowerPC | Zig with cross-target support. PowerPC ELFv1 also uses `powerpc64-linux-gnu-as` and `powerpc64-linux-gnu-ld`. |
-| Cross-execution and outlining audit | QEMU user mode for i386, x86_64, arm, aarch64, riscv32, riscv64, ppc, ppc64 and ppc64le. The runners accept either `qemu-<cpu>-static` or `qemu-<cpu>`. |
+| AArch64, MIPS and PowerPC | Zig with cross-target support. Set `MIPS_AS=mips64-linux-gnu-as` for the full MIPS manual assembler cross-check. PowerPC ELFv1 also uses `powerpc64-linux-gnu-as` and `powerpc64-linux-gnu-ld`. |
+| Cross-execution and outlining audit | QEMU user mode for i386, x86_64, arm, aarch64, riscv32, riscv64, mips, mipsel, mips64, mips64el, ppc, ppc64 and ppc64le. The runners accept either `qemu-<cpu>-static` or `qemu-<cpu>`. |
 | PCRE2 end-to-end tests and audits | Git, Autoconf, Automake, Libtool, Perl, pkg-config and CMake. The first build fetches the pinned upstream source. |
 | Windows PE end-to-end tests | MinGW-w64 GCC and binutils for x86-64, Wine with 64-bit support, and Windows-targeted Clang for Control Flow Guard. |
 | [Usability smoke tests](../usability_testing/README.md) | Rootless Podman, pasta from passt, subordinate UID/GID ranges and cgroup resource limits. Run as a regular user. The runner fetches its pinned OpenCode client and Debian image on first use. The smoke suite uses a simulated model, with one live public web search. |

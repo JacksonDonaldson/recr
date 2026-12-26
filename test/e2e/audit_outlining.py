@@ -143,7 +143,7 @@ def audit_family(
     matched = {b.containing_function.start_address for m in result.matches for b in m.blocks}
     rewrites = result.function_rewrites()
     live = family.startswith("live_") or (
-        family == "bare" and isa.name in ("aarch64", "cortex_m3", "ppc32", "ppc64", "ppc64le")
+        family == "bare" and isa.name.startswith(("aarch64", "cortex_m3", "ppc", "mips"))
     )
     targets = {}
     for layout in result.layouts.values():

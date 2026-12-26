@@ -547,11 +547,16 @@ recr --cc aarch64-linux-gnu-gcc ./program program.gbf hooks.re.c -o ./patched
   B must reach the entry target and trampoline return. ELF branch
   protection properties and context-dependent instructions can prevent
   patching.
+- **MIPS** supports static non-PIC ELF and raw images. Select mips32 or
+  mips32le for O32 and mips64 or mips64le for N64. The le suffix selects
+  little-endian. An entry needs eight bytes for J and its NOP delay slot.
+  Both jumps and calls must reach within the 256 MiB region of PC + 4.
+  For example, use `--cc "zig cc -target mipsel-linux-musl"` for mips32le.
 - **PowerPC** uses static non-PIE ELF or raw images. Use ppc32 for
   big-endian System V, ppc64 or ppc64le for ELFv2 hooks. Recr needs
   four-byte branches and cannot create a new TOC.
 
-On Cortex-M3, AArch64 and PowerPC, budget one contiguous range per
+On Cortex-M3, AArch64, MIPS and PowerPC, budget one contiguous range per
 extension section. An ISA override cannot change the input binary's ABI.
 
 ## Troubleshooting
@@ -747,8 +752,8 @@ without saved compaction, SLEIGH or CUDA caches. It leaves the snapshot
 unchanged. Use `--cuda` or `--vulkan` to require a particular backend. Add
 `--cold-cache` for a fresh scan. Vulkan needs a Vulkan 1.1 compute driver
 and loader. The shaders ship with recr and work offline. The default tries
-CUDA and falls back to the CPU. PowerPC defaults to CPU scans and
-supports `--vulkan` on PPC32, PPC64 and PPC64LE. It rejects `--cuda`.
+CUDA and falls back to the CPU. MIPS and PowerPC default to CPU scans,
+support `--vulkan` and reject `--cuda`.
 
 ### Exercise both old and new paths
 

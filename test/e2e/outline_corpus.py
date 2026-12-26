@@ -138,6 +138,28 @@ def target_for(name: str) -> Target:
             ret="bx lr",
             context="adr.w r3,noop",
         )
+    if name.startswith("mips"):
+        from test.mips_toolchain import TARGETS
+
+        wide = name.startswith("mips64")
+        add, store, load = ("daddiu", "sd", "ld") if wide else ("addiu", "sw", "lw")
+        write, exit_nr = (5001, 5058) if wide else (4004, 4001)
+        return Target(
+            triple=TARGETS[name], qemu=TARGETS[name], header=".set noreorder\n.option pic0",
+            entry=(f"{add} $sp,$sp,-32; jal drive; nop; move $5,$2; li $6,{{size}}; li $4,1; "
+                   f"li $2,{write}; syscall; li $4,0; li $2,{exit_nr}; syscall"),
+            setup="move $2,$4",
+            save=f"{add} $sp,$sp,-48; {store} $ra,40($sp)",
+            restore=f"{load} $ra,40($sp); {add} $sp,$sp,48",
+            register=("move $8,$ra", "move $ra,$8"),
+            large=(f"{add} $sp,$sp,-1024", f"{add} $sp,$sp,1024"),
+            stack="sw $2,24($sp); lw $2,24($sp)",
+            direct="jal noop; nop", indirect="jalr $5; nop",
+            recursive="beqz $4,1f; nop; move $4,$0; jal {site}; nop; 1:",
+            branch="beqz $2,1f; nop", loop=("li $6,3", "addiu $6,$6,-1; bnez $6,1b; nop"),
+            live=("", "xor $2,$2,$ra"), add="addiu $2,$2,{}", xor="xori $2,$2,{}",
+            ret="jr $ra; nop", context="sync",
+        )
     wide = name != "ppc32"
     return Target(
         triple={"ppc32": "powerpc", "ppc64": "powerpc64", "ppc64le": "powerpc64le"}[name],
@@ -274,7 +296,7 @@ def build(directory: Path, t: Target) -> tuple[Path, int]:
         ))
         subprocess.run([*cc, *flags, "-c", level + ".c", "-o", level + ".o"], cwd=directory, check=True)
     subprocess.run([
-        *cc, "-Os", "-static", "-nostdlib", "driver.c", "cases.s",
+        *cc, "-Os", "-static", "-nostdlib", *(["-Wl,-e,_start"] if t.triple.startswith("mips") else []), "driver.c", "cases.s",
         *(level + ".o" for level in LEVELS), "-o", "original",
     ], cwd=directory, check=True)
     return directory / "original", size

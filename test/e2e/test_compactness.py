@@ -10,8 +10,8 @@ import pytest
 
 from isa import ISA_REGISTRY
 import run_e2e
+from test import mips_toolchain, powerpc_toolchain
 from test.e2e import audit_outlining, compactness
-from test.powerpc_toolchain import TARGETS
 
 
 @pytest.fixture
@@ -25,7 +25,7 @@ def minima(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def test_committed_minima_cover_all_workloads() -> None:
     floors = json.loads(compactness.MINIMA.read_text())
     expected = {f"{name}/outline" for name in ISA_REGISTRY}
-    expected.update(f"{name}/routes" for name in TARGETS)
+    expected.update(f"{name}/routes" for name in (*powerpc_toolchain.TARGETS, *mips_toolchain.TARGETS))
     expected.update(f"{name}/{binary}" for name in run_e2e.ARCHES for binary in run_e2e.BINARIES)
     expected.add("cortex_m3/pcre2-firmware")
     assert expected <= floors.keys()
@@ -126,7 +126,7 @@ def test_pcre2_updates_both_minima_only_after_checking_the_rewrite(
     xml = Path(__file__).parents[1] / "fixtures/sample_ghidra.xml"
     monkeypatch.setattr(run_e2e, "_ghidra_export", lambda *args, **kwargs: xml)
     savings = {"pcre2test": 50, "pcre2grep": 30}
-    monkeypatch.setattr(run_e2e, "_codezip_all", lambda *_: {
+    monkeypatch.setattr(run_e2e, "_codezip_all", lambda *_, vulkan: {
         name: dict(freed_bytes=count, freed_ranges=1, mapped_bytes=100) for name, count in savings.items()
     })
     source = run_e2e._layout("x86_64").source

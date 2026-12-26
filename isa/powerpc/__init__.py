@@ -5,25 +5,20 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import replace
 from itertools import chain
-from struct import Struct
 from typing import AbstractSet, Iterator
 
 from capstone import CS_ARCH_PPC, CS_MODE_32, CS_MODE_64, CS_MODE_BIG_ENDIAN, Cs
 
-import gpu
 from binary.binary import Binary
 from ir import Address, AddressKind, Function, Instruction, InstructionType as Kind, JumpRange
 from isa.isa import DecodedFlow
 from isa.link_liveness import LinkRegisterISA, TailOperation
 from isa.powerpc import encoding as enc
 from isa.powerpc.state import Form, State, classify
+from isa.word_scan import WordScanISA
 
 
-_GPU_ROW = Struct("<II")  # Word and status from decodePpc.
-
-
-class PPC32ISA(LinkRegisterISA):
-    _RANGE_CHUNK = 1 << 20
+class PPC32ISA(WordScanISA, LinkRegisterISA):
     name = "ppc32"
     pointer_size = 4
     byteorder = "big"
@@ -31,7 +26,6 @@ class PPC32ISA(LinkRegisterISA):
     supports_outlining = True
 
     def __init__(self) -> None:
-        self._gpu_image: tuple[Binary, int, gpu.Device] | None = None
         self.bits = self.pointer_size * 8
         self.mask = (1 << self.bits) - 1
         self.state = State(self.pointer_size)
@@ -223,98 +217,10 @@ class PPC32ISA(LinkRegisterISA):
         encoded = enc.encode(word, instruction.address, new_target_address.value, self.bits)
         return self._updated(instruction, encoded.to_bytes(4, self.byteorder), instruction.address, targeted=True)
 
-    def try_interpret_as_pointer(self, binary: Binary, offset: int) -> set[Address]:
-        result = set()
-        for width in range(4, self.pointer_size + 1, 4):
-            try:
-                data = binary.read(offset, width)
-            except ValueError:
-                continue
-            result.add(Address.absolute(int.from_bytes(data, self.byteorder)))
-        return result
-
-    def _words(self, binary: Binary, start: int, end: int) -> Iterator[tuple[int, int]]:
-        for address in range((max(0, start) + 3) & ~3, min(end, self.mask + 1), 4):
-            try:
-                data = binary.read(address, 4)
-            except ValueError:
-                continue
-            yield address, int.from_bytes(data, self.byteorder)
-
-    def device(self, binary: Binary) -> gpu.Device | None:
-        if gpu.backend_name() != "vulkan" or not hasattr(binary, "mapped_segments") or not gpu.available():
-            return None
-        revision = binary.image_revision()
-        cached = self._gpu_image
-        if cached is not None and cached[0] is binary and cached[1] == revision:
-            return cached[2]
-        try:
-            device = gpu.Device.from_nonoverlapping_image(binary)
-        except gpu.BackendError as exc:
-            gpu.fail_on_fallback(exc)
-            return None
-        self._gpu_image = (binary, revision, device)
-        return device
-
-    def iter_pointer_references(
-        self, binary: Binary, start: int, end: int, targets: AbstractSet[int],
-    ) -> Iterator[tuple[int, int]]:
-        if not targets or start >= end:
-            return
-        device = self.device(binary) if 0 <= start < end < 1 << 63 else None
-        if device is not None:
-            entries = frozenset(targets)
-            while start < end:
-                count = min(self._RANGE_CHUNK, end - start)
-                try:
-                    hits = device.scan_pointers(start, count, entries, pointer_size=self.pointer_size,
-                                                big_endian=self.byteorder == "big")
-                except gpu.BackendError as exc:
-                    self._gpu_image = None
-                    gpu.fail_on_fallback(exc)
-                    break
-                yield from sorted(hits)
-                start += count
-        yield from super().iter_pointer_references(binary, start, end, targets)
-
-    def _scan_words(
-        self, binary: Binary, start: int, end: int, *, control_only: bool,
-        targets: AbstractSet[int] | None = None,
-    ) -> Iterator[tuple[int, int]]:
-        start = (max(0, start) + 3) & ~3
-        end = min(end, self.mask + 1)
-        device = self.device(binary) if start < end < 1 << 63 else None
-        if device is not None:
-            entries = frozenset(targets) if targets is not None else None
-            big_endian = self.byteorder == "big"
-            while start < end:
-                count = min(self._RANGE_CHUNK, end - start)
-                words = (count + 3) // 4
-                try:
-                    if entries is not None:
-                        hits = device.scan_ppc_flow_candidates(start, count, entries, self.pointer_size,
-                                                               big_endian=big_endian)
-                    else:
-                        rows = device.decode_ppc(start, words, big_endian=big_endian)
-                except gpu.BackendError as exc:
-                    self._gpu_image = None
-                    gpu.fail_on_fallback(exc)
-                    break
-                if entries is not None:
-                    yield from sorted(hits)
-                else:
-                    for i, (word, status) in enumerate(_GPU_ROW.iter_unpack(rows)):
-                        if status == 2 or status == 1 and not control_only:
-                            yield start + i * 4, word
-                start += words * 4
-        if not control_only:
-            yield from self._words(binary, start, end)
-            return
-        for address, word in self._words(binary, start, end):
-            op, xo = word >> 26, word >> 1 & 1023
-            if (op in (2, 3, 16, 17, 18)
-                    or op == 19 and xo in (16, 528) or op == 31 and xo in (4, 68)):
-                yield address, word
+    def _may_transfer(self, word: int) -> bool:
+        op, xo = word >> 26, word >> 1 & 1023
+        return (op in (2, 3, 16, 17, 18)
+                or op == 19 and xo in (16, 528) or op == 31 and xo in (4, 68))
 
     def _decoded_words(self, words: Iterable[tuple[int, int]]) -> Iterator[DecodedFlow]:
         for address, word in words:

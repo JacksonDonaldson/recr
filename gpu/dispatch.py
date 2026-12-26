@@ -191,6 +191,16 @@ class Device:
         self._record_scan()
         return result
 
+    def decode_mips(self, start: int, count: int, *, big_endian: bool) -> bytes:
+        if count <= 0:
+            return b""
+        if self._backend != "vulkan":
+            raise BackendError("MIPS decode requires Vulkan")
+        with self._lock:
+            result = self._image.decode_mips(start, count, big_endian=big_endian)
+        self._record_scan()
+        return result
+
     def decode_ppc(self, start: int, count: int, *, big_endian: bool) -> bytes:
         if count <= 0:
             return b""
@@ -225,6 +235,14 @@ class Device:
         """Return aligned A64 words that could reference an entry."""
         return self._scan_references(start, count, entries, 8, flow_isa=3)
 
+    def scan_mips_flow_candidates(
+        self, start: int, count: int, entries: Collection[int], pointer_size: int, *, big_endian: bool,
+    ) -> list[tuple[int, int]]:
+        """Return aligned MIPS words that could reference an entry."""
+        if self._backend != "vulkan":
+            raise BackendError("MIPS scans require Vulkan")
+        return self._scan_references(start, count, entries, pointer_size, flow_isa=5, big_endian=big_endian)
+
     def scan_ppc_flow_candidates(
         self, start: int, count: int, entries: Collection[int], pointer_size: int, *, big_endian: bool,
     ) -> list[tuple[int, int]]:
@@ -235,7 +253,7 @@ class Device:
         self, start: int, count: int, entries: Collection[int], pointer_size: int, *,
         flow_isa: int, big_endian: bool = False,
     ) -> list[tuple[int, int]]:
-        alignment = (1, 2, 2, 4, 4)[flow_isa]
+        alignment = (1, 2, 2, 4, 4, 4)[flow_isa]
         if count <= -start % alignment or not entries:
             return []
         if pointer_size not in (4, 8):

@@ -19,7 +19,7 @@ install_packages() {
                 python3-pip python3-devel java-25-openjdk-devel \
                 binutils-riscv64-linux-gnu gcc-riscv64-linux-gnu binutils-powerpc64-linux-gnu \
                 arm-none-eabi-binutils-cs arm-none-eabi-gcc-cs arm-none-eabi-newlib \
-                qemu-user-static-{aarch64,arm,ppc,riscv,x86} perl-interpreter pkgconf-pkg-config \
+                qemu-user-static-{aarch64,arm,mips,ppc,riscv,x86} perl-interpreter pkgconf-pkg-config \
                 mingw64-binutils mingw64-gcc wine shadow-utils
             ;;
         debian|ubuntu)

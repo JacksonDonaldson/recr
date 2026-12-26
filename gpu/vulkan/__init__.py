@@ -111,6 +111,11 @@ class Device:
             raise BackendError("Vulkan AArch64 decode requires a word-aligned start address")
         return self._run("decodeA64", start, count, 4, 16, 8)
 
+    def decode_mips(self, start: int, count: int, *, big_endian: bool) -> bytes:
+        if start & 3:
+            raise BackendError("Vulkan MIPS decode requires a word-aligned start address")
+        return self._run("decodeMips", start, count, 4, 8, 0, root=int(big_endian))
+
     def decode_ppc(self, start: int, count: int, *, big_endian: bool) -> bytes:
         if start & 3:
             raise BackendError("Vulkan PowerPC decode requires a word-aligned start address")
@@ -123,8 +128,8 @@ class Device:
         self, start: int, count: int, pointer_size: int, flow_isa: int, *, big_endian: bool = False,
     ) -> list[tuple[int, int]]:
         pointers = "scanPointersBE" if big_endian else "scanPointers"
-        kernel = (pointers, "scanRiscv", "scanThumb", "scanA64", "scanPpc")[flow_isa]
-        step = (1, 2, 2, 4, 4)[flow_isa]
+        kernel = (pointers, "scanRiscv", "scanThumb", "scanA64", "scanPpc", "scanMips")[flow_isa]
+        step = (1, 2, 2, 4, 4, 4)[flow_isa]
         skip = -start % step
         items = (count - skip + step - 1) // step
         if items <= 0:

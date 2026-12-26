@@ -24,7 +24,7 @@ from elftools.common.exceptions import ELFError
 import yaml
 
 from binary.binary import Binary
-from binary.elf import ELF
+from binary.elf import ELF, reference_ranges
 from binary.pe import PE
 from binary.permissions import PermissionRange, format_permissions, parse_permissions
 import cache
@@ -40,6 +40,7 @@ from isa.cortex_m3.encoding import (
     branch_encoding as thumb_branch_encoding, it_mask, pc_data_displacement_range, pc_data_offset,
 )
 from isa.isa import ISA
+from isa.mips import MIPS32ISA
 from isa.powerpc.encoding import displacement_range as ppc_displacement_range
 from isa.riscv.encoding import UPPER, relative_immediate
 from isa.x86_64 import X86_64ISA
@@ -348,6 +349,8 @@ def _hook(
             )
             raise HookError("non-executable-extent", message)
     target = exports.target
+    if isinstance(uplifter.isa, MIPS32ISA) and uplifter.isa.in_delay_slot(binary, entry):
+        raise HookError("entry-control-flow", f"{label} may start in a MIPS delay slot")
     pad = target.landing_pad
     if pad and binary.read(entry, min(entry_limit - entry, len(pad))) != pad:
         pad = b""
@@ -417,12 +420,12 @@ def _hook(
                 "entry-control-flow",
                 f"{label} cannot move Thumb control flow or an IT block at {instruction.address:#x}",
             )
-        if target.machine in ("EM_AARCH64", *PPC_MACHINES) and (
+        if target.machine in ("EM_AARCH64", "EM_MIPS", *PPC_MACHINES) and (
             instruction.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT)
             or (branch and not direct)
             or instruction.context_dependent
         ):
-            arch = "PowerPC" if target.machine in PPC_MACHINES else "AArch64"
+            arch = {"EM_MIPS": "MIPS", "EM_AARCH64": "AArch64"}.get(target.machine, "PowerPC")
             raise HookError(
                 "entry-control-flow",
                 f"{label} cannot move {arch} control flow or a context-dependent instruction at {instruction.address:#x}",
@@ -546,16 +549,16 @@ def _verified_instruction_interiors(
         image.executable_file_ranges() if isinstance(image, (ELF, PE))
         else [(start, start + size) for start, size in image.mapped_ranges()]
     )
-    for start, end in executable:
+    for start, end in reference_ranges(image, executable):
         sources.difference_update(destination for _, destination in chain(
             isa.iter_control_flow_references(image, start, end, targets),
             isa.iter_address_references(image, start, end, targets),
         ))
     if sources:
         targets = frozenset(sources)
-        for start, size in image.mapped_ranges():
+        for start, end in reference_ranges(image):
             sources.difference_update(
-                destination for _, destination in isa.iter_pointer_references(image, start, start + size, targets)
+                destination for _, destination in isa.iter_pointer_references(image, start, end, targets)
             )
 
     bodies = [
@@ -604,7 +607,7 @@ def _hook_reference_errors(
     selected: dict[str, Function], forced: frozenset[str],
     parsed: ParseResult, exports: Exports, *, audit: bool = False,
 ) -> Iterator[tuple[str, HookError]]:
-    scan_interior = target.position_independent or isinstance(image, PE) or target.machine == "EM_386"
+    scan_interior = target.position_independent or isinstance(image, PE) or target.machine in ("EM_386", "EM_MIPS")
     scan_extra = any(hook.body_ranges or hook.plt_slot is not None for hooks in interior.values() for hook in hooks)
     if not interior or not (target.machine == "EM_ARM" or scan_interior or scan_extra):
         return
@@ -612,9 +615,9 @@ def _hook_reference_errors(
         address for address, hooks in interior.items()
         if any(hook.name not in forced and hook.start < address for hook in hooks)
     )
-    if (isinstance(image, PE) or target.machine in ("EM_386", "EM_ARM")) and pointer_targets:
-        for start, size in image.mapped_ranges():
-            for source, destination in isa.iter_pointer_references(image, start, start + size, pointer_targets):
+    if (isinstance(image, PE) or target.machine in ("EM_386", "EM_ARM", "EM_MIPS")) and pointer_targets:
+        for start, end in reference_ranges(image):
+            for source, destination in isa.iter_pointer_references(image, start, end, pointer_targets):
                 for hook in interior[destination]:
                     if hook.name not in forced and not hook.start <= source < hook.resume:
                         yield hook.name, HookError(
@@ -634,7 +637,7 @@ def _hook_reference_errors(
     )
     targets = frozenset(interior)
     pending: list[tuple[str, int, str]] = []
-    for start, end in ranges:
+    for start, end in reference_ranges(image, ranges):
         references = chain(
             ((s, d, "address") for s, d in isa.iter_address_references(image, start, end, targets)),
             ((s, d, "control flow") for s, d in isa.iter_control_flow_references(image, start, end, targets)),
@@ -649,11 +652,17 @@ def _hook_reference_errors(
                     entry = function.start_address
                     limit = entry + function.length
                     in_body = any(lo <= source < hi for lo, hi in hook.body_ranges or ((entry, limit),))
-                    if in_body and source not in instruction_starts[hook.name]:
+                    if in_body and source not in instruction_starts[hook.name] and target.machine != "EM_MIPS":
                         continue
                     # Calls to the entry are valid. An omitted fragment that
                     # transfers back to it could unexpectedly re-enter the hook.
                     omitted = any(lo <= source < hi for lo, hi in hook.preserved_ranges) and not in_body
+                    if target.machine == "EM_MIPS" and kind == "address" and in_body:
+                        yield hook.name, HookError(
+                            "scanned-entry-reference",
+                            f"hook {hook.name!r} references its own entry window at {destination:#x} from {source:#x}",
+                        )
+                        continue
                     if destination <= hook.start and not omitted:
                         continue
                     if (source < entry and destination == entry and kind == "control flow"
@@ -683,6 +692,8 @@ def _hook_reference_targets(hooks: Sequence[Hook], target: Target) -> dict[int, 
     references: dict[int, list[Hook]] = {}
     for hook in hooks:
         start = hook.start - len(hook.landing_pad) if hook.body_ranges else hook.start + target.alignment
+        if target.machine == "EM_MIPS":
+            start = hook.start
         for address in range(start, hook.resume, target.alignment):
             references.setdefault(address, []).append(hook)
     return references
@@ -737,6 +748,16 @@ def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow
             # The PC used for literal loads and ADR is word-aligned.
             lower = max(lower, ((destination - hi + 3) & ~3) - bias)
             upper = min(upper, ((destination - lo) & ~3) + 3 - bias)
+    elif target.machine == "EM_MIPS":
+        for instruction in hook.instructions:
+            if instruction.type is InstructionType.BRANCH:
+                destination = instruction.flows_to[0].value
+                if int.from_bytes(instruction.original_data[:4], target.byteorder) >> 26 == 2:
+                    lo, hi = isa.jump_displacement_range().sources(destination)
+                else:
+                    lo, hi = destination - 131072, destination + 131068
+                bias = instruction.address - hook.start
+                lower, upper = max(lower, lo - bias), min(upper, hi - bias)
     elif target.machine in PPC_MACHINES:
         for instruction in hook.instructions:
             word = int.from_bytes(instruction.original_data, target.byteorder)
@@ -883,6 +904,8 @@ def _instruction_starts(
                 break
             if address in sources:
                 starts.add(address)
+            if isinstance(isa, MIPS32ISA) and flow.length == 8 and address + 4 in sources:
+                starts.add(address + 4)
             address += flow.length
     return starts
 
@@ -945,13 +968,13 @@ def _replacement_tails(
     scanned = []
     # Fixed-address x86-64 images can also take a local label's address with LEA.
     scan_addresses = isa.iter_rip_references if isinstance(isa, X86_64ISA) else isa.iter_address_references
-    for base, size in image.mapped_ranges():
+    for base, end in reference_ranges(image):
         for kind, scan in (
             ("pointer", isa.iter_pointer_references),
             ("address", scan_addresses),
             ("control flow", isa.iter_control_flow_references),
         ):
-            for source, destination in scan(image, base, base + size, targets):
+            for source, destination in scan(image, base, end, targets):
                 name = owners[destination]
                 function = selected[name]
                 if not function.start_address <= source < function.start_address + function.length:
@@ -1185,6 +1208,8 @@ def _read_image(args: argparse.Namespace, raw: RawInput | None) -> tuple[Binary,
         parsed, exports, image = raw.parsed, raw.exports, raw.binary
         bias = 0
     target = exports.target
+    if target.machine == "EM_MIPS" and args.backend == "cuda":
+        raise ValueError("MIPS compaction does not support --cuda")
     if target.machine in PPC_MACHINES and args.backend == "cuda":
         raise ValueError(f"PowerPC compaction does not support --{args.backend}")
     isa_name = args.isa or parsed.isa
@@ -1434,6 +1459,13 @@ def _build(
             )
             site = relocation.describe(section, "import")
             errors.append(f"cannot resolve {site} using {args.re_file}. {exc}")
+    if isinstance(isa, MIPS32ISA):
+        # A direct call into the trampoline cannot supply the global
+        # entry address in t9 for an abicalls prologue.
+        for name, address in imports.items():
+            for function in exports.functions.get(original_aliases.get(name, name), ()):
+                if function.start_address == address and isa.requires_t9(image, function):
+                    errors.append(f"MIPS import {name!r} requires the original entry address in $t9")
     if target.machine == "EM_PPC64":
         for name, address in imports.items():
             if name in selected or name in original_aliases:

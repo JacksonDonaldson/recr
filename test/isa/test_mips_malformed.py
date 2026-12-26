@@ -1,0 +1,172 @@
+"""Reserved MIPS fields, operand limits and agreement between full and flow-only decoding."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+import random
+
+import pytest
+
+from isa.isa import DecodedFlow
+from test.isa.test_mips import BASE, Image, isa
+
+
+def _word(isa, word: int) -> bytes:
+    return word.to_bytes(4, isa.byteorder)
+
+
+def _reject(isa, word: int) -> None:
+    # A malformed instruction must also be rejected as the slot of a valid transfer.
+    for data in (_word(isa, word) + bytes(4), _word(isa, 0x03e00008) + _word(isa, word)):
+        for decode in (isa.disassemble, isa.decode_flows):
+            try:
+                decode(Image(data), BASE)
+            except ValueError:
+                continue
+            pytest.fail(f"{decode.__name__} accepted {data.hex()} on {isa.name}")
+
+
+def _reserved_fields(wide: bool) -> Iterator[int]:
+    for bit in range(5):
+        # One forbidden operand field bit at a time.
+        for word, shift in (
+            (0x00851021, 6), (0x00041000, 21), (0x00001010, 21), (0x00800011, 11),
+            (0x00850018, 11), (0x00850018, 6), (0x70000000, 11), (0x70000002, 6),
+            (0x70821020, 16), (0x3c020000, 21), (0x03e00008, 11), (0x03e00008, 16),
+            (0x0320f809, 16), (0x18000000, 16), (0x00811001, 6), (0x7c03e83b, 21),
+            (0x7c03e83b, 6), (0x7c0408a4, 21), (0x4c220080, 11), (0x4c221008, 6),
+        ):
+            yield word ^ (1 << (shift + bit))
+        for fmt in (20, 21):
+            for fn in (32, 33):
+                yield (17 << 26) | (fmt << 21) | (1 << (16 + bit)) | fn
+        for fmt in (16, 17):
+            for fn in (4, 5, 6, 7, 12, 13, 14, 15, 21, 22, 36):
+                yield (17 << 26) | (fmt << 21) | (1 << (16 + bit)) | fn
+    for sel in range(32):
+        if sel != 29:
+            yield 0x7c03003b | sel << 11
+        if sel not in (2, 5):
+            yield 0x7c040824 | sel << 6
+        if sel not in (2, 16, 24):
+            yield 0x7c040820 | sel << 6
+        if sel not in (0, 16):
+            yield 0x03e00008 | sel << 6
+        if sel & 2:
+            yield 0x00801001 | sel << 16
+            yield 0x46001011 | sel << 16
+        if sel & 3:
+            for cond in range(16):
+                yield 0x46041030 | sel << 6 | cond
+        if sel != 31:
+            yield 0x44420000 | sel << 11
+            yield 0x44c20000 | sel << 11
+    for fmt in range(8):
+        for bit in range(11):
+            yield 0x44000000 | fmt << 21 | (31 if fmt in (2, 6) else 2) << 11 | 1 << bit
+    if not wide:
+        # Double operands must begin a register pair. Try every operand position.
+        for reg in range(1, 32, 2):
+            for base, shifts in (
+                (0x46200000, (16, 11, 6)), (0x4c000021, (21, 16, 11, 6)),
+                (0xd4000000, (16,)), (0xf4000000, (16,)), (0x4c000001, (6,)),
+                (0x4c000009, (11,)), (0x44600000, (11,)), (0x44e00000, (11,)),
+                (0x46000021, (6,)), (0x46200020, (11,)),
+            ):
+                for shift in shifts:
+                    yield base | reg << shift
+        yield from (0x44220000, 0x44a20000, 0x7c0408a4, 0x7c040964)
+
+
+def test_reserved_operands(isa):
+    for word in _reserved_fields(isa.bits == 64):
+        _reject(isa, word)
+
+
+def test_fp_opcode_matrix(isa):
+    scalar = {*range(16), 17, 18, 19, 21, 22, 36, 37, *range(48, 64)}
+    formats = {
+        16: scalar | {33, 38}, 17: scalar | {32}, 20: {32, 33}, 21: {32, 33},
+        22: {0, 1, 2, 5, 6, 7, 17, 18, 19, 32, 40, *range(44, 64)},
+    }
+    for fmt in range(16, 32):
+        for fn in range(64):
+            word = (17 << 26) | (fmt << 21) | fn
+            if fn in formats.get(fmt, set()):
+                assert isa.disassemble(Image(_word(isa, word)), BASE).length == 4
+            else:
+                _reject(isa, word)
+    for fn in range(64):
+        if fn not in (0, 1, 5, 8, 9, 13, 15, 30, 32, 33, 38, 40, 41, 46, 48, 49, 54, 56, 57, 62):
+            _reject(isa, (19 << 26) | fn)
+
+
+def test_forbidden_bitfields(isa):
+    # Valid counterparts are all assembled by bitfields() in the form corpus.
+    for pos in range(32):
+        for encoded in range(32):
+            base = 0x7c820000 | (encoded << 11) | (pos << 6)
+            if pos + encoded + 1 > 32:
+                for fn in (0, 1, 2):
+                    _reject(isa, base | fn)
+            if pos > encoded:
+                for fn in (4, 6, 7):
+                    _reject(isa, base | fn)
+            if isa.bits == 32:
+                for fn in (1, 2, 3, 5, 6, 7):
+                    _reject(isa, base | fn)
+
+
+def test_random_words_and_slots(isa):
+    rng = random.Random(0x4d495053)
+    for _ in range(2000):
+        data = rng.randbytes(8)
+        image = Image(data)
+        try:
+            item = isa.disassemble(image, BASE)
+        except ValueError:
+            with pytest.raises(ValueError):
+                isa.decode_flows(image, BASE)
+            continue
+        assert item.length in (4, 8) and item.original_data == data[:item.length]
+        assert isa.decode_flows(image, BASE) == DecodedFlow(BASE, item.length, item.type, tuple(item.flows_to))
+        assert isa.can_encode(item, BASE)
+        assert isa.relocate_instruction(item, BASE) == item
+        if isa.can_encode(item, BASE + 128):
+            moved = isa.relocate_instruction(item, BASE + 128)
+            assert isa.disassemble(Image(moved.original_data, BASE + 128), BASE + 128) == moved
+        else:
+            with pytest.raises(ValueError):
+                isa.relocate_instruction(item, BASE + 128)
+
+
+def test_system_fields(isa):
+    for bit in range(3, 11):
+        for base in (0x40026000, 0x40826000, 0x40226000, 0x40a26000):
+            _reject(isa, base | 1 << bit)
+    for bit in range(11):
+        for base in (0x41441000, 0x41c41000):
+            _reject(isa, base | 1 << bit)
+    for bit in range(16):
+        if bit != 5:
+            _reject(isa, 0x41626000 ^ (1 << bit))
+    for base in (0x42000001, 0x42000002, 0x42000006, 0x42000008, 0x42000018, 0x4200001f):
+        for bit in range(6, 25):
+            _reject(isa, base | 1 << bit)
+    for word in (0x42000000, 0x42000019, 0x4200003f, 0x41200020, 0x048d0001, 0x048f0001, 0x49200000):
+        _reject(isa, word)
+
+
+def test_paired_fields(isa):
+    for field in range(1, 32):
+        for fn in (5, 6, 7, 32, 40):
+            _reject(isa, 0x46c01000 | field << 16 | fn)
+        for fn in (8, 9, 10, 11, 37):
+            _reject(isa, 0x46201000 | field << 16 | fn)
+        _reject(isa, 0x4c850085 | field << 11)
+        _reject(isa, 0x4c85100d | field << 6)
+        _reject(isa, 0x4c85000f | field << 6)
+        if field & 6:
+            _reject(isa, 0x46c01011 | field << 16)
+        if field & 7:
+            _reject(isa, 0x46c41032 | field << 6)

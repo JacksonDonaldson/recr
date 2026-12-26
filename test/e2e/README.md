@@ -12,7 +12,7 @@ actually notice a corrupted rewrite.
 make -C test e2e
 ```
 
-The x86-32, RISC-V, and AArch64 targets cross-compile the same fixture and run the
+The x86-32, RISC-V, MIPS and AArch64 targets cross-compile the same fixture and run the
 original and codezipped executables under QEMU. AArch64 uses static musl via
 Zig by default and accepts `ZIG`, `AARCH64_CC`, and `AARCH64_QEMU` overrides.
 The AArch64 target also builds a small ELF without unwind metadata, verifies
@@ -65,6 +65,49 @@ Confirm the input change is intentional before recording it.
 `make -C test e2e-outline-audit` compares generated function families on
 every registered ISA. See the [method, results and remaining gaps](outline_audit.md).
 
+## MIPS pcre2
+
+Run both checks on MIPS32 O32 and MIPS64 N64 in both byte orders.
+
+```sh
+make -C test e2e-mips-pcre2 VULKAN=1
+make -C test e2e-recr-mips-pcre2 VULKAN=1
+```
+
+Omit `VULKAN=1` for CPU compaction. For one target use, for example,
+`make -C test e2e-mips32le` and `make -C test e2e-recr ARCH=mips32le`.
+The target names are `mips32`, `mips32le`, `mips64` and `mips64le`.
+Use Zig with static musl and QEMU user mode for mips, mipsel, mips64 and
+mips64el. Override `ZIG` or supply target-specific commands through
+variables such as `MIPS32LE_CC` and `MIPS32LE_QEMU`.
+
+Both ABIs retain compiler-generated unwind records. With Zig the O32
+fixtures use the N64 image base of `0x1000000`. Plain `.eh_frame` records
+describe function extents without making those functions reachable.
+Codezip still excludes unwind-covered code and space from MIPS outlining.
+
+The compaction runner passes both Ghidra exports through the normal
+codezip CLI, including functions that use COP1, COP1X and RDHWR.
+An unsupported instruction fails the run. Each binary must reclaim
+space and meet its recorded compactness minimum. The originals and
+rewrites run the upstream suite with the usual musl locale adjustments
+and the plain and UTF grep corpus. The summaries are in
+`test/build/e2e/<isa>/results/summary.json`. The graph fixture below
+checks successful outlining separately.
+
+The recr runner uses ELF symbol extents in typed XML for the matchers,
+imports and spares. Its reserved space is excluded from the separate
+compaction benchmark. See [the hook checks](#recr-hooks-in-upstream-pcre2test).
+
+## MIPS shortest paths
+
+Run `make -C test e2e-mips` for MIPS32 O32 and MIPS64 N64 in both
+byte orders. The runner checks the codezip receipt, three calls to a
+shared body, their delay slots and the graph results under QEMU.
+`make -C test e2e-recr-mips` also hooks the graph driver from a Ghidra
+XML export and verifies two calls to the original. Recr can grow the
+ELF when Ghidra omits spare space. Add `VULKAN=1` to require Vulkan.
+
 ## PowerPC shortest paths
 
 `make -C test e2e-powerpc` builds a freestanding graph workload with Zig
@@ -110,9 +153,11 @@ make -C test e2e-recr ARCH=riscv32
 make -C test e2e-recr ARCH=aarch64
 ```
 
-The target builds the pinned release's upstream `pcre2test` for x86-32, x86-64,
-RV32, RV64, Cortex-M3, and AArch64. It runs natively on x86-64, under QEMU
-user mode on x86-32, RISC-V, and AArch64, and under Unicorn with newlib stdin/stdout
+By default the target builds the pinned release's upstream `pcre2test` for
+x86-32, x86-64, RV32, RV64, Cortex-M3 and AArch64. Select a MIPS target
+with `ARCH` or run `e2e-recr-mips-pcre2` for all four MIPS variants.
+It runs natively on x86-64, under QEMU
+user mode on x86-32, RISC-V, MIPS and AArch64, and under Unicorn with newlib stdin/stdout
 adapters on Cortex-M3.
 The separate PE target runs three AMD64 Windows variants under Wine.
 The runner links `pcre2test` directly and disables CMake's optional Readline
@@ -147,8 +192,8 @@ In addition to Ghidra and the JDK, this target needs CMake, GCC and binutils,
 executables. x86-32 builds pcre2 with Zig and compiles the extension with
 `gcc -m32`. RV32 uses `zig cc` for its musl sysroot and GCC for the
 extension. Its typed XML uses ELF symbol extents for the hooks, imported
-function, and spare functions. AArch64 uses Zig for both builds and also
-uses ELF symbol extents in its typed XML. The other ELF targets use Ghidra
+function, and spare functions. AArch64 and MIPS use Zig for both builds and
+use ELF symbol extents in their typed XML. The other ELF targets use Ghidra
 analysis.
 Cortex-M3 needs `arm-none-eabi-gcc`, newlib and Unicorn 2.
 Set `ZIG`, `RISCV32_CC`, `RISCV32_QEMU`, `RISCV64_CC`, `RISCV64_QEMU`,
@@ -163,8 +208,8 @@ make -C test e2e-hook-audit ARCH=riscv32
 make -C test e2e-hook-audit REUSE_BUILDS=1
 ```
 
-This opt-in target audits the pinned recr `pcre2test` builds for all six ELF
-architectures and the four Windows PE variants. After Ghidra auto-analysis,
+This opt-in target audits the pinned recr `pcre2test` builds for all ten ELF
+targets and the four Windows PE variants. After Ghidra auto-analysis,
 `ExportGhidraPrototypes.java` commits the decompiler's parameter and return
 types before exporting XML. It preserves imported and user-defined signatures
 and leaves thunks to inherit the signatures of their destinations. The Ghidra

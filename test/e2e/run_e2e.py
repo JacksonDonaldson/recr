@@ -6,7 +6,7 @@ functions with Ghidra, run its test suite, rewrite the test executables with
 codezip, and require the suite to pass again.  The run is opt-in because it
 needs network access on the first invocation and takes several minutes.
 
-The native target is x86-64. RISC-V and AArch64 use the same fixture
+The native target is x86-64. Cross targets use the same fixture
 and run the original and rewritten executables under QEMU.
 """
 
@@ -24,6 +24,8 @@ import sys
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
+
 from elftools.elf.elffile import ELFFile
 
 TEST_DIR = Path(__file__).resolve().parent.parent
@@ -36,12 +38,14 @@ import grep_corpus  # noqa: E402
 from input_parser import ParseError, parse_re_file  # noqa: E402
 from ir import Address, InstructionType  # noqa: E402
 from isa.aarch64 import AArch64ISA  # noqa: E402
+from test import mips_toolchain  # noqa: E402
 from test.e2e.compactness import add_raise_minima, check_compactness  # noqa: E402
 
 BUILD_ROOT = TEST_DIR / "build" / "e2e"
 GHIDRA_SCRIPT_DIR = TEST_DIR / "ghidra_scripts"
 GHIDRA_EXPORT_SCRIPT = GHIDRA_SCRIPT_DIR / "ExportGhidraXml.java"
 GHIDRA_PROTOTYPE_SCRIPT = GHIDRA_SCRIPT_DIR / "ExportGhidraPrototypes.java"
+
 
 PCRE2_REPO = "https://github.com/PCRE2Project/pcre2.git"
 PCRE2_TAG = "pcre2-10.49"
@@ -123,7 +127,7 @@ X86_64 = "x86_64"
 RISCV32 = "riscv32"
 RISCV64 = "riscv64"
 AARCH64 = "aarch64"
-ARCHES = (X86_64, X86_32, RISCV32, RISCV64, AARCH64)
+ARCHES = (X86_64, X86_32, RISCV32, RISCV64, AARCH64, *mips_toolchain.TARGETS)
 X86_LAYOUT = _layout(X86_64)
 
 # Compatibility aliases for mutation_check.py, which mutates the native build.
@@ -140,6 +144,10 @@ def pcre2_cmake_flags(flags: tuple[str, ...], *, cortex_m3: bool) -> str:
     return f"-DCMAKE_C_FLAGS={shlex.join(flags)}"
 
 
+def mips_flags(arch: str) -> tuple[str, ...]:
+    return (f"-march={arch[:6]}r2", "-mno-abicalls", "-fno-pic", "-G0")
+
+
 def _target(arch: str) -> Target:
     if arch == X86_64:
         return Target(
@@ -149,6 +157,23 @@ def _target(arch: str) -> Target:
             runner=None,
             sysroot=None,
             native=True,
+        )
+
+    if arch in mips_toolchain.TARGETS:
+        compiler = mips_toolchain.compiler(arch)
+        libc = "musl" if any("musl" in arg for arg in compiler) else "gnu"
+        ldflags = (*LDFLAGS, "-static")
+        if arch.startswith("mips32") and Path(compiler[0]).name == "zig":
+            ldflags += ("-Wl,--image-base=0x1000000",)
+        return Target(
+            name=arch,
+            configure_host=f"{mips_toolchain.TARGETS[arch]}-linux-{libc}",
+            compiler=shlex.join(compiler),
+            runner=mips_toolchain.emulator(arch),
+            sysroot=None,
+            native=False,
+            cflags=(*CFLAGS, *mips_flags(arch), "-fno-stack-protector", "-fno-sanitize=all"),
+            ldflags=ldflags,
         )
 
     if arch == X86_32:
@@ -351,7 +376,7 @@ def _write_json(path: Path, value: dict) -> None:
 
 def _build_identity(target: Target) -> dict[str, object]:
     """Return the inputs that determine the contents of the pcre2 binaries."""
-    return {
+    identity: dict[str, object] = {
         "arch": target.name,
         "configure_host": target.configure_host,
         "compiler": target.compiler,
@@ -362,6 +387,7 @@ def _build_identity(target: Target) -> dict[str, object]:
         "cflags": list(target.cflags),
         "ldflags": list(target.ldflags),
     }
+    return identity
 
 
 def _real_binary(layout: Layout, target: Target, name: str) -> Path:
@@ -589,15 +615,6 @@ def _run_check(layout: Layout, target: Target, log_name: str) -> None:
     _assert_suite_passed(layout.logs / log_name, log_name)
 
 
-def _clear_ghidra_project(layout: Layout, project_name: str) -> None:
-    for suffix in (".rep", ".gpr"):
-        path = layout.ghidra / f"{project_name}{suffix}"
-        if path.is_dir():
-            shutil.rmtree(path)
-        elif path.exists():
-            path.unlink()
-
-
 def _ghidra_export(
     layout: Layout, target: Target, name: str, *, processor: str | None = None, commit_prototypes: bool = False,
 ) -> Path:
@@ -618,33 +635,35 @@ def _ghidra_export(
         return output
 
     project_name = f"codezip_e2e_{target.name}_{key}"
-    _clear_ghidra_project(layout, project_name)
     # Headless Ghidra can report an error in a postscript with a zero exit status.
     if output.exists():
         output.unlink()
 
     print(f"exporting {key} functions with Ghidra")
-    _run(
-        [
-            str(_ghidra_headless()),
-            str(layout.ghidra),
-            project_name,
-            "-import",
-            str(binary),
-            *(["-processor", processor] if processor else []),
-            "-scriptPath",
-            str(GHIDRA_SCRIPT_DIR),
-            "-postScript",
-            script.name,
-            str(output),
-            "-analysisTimeoutPerFile",
-            "900",
-            "-deleteProject",
-        ],
-        cwd=layout.root,
-        log_name=f"ghidra-{key}.log",
-        logs=layout.logs,
-    )
+    # Ghidra rejects project paths with hidden components, including .codex.
+    parent = None if any(part.startswith(".") for part in layout.ghidra.parts) else layout.ghidra
+    with TemporaryDirectory(dir=parent) as project:
+        _run(
+            [
+                str(_ghidra_headless()),
+                project,
+                project_name,
+                "-import",
+                str(binary),
+                *(["-processor", processor] if processor else []),
+                "-scriptPath",
+                str(GHIDRA_SCRIPT_DIR),
+                "-postScript",
+                script.name,
+                str(output),
+                "-analysisTimeoutPerFile",
+                "900",
+                "-deleteProject",
+            ],
+            cwd=layout.root,
+            log_name=f"ghidra-{key}.log",
+            logs=layout.logs,
+        )
 
     if not output.is_file():
         _fail(f"Ghidra did not write {output}")
@@ -788,7 +807,9 @@ def _verify_codezipped(
     return total, len(freed), len(modified_ranges)
 
 
-def _codezip_all(layout: Layout, target: Target) -> dict[str, dict[str, int]]:
+def _codezip_all(layout: Layout, target: Target, *, vulkan: bool = False) -> dict[str, dict[str, int]]:
+    mips = target.name in mips_toolchain.TARGETS
+    script = Path(__file__).with_name("codezip_mips.py") if mips else PROJECT_ROOT / "codezip.py"
     stats: dict[str, dict[str, int]] = {}
     for name in BINARIES:
         binary = _real_binary(layout, target, name)
@@ -800,7 +821,8 @@ def _codezip_all(layout: Layout, target: Target) -> dict[str, dict[str, int]]:
         _run(
             [
                 sys.executable,
-                str(PROJECT_ROOT / "codezip.py"),
+                str(script),
+                *(["--vulkan"] if vulkan else []),
                 str(binary),
                 str(export),
                 "-o",
@@ -818,6 +840,8 @@ def _codezip_all(layout: Layout, target: Target) -> dict[str, dict[str, int]]:
         )
         if target.name in (RISCV32, RISCV64) and not modified_ranges:
             _fail(f"{name}: no RISC-V outlines were written")
+        if mips and not freed_bytes:
+            _fail(f"{name}: no MIPS space reclaimed")
         stats[name] = {
             "freed_bytes": freed_bytes,
             "freed_ranges": freed_ranges,
@@ -1036,8 +1060,11 @@ def main(argv: list[str] | None = None) -> int:
             "skip codezip and the post-rewrite check"
         ),
     )
+    parser.add_argument("--vulkan", action="store_true", help="require Vulkan scans for both pcre2 binaries")
     add_raise_minima(parser)
     args = parser.parse_args(argv)
+    if args.vulkan and (args.arch not in mips_toolchain.TARGETS or args.baseline_only):
+        parser.error("--vulkan requires a MIPS rewrite")
     if args.baseline_only and args.raise_minima:
         parser.error("--raise-minima requires a rewrite, omit --baseline-only")
 
@@ -1091,7 +1118,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    stats = _codezip_all(layout, target)
+    stats = _codezip_all(layout, target, vulkan=args.vulkan)
     _post_codezip_check(layout, target, corpus, corpus_expected)
     _write_summary(
         layout, target, stats,

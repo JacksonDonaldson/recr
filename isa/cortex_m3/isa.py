@@ -12,6 +12,7 @@ from capstone import CS_ARCH_ARM, CS_MODE_MCLASS, CS_MODE_THUMB, Cs
 from capstone import arm
 
 import gpu
+from binary.elf import reference_ranges
 from ir import Address, AddressKind, Instruction, InstructionType, JumpRange, StateSpace, StateSpaceKind
 from isa.cortex_m3.encoding import (
     B16, BC16, BC32, BL, BLX_REGISTER, CB, JUMP_RANGE, adr_offset, branch_encoding, check_address,
@@ -759,8 +760,7 @@ class CortexM3ISA(LinkRegisterISA):
         # Entering the second half of MOVW can also bypass its register write.
         # Use the unrestricted scanner here so one proof never relies on another.
         targets = frozenset(address for at in candidates for address in (at - 2, at))
-        for start, size in binary.mapped_ranges():
-            end = start + size
+        for start, end in reference_ranges(binary):
             for _, dest in chain(
                 self.iter_pointer_references(binary, start, end, targets),
                 self.iter_control_flow_references(binary, start, end, targets),

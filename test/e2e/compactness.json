@@ -14,6 +14,54 @@
   "cortex_m3/pcre2-firmware": {
     "a61ea48221100874a4cf15af160988c3d4364a1681910f19ee82c3505a0dc6e4": 2510
   },
+  "mips32/outline": {
+    "160d7cad3e69e739fa8396938d133023be2e6c60a48158944c5dddd3ce16ba4c": 480
+  },
+  "mips32/pcre2grep": {
+    "fce746f00e74a380587332e65e42e6be885ea20751e330e2d6516ffe508e7bf4": 108368
+  },
+  "mips32/pcre2test": {
+    "61276239d3184443155a54215fee8405ab737204839698a0b352085974855d16": 102440
+  },
+  "mips32/routes": {
+    "bb027ee79ae3a351356e3bfc3ee32659b64a484dcdbab4bab851cb0075db6ced": 544
+  },
+  "mips32le/outline": {
+    "47f3356e3731ba6a9de6c207bf69df1a94fbb827fda84297493621702bb24068": 480
+  },
+  "mips32le/pcre2grep": {
+    "69a71b94d6bd626b3143481ba381e4df2aca1dc21bfad14d9fe6e3fcb0a33ee5": 103392
+  },
+  "mips32le/pcre2test": {
+    "ec9f81d9205032ed50d9d0ad8e04f44f880115c67e7963992436245894b0f8cb": 106012
+  },
+  "mips32le/routes": {
+    "7cb1118414151f213af28cf9dd5c3b4f6d8ca7e00de27b00e97c867fd6bf0c98": 544
+  },
+  "mips64/outline": {
+    "cee9b9dc3ea4cc5e9537d327a48e2c0e58f0664ce400282f30ee5e1e0b801c85": 528
+  },
+  "mips64/pcre2grep": {
+    "9c76a0c1ea1040516948f6f08af25f2d3e096bd1d4d60cddd8b3002acba6456d": 96908
+  },
+  "mips64/pcre2test": {
+    "496985ba890b49f20236a2554febb28909d1317e8dc46a8f303aa117c3f103a9": 97840
+  },
+  "mips64/routes": {
+    "6b8a87327d56e130f85946dce2e07ec20cabfea9faf8473f75685e3c0c71fc41": 544
+  },
+  "mips64le/outline": {
+    "f086aebff5f36a2eb20a287191b18ff622933490b0d5c83ba51156c236351000": 528
+  },
+  "mips64le/pcre2grep": {
+    "b3529716f12ede913409597d83a8bc19266c127f7e0fc570b0c0fe25449ec828": 97704
+  },
+  "mips64le/pcre2test": {
+    "f31801bdf968eab2f0113259831037bac771b6448f28623cd3ce1191a29811fa": 104256
+  },
+  "mips64le/routes": {
+    "2f9ea4bc80c6bc0ecb00248beb5f3aa01d4e5a086aadf374c8a938acffac7b5f": 544
+  },
   "ppc32/outline": {
     "d8bb148f52d822150e0036379e14d10d50336c401d3256aba15e54259183706f": 732
   },
