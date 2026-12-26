@@ -202,6 +202,15 @@ def arm_target(isa: str, abi: ArmABI = ArmABI()) -> Target:
     return Target(isa, "EM_ARM", 32, 0x05000400 if abi.float_abi == "hard" else 0x05000200, arm=abi)
 
 
+def _riscv_compressed(march: str) -> bool:
+    # Single-letter extensions can be grouped. Z, S and X start names that
+    # consume the rest of their group, even when joined to the base ISA.
+    for extension in re.findall(r"[zsx][a-z0-9]*|[a-z]", march[4:]):
+        if re.fullmatch(r"(?:c|zca|zcb|zcd|zce|zcf|zclsd|zcmop|zcmp|zcmt)(?:[0-9]+(?:p[0-9]+)?)?", extension):
+            return True
+    return False
+
+
 def raw_target(isa: str, riscv: object, arm: object = None) -> Target:
     """Select an extension ABI for an image with no executable header."""
     if isa in MIPS_TARGETS:
@@ -229,9 +238,7 @@ def raw_target(isa: str, riscv: object, arm: object = None) -> Target:
     abi = riscv.get("abi")
     if abi not in abis:
         raise ValueError(f"'riscv.abi' must be one of {', '.join(abis)}. Received {abi!r}")
-    first, *extensions = march[4:].split("_")
-    compressed = "c" in first or any(re.fullmatch(r"(?:c|zca)(?:[0-9]+p[0-9]+)?", ext) for ext in extensions)
-    flags = (abis.index(abi) << 1) | compressed
+    flags = (abis.index(abi) << 1) | _riscv_compressed(march)
     return Target(isa, "EM_RISCV", bits, flags, march)
 
 

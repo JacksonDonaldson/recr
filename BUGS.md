@@ -11,7 +11,7 @@ once when its findings have different priorities. The ranking weighs the
 consequence of a successful run, the conditions needed to trigger it, and how
 far the reported reproduction went. Trigger frequency in real builds is unknown.
 
-**Addressed since the review** · #13, #16, #21, #24, #27, #35, #40, #44, #81, #82 and #91.
+**Addressed since the review** · #13, #16, #21, #24, #27, #35, #40, #42, #44, #81, #82 and #91.
 Compaction preserves overlapping functions. x86 decoding enforces the 15-byte limit and includes
 the XBEGIN abort edge. x86-64 keeps EIP-relative LEA in place and rejects
 outline sites exposed to escaped stack addresses. Codezip requires separate
@@ -19,7 +19,8 @@ binary and receipt destinations. Both tools reject overlapping ELF load
 segments in virtual memory. Recr discovers hooks after preprocessing
 and rejects conflicting active markers for the same name. XML imports and
 hooks use the entry's formal prototype and honor explicit non-root typedefs
-that share a Ghidra scalar name.
+that share a Ghidra scalar name. Raw RISC-V targets distinguish compressed
+extensions from names such as `zicsr`.
 In-place binary output (#23) is intentional.
 Both #20 cases are deferred for the compiler-generated code use case.
 
@@ -35,7 +36,6 @@ All release blockers from this review have been addressed.
 | #9 inflated extent, #17 duplicate entries, #19 ISA mismatch | Inconsistent metadata can give compaction the wrong bytes or decoder. Check these inputs before lifting or reclaiming space. |
 | #92 split length | The thunk heuristic can choose the wrong function. |
 | #78 second LEA | The scan misses a possible live target. Promote to P0 if a live target reaches the free list. |
-| #42 RISC-V compressed mode | A false positive relaxes alignment and permits compressed padding. A false negative rejects a valid object. |
 | #54 partial output installation | A reported failure can still leave a new binary paired with an old receipt. |
 
 ### P2 · Schedule after rewrite and output risks

@@ -30,6 +30,26 @@ RISCV64_CC = shlex.split(os.environ.get("RISCV64_CC", "riscv64-linux-gnu-gcc"))
 RISCV64_SYSROOT = os.environ.get("RISCV64_SYSROOT", "/usr/riscv64-linux-gnu")
 
 
+@pytest.mark.parametrize("bits,abi", [(32, "ilp32"), (64, "lp64")])
+@pytest.mark.parametrize("extensions,compressed", [
+    ("imc", True), ("i_mc", True), ("im_c2", True), ("im2p0c2p0_zicsr", True),
+    ("i_zca", True), ("izca1", True), ("i_zicsr_zca1p0", True), ("i_zcmp", True),
+    ("i_zicsr_c2", True), ("i_zca1", True), ("imczicsr", True), ("i_zcafoo", False),
+    ("izicsr", False), ("i_zicsr", False), ("isstc", False), ("ixtheadcondmov", False),
+])
+def test_raw_riscv_compressed_extensions(bits: int, abi: str, extensions: str, compressed: bool) -> None:
+    march = f"rv{bits}{extensions}"
+    target = raw_target(f"riscv{bits}", {"march": march, "abi": abi})
+    assert target.compiler_flags[:2] == (f"-march={march}", f"-mabi={abi}")
+    assert target.compressed is compressed
+    assert target.alignment == (2 if compressed else 4)
+    if compressed:
+        assert target.padding(2) == b"\x01\x00"
+    else:
+        with pytest.raises(ValueError, match="4-byte alignment"):
+            target.padding(2)
+
+
 @pytest.mark.parametrize("offset", [0x100000, 0x100002], ids=["last-reachable", "out-of-range"])
 def test_trampoline_placement_checks_reach_from_the_return_instruction(offset):
     isa = create_isa("riscv64")
@@ -138,9 +158,9 @@ def _qemu_command(binary: Path, bits: int) -> list[str | Path]:
     return [*shlex.split(qemu), *sysroot, binary]
 
 
-@pytest.mark.parametrize("adjust_size", [2, 4], ids=["compressed", "mixed-width"])
+@pytest.mark.parametrize("adjust_size,march", [(2, "rv64i_mc"), (4, "rv64im_c2")], ids=["compressed", "mixed-width"])
 def test_recr_hooks_a_halfword_aligned_riscv_branch_entry(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], adjust_size: int,
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], adjust_size: int, march: str,
 ) -> None:
     assembly = tmp_path / "entry.S"
     adjust = "c.addi sp, -16" if adjust_size == 2 else ".insn i 0x13, 0, sp, sp, -16"
@@ -192,7 +212,7 @@ def test_recr_hooks_a_halfword_aligned_riscv_branch_entry(
     window_size = 2 + adjust_size
     resume = entry + window_size
     layout = {
-        "binary": binary.name, "isa": "riscv64", "riscv": {"march": "rv64ic", "abi": "lp64"},
+        "binary": binary.name, "isa": "riscv64", "riscv": {"march": march, "abi": "lp64"},
         "regions": [text], "freed": [{"address": slot, "length": 128, "permissions": "rx"}],
         "entry_points": [resume],
         "functions": {"transform": dict(start_address=entry, length=length, declaration="int transform(int value);")},
@@ -220,6 +240,13 @@ def test_recr_hooks_a_halfword_aligned_riscv_branch_entry(
     assert isa.disassemble(rewritten, slot + window_size).flows_to == [Address.absolute(resume)]
 
     previous = output.read_bytes(), receipt.read_bytes()
+    layout["riscv"]["march"] = "rv64izicsr"
+    manifest.write_text(yaml.safe_dump(layout))
+    assert main(args) == 1
+    assert f"Is at {entry:#x}, length {length:#x}, but must be aligned to 0x4" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+    layout["riscv"]["march"] = march
     layout["entry_points"] = [entry + 2]
     manifest.write_text(yaml.safe_dump(layout))
     assert main(args) == 1
