@@ -11,7 +11,7 @@ once when its findings have different priorities. The ranking weighs the
 consequence of a successful run, the conditions needed to trigger it, and how
 far the reported reproduction went. Trigger frequency in real builds is unknown.
 
-**Addressed since the review** · #13, #16, #21, #24, #27, #35, #40, #42, #44, #52, #54, #81, #82 and #91.
+**Addressed since the review** · #13, #15, #16, #19, #21, #24, #27, #35, #40, #42, #44, #52, #54, #81, #82 and #91.
 Compaction preserves overlapping functions. x86 decoding enforces the 15-byte limit and includes
 the XBEGIN abort edge. x86-64 keeps EIP-relative LEA in place and rejects
 outline sites exposed to escaped stack addresses. Codezip requires separate
@@ -26,6 +26,11 @@ that share a Ghidra scalar name. Raw RISC-V targets distinguish compressed
 extensions from names such as `zicsr`.
 The uplifter sorts fallthrough targets once and uses binary search to check
 each function extent.
+Codezip validates the selected decoder
+against the ELF header. x86-64 outlining excludes shadow stack instructions
+and functions with MOV to SS. FNSTENV in executable code pins x87 instructions.
+Duplicate entry handling (#17) is deferred. Compaction warns about overlaps
+and keeps those functions intact.
 In-place binary output (#23) is intentional.
 Both #20 cases are deferred for the compiler-generated code use case.
 
@@ -37,8 +42,7 @@ All release blockers from this review have been addressed.
 
 | Findings | Reason |
 | --- | --- |
-| #15 x87, CET and MOV SS | Outlining occurred in all three cases. The expected state changes depend on specific instructions or machine features and were inferred from the emitted code. |
-| #9 inflated extent, #17 duplicate entries, #19 ISA mismatch | Inconsistent metadata can give compaction the wrong bytes or decoder. Check these inputs before lifting or reclaiming space. |
+| #9 inflated extent | Inconsistent metadata can give compaction bytes outside the declared function body. |
 | #92 split length | The thunk heuristic can choose the wrong function. |
 | #78 second LEA | The scan misses a possible live target. Promote to P0 if a live target reaches the free list. |
 

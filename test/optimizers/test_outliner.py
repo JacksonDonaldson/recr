@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from elftools.elf.elffile import ELFFile
 import pytest
 
+from binary.raw import RawBinary, Region
 from ir import (
     Address,
     BasicBlock,
@@ -21,7 +22,7 @@ from ir import (
 )
 from isa import create_isa
 from optimizers import function_remover, outliner
-from uplifter import Uplifter
+from uplifter import FunctionExtentError, Uplifter
 
 RAX = StateSpace(StateSpaceKind.REGISTER, "RAX", 8)
 R10 = StateSpace(StateSpaceKind.REGISTER, "R10", 8)
@@ -168,6 +169,120 @@ def _selected_function_names(result) -> set[str]:
         for match in result.selected_matches
         for block in match.blocks
     }
+
+
+@pytest.mark.parametrize(("observer", "listed", "executable", "blocked"), [
+    ("d937", True, True, True),
+    ("66d97704", False, True, True),
+    ("9bd9b700010000", True, True, True),
+    ("d937", False, False, False),
+    ("b8d9370000", True, True, False),  # MOV immediate
+    ("d9f7", True, True, False),  # FINCSTP, register form
+    ("d92f", True, True, False),  # FLDCW
+])
+def test_x87_outlining_depends_on_environment_store(tmp_path, observer, listed, executable, blocked):
+    code = bytes.fromhex("d9e8 d9eb d9e0 d9e1 d9fa d9e5 ddd8 ddd8 c3")
+    data = bytearray(0x3000)
+    functions = []
+    for index in range(3):
+        offset = index * 0x100
+        data[offset:offset + len(code)] = code
+        functions.append(Function(f"f{index}", -1, 0x1000 + offset, len(code)))
+    extra = bytes.fromhex(observer + "c3")
+    data[0x1000:0x1000 + len(extra)] = extra
+    if listed:
+        functions.append(Function("observer", -1, 0x2000, len(extra)))
+    path = tmp_path / "image"
+    path.write_bytes(data)
+    binary = RawBinary(path, [
+        Region(0x1000, 0, 0x1000, 5),
+        Region(0x2000, 0x1000, 0x1000, 5 if executable else 4),
+        Region(0x3000, 0x2000, 0x1000, 5),
+    ])
+    up = Uplifter("x86_64", binary)
+    up.isa.prepare_disassembly(binary, functions)
+    for function in functions:
+        up.uplift_function(function)
+    ins = functions[0].basic_blocks[0].instructions[0]
+    assert up.isa.is_outlinable(ins) is not blocked
+    assert up.isa.can_reorder_across(ins) is not blocked
+    assert up.isa.can_encode(ins, 0x1000)
+    assert up.isa.can_encode(ins, 0x1001) is not blocked
+    if blocked:
+        with pytest.raises(ValueError):
+            up.isa.required_length(ins, 0x1001)
+        with pytest.raises(ValueError):
+            up.isa.relocate_instruction(ins, 0x1001)
+    result = outliner.run_optimizer(binary, up, up.isa, [FreeSpace(Address.absolute(0x3000), 256, "test")])
+    assert bool(result.selected_matches) is not blocked
+    if blocked:
+        assert binary.image_bytes() == data
+    else:
+        assert binary.read(0x1000, 1) == b"\xe8"
+
+
+@pytest.mark.parametrize("prepare", [True, False])
+@pytest.mark.parametrize("complete", [True, False])
+def test_unlisted_fnstenv_requires_verified_boundaries(tmp_path, prepare, complete):
+    path = tmp_path / "image"
+    path.write_bytes(bytes.fromhex("b8 d9 37 c3 90 c3 d9e8 c3"))
+    image = RawBinary(path, [Region(0x1000, 0, 2, 5), Region(0x1002, 2, 7, 5)])
+    up = Uplifter("x86_64", image)
+    prefix = Function("prefix", -1, 0x1000, 6 if complete else 1)
+    good = Function("valid", -1, 0x1006, 3)
+    if prepare:
+        up.isa.prepare_disassembly(image, [prefix, good])
+    if complete:
+        up.uplift_function(prefix)
+    else:
+        with pytest.raises(FunctionExtentError):
+            up.uplift_function(prefix)
+    up.uplift_function(good)
+    assert up.isa.is_outlinable(good.basic_blocks[0].instructions[0]) is complete
+
+
+def test_x87_waiting_forms_and_image_scope():
+    isa = create_isa("x86_64")
+    first, second = _MemoryBinary(), _MemoryBinary()
+    first.write(0x1000, bytes.fromhex("9bd937 9bdbe3 d9e8"))
+    second.write(0x1000, bytes.fromhex("d9e8"))
+    for address in (0x1000, 0x1003, 0x1006):
+        ins = isa.disassemble(first, address)
+        assert not isa.is_outlinable(ins)
+        assert not isa.can_encode(ins, 0x1100)
+    assert isa.is_outlinable(isa.disassemble(second, 0x1000))
+
+
+@pytest.mark.parametrize("encoding", [
+    "f3480f1ec8", "f30f1ec9", "f3480faee8", "f30faee8", "f30f012f",
+    "f30f01ea", "f30f01e8", "f30fae37", "0f38f60f", "480f38f60f",
+    "660f38f50f", "66480f38f50f", "8ed0", "66418e12",
+])
+def test_x86_64_shadow_stack_and_ss_barriers(encoding):
+    isa = create_isa("x86_64")
+    binary = _MemoryBinary()
+    binary.write(0x1000, bytes.fromhex(encoding))
+    instruction = isa.disassemble(binary, 0x1000)
+    assert not isa.is_outlinable(instruction)
+    assert not isa.can_reorder_across(instruction)
+
+
+@pytest.mark.parametrize(("load", "safe"), [("8ed0", False), ("488e17", False), ("8ed8", True)])
+def test_x86_64_mov_ss_blocks_whole_function(load, safe):
+    binary = _MemoryBinary()
+    up = Uplifter("x86_64", binary)
+    move = bytes.fromhex(load)
+    code = bytes.fromhex("48890f 48894f08 48894f10 75") + bytes([len(move)]) + move + b"\x90\xc3"
+    for index in range(3):
+        start = 0x1000 + index * 0x100
+        binary.write(start, code)
+        fn = Function(f"f{index}", -1, start, len(code))
+        up.uplift_function(fn)
+    block = fn.basic_blocks[0]
+    assert up.isa.can_outline_region(fn, block, block.instructions, 0, 3) is safe
+    assert up.isa._check_outline_regions({}, [(block, block.instructions, 0, 3)]) == [safe]
+    result = outliner.run_optimizer(binary, up, up.isa, [FreeSpace(Address.absolute(0x3000), 256, "test")])
+    assert bool(result.selected_matches) is safe
 
 
 @pytest.mark.parametrize(("prefix", "suffix", "safe"), [

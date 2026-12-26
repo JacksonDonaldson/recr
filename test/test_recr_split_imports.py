@@ -310,7 +310,8 @@ def test_split_fragment_overlapping_hook(tmp_path: Path, capsys) -> None:
     assert "hook 'caller' at 0x1000 overlaps imported split function" in capsys.readouterr().err
 
 
-def test_split_fragment_overlapping_compaction(tmp_path: Path) -> None:
+def test_split_fragment_overlapping_compaction(tmp_path: Path, capsys, monkeypatch) -> None:
+    monkeypatch.setattr(compaction_cache, "_directory", lambda uid: tmp_path / "cache")
     manifest, xml, source = _raw(tmp_path)
     # A separate export covering the cold code looks removable on its own.
     tree = ET.parse(xml)
@@ -318,8 +319,18 @@ def test_split_fragment_overlapping_compaction(tmp_path: Path) -> None:
     ET.SubElement(fn, "ADDRESS_RANGE", START="1010", END="1015")
     tree.write(xml)
     output = tmp_path / "out"
-    assert main([str(manifest), str(xml), str(source), "-o", str(output)]) == 0
+    args = [str(manifest), str(xml), str(source), "-o", str(output)]
+    assert main(args) == 0
+    message = capsys.readouterr().err
+    assert "[-Woverlapping-functions]" in message and "'unused'" in message and "'app::helper'" in message
     assert output.read_bytes()[0x10:0x16] == (tmp_path / "a.bin").read_bytes()[0x10:0x16]
+    assert main([*args, "-Wno-overlapping-functions"]) == 0
+    assert "overlapping-functions" not in capsys.readouterr().err
+    tree.find("FUNCTIONS/FUNCTION[@NAME='app::helper']").set("NAME", "lib::helper")
+    tree.write(xml)
+    assert main(args) == 0
+    message = capsys.readouterr().err
+    assert "'lib::helper'" in message and "'app::helper'" not in message
 
 
 def test_cached_compaction_respects_changed_split_range(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -245,13 +245,9 @@ class X86_32ISA(X86ISA):
         return True
 
     def _block_entry_states(self, function: "Function") -> dict[int, set[tuple[int, int | None]]] | None:
-        # An inserted CALL or a reordered instruction must not become the
-        # successor of MOV SS, even when the successor starts another block.
         for block in function.basic_blocks:
             items = block.instructions
             for index, item in enumerate(items):
-                if self._loads_ss(item):
-                    return None
                 if item.original_data == _CALL_NEXT and (
                     index + 1 == len(items) or not _is_pc_pop(items[index + 1].original_data[0])
                 ):
@@ -263,14 +259,6 @@ class X86_32ISA(X86ISA):
 
     def is_outlinable(self, instruction: Instruction) -> bool:
         return not self._position_sensitive(instruction) and super().is_outlinable(instruction)
-
-    def _loads_ss(self, instruction: Instruction) -> bool:
-        data = instruction.original_data
-        opcode = self._opcode_info(data)
-        if opcode is None:
-            return False
-        offset, byte = opcode[-2:]
-        return byte == 0x8E and offset + 1 < len(data) and (data[offset + 1] & 0x38) == 0x10
 
     def _position_sensitive(self, instruction: Instruction) -> bool:
         if instruction.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT):

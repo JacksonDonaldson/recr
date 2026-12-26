@@ -8,9 +8,11 @@ from typing import NamedTuple
 
 
 INVALID_FUNCTION_EXTENT = "invalid-function-extent"
+OVERLAPPING_FUNCTIONS = "overlapping-functions"
 OUTLINING_UNSUPPORTED = "outlining-unsupported"
 CODEZIP_WARNINGS = {
     INVALID_FUNCTION_EXTENT: "a function extent cannot be safely compacted",
+    OVERLAPPING_FUNCTIONS: "overlapping functions are excluded from compaction (enabled by default)",
     OUTLINING_UNSUPPORTED: "the ISA does not support outlining",
     "ghidra-thumb-duplicate": "a duplicate Thumb-tagged function is skipped",
     "ghidra-invalid-entry-point": "a function entry point is missing or invalid",

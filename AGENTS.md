@@ -84,7 +84,9 @@ Run the listed end-to-end targets with `make -C test <target>`.
 | Big-endian PPC32 and either byte order PPC64, static non-PIE ELF and raw | Function removal and LR-safe outlining around fixed calls and synchronization barriers, optional Vulkan. ELFv2 supports verified eight-byte TOC setup. Big-endian ELFv1 descriptors preserve code. | System V PPC32 and ELFv2 PPC64. Four-byte B hooks, contiguous extension sections, no new TOC. | `e2e-powerpc`, `e2e-recr-powerpc` |
 | AMD64 PE32+ EXE and DLL | Function removal outside protected loader and unwind ranges | Unsigned native images, including classic CFG and leaf IAT thunks. COFF sections and replacement tables require contiguous space. CFG extensions use Windows-targeted Clang. | `e2e-recr-pe`, `e2e-recr-pe-cfg` |
 
-- ELF reference scans skip validated plain `.eh_frame` records. Records
+- Codezip checks the selected decoder, including `--isa`, against the ELF
+  machine, word size and byte order before joining function ranges.
+  ELF reference scans skip validated plain `.eh_frame` records. Records
   with personality pointers, exception data or DWARF expressions are
   still scanned. Unwind coverage continues to constrain outlining.
 - x86-64, RISC-V, and AArch64 support dynamic ELF executables, PIE, and shared
@@ -151,6 +153,9 @@ Run the listed end-to-end targets with `make -C test <target>`.
   frame pointer when the prologue has no back edge. EIP-relative LEA
   must stay at its original address. If one function cannot be relocated,
   other checked x86-64 sites can still share the body when profitable.
+  Functions loading SS with MOV are excluded from outlining. Shadow stack
+  instructions cannot enter shared bodies. An FNSTENV in executable code
+  pins x87 instructions at their original addresses throughout the image.
 - The shared outliner tries profitable contiguous subsets of failed
   matches after assigning blocks to successful full matches. Subsets
   pass the same ISA safety, layout and placement checks.
@@ -180,7 +185,9 @@ Run the listed end-to-end targets with `make -C test <target>`.
 - `e2e-hook-audit` reports `@` and `@@` eligibility and rejection reasons for
   Ghidra's auto-analyzed recr pcre2test builds after committing decompiler
   prototypes.
-- Codezip and recr warnings have individual `-W` switches. Recr enables
+- Codezip and recr warnings have individual `-W` switches. Both enable
+  `-Woverlapping-functions` by default when compaction preserves overlapping
+  function ranges. Recr enables
   `-Wundefined-type` by default when a hook or import uses an unsigned integer
   for a Ghidra undefined type. It also enables `-Wraw-pie` for load-time
   fixups in raw builds of x86-64, AArch64 and RISC-V PIEs and shared

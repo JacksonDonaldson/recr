@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 import logging
 from pathlib import Path
 import struct
@@ -28,7 +29,8 @@ from binary.elf import ELF
 from binary.pe import PE
 from binary.permissions import PermissionRange, format_permissions
 from diagnostics import (
-    CODEZIP_WARNINGS, INVALID_FUNCTION_EXTENT, OUTLINING_UNSUPPORTED, Diagnostics, WarningError, warning_help,
+    CODEZIP_WARNINGS, INVALID_FUNCTION_EXTENT, OUTLINING_UNSUPPORTED, OVERLAPPING_FUNCTIONS,
+    Diagnostics, WarningError, warning_help,
 )
 from gpu import BackendError, fail_on_fallback, prepare as prepare_cuda
 from input_parser import ParseError, parse_re_file
@@ -40,27 +42,33 @@ from optimizers import function_remover, outliner
 from parsers.alignment import join_alignment_gaps
 from parsers.base import ParseResult
 from recompiler.aarch64 import has_branch_protection
-from recompiler.arm_target import A_PROFILE, ARM_ISAS, application_mapping, bind_states, specialize_arm
+from recompiler.arm_target import A_PROFILE, application_mapping, bind_states, specialize_arm
 from recompiler.target import (
-    AARCH64, MIPS_TARGETS, PPC_MACHINES, PPC_TARGETS, X86_32, arm_target, executable_target, powerpc_target,
+    AARCH64, MIPS_TARGETS, PPC_MACHINES, PPC_TARGETS, X86_32, X86_64, Target, executable_target, powerpc_target,
 )
 from uplifter import FunctionExtentError, FunctionFallthroughError, Uplifter
 
 LOGGER = logging.getLogger("codezip")
 
 
-def overlapping_entries(parsed: ParseResult) -> set[int]:
+def overlapping_entries(parsed: ParseResult, warn: Callable[[str, str], None] | None = None) -> set[int]:
     """Find starts of overlapping function ranges, excluding gaps between fragments."""
-    spans = [(f.start_address, f.start_address + f.length) for f in parsed.functions]
-    spans.extend(span for split in parsed.split_functions for span in split.hook_ranges)
+    spans = [(f.start_address, f.start_address + f.length, f.name) for f in parsed.functions]
+    spans.extend((lo, hi, split.function.name) for split in parsed.split_functions for lo, hi in split.hook_ranges)
     protected = set()
     # A nested range can end before the next range that overlaps its owner.
     widest = None
-    for start, end in sorted(spans):
+    for start, end, name in sorted(spans):
         if widest is not None and start < widest[1]:
             protected.update((widest[0], start))
+            if warn is not None:
+                warn(
+                    f"function {name!r} [{start:#x}, {end:#x}) overlaps {widest[2]!r} "
+                    f"[{widest[0]:#x}, {widest[1]:#x}). Excluding both from compaction",
+                    OVERLAPPING_FUNCTIONS,
+                )
         if widest is None or end > widest[1]:
-            widest = start, end
+            widest = start, end, name
     return protected
 
 
@@ -222,6 +230,28 @@ def arm_export(image: ELF, parsed: ParseResult) -> ParseResult:
     return result
 
 
+def _elf_target(binary: ELF, parsed: ParseResult, isa: str) -> Target:
+    """Check the decoder before using it to join ranges or lift functions."""
+    with binary.path.open("rb") as stream:
+        elf = ELFFile(stream)
+        if binary.machine in PPC_MACHINES:
+            target = powerpc_target(elf, compaction=True)
+        elif binary.machine == "EM_RISCV":
+            # Compaction needs the instruction width, not a compiler ABI.
+            target = Target(f"riscv{elf.elfclass}", binary.machine, elf.elfclass)
+        elif binary.machine == X86_64.machine:
+            target = X86_64
+        else:
+            target = executable_target(elf, arm_ranges=parsed.arm_ranges)
+        order = "little" if elf.little_endian else "big"
+        if (isa, elf.elfclass, order) != (target.isa, target.bits, target.byteorder):
+            raise ValueError(
+                f"expected an ELF and function export for {target.isa}, got ISA {isa!r} "
+                f"with {order}-endian ELF{elf.elfclass} {binary.machine}"
+            )
+        return target
+
+
 def _same_destination(output: Path, receipt: Path) -> bool:
     try:
         return output.samefile(receipt)
@@ -243,7 +273,7 @@ def run_pipeline(
     report_space: bool = False,
 ) -> int:
     """Compact an image and write outputs, or fill a caller's in-memory receipt."""
-    diagnostics = diagnostics or Diagnostics("codezip")
+    diagnostics = diagnostics or Diagnostics("codezip", overrides={OVERLAPPING_FUNCTIONS: True})
     warn = warn or diagnostics.warn
     _configure_logging(args.verbose)
 
@@ -269,6 +299,7 @@ def run_pipeline(
             diagnostics.error("cannot open binary %s: %s", args.binary, exc)
             return 1
 
+    target = None
     scan_interior = isinstance(binary, PE) or isinstance(binary, ELF) and binary.position_independent
     # Moving Windows code requires updating its unwind and exception ranges.
     outline_image = not isinstance(binary, PE)
@@ -284,6 +315,10 @@ def run_pipeline(
                 if args.isa and args.isa != parsed.isa:
                     raise ValueError(f"--isa {args.isa} disagrees with ARM ELF profile {parsed.isa}")
                 isa_name = parsed.isa
+            if isinstance(binary, ELF):
+                target = _elf_target(binary, parsed, isa_name)
+            if parsed.isa != isa_name:
+                parsed = replace(parsed, isa=isa_name)
             if not parsed.arm_mixed:
                 parsed = join_alignment_gaps(binary.normalize_export(parsed), binary)
             metadata = binary.loader_metadata
@@ -306,55 +341,34 @@ def run_pipeline(
     LOGGER.info("parsed %d function(s) using ISA %s", len(parsed.functions), isa_name)
     local_entries: dict[int, int] = {}
     thumb_entries = set(parsed.thumb_entry_points)
-    fixed_target = None
-    if isa_name in MIPS_TARGETS or isinstance(binary, ELF) and binary.machine == "EM_MIPS":
-        fixed_target = MIPS_TARGETS.get(isa_name)
-        if fixed_target is None or isinstance(binary, ELF) and binary.machine != fixed_target.machine:
-            diagnostics.error("MIPS ELF machine and selected ISA %r disagree", isa_name)
-            return 1
-    elif isa_name in PPC_TARGETS or isinstance(binary, ELF) and binary.machine in PPC_MACHINES:
-        fixed_target = PPC_TARGETS.get(isa_name)
-        if fixed_target is None or isinstance(binary, ELF) and binary.machine != fixed_target.machine:
-            diagnostics.error("PowerPC ELF machine and selected ISA %r disagree", isa_name)
-            return 1
-    elif isa_name in ARM_ISAS:
-        fixed_target = arm_target(isa_name)
-    elif isa_name == X86_32.isa or isinstance(binary, ELF) and binary.machine == X86_32.machine:
-        fixed_target = X86_32
-    elif isa_name == AARCH64.isa or isinstance(binary, ELF) and binary.machine == AARCH64.machine:
-        fixed_target = AARCH64
-    if fixed_target is not None and isinstance(binary, ELF):
+    if isinstance(binary, ELF) and binary.machine not in ("EM_X86_64", "EM_RISCV"):
+        assert target is not None
         try:
-            with args.binary.open("rb") as stream:
+            with binary.path.open("rb") as stream:
                 elf = ELFFile(stream)
-                actual = powerpc_target(elf, compaction=True) if binary.machine in PPC_MACHINES else executable_target(elf, arm_ranges=parsed.arm_ranges)
-                if actual.isa != fixed_target.isa and binary.machine in PPC_MACHINES:
-                    raise ValueError(f"expected an ELF for {fixed_target.isa}, received {actual.isa}")
-                if actual.isa != fixed_target.isa or isa_name != fixed_target.isa:
-                    raise ValueError(f"expected an ELF and function export for {fixed_target.isa}, got ISA {isa_name!r}")
                 if binary.machine == "EM_PPC64":
                     if elf.header.e_flags == 2:
                         local_entries = binary.ppc64_local_entries
                     else:
                         protected_entries |= frozenset(binary.ppc64_local_entries)
-                entry = elf.header.e_entry & (~1 if fixed_target.machine == "EM_ARM" else -1)
-                if actual.isa in A_PROFILE:
+                entry = elf.header.e_entry & (~1 if target.machine == "EM_ARM" else -1)
+                if target.isa in A_PROFILE:
                     mapping = application_mapping(elf, parsed.arm_ranges)
                     for fn in parsed.functions:
                         fn.arm_state = mapping.state(fn.start_address, fn.length)
-                if fixed_target.machine == "EM_ARM":
+                if target.machine == "EM_ARM":
                     thumb_entries.update(binary.loader_metadata.targets)
                     thumb_entries.update(
                         symbol["st_value"] & ~1 for section in elf.iter_sections()
                         if isinstance(section, SymbolTableSection)
                         for symbol in section.iter_symbols() if symbol["st_shndx"] != "SHN_UNDEF"
                     )
-                if fixed_target.machine == "EM_ARM" and _has_arm_unwind(elf):
+                if target.machine == "EM_ARM" and _has_arm_unwind(elf):
                     outline_image = False
                     LOGGER.info("skipping ARM outlining for an ELF with EHABI unwind recipes")
-                if fixed_target in (AARCH64, X86_32) or binary.machine in ("EM_MIPS", *PPC_MACHINES):
+                if target.isa in (AARCH64.isa, X86_32.isa) or binary.machine in ("EM_MIPS", *PPC_MACHINES):
                     unwind = binary.unwind_info.coverage
-                    outline_image = unwind is not None and (fixed_target != AARCH64 or not has_branch_protection(elf))
+                    outline_image = unwind is not None and (target.isa != AARCH64.isa or not has_branch_protection(elf))
                     unwind_ranges = unwind or []
             for function in parsed.functions:
                 start = function.start_address
@@ -368,7 +382,7 @@ def run_pipeline(
                 if current.start_address < previous.start_address + previous.length:
                     raise ValueError(f"function {current.name!r} overlaps {previous.name!r}")
         except (ELFError, OSError, ValueError) as exc:
-            diagnostics.error("cannot use %s ELF %s. %s", fixed_target.isa, args.binary, exc)
+            diagnostics.error("cannot use %s ELF %s. %s", target.isa, args.binary, exc)
             return 1
 
     if isa_name == X86_32.isa and any(
@@ -377,7 +391,7 @@ def run_pipeline(
         diagnostics.error("x86-32 mappings must fit in the 32-bit address space")
         return 1
 
-    if isa_name in PPC_TARGETS or isa_name in MIPS_TARGETS:
+    if fixed_target := PPC_TARGETS.get(isa_name) or MIPS_TARGETS.get(isa_name):
         limit = 1 << fixed_target.bits
         if any(start < 0 or start + size > limit for start, size in binary.mapped_ranges()):
             arch = "MIPS" if isa_name in MIPS_TARGETS else "PowerPC"
@@ -396,7 +410,7 @@ def run_pipeline(
         diagnostics.error("cannot initialize ISA %r for %s (export %s). %s", isa_name, args.binary, args.re_file, exc)
         return 1
 
-    protected_entries |= overlapping_entries(parsed)
+    protected_entries |= overlapping_entries(parsed, warn)
     functions = []
     ranges_to_preserve = [
         (max(start, base), min(end, base + size))
@@ -671,7 +685,7 @@ def run_pipeline(
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args, flags = parser.parse_known_args(argv)
-    diagnostics = Diagnostics(parser.prog)
+    diagnostics = Diagnostics(parser.prog, overrides={OVERLAPPING_FUNCTIONS: True})
     remaining = diagnostics.configure(flags, CODEZIP_WARNINGS)
     if remaining:
         parser.error("unrecognized arguments: " + " ".join(remaining))

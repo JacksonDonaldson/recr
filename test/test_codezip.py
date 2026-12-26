@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 
 import pytest
@@ -396,8 +397,45 @@ def test_pipeline_skips_a_fallthrough_extent_and_preserves_its_successor(
     }
 
 
+@pytest.mark.parametrize(("machine", "isa", "wrong", "endian", "bits"), [
+    (62, "x86_64", "riscv64", "<", 64),
+    (243, "riscv64", "x86_64", "<", 64),
+    (243, "riscv64", "riscv32", "<", 64),
+    (243, "riscv64", "riscv64", ">", 64),
+    (62, "x86_64", "x86_64", ">", 64),
+    (62, "x86_64", "x86_64", "<", 32),
+])
+def test_elf_decoder_matches_header(tmp_path: Path, capsys, machine, isa, wrong, endian, bits):
+    binary, export, output, receipt = (tmp_path / name for name in ("in", "in.yaml", "out", "receipt"))
+
+    def image(order, width=64):
+        ident = b"\x7fELF" + bytes([width // 32, 1 if order == "<" else 2, 1]) + bytes(9)
+        if width == 32:
+            header = struct.pack(order + "HHIIIIIHHHHHH", 2, machine, 1, 0x1000, 52, 0, 0, 52, 32, 1, 0, 0, 0)
+            segment = struct.pack(order + "IIIIIIII", 1, 84, 0x1000, 0x1000, 4, 4, 5, 4)
+            return ident + header + segment + bytes(4)
+        header = struct.pack(order + "HHIQQQIHHHHHH", 2, machine, 1, 0x1000, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+        segment = struct.pack(order + "IIQQQQQQ", 1, 5, 120, 0x1000, 0x1000, 4, 4, 4)
+        return ident + header + segment + bytes(4)
+
+    args = [str(binary), str(export), "-o", str(output), "-r", str(receipt)]
+    binary.write_bytes(image("<"))
+    export.write_text(f"isa: {isa}\nfunctions: {{}}\n")
+    assert main(args) == 0
+    output.write_bytes(b"prior binary")
+    receipt.write_bytes(b"prior receipt")
+    binary.write_bytes(image(endian, bits))
+    for override in (True, False):
+        export.write_text(f"isa: {isa if override else wrong}\nfunctions: {{}}\n")
+        assert main([*args, *(["--isa", wrong] if override else [])]) == 1
+        message = capsys.readouterr().err
+        assert f"ELF{bits}" in message and wrong in message
+        assert output.read_bytes() == b"prior binary"
+        assert receipt.read_bytes() == b"prior receipt"
+
+
 @pytest.mark.parametrize("reverse", [False, True])
-def test_pipeline_protects_overlapping_extents(tmp_path: Path, reverse: bool) -> None:
+def test_pipeline_protects_overlapping_extents(tmp_path: Path, reverse: bool, capsys) -> None:
     source, binary, export, output, receipt = (
         tmp_path / name for name in ("input.s", "input", "input.yaml", "output", "receipt.yaml")
     )
@@ -432,7 +470,18 @@ def test_pipeline_protects_overlapping_extents(tmp_path: Path, reverse: bool) ->
         name: dict(start_address=0x401010 + offset, length=size, file_offset=-1)
         for name, offset, size in records
     }}, sort_keys=False))
-    assert main([str(binary), str(export), "-o", str(output), "-r", str(receipt)]) == 0
+    args = [str(binary), str(export), "-o", str(output), "-r", str(receipt)]
+    assert main(args) == 0
+    warnings = capsys.readouterr().err
+    assert warnings.count("[-Woverlapping-functions]") == 4
+    assert "'alias'" in warnings and "'duplicate'" in warnings and "0x40101c" in warnings
+    assert "'spare'" not in warnings
+    before = output.read_bytes(), receipt.read_bytes()
+    assert main([*args, "-Werror"]) == 1
+    assert "[-Werror=overlapping-functions]" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == before
+    assert main([*args, "-Werror", "-Wno-overlapping-functions"]) == 0
+    assert "overlapping-functions" not in capsys.readouterr().err
     expected = bytearray(binary.read_bytes())
     expected[Binary(binary).virtual_to_file(0x40101d)] = 0xff
     assert output.read_bytes() == expected
@@ -550,6 +599,66 @@ def test_red_zone_alias_preserves_native_result(tmp_path: Path, alias: bool) -> 
         else:
             assert rewritten.read(start + 8, 1) == b"\xe8"
     subprocess.run([output], check=True, timeout=5)
+
+
+@pytest.mark.parametrize("observe", [False, True])
+def test_native_x87_instruction_pointer(tmp_path: Path, observe: bool) -> None:
+    binary, export, output = (tmp_path / name for name in ("in", "in.yaml", "out"))
+    # The observer is in the caller, outside the exported functions.
+    assembly = """
+        .intel_syntax noprefix
+        .global _start
+        _start:
+            sub rsp, 32
+            call f0
+            call f1
+            call f2
+    """ + ("""
+            fnstenv [rsp]
+            mov eax, 1
+            mov edi, 1
+            lea rsi, [rsp+12]
+            mov edx, 4
+            syscall
+    """ if observe else "") + r"""
+            mov eax, 60
+            xor edi, edi
+            syscall
+        .macro body index
+        f\index:
+            fld1
+            fldpi
+            fchs
+            fabs
+            fsqrt
+            fxam
+            fstp st(0)
+        last\index:
+            fstp st(0)
+            ret
+        end\index:
+        .endm
+        body 0
+        body 1
+        body 2
+        spare: .fill 63,1,0x90
+            ret
+    """
+    subprocess.run(["gcc", "-nostdlib", "-static", "-no-pie", "-x", "assembler", "-", "-o", binary],
+                   input=assembly, text=True, check=True)
+    image = Binary(binary)
+    functions = {"spare": dict(start_address=image.symbol_address("spare"), file_offset=-1, length=64)}
+    for i in range(3):
+        start = image.symbol_address(f"f{i}")
+        functions[f"f{i}"] = dict(start_address=start, length=image.symbol_address(f"end{i}") - start, file_offset=-1)
+    export.write_text(yaml.safe_dump({"isa": "x86_64", "functions": functions}))
+    assert main([str(binary), str(export), "-o", str(output)]) == 0
+    rewritten = Binary(output)
+    for i in range(3):
+        start = image.symbol_address(f"f{i}")
+        assert rewritten.read(start, 1) == (b"\xd9" if observe else b"\xe8")
+    expected = struct.pack("<I", image.symbol_address("last2")) if observe else b""
+    assert subprocess.check_output([binary]) == subprocess.check_output([output]) == expected
 
 
 def test_pipeline_preserves_switch_cases_and_overlapping_functions(tmp_path: Path) -> None:

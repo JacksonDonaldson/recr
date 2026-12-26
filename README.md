@@ -287,7 +287,9 @@ targets and 8 bytes on 64-bit targets, including big-endian PowerPC images. Reco
 changed bytes within a file-backed mapping. An all-`0xff` address word terminates
 each section.
 
-Codezip and recr report diagnostics in GCC style. Recr enables
+Codezip and recr report diagnostics in GCC style. Both enable
+`-Woverlapping-functions` by default when overlapping functions are
+excluded from compaction. Recr enables
 `-Wmissing-prototype`, `-Wundefined-type`, `-Wraw-pie`, `-Wreplacement-reference` and
 `-Wparameter-storage` by default. The last warns when a saved Ghidra
 parameter location differs from the hook's compiler ABI.

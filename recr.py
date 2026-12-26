@@ -33,7 +33,7 @@ import cache
 import codezip
 import gpu
 from diagnostics import (
-    CODEZIP_WARNINGS, INVALID_FUNCTION_EXTENT, Diagnostics, Warning, WarningError, warning_help,
+    CODEZIP_WARNINGS, INVALID_FUNCTION_EXTENT, OVERLAPPING_FUNCTIONS, Diagnostics, Warning, WarningError, warning_help,
 )
 from input_parser import ParseError, ParseResult, parse_re_file
 from ir import Address, AddressKind, FreeSpace, Function, Instruction, InstructionType
@@ -2054,7 +2054,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--inspect does not accept compiler arguments or unknown options")
     diagnostics = Diagnostics(parser.prog, overrides={
         MISSING_PROTOTYPE: True, UNDEFINED_TYPE: True, PARAMETER_STORAGE: True,
-        RAW_PIE: True, REPLACEMENT_REFERENCE: True, NEW_SECTION: True,
+        RAW_PIE: True, REPLACEMENT_REFERENCE: True, NEW_SECTION: True, OVERLAPPING_FUNCTIONS: True,
     })
     compiler_flags = diagnostics.configure(interspersed, RECR_WARNINGS, forward_groups=not args.template) + flags
     if args.template and compiler_flags:

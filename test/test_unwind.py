@@ -10,6 +10,7 @@ import yaml
 
 from binary.binary import Binary
 from binary.elf import reference_ranges
+from binary.unwind import UnwindInfo, read_unwind_info
 import codezip
 from isa import create_isa
 from recr import main
@@ -91,7 +92,7 @@ def test_unwind_hook_preserves_real_entry_pointer(tmp_path, capsys):
     "loads", "file-size", "bad-next", "bad-end", "oversized", "short", "unknown", "overflow",
     "cie-data", "fde-data", "personality",
 ])
-def test_unwind_scan_falls_back(tmp_path, fault):
+def test_unwind_scan_falls_back(tmp_path, fault, capsys):
     _, elf, xml, _, records, _ = _unwind_firmware(tmp_path, "mips32")
     with elf.open("rb") as stream:
         obj = ELFFile(stream)
@@ -156,6 +157,18 @@ def test_unwind_scan_falls_back(tmp_path, fault):
         put(frame + 18, spare)
         data[frame + 22:frame + 40] = b"\x0b" + bytes(17)
     elf.write_bytes(data)
+    if fault == "loads":
+        # The unwind reader must still fail closed when used on its own.
+        # The CLI rejects overlapping segments before reaching that reader.
+        with elf.open("rb") as stream:
+            assert read_unwind_info(ELFFile(stream)) == UnwindInfo()
+        output, receipt = tmp_path / "out", tmp_path / "receipt"
+        output.write_bytes(b"prior output")
+        receipt.write_bytes(b"prior receipt")
+        assert codezip.main([str(elf), str(xml), "-o", str(output), "-r", str(receipt)]) == 1
+        assert "overlapping PT_LOAD virtual ranges" in capsys.readouterr().err
+        assert (output.read_bytes(), receipt.read_bytes()) == (b"prior output", b"prior receipt")
+        return
     image = Binary(elf)
     if fault in ("personality", "unallocated"):
         assert image.unwind_info.coverage == ()

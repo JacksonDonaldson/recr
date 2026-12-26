@@ -47,6 +47,8 @@ VSIB_EXCLUDED_VARIANTS = frozenset({"sib_disp8", "sib_zero", "sib_rsp_zero"})
 NON_OUTLINABLE_MNEMONICS = {
     "CALL",
     "ENTER",
+    "FNSTENV",
+    "FSTENV",
     "GETSEC",
     "HLT",
     "INT",

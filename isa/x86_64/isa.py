@@ -17,6 +17,7 @@ import re
 from typing import TYPE_CHECKING, AbstractSet, Callable, Iterator, Sequence
 from weakref import ReferenceType, ref
 
+from binary.binary import Binary
 from binary.elf import ELF
 from binary.pe import PE
 from ir import (
@@ -33,7 +34,6 @@ from isa.sleigher import X86Sleigher
 from isa.sleigher.sla import ResolvedConstructor, ResolvedOperand
 
 if TYPE_CHECKING:
-    from binary.binary import Binary
     from ir import BasicBlock, Function
     # ``gpu`` is imported lazily inside the range methods: it pulls in the
     # SLEIGH parser, which imports this package.
@@ -619,6 +619,16 @@ class X86ISA(ISA):
         walks = self._stack_walks(function, block, instructions, window_start, window_length)
         return walks is not None and all(self._region_stays_clear(function, walk) for walk in walks)
 
+    def _loads_ss(self, instruction: Instruction) -> bool:
+        data = instruction.original_data
+        if b"\x8e" not in data:
+            return False
+        opcode = self._opcode_info(data)
+        if opcode is None:
+            return False
+        offset, byte = opcode[-2:]
+        return byte == 0x8E and offset + 1 < len(data) and (data[offset + 1] & 0x38) == 0x10
+
     def _needs_outline_stack_walk(self, function: "Function") -> bool:
         return self.uses_red_zone(function)
 
@@ -639,7 +649,11 @@ class X86ISA(ISA):
             aliases = self._stack_alias_blocks(function)
             # None skips the walk. An empty map rejects every site.
             states = None
-            if aliases or self._needs_outline_stack_walk(function):
+            # MOV SS inhibits interrupts through its successor, even if that
+            # instruction starts a new block. Keep the entire function intact.
+            if any(self._loads_ss(item) for b in function.basic_blocks for item in b.instructions):
+                states = {}
+            elif aliases or self._needs_outline_stack_walk(function):
                 states = self._block_entry_states(function) or {}
                 if states and aliases:
                     self._exclude_alias_paths(function, aliases, states)
@@ -1960,6 +1974,120 @@ class X86_64ISA(X86ISA):
     """x86-64 long mode."""
 
     name = "x86_64"
+    # FNSTENV is D9 /6 with a memory operand. Prefixes, including FWAIT
+    # for the waiting form, do not change the opcode or ModRM.
+    _ENV_STORE = re.compile(rb"\xd9[\x30-\x37\x70-\x77\xb0-\xb7]")
+    _SHADOW_STACK = frozenset({
+        "RDSSPD", "RDSSPQ", "INCSSPD", "INCSSPQ", "RSTORSSP", "SAVEPREVSSP",
+        "WRSSD", "WRSSQ", "WRUSSD", "WRUSSQ", "SETSSBSY", "CLRSSBSY",
+    })
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._env_image: Binary | None = None
+        self._env_functions: Sequence[Function] = ()
+        self._embedded_d9: set[int] = set()
+        self._has_env_store: bool | None = None
+
+    def prepare_disassembly(self, binary: Binary, functions: Sequence["Function"]) -> None:
+        self._env_image = binary
+        self._env_functions = functions
+        self._embedded_d9.clear()
+        self._has_env_store = None
+
+    def disassemble(self, binary: Binary, address: int) -> Instruction:
+        if binary is not self._env_image:
+            self.prepare_disassembly(binary, ())
+        instruction = super().disassemble(binary, address)
+        if b"\xd9" in instruction.original_data and self._mnemonic(instruction) in ("FNSTENV", "FSTENV"):
+            self._has_env_store = True
+        return instruction
+
+    def apply_decode_context(self, instructions: Sequence[Instruction]) -> None:
+        # Standalone lifters can omit prepare_disassembly. Retain boundaries
+        # only after decoding the complete extent, never on a speculative read.
+        if not self._env_functions and not self._has_env_store:
+            for item in instructions:
+                if b"\xd9" in item.original_data:
+                    self._embedded_d9.update(range(item.address, item.address + item.length))
+
+    def _unlisted_env_store(self) -> bool:
+        """Scan executable bytes for FNSTENV outside the lifted instructions."""
+        binary = self._env_image
+        if not isinstance(binary, Binary):
+            return False
+        candidates: set[int] = set()
+        previous = None
+        for region in sorted(binary.file_backed_permissions(), key=lambda r: r.start):
+            if not region.flags & 1 or not region.size:
+                continue
+            # The opcode and ModRM can straddle adjacent executable mappings.
+            start = region.start - 1 if previous == region.start else region.start
+            data = binary.read(start, region.end - start)
+            for match in self._ENV_STORE.finditer(data):
+                address = start + match.start()
+                raw = self._read_instruction_bytes(binary, address)
+                if self._sleigher.parse_flow(raw, address) is not None:
+                    candidates.add(address)
+            previous = region.end
+        candidates.difference_update(self._embedded_d9)
+        if not candidates:
+            return False
+        # Only a successful lift can rule out hits inside another instruction.
+        # A speculative decode past a rejected extent proves no boundaries.
+        for function in self._env_functions:
+            for block in function.basic_blocks:
+                for item in block.instructions:
+                    if b"\xd9" in item.original_data:
+                        candidates.difference_update(range(item.address, item.address + item.length))
+        return bool(candidates)
+
+    def _fixed_x87(self, instruction: Instruction) -> bool:
+        if self._has_env_store is False:
+            return False
+        opcode = self._opcode_info(instruction.original_data)
+        # SLEIGH can combine FWAIT with the following x87 operation.
+        if opcode is None or not (0xD8 <= opcode[-1] <= 0xDF or opcode[-1] == 0x9B):
+            return False
+        if self._has_env_store is None:
+            self._has_env_store = self._unlisted_env_store()
+        return self._has_env_store
+
+    def can_reorder_across(self, instruction: Instruction) -> bool:
+        if self._fixed_x87(instruction) or self._loads_ss(instruction):
+            return False
+        data = instruction.original_data
+        if b"\x0f" not in data:
+            return True
+        # SLEIGH can render RDSSPD as a multi-byte NOP in long mode.
+        opcode = self._opcode_info(data)
+        if opcode is not None and opcode[-1] == 0x0F:
+            offset = opcode[-2]
+            if (data[offset:offset + 2] == b"\x0f\x1e" and b"\xf3" in data[:offset]
+                    and len(data) > offset + 2 and data[offset + 2] & 0xF8 == 0xC8):
+                return False
+            return self._mnemonic(instruction) not in self._SHADOW_STACK
+        return True
 
     def is_outlinable(self, instruction: Instruction) -> bool:
-        return not self._sleigher.is_eip_relative_lea(instruction.original_data) and super().is_outlinable(instruction)
+        return (self.can_reorder_across(instruction)
+                and not self._sleigher.is_eip_relative_lea(instruction.original_data)
+                and super().is_outlinable(instruction))
+
+    def can_encode(self, instruction: Instruction, address: int) -> bool:
+        # Shrinking a preceding block can move x87 even outside the match.
+        if address != instruction.address and self._fixed_x87(instruction):
+            return False
+        return super().can_encode(instruction, address)
+
+    def _check_x87_address(self, instruction: Instruction, address: int) -> None:
+        if address != instruction.address and self._fixed_x87(instruction):
+            raise ValueError(f"FNSTENV can observe the x87 instruction at {instruction.address:#x}")
+
+    def required_length(self, instruction: Instruction, address: int) -> int:
+        self._check_x87_address(instruction, address)
+        return super().required_length(instruction, address)
+
+    def relocate_instruction(self, instruction: Instruction, new_base_address: int) -> Instruction:
+        self._check_x87_address(instruction, new_base_address)
+        return super().relocate_instruction(instruction, new_base_address)

@@ -690,6 +690,9 @@ Control diagnostics and distinguish uncertain matches from hard errors.
 
 Recr enables these warnings by default.
 
+- `-Woverlapping-functions` identifies intersecting function ranges that
+  compaction preserves. Check the reported names and address ranges in
+  Ghidra. Codezip also enables this warning by default.
 - `-Wnew-section` reports each added permission group with its section
   name, address and size. Use `-Werror=new-section` to reject growth.
 - `-Wmissing-prototype` means recr trusts the hook's source prototype
