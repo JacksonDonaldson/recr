@@ -220,6 +220,14 @@ manifest require a declaration in that manifest.
 Pass `hooks.re.c` before the filters in `recr --template` to include the
 same fallback in a header. See `recr --docs template`.
 
+For XML imports, recr uses the function entry's signature (`TYPEINFO_CMT`).
+The entry's return, register and stack records take precedence when
+they identify a formal type's namespace. A matching `FUNCTION_DEF`
+can supply missing namespaces or fill in a missing import signature.
+It cannot replace an unsupported signature. If equally preferred type
+records still imply different declarations, recr leaves the declaration
+unresolved. A type record has no callable address of its own.
+
 For a different function you only call, provide a matching C declaration
 if the export lacks a usable one. Recr still needs an address for it.
 A C definition in your extension takes precedence over an imported name.
@@ -252,7 +260,11 @@ fragment.
 ### Check the ABI
 
 Recr follows Ghidra typedefs and translates pointer types, including
-Zig pointer spellings. Pointers to named structures or unions can use
+Zig pointer spellings. When XML specifies a non-root datatype namespace,
+an exact typedef takes precedence over a Ghidra scalar name. For example,
+`/types/uint16` can alias `ushort` even though Ghidra's built-in `uint16`
+is 16 bytes wide. Compiler and Windows ABI types retain their usual meanings.
+Pointers to named structures or unions can use
 forward declarations. By-value aggregates require a supported layout.
 A Ghidra string datum is declared as a C char array. Callback pointers
 may use an incomplete struct tag named after the exported function data

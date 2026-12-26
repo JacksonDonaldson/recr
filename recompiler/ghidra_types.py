@@ -106,33 +106,16 @@ class GhidraTypes:
     ) -> CType | None:
         # Ghidra can export names such as size_t both from DWARF and from an archive.
         # The compiler's own ABI types apply to these built-in C spellings.
-        scalar = _TYPE_NAMES.get(name, name)
-        if _SCALAR.fullmatch(scalar):
-            return CType(f"{scalar} {{}}")
-        if name == "undefined" and indirect:
-            return CType("void {}")
-        if name in _UNDEFINED_TYPES and namespace in (None, "/"):
-            scalar = _UNDEFINED_TYPES[name]
-            return CType(f"{scalar} {{}}", assumptions=frozenset({(name, scalar)}))
+        if _SCALAR.fullmatch(name):
+            return CType(f"{name} {{}}")
         plain_name = _CONFLICT_SUFFIX.sub("", name)
         if plain_name in ("__builtin_va_list", "__gnuc_va_list") or (
             plain_name == "__va_list" and self.target.machine in ("EM_ARM", "EM_AARCH64")
         ):
             return CType("__builtin_va_list {}")
-        if name in ("int16", "uint16"):
-            if self.target.bits == 64 and self.target.pe_image_base is None:
-                scalar = "__int128" if name == "int16" else "unsigned __int128"
-                return CType(f"{scalar} {{}}")
-            if indirect and self.target.machine in ("EM_386", "EM_RISCV"):
-                tag = "struct recr_int128" if name == "int16" else "struct recr_uint128"
-                return CType(f"{tag} {{}}", frozenset({tag}))
-        if name == "float16":
-            if self.target.machine in ("EM_RISCV", "EM_AARCH64"):
-                return CType("long double {}")
-            if self.target.machine in ("EM_386", "EM_X86_64") and self.target.pe_image_base is None:
-                return CType("__float128 {}")
-        if name == "float2" and self.target.machine in ("EM_386", "EM_X86_64", "EM_RISCV", "EM_AARCH64"):
-            return CType("_Float16 {}")
+        if self.target.pe_image_base is not None and (windows := self._windows_type(name)) is not None:
+            return windows
+
         if match := _ZIG_POINTER.fullmatch(name):
             alignment, pointee = match.groups()
             if alignment is not None:
@@ -149,20 +132,44 @@ class GhidraTypes:
             if element is not None and element.render() != "void":
                 return replace(element, pattern=element.pattern + match[2], postfix=True)
             return None
-        if self.target.pe_image_base is not None and (windows := self._windows_type(name)) is not None:
-            return windows
         if indirect and re.fullmatch(r"(?:struct|union) [A-Za-z_]\w*", name, re.ASCII):
             return CType(f"{name} {{}}", frozenset({name}))
 
         candidates = self.nodes.get(name, ())
-        if namespace is not None:
-            # DWARF exports sometimes place a pointer wrapper in a different
-            # category from its pointee. Use an unambiguous name as fallback.
-            candidates = [node for node in candidates if node.get("NAMESPACE", "/") == namespace] or candidates
-        if not candidates:
-            return None
-        resolved = {self._node(node, indirect, seen) for node in candidates}
+        exact = [node for node in candidates if node.get("NAMESPACE", "/") == namespace]
+        # An exact typedef like /types/uint16 can mean 16 bits even though
+        # Ghidra's root uint16 means 16 bytes.
+        explicit_typedef = namespace not in (None, "", "/") and any(node.tag == "TYPE_DEF" for node in exact)
+        if not explicit_typedef and (scalar := self._ghidra_scalar(name, namespace, indirect)):
+            return scalar
+
+        # DWARF pointer wrappers can be in a different category from their pointees.
+        resolved = {self._node(node, indirect, seen) for node in exact or candidates}
         return next(iter(resolved)) if len(resolved) == 1 else None
+
+    def _ghidra_scalar(self, name: str, namespace: str | None, indirect: bool) -> CType | None:
+        if name in _TYPE_NAMES:
+            return CType(f"{_TYPE_NAMES[name]} {{}}")
+        if name == "undefined" and indirect:
+            return CType("void {}")
+        if name in _UNDEFINED_TYPES and namespace in (None, "/"):
+            scalar = _UNDEFINED_TYPES[name]
+            return CType(f"{scalar} {{}}", assumptions=frozenset({(name, scalar)}))
+        if name in ("int16", "uint16"):
+            if self.target.bits == 64 and self.target.pe_image_base is None:
+                scalar = "__int128" if name == "int16" else "unsigned __int128"
+                return CType(f"{scalar} {{}}")
+            if indirect and self.target.machine in ("EM_386", "EM_RISCV"):
+                tag = "struct recr_int128" if name == "int16" else "struct recr_uint128"
+                return CType(f"{tag} {{}}", frozenset({tag}))
+        if name == "float16":
+            if self.target.machine in ("EM_RISCV", "EM_AARCH64"):
+                return CType("long double {}")
+            if self.target.machine in ("EM_386", "EM_X86_64") and self.target.pe_image_base is None:
+                return CType("__float128 {}")
+        if name == "float2" and self.target.machine in ("EM_386", "EM_X86_64", "EM_RISCV", "EM_AARCH64"):
+            return CType("_Float16 {}")
+        return None
 
     def _windows_type(self, name: str) -> CType | None:
         # Windows headers use long for DWORD even when producer debug info

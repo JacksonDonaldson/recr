@@ -9,9 +9,11 @@ import xml.etree.ElementTree as ET
 import pytest
 
 from parsers import ghidra_xml
+from recr import main
 from recompiler.exports import Segment, read_ghidra_exports
 from recompiler.ghidra_types import GhidraTypes
 from recompiler.target import AARCH64, X86_32, X86_64, Target
+from recompiler.x86 import PltHook
 
 
 @pytest.mark.parametrize(("target", "quad", "wide_pointer"), [
@@ -38,6 +40,16 @@ def test_ghidra_zig_scalars_use_target_abi(target: Target, quad: str, wide_point
     assert types.resolve("f80") is None
     if target.bits == 32:
         assert types.resolve("u128") is None
+
+
+def test_namespaced_zig_pointer_keeps_qualifiers_and_alignment_checks() -> None:
+    types = GhidraTypes(ET.fromstring("""<PROGRAM><DATATYPES>
+      <TYPE_DEF NAME="u8" NAMESPACE="/DWARF" DATATYPE="uchar" DATATYPE_NAMESPACE="/" />
+      <TYPE_DEF NAME="?*const_u8" NAMESPACE="/DWARF" DATATYPE="u8 *" DATATYPE_NAMESPACE="/DWARF" />
+      <TYPE_DEF NAME="?*align(3)_u8" NAMESPACE="/DWARF" DATATYPE="u8 *" DATATYPE_NAMESPACE="/DWARF" />
+    </DATATYPES></PROGRAM>"""), X86_64)
+    assert types.resolve("?*const_u8", "/DWARF").render() == "const unsigned char *"
+    assert types.resolve("?*align(3)_u8", "/DWARF") is None
 
 
 def test_ghidra_win64_uses_header_types_for_conflicting_typedefs() -> None:
@@ -203,6 +215,178 @@ def test_ghidra_namespaced_function_keeps_its_name_and_typed_definition(tmp_path
     assert exports.declarations == {"AppVprintf": "extern int AppVprintf(char *);"}
 
 
+@pytest.mark.parametrize("record", ["compute", "app::compute"])
+def test_entry_signature_overrides_function_definition(tmp_path: Path, record: str) -> None:
+    xml = tmp_path / "program.xml"
+    xml.write_text(f"""<PROGRAM>
+      <PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default:gcc" />
+      <DATATYPES>
+        <FUNCTION_DEF NAME="{record}">
+          <RETURN_TYPE DATATYPE="void" />
+        </FUNCTION_DEF>
+      </DATATYPES>
+      <FUNCTIONS>
+        <FUNCTION NAME="app::compute" ENTRY_POINT="1010">
+          <ADDRESS_RANGE START="1010" END="101f" />
+          <RETURN_TYPE DATATYPE="int" />
+          <TYPEINFO_CMT>int app::compute(int x)</TYPEINFO_CMT>
+        </FUNCTION>
+      </FUNCTIONS>
+    </PROGRAM>""")
+    functions = ghidra_xml.parse(str(xml)).functions
+    exports = read_ghidra_exports(xml, functions, [], X86_64)
+    assert exports.address("compute") == 0x1010
+    assert exports.function_declarations == {("compute", 0x1010): "extern int compute(int);"}
+    assert exports.declarations == {"compute": "extern int compute(int);"}
+
+    program = ET.parse(xml).getroot()
+    signature = program.find("FUNCTIONS/FUNCTION/TYPEINFO_CMT")
+    for text in (
+        "Unknown app::compute(int x)", "int app::compute()", "int app::compute(int x",
+        "int app::compute(void, int x)",
+    ):
+        signature.text = text
+        exports = read_ghidra_exports(xml, functions, [], X86_64, program=program)
+        assert ("compute", 0x1010) in exports.unsupported_hook_prototypes
+        assert "compute" not in exports.declarations
+
+    program.find("FUNCTIONS/FUNCTION").remove(signature)
+    exports = read_ghidra_exports(xml, functions, [], X86_64, program=program)
+    assert exports.declarations == {"compute": "extern void compute(void);"}
+    assert ("compute", 0x1010) in exports.missing_hook_prototypes
+
+
+def test_entry_type_namespaces_take_priority(tmp_path: Path) -> None:
+    xml = tmp_path / "program.xml"
+    xml.write_text("""<PROGRAM>
+      <PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default:gcc" />
+      <DATATYPES>
+        <TYPE_DEF NAME="uint16" NAMESPACE="/app" DATATYPE="ushort" DATATYPE_NAMESPACE="/" />
+        <FUNCTION_DEF NAME="app::read_value">
+          <RETURN_TYPE DATATYPE="uint16" DATATYPE_NAMESPACE="/" />
+        </FUNCTION_DEF>
+        <FUNCTION_DEF NAME="consume">
+          <RETURN_TYPE DATATYPE="void" />
+          <PARAMETER DATATYPE="uint16" DATATYPE_NAMESPACE="/app" />
+        </FUNCTION_DEF>
+      </DATATYPES>
+      <FUNCTIONS>
+        <FUNCTION NAME="app::read_value" ENTRY_POINT="1000">
+          <ADDRESS_RANGE START="1000" END="100f" />
+          <RETURN_TYPE DATATYPE="uint16" DATATYPE_NAMESPACE="/app" />
+          <TYPEINFO_CMT>uint16 app::read_value(void)</TYPEINFO_CMT>
+        </FUNCTION>
+        <FUNCTION NAME="other::consume" ENTRY_POINT="1010">
+          <ADDRESS_RANGE START="1010" END="101f" />
+          <TYPEINFO_CMT>void other::consume(uint16 x)</TYPEINFO_CMT>
+        </FUNCTION>
+      </FUNCTIONS>
+    </PROGRAM>""")
+    exports = read_ghidra_exports(xml, ghidra_xml.parse(str(xml)).functions, [], X86_64)
+    assert exports.declarations == {
+        "read_value": "extern unsigned short read_value(void);",
+        "consume": "extern void consume(unsigned __int128);",
+    }
+    for name, declaration in exports.declarations.items():
+        assert exports.function_declarations[name, exports.address(name)] == declaration
+
+
+def test_entry_parameter_namespaces_disambiguate_conflicting_records(tmp_path: Path) -> None:
+    xml = tmp_path / "program.xml"
+    xml.write_text("""<PROGRAM>
+      <PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default:gcc" />
+      <DATATYPES>
+        <TYPE_DEF NAME="uint16" NAMESPACE="/app" DATATYPE="ushort" DATATYPE_NAMESPACE="/" />
+        <FUNCTION_DEF NAME="consume" NAMESPACE="/a">
+          <RETURN_TYPE DATATYPE="void" />
+          <PARAMETER DATATYPE="uint16" DATATYPE_NAMESPACE="/" />
+          <PARAMETER DATATYPE="uint16" DATATYPE_NAMESPACE="/" />
+        </FUNCTION_DEF>
+        <FUNCTION_DEF NAME="consume" NAMESPACE="/b">
+          <RETURN_TYPE DATATYPE="void" />
+          <PARAMETER DATATYPE="uint16" DATATYPE_NAMESPACE="/app" />
+          <PARAMETER DATATYPE="uint16" DATATYPE_NAMESPACE="/app" />
+        </FUNCTION_DEF>
+      </DATATYPES>
+      <FUNCTIONS>
+        <FUNCTION NAME="consume" ENTRY_POINT="1000">
+          <ADDRESS_RANGE START="1000" END="100f" />
+          <TYPEINFO_CMT>void consume(uint16 x, uint16 y)</TYPEINFO_CMT>
+          <STACK_FRAME>
+            <STACK_VAR NAME="y" STACK_PTR_OFFSET="0x8" DATATYPE="uint16" DATATYPE_NAMESPACE="/app" />
+          </STACK_FRAME>
+          <REGISTER_VAR NAME="x" REGISTER="DI" DATATYPE="uint16" DATATYPE_NAMESPACE="/" />
+        </FUNCTION>
+      </FUNCTIONS>
+    </PROGRAM>""")
+    functions = ghidra_xml.parse(str(xml)).functions
+    program = ET.parse(xml).getroot()
+    for _ in range(2):
+        exports = read_ghidra_exports(xml, functions, [], X86_64, program=program)
+        declaration = "extern void consume(unsigned __int128, unsigned short);"
+        assert exports.declarations == {"consume": declaration}
+        assert exports.function_declarations == {("consume", 0x1000): declaration}
+
+        register = program.find("FUNCTIONS/FUNCTION/REGISTER_VAR")
+        register.set("NAME", "unrelated")
+        exports = read_ghidra_exports(xml, functions, [], X86_64, program=program)
+        assert "consume" not in exports.declarations
+        assert ("consume", 0x1000) in exports.unsupported_hook_prototypes
+        register.set("NAME", "x")
+        datatypes = program.find("DATATYPES")
+        datatypes[:] = reversed(datatypes)
+
+    program.find("FUNCTIONS/FUNCTION/STACK_FRAME/STACK_VAR").set("NAME", "x")
+    program.find("FUNCTIONS/FUNCTION/TYPEINFO_CMT").text = "void consume(uint16 x)"
+    exports = read_ghidra_exports(xml, functions, [], X86_64, program=program)
+    assert "consume" not in exports.declarations
+    assert ("consume", 0x1000) in exports.unsupported_hook_prototypes
+
+
+@pytest.mark.parametrize("convention", ["__cdecl", "__stdcall"])
+def test_i386_external_import_convention(tmp_path: Path, convention: str) -> None:
+    xml = tmp_path / "program.xml"
+    xml.write_text(f"""<PROGRAM>
+      <FUNCTIONS>
+        <FUNCTION NAME="&lt;EXTERNAL&gt;::compute" ENTRY_POINT="EXTERNAL:1">
+          <TYPEINFO_CMT>int {convention} compute(int x)</TYPEINFO_CMT>
+        </FUNCTION>
+      </FUNCTIONS>
+    </PROGRAM>""")
+    exports = read_ghidra_exports(xml, [], [], X86_32, imports={"compute": {0x1000}})
+    assert exports.declarations == ({"compute": "extern int compute(int);"} if convention == "__cdecl" else {})
+
+
+def test_external_imports_use_qualified_type_information(tmp_path: Path) -> None:
+    xml = tmp_path / "program.xml"
+    xml.write_text("""<PROGRAM>
+      <DATATYPES>
+        <TYPE_DEF NAME="word" NAMESPACE="/app" DATATYPE="uint" DATATYPE_NAMESPACE="/" />
+        <FUNCTION_DEF NAME="consume">
+          <RETURN_TYPE DATATYPE="void" />
+          <PARAMETER DATATYPE="word" DATATYPE_NAMESPACE="/" />
+        </FUNCTION_DEF>
+        <FUNCTION_DEF NAME="&lt;EXTERNAL&gt;::consume">
+          <RETURN_TYPE DATATYPE="void" />
+          <PARAMETER DATATYPE="word" DATATYPE_NAMESPACE="/app" />
+        </FUNCTION_DEF>
+      </DATATYPES>
+      <FUNCTIONS>
+        <FUNCTION NAME="&lt;EXTERNAL&gt;::consume" ENTRY_POINT="EXTERNAL:1">
+          <TYPEINFO_CMT>void consume(word x)</TYPEINFO_CMT>
+        </FUNCTION>
+      </FUNCTIONS>
+    </PROGRAM>""")
+    elf = read_ghidra_exports(xml, [], [], X86_64, imports={"consume": {0x1000}},
+                              plt_hooks={("consume", 0x1000): PltHook(0x1000, 0x2000)})
+    declaration = "extern void consume(unsigned int);"
+    assert elf.declarations == {"consume": declaration}
+    assert elf.function_declarations == {("consume", 0x1000): declaration}
+    pe = read_ghidra_exports(xml, [], [], replace(X86_64, pe_image_base=0x140000000),
+                             dll_imports={"consume": {0x140001000}})
+    assert pe.declarations == {"consume": "extern __attribute__((dllimport)) void consume(unsigned int);"}
+
+
 def test_ghidra_string_data_import_is_a_character_array(tmp_path: Path) -> None:
     xml = tmp_path / "program.xml"
     xml.write_text(
@@ -221,6 +405,62 @@ def test_ghidra_string_data_import_is_a_character_array(tmp_path: Path) -> None:
 
     assert exports.address("notify_format") == 0x1008
     assert exports.declarations["notify_format"] == "extern char notify_format[];"
+
+
+def test_namespaced_uint16_import_and_hook(tmp_path: Path, capsys) -> None:
+    xml, manifest, source = (tmp_path / name for name in ("program.xml", "image.yaml", "hook.re.c"))
+    xml.write_text("""<PROGRAM>
+      <PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default:gcc" />
+      <DATATYPES>
+        <TYPE_DEF NAME="uint16" NAMESPACE="/types" DATATYPE="ushort" DATATYPE_NAMESPACE="/" />
+        <TYPE_DEF NAME="uint16" NAMESPACE="/other" DATATYPE="uint" DATATYPE_NAMESPACE="/" />
+        <FUNCTION_DEF NAME="read_value">
+          <RETURN_TYPE DATATYPE="uint16" DATATYPE_NAMESPACE="/types" />
+          <PARAMETER DATATYPE="uint16" DATATYPE_NAMESPACE="/types" />
+        </FUNCTION_DEF>
+      </DATATYPES>
+      <FUNCTIONS>
+        <FUNCTION NAME="read_value" ENTRY_POINT="1000">
+          <ADDRESS_RANGE START="1000" END="100f" />
+          <TYPEINFO_CMT>uint16 read_value(uint16 value)</TYPEINFO_CMT>
+        </FUNCTION>
+      </FUNCTIONS>
+    </PROGRAM>""")
+    exports = read_ghidra_exports(xml, ghidra_xml.parse(str(xml)).functions, [], X86_64)
+    declaration = "extern unsigned short read_value(unsigned short);"
+    assert exports.declarations == {"read_value": declaration}
+    assert exports.function_declarations == {("read_value", 0x1000): declaration}
+
+    (tmp_path / "image.bin").write_bytes(b"\x90" * 13 + b"\x89\xf8\xc3" + bytes(128))
+    manifest.write_text("""binary: image.bin
+regions: [{start_address: 0x1000, file_offset: 0, length: 144}]
+freed: [{address: 0x1010, length: 128, permissions: rx}]
+""")
+    out, receipt = tmp_path / "out", tmp_path / "receipt"
+    args = [str(manifest), str(xml), str(source), "--codezipless", "-o", str(out), "-r", str(receipt)]
+    source.write_text("unsigned short @read_value(unsigned short x) { return read_value(x) + 1; }")
+    assert main(args) == 0
+    before = out.read_bytes(), receipt.read_bytes()
+    source.write_text("unsigned __int128 @read_value(unsigned __int128 x) { return x; }")
+    assert main(args) == 1
+    assert "conflicting types" in capsys.readouterr().err
+    assert (out.read_bytes(), receipt.read_bytes()) == before
+
+
+def test_namespaced_typedef_precedence() -> None:
+    types = GhidraTypes(ET.fromstring("""<PROGRAM><DATATYPES>
+      <TYPE_DEF NAME="int16" NAMESPACE="/types" DATATYPE="short" DATATYPE_NAMESPACE="/" />
+      <TYPE_DEF NAME="int16" NAMESPACE="/broken" DATATYPE="int16" DATATYPE_NAMESPACE="/broken" />
+      <TYPE_DEF NAME="int16" NAMESPACE="/conflict" DATATYPE="short" />
+      <TYPE_DEF NAME="int16" NAMESPACE="/conflict" DATATYPE="int" />
+      <TYPE_DEF NAME="word" NAMESPACE="/types" DATATYPE="int16" DATATYPE_NAMESPACE="/types" />
+    </DATATYPES></PROGRAM>"""), X86_64)
+    assert types.resolve("const int16 *", "/types").render() == "const short *"
+    assert types.resolve("word", "/types").render() == "short"
+    assert types.resolve("int16", "/broken") is None
+    assert types.resolve("int16", "/conflict") is None
+    for namespace in (None, "/", "/missing"):
+        assert types.resolve("int16", namespace).render() == "__int128"
 
 
 def test_ghidra_type_namespaces_disambiguate_formal_types(tmp_path: Path) -> None:

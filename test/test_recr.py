@@ -1159,12 +1159,38 @@ def test_recr_undefined_hook_type_warns_and_checks_prototype(
         assert (output.read_bytes(), receipt.read_bytes()) == (b"previous output", b"previous receipt")
 
 
+def test_import_uses_namespaced_entry_before_shared_definition(input_image, tmp_path, capsys):
+    binary, original = input_image
+    xml = ET.parse(original)
+    function = xml.find("FUNCTIONS/FUNCTION[@NAME='add']")
+    function.set("NAME", "app::add")
+    signature = function.find("TYPEINFO_CMT")
+    signature.text = "int app::add(int a, int b)"
+    definition = xml.find("DATATYPES/FUNCTION_DEF[@NAME='add']")
+    definition.clear()
+    definition.set("NAME", "add")
+    ET.SubElement(definition, "RETURN_TYPE", DATATYPE="void")
+    export, source, output, receipt = (tmp_path / name for name in ("app.xml", "hook.re.c", "out", "receipt"))
+    xml.write(export)
+    source.write_text("int @min_int(int a, int b) { return add(min_int(a, b), 0); }")
+    args = [str(binary), str(export), str(source), "-o", str(output), "-r", str(receipt)]
+    assert main(args) == 0
+    assert subprocess.check_output([output]) == subprocess.check_output([binary])
+    before = output.read_bytes(), receipt.read_bytes()
+
+    signature.text = "int app::add(int a)"
+    xml.write(export)
+    assert main(args) == 1
+    assert "too many arguments" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == before
+
+
 @pytest.mark.parametrize("explicit", [False, True])
 def test_recr_warns_only_for_imports_using_an_undefined_type(input_image, tmp_path, capsys, explicit):
     binary, export = input_image
     xml = ET.parse(export)
     for name in ("add", "subtract"):
-        xml.find(f"DATATYPES/FUNCTION_DEF[@NAME='{name}']/PARAMETER").set("DATATYPE", "undefined4")
+        xml.find(f"FUNCTIONS/FUNCTION[@NAME='{name}']/TYPEINFO_CMT").text = f"int {name}(undefined4 a, int b)"
     export, source, output = (tmp_path / name for name in ("types.xml", "hook.re.c", "output"))
     xml.write(export)
     declaration = "extern int add(int, int);\n" if explicit else ""

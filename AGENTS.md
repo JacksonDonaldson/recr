@@ -139,6 +139,9 @@ Run the listed end-to-end targets with `make -C test <target>`.
 - Ghidra hook declarations resolve typedef chains, target-specific scalars,
   Windows typedefs, Zig pointer spellings, pointers to arrays and opaque
   types, and known Zig and C aggregates whose layouts match the export.
+  XML imports and hooks use the entry's formal signature and prefer exact
+  non-root typedefs over Ghidra scalar names while preserving compiler and
+  Windows ABI types. A function datatype can supply a missing import signature.
 - On x86-64, escaped or indexed stack addresses block outlining in their
   blocks and downstream blocks. Local or unresolved calls in such functions
   exclude the entire function. Other paths still need a dead return slot.
