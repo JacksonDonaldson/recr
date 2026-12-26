@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from ir import Instruction
 from isa.sleigher.sleigher import Sleigher
 from isa.sleigher.sla import ResolvedConstructor, SlaSpec, _canonical_register_parent
 
@@ -12,9 +13,16 @@ DEFAULT_SPEC_PATH = (
 )
 
 
+class X86Spec(SlaSpec):
+    """Control transfers common to both x86 modes."""
+
+    conditional_transfer_mnemonics = frozenset({"XBEGIN"})
+
+
 class X86Sleigher(Sleigher):
     """Decode x86-64 instructions from the pinned Ghidra SLA specification."""
 
+    spec_type = X86Spec
     context_defaults = {
         "longMode": 1,
         "addrsize": 2,
@@ -25,11 +33,23 @@ class X86Sleigher(Sleigher):
     def __init__(self, spec_path: str | Path | None = None) -> None:
         super().__init__(spec_path or DEFAULT_SPEC_PATH)
 
+    def is_eip_relative_lea(self, data: bytes) -> bool:
+        # The pinned addr32 LEA constructor describes mod=00 r/m=101 as
+        # an absolute imm32. In long mode it uses the next EIP instead.
+        if len(data) < 7 or data[-6] != 0x8D or data[-5] & 0xC7 != 5 or 0x67 not in data[:-6]:
+            return False
+        resolved = self.spec.resolve(data, self.context)
+        return resolved is not None and self.spec.mnemonic(resolved).upper() == "LEA"
 
-class X86_32Spec(SlaSpec):
+    def reassemble(self, instruction: Instruction, new_address: int) -> Instruction | None:
+        if new_address != instruction.address and self.is_eip_relative_lea(instruction.original_data):
+            return None
+        return super().reassemble(instruction, new_address)
+
+
+class X86_32Spec(X86Spec):
     """IA-32 register aliasing, calling convention, and EIP arithmetic."""
 
-    conditional_transfer_mnemonics = frozenset({"XBEGIN"})
     _callee_saved_registers = frozenset({"EBX", "EBP", "ESI", "EDI"})
     # Stack arguments are covered by memory. Include register arguments used
     # by regparm, fastcall, and scalar/vector extensions to the ABI.

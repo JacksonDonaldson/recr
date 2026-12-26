@@ -363,13 +363,15 @@ def _layout_selected(
         layouts, failed_function = _layout_functions(selected, isa, cache)
         if layouts is not None:
             return selected, layouts
-        selected = _drop_failed_function(selected, failed_function)
+        selected = _drop_failed_function(selected, failed_function, isa)
     return [], None
 
 
 def _drop_failed_function(
-    selected: list[_ReplacementPlan], failed_function: Function | None
+    selected: list[_ReplacementPlan], failed_function: Function | None, isa: "ISA",
 ) -> list[_ReplacementPlan]:
+    from isa import X86_64ISA
+
     if failed_function is None:
         dropped = selected.pop()
         LOGGER.debug(
@@ -389,6 +391,19 @@ def _drop_failed_function(
     # Retry the original selections before discarding them as well.
     discard = {plan for plan in affected if plan.match.is_subset} or affected
     remaining = [plan for plan in selected if plan not in discard]
+    if isinstance(isa, X86_64ISA):
+        # A short branch can pin one function even when the other checked
+        # sites can still pay for the shared body. Retry those sites last.
+        for plan in selected:
+            if plan not in discard:
+                continue
+            sites = [r for r in plan.replacements if r.original.containing_function is not failed_function]
+            savings = _outline_savings(
+                plan.match.common_length, len(sites), isa.call_instruction_length(), isa.ret_instruction_length(),
+            )
+            if savings > 0:
+                match = replace(plan.match, blocks=tuple(r.original for r in sites), estimated_savings=savings)
+                remaining.append(replace(plan, match=match, replacements=sites))
     if not discard:
         remaining.pop()
     LOGGER.debug(

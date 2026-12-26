@@ -69,7 +69,7 @@ def _expected_flows(
             assert target is not None, form
             return [Address.absolute(target)]
         return [Address.unknown_local()]
-    if mnemonic.startswith("J") or mnemonic.startswith("LOOP"):
+    if mnemonic.startswith(("J", "LOOP")) or mnemonic == "XBEGIN":
         target = _immediate_target(assembly)
         assert target is not None, form
         return list(dict.fromkeys([Address.absolute(target), fallthrough]))

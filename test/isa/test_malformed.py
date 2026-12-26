@@ -42,7 +42,15 @@ INVALID = {
     "truncated-vex2": bytes.fromhex("c5f3"),
     "lone-evex": bytes.fromhex("62"),
     "truncated-evex": bytes.fromhex("62f3ed08"),
+    "overlong-nop": b"\x66" * 15 + b"\x90",
+    "overlong-immediate": b"\x2e" * 11 + bytes.fromhex("e900000000"),
 }
+
+
+def test_maximum_instruction_with_trailing_bytes(sleigher: X86Sleigher) -> None:
+    data = b"\x66" * 14 + b"\x90\xc3"
+    assert sleigher.parse(data).original_data == data[:15]
+    assert sleigher.parse_flow(data).length == 15
 
 
 @pytest.mark.parametrize(

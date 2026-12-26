@@ -50,8 +50,8 @@ class Sleigher:
         if not data:
             return b"", None
 
-        payload = bytes(data)
-        resolved = self.spec.resolve(payload[:16], self.context)
+        payload = bytes(data[:15])
+        resolved = self.spec.resolve(payload, self.context)
         if (
             resolved is None
             or resolved.length <= 0

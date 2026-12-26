@@ -14,6 +14,7 @@ import yaml
 from binary.binary import Binary
 from ir import Address
 from recr import main
+from recompiler import compaction_cache
 from recompiler.exports import read_ghidra_exports
 from recompiler.raw import read_raw_input
 from uplifter import FunctionExtentError, Uplifter
@@ -269,6 +270,38 @@ def test_split_fragment_overlapping_compaction(tmp_path: Path) -> None:
     output = tmp_path / "out"
     assert main([str(manifest), str(xml), str(source), "-o", str(output)]) == 0
     assert output.read_bytes()[0x10:0x16] == (tmp_path / "a.bin").read_bytes()[0x10:0x16]
+
+
+def test_cached_compaction_respects_changed_split_range(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(compaction_cache, "_directory", lambda uid: tmp_path / "cache")
+    manifest, xml, source = _raw(tmp_path, first=0x100f, first_end=0x100f)
+    source.write_text("int @caller(void) { return 1; }")
+    tree = ET.parse(xml)
+    fn = ET.SubElement(tree.find("FUNCTIONS"), "FUNCTION", NAME="unused", ENTRY_POINT="1010")
+    ET.SubElement(fn, "ADDRESS_RANGE", START="1010", END="1015")
+    tree.write(xml)
+    output = tmp_path / "out"
+    args = [str(manifest), str(xml), str(source), "-o", str(output)]
+    original = (tmp_path / "a.bin").read_bytes()[0x10:0x16]
+    assert main(args) == 0
+    assert output.read_bytes()[0x10:0x16] != original
+    assert list((tmp_path / "cache").glob("*.json"))
+
+    # Only the unimported fragment changes, from adjacent to one byte of overlap.
+    tree.find("FUNCTIONS/FUNCTION[@NAME='app::helper']/ADDRESS_RANGE").set("END", "1010")
+    tree.write(xml)
+    assert main(args) == 0
+    assert output.read_bytes()[0x10:0x16] == original
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_split_fragment_at_replacement_entry(tmp_path: Path, capsys, overlap: bool) -> None:
+    # Only the entry jump overlaps. The rest of the replacement is disjoint.
+    manifest, xml, source = _raw(tmp_path, first=0x1000, first_end=0x1004) if overlap else _raw(tmp_path)
+    source.write_text("int @caller(void) { return 1; }")
+    assert main(["--plan", str(manifest), str(xml), str(source)]) == 0
+    replacements = json.loads(capsys.readouterr().out)["replacements"]
+    assert replacements == ({} if overlap else {"caller": {"address": 0x1005, "size": 11}})
 
 
 def test_split_entry_unbacked(tmp_path: Path, capsys) -> None:

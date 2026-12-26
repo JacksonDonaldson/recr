@@ -85,6 +85,8 @@ def test_direct_unconditional_jump_targets(
 
 
 CONDITIONAL_BRANCHES = [
+    ("xbegin rel32", "c7f855000000", 0x1000, 0x105b, 0x1006),
+    ("xbegin rel16", "66c7f8faff", 0x10000, 0xffff, 0x10005),
     ("je rel8 forward", "7422", 0x1000, 0x1024, 0x1002),
     ("je rel8 backward", "74f0", 0x1000, 0x0FF2, 0x1002),
     ("jne rel32", "0f850a000000", 0x5000, 0x5010, 0x5006),
@@ -117,6 +119,7 @@ def test_conditional_branch_has_target_and_fallthrough(
 ) -> None:
     instruction = _decode(sleigher, encoded, address)
 
+    assert instruction.type is InstructionType.BRANCH
     assert instruction.flows_to == [
         _absolute(target),
         _absolute(fallthrough),

@@ -97,6 +97,9 @@ Run the listed end-to-end targets with `make -C test <target>`.
   compaction and check availability on cache hits. Overlapping ELF mappings
   require scalar scans. MIPS and PowerPC accept `--vulkan` and reject `--cuda`.
   `--codezipless` excludes both options.
+- Where overlapping function ranges are accepted, compaction skips every
+  affected function, including replacement body reuse. Split functions
+  protect their individual fragments without reserving unrelated gaps.
 - Recr allocates trampolines only for originals imported by the extension.
   With compaction enabled, recr reuses contiguous replacement bodies
   after the landing pad and entry jump except on mixed ARM/Thumb images.
@@ -129,6 +132,13 @@ Run the listed end-to-end targets with `make -C test <target>`.
 - Ghidra hook declarations resolve typedef chains, target-specific scalars,
   Windows typedefs, Zig pointer spellings, pointers to arrays and opaque
   types, and known Zig and C aggregates whose layouts match the export.
+- On x86-64, escaped or indexed stack addresses block outlining in their
+  blocks and downstream blocks. Local or unresolved calls in such functions
+  exclude the entire function. Other paths still need a dead return slot.
+  A leading PUSH RBP, optionally after ENDBR64, can save the caller's
+  frame pointer when the prologue has no back edge. EIP-relative LEA
+  must stay at its original address. If one function cannot be relocated,
+  other checked x86-64 sites can still share the body when profitable.
 - The shared outliner tries profitable contiguous subsets of failed
   matches after assigning blocks to successful full matches. Subsets
   pass the same ISA safety, layout and placement checks.
@@ -143,8 +153,9 @@ Run the listed end-to-end targets with `make -C test <target>`.
   to select one target. See [the audit guide](test/e2e/outline_audit.md).
 - The outlining audit and codezip end-to-end targets check
   [compactness minima](test/e2e/README.md#compactness-minima) per input build.
-  Regressions fail. Improvements and new builds warn. Use `RAISE_MINIMA=1`
-  to record verified gains and review the changes to `test/e2e/compactness.json`.
+  Regressions fail. Improvements and new builds warn by default. Always
+  raise the minimum for every verified increase. Run the affected target
+  with `RAISE_MINIMA=1` and review the changes to `test/e2e/compactness.json`.
 - `e2e-arm-pcre2` runs the PCRE2 firmware and recr workloads on Cortex-M3,
   M4, M4F, M7, M33 and ARMv7-A in ARM, Thumb and mixed states. It needs
   newlib, arm-none-eabi GCC, Unicorn 2 and Ghidra. See the

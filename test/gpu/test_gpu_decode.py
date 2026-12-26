@@ -330,6 +330,17 @@ def test_check_addresses_never_exceeds_the_cpu_instruction_window(
     assert avail == expected
 
 
+@pytest.mark.parametrize("code", ["c7f8faffffff", "66c7f8fbff"])
+def test_xbegin_abort_edge_on_device(gpu_backend: str, code: str) -> None:
+    data = bytes.fromhex(code)
+    image = _ImageBinary(data, base=0x12340000)
+    isa = X86_64ISA()
+    with gpu.require_backend(gpu_backend):
+        flow, = isa.decode_control_flow_range(image, image.base, image.base + 1)
+    assert flow.type is InstructionType.BRANCH
+    assert flow.flows_to == (Address.absolute(image.base), Address.absolute(image.base + len(data)))
+
+
 def test_control_flow_range_matches_decode_range(
     x86_64_isa: X86_64ISA, sample_elf: Path, gpu_backend: str
 ) -> None:
@@ -1098,6 +1109,8 @@ def test_gpu_outline_stack_slots_match_cpu(
         ("894424f8 488b4424f8 c3", False),  # Partial write leaves the slot live.
         ("4883ec08 58 c3", False),          # POP reads the slot after SUB.
         ("50 58 c3", True),                 # PUSH overwrites the entire slot.
+        ("eb00 488926 488b16 488b42f8 c3", False),  # Spill RSP in a successor.
+        ("e800100000 eb00 488926 c3", True),  # A call kills the slot before the spill.
         ("488d4424f8 c3", False),           # LEA lets the stack address escape.
         ("48894424f8 488b4424f8 c3", True),  # Covering write kills the slot.
         ("90" * 257 + "c3", True),          # Instruction budget forces CPU fallback.

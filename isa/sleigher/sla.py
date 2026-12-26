@@ -319,7 +319,6 @@ _OPAQUE_TRANSFER_MNEMONICS = frozenset(
         "VMRUN",
         "VMXOFF",
         "XABORT",
-        "XBEGIN",
     }
 )
 

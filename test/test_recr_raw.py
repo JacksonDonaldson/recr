@@ -1432,6 +1432,30 @@ def test_recr_treats_ghidra_warning_as_error(
     assert "missing_range" not in capsys.readouterr().err
 
 
+def test_eip_relative_lea_trampoline_rejected(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    image, manifest, source = (tmp_path / name for name in ("image.bin", "raw.yaml", "hook.re.c"))
+    output, receipt = tmp_path / "output", tmp_path / "receipt"
+    base = 0x400000
+    manifest.write_text(yaml.safe_dump({
+        "binary": image.name, "isa": "x86_64",
+        "regions": [dict(start_address=base, file_offset=0, length=521, permissions="rx")],
+        "functions": {"value": dict(start_address=base, length=9, declaration="long value(void);")},
+        "freed": [dict(address=base + 9, length=512, permissions="rx")],
+    }))
+    source.write_text("long @value(void) { return value() + 1; }")
+    args = [str(manifest), str(source), "--codezipless", "-o", str(output), "-r", str(receipt)]
+    # The same ModRM uses RIP with a segment prefix and EIP with addr32.
+    body = bytes.fromhex("488d0555000000 c3") + bytes(512)
+    image.write_bytes(b"\x64" + body)
+    assert main(args) == 0
+    previous = output.read_bytes(), receipt.read_bytes()
+    capsys.readouterr()
+    image.write_bytes(b"\x67" + body)
+    assert main(args) == 1
+    assert "cannot relocate entry instruction" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+
 @pytest.mark.parametrize("link", ["-pie", "-no-pie"])
 def test_raw_elf_pie_relocations(tmp_path: Path, capsys: pytest.CaptureFixture[str], link: str) -> None:
     image = tmp_path / "program"

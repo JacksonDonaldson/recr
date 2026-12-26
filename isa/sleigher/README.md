@@ -17,6 +17,11 @@ covers prefix wrappers such as REX, VEX, and EVEX, and propagates the updated
 context into nested constructors. Registers, flags, and memory effects are
 derived from the constructor's P-code template.
 
+Both x86 modes limit decoding to 15 bytes and report the abort target
+and success fallthrough of `XBEGIN`. In long mode, the address-size
+override on a relative `LEA` selects EIP. The pinned specification treats
+that displacement as absolute, so reassembly rejects moving this form.
+
 Registers are canonicalized before they reach the IR: GPR subregisters map to
 their 64-bit parent, vector views and XMM/YMM registers map to ZMM, MM views map
 to MM, x87 high words map to ST, and flags/eflags/rflags as well as the x87

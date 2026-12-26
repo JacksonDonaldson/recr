@@ -15,6 +15,7 @@ from enum import IntEnum
 from functools import partial
 import re
 from typing import TYPE_CHECKING, AbstractSet, Callable, Iterator, Sequence
+from weakref import ReferenceType, ref
 
 from binary.elf import ELF
 from binary.pe import PE
@@ -173,7 +174,6 @@ class X86ISA(ISA):
             "VMRUN",
             "VMXOFF",
             "XABORT",
-            "XBEGIN",
         }
     )
 
@@ -202,9 +202,8 @@ class X86ISA(ISA):
         # The outliner asks about the same function many times.  Functions are
         # not mutated during the planning pass, so the red-zone verdict and
         # block-entry states are stable for the life of the object.
-        self._outline_needs_walk: dict[int, bool] = {}
         self._outline_states: dict[
-            int, dict[int, set[tuple[int, int | None]]] | None
+            int, tuple[ReferenceType[Function], dict[int, set[tuple[int, int | None]]] | None]
         ] = {}
         self._stack_access_cache: dict[
             tuple[bytes, tuple[StateSpace, ...], tuple[StateSpace, ...]], _StackAccess
@@ -632,20 +631,24 @@ class X86ISA(ISA):
         window_length: int,
     ) -> list[_StackWalk] | None:
         """Check the prefix and window, then return one walk per entry state."""
-        key = id(function)
-        needs_walk = self._outline_needs_walk.get(key)
-        if needs_walk is None:
-            needs_walk = self._needs_outline_stack_walk(function)
-            self._outline_needs_walk[key] = needs_walk
-        if not needs_walk:
+        key = function.start_address
+        cached = self._outline_states.get(key)
+        if cached is None or cached[0]() is not function:
+            # An alias can hide both the store and the load, even in another
+            # block. Check before taking the no-red-zone shortcut.
+            aliases = self._stack_alias_blocks(function)
+            # None skips the walk. An empty map rejects every site.
+            states = None
+            if aliases or self._needs_outline_stack_walk(function):
+                states = self._block_entry_states(function) or {}
+                if states and aliases:
+                    self._exclude_alias_paths(function, aliases, states)
+            self._outline_states[key] = ref(function), states
+        else:
+            states = cached[1]
+        if states is None:
             return []
-        if not function.basic_blocks:
-            return None
-
-        if key not in self._outline_states:
-            self._outline_states[key] = self._block_entry_states(function)
-        states = self._outline_states[key]
-        entry_states = states and states.get(block.start_location.value)
+        entry_states = states.get(block.start_location.value)
         if not entry_states:
             return None
 
@@ -1105,7 +1108,7 @@ class X86ISA(ISA):
         if access is None:
             reads = self._reads_memory(instruction)
             writes = self._writes_memory(instruction)
-            ranges = None if self._creates_stack_alias(instruction) else self._stack_memory_accesses(instruction)
+            ranges = None if self._has_stack_alias(instruction) else self._stack_memory_accesses(instruction)
             access = _StackAccess(ranges, reads, writes)
             if len(self._stack_access_cache) >= 8192:
                 self._stack_access_cache.clear()
@@ -1211,43 +1214,81 @@ class X86ISA(ISA):
             return None
         return self._sleigher.spec.mnemonic(resolved).upper()
 
-    def _creates_stack_alias(self, instruction: Instruction) -> bool:
-        """Return whether a value derived from RSP or RBP escapes to a register.
+    def _stack_alias_blocks(self, function: "Function") -> list["BasicBlock"]:
+        aliases = []
+        for index, block in enumerate(function.basic_blocks):
+            items = block.instructions
+            # A leading PUSH RBP saves the caller's register. Only skip it
+            # on first entry, with no back edge into the prologue. A branch
+            # to the push after ENDBR64 would start a separate block.
+            if self.pointer_size == 8 and index == 0 and items and not items[0].flows_from:
+                if items[0].original_data == b"\xf3\x0f\x1e\xfa":
+                    items = items[1:]
+                if items and items[0].original_data == b"\x55":
+                    items = items[1:]
+            if any(self._has_stack_alias(item) for item in items):
+                aliases.append(block)
+        return aliases
 
-        The scan tracks only RSP and RBP.  A register holding an RSP- or
-        RBP-relative address could hide a later read of the return-address
-        slot, so such an instruction rejects the site.
-        """
-        if not any(
-            state.kind is StateSpaceKind.REGISTER
-            for state in instruction.modifies
+    def _exclude_alias_paths(
+        self,
+        function: "Function",
+        aliases: list["BasicBlock"],
+        states: dict[int, set[tuple[int, int | None]]],
+    ) -> None:
+        """Keep only blocks that cannot be reached with an escaped stack address."""
+        by_start = {b.start_location.value: b for b in function.basic_blocks}
+        # IA-32 retains its whole-function rule. A local or unresolved call
+        # could return an alias outside the ordinary branch successor graph.
+        start = function.start_address
+        end = start + function.length
+        if self.pointer_size == 4 or len(states) != len(by_start) or any(
+            inst.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT)
+            and (
+                not inst.flows_to or inst.flows_to[0].kind is not AddressKind.ABSOLUTE
+                or start <= inst.flows_to[0].value < end
+            )
+            for block in function.basic_blocks for inst in block.instructions
         ):
+            states.clear()
+            return
+        pending = [block.start_location.value for block in aliases]
+        while pending:
+            start = pending.pop()
+            if states.pop(start, None) is None:
+                continue
+            last = by_start[start].instructions[-1]
+            pending.extend(t.value for t in last.flows_to if t.kind is AddressKind.ABSOLUTE)
+
+    def _has_stack_alias(self, instruction: Instruction) -> bool:
+        """Detect an escaped or indexed stack address the slot walk cannot track."""
+        tracked = (self.stack_register, self.frame_register)
+        registers = {state.name for state in instruction.depends_on if state.name in tracked}
+        if not registers:
             return False
         try:
             resolved = self._resolve(instruction)
         except _NotAdjustable:
             return True
-
-        data = instruction.original_data
+        # LEA takes an address, including when the frame pointer is a SIB index.
         if self._sleigher.spec.mnemonic(resolved).upper() == "LEA":
-            try:
-                for operand in self._address_operands(resolved):
-                    if self._base_register(operand, data) in (self.stack_register, self.frame_register):
-                        return True
-            except _NotAdjustable:
-                return True
-
-        modified = {
-            state.name
+            return True
+        for operand in self._address_operands(resolved):
+            assert operand.resolved is not None
+            names = (child.operand.name.lower() for child in operand.resolved.operands)
+            if any(name.startswith("index") or name.endswith("_vsib") for name in names):
+                # CALL also reads RSP implicitly, even for a non-stack table.
+                address = self._sleigher.spec._register_states_for_operand(
+                    operand, instruction.original_data, operand.resolved.context,
+                )
+                if any(state.name in tracked for state in address):
+                    return True
+        if not self._writes_memory(instruction) and not any(
+            state.kind is StateSpaceKind.REGISTER and state.name not in tracked
             for state in instruction.modifies
-            if state.kind is StateSpaceKind.REGISTER
-        }
-        if not modified - {self.stack_register, self.frame_register}:
+        ):
             return False
-        return any(
-            self._uses_register_as_value(resolved, data, name)
-            for name in (self.stack_register, self.frame_register)
-        )
+        return any(self._uses_register_as_value(resolved, instruction.original_data, name) for name in registers)
 
     def _access_range(
         self,
@@ -1919,3 +1960,6 @@ class X86_64ISA(X86ISA):
     """x86-64 long mode."""
 
     name = "x86_64"
+
+    def is_outlinable(self, instruction: Instruction) -> bool:
+        return not self._sleigher.is_eip_relative_lea(instruction.original_data) and super().is_outlinable(instruction)

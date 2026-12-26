@@ -170,6 +170,108 @@ def _selected_function_names(result) -> set[str]:
     }
 
 
+@pytest.mark.parametrize(("prefix", "suffix", "safe"), [
+    ("4889e2 48897c24f8", "488b42f8", False),  # RDX = RSP before the store.
+    ("48897c24f8 488d5424f8", "488b02", False),  # RDX = RSP-8 after the store.
+    ("4889e2 48897af8", "488b42f8", False),  # Both accesses use the alias.
+    ("488d5424f8 48893a", "488b02", False),
+    ("55 4889e5 4889ea 48897df8", "488b42f8 5d", False),  # Frame pointer.
+    ("48897c24f8 488926", "488b16 488b42f8", False),  # Spill RSP into memory.
+    ("4889f2 48897c24f8", "488b42f8", True),  # Unrelated register copy.
+    ("55 4889e5 48897df8", "5d", True),  # Save the caller's frame pointer.
+    ("f30f1efa 55 4889e5 48897df8", "5d", True),  # After ENDBR64.
+    ("55 4889e5 55 5a 48897df8", "488b42f8 5d", False),  # Push this frame's RBP.
+    ("55 4889e5 4883ec10 488d55e8 48893a", "488b02 c9", False),  # Below the frame.
+    ("55 4889e5 4883ec10 488d55f8 48897de8", "488b42f0 c9", False),  # Negative offset from a local.
+    ("55 4889e5 4883ec10 488d55f8 48897af0", "488b42f0 c9", False),  # Both through a local.
+    ("55 4889e5 4883ec10 488d55f8 48893a 4883c410", "488b02 5d", False),  # Released local.
+    ("55 4889e5 488d142df8ffffff 48893a", "488b02 5d", False),  # RBP as index.
+    ("55 4889e5 31c0 48897c24f8", "488b4428f8 5d", False),  # [RAX+RBP-8].
+    ("48c7c0f8ffffff 48897c24f8", "488b0404", False),  # [RSP+RAX].
+    ("48897c24f8", "c4e26590448c10", False),  # A gather lane can read RSP-8.
+    ("48897c24f8", "ff14d0", True),  # CALL [RAX+RDX*8] overwrites the slot.
+    ("55 4889e5 4883ec10 48897df8", "488b45f8 c9", True),  # Direct allocated local.
+])
+@pytest.mark.parametrize("branch", ["", "eb00"], ids=["prefix", "predecessor"])
+def test_red_zone_prefix_alias(prefix: str, suffix: str, safe: bool, branch: str) -> None:
+    binary = _MemoryBinary()
+    before = bytes.fromhex(prefix + branch)
+    data = before + bytes.fromhex("48894708 48894710 48894718") + bytes.fromhex(suffix) + b"\xc3"
+    binary.write(0x1000, data)
+    fn = Function("slot", -1, 0x1000, len(data))
+    up = Uplifter("x86_64", binary)
+    up.uplift_function(fn, require_terminator=True)
+    assert len(fn.basic_blocks) == (2 if branch else 1)
+    block = fn.basic_blocks[-1]
+    start = next(i for i, inst in enumerate(block.instructions) if inst.address == 0x1000 + len(before))
+    assert up.isa.can_outline_region(fn, block, block.instructions, start, 3) is safe
+    assert up.isa._check_outline_regions({}, [(block, block.instructions, start, 3)]) == [safe]
+
+
+@pytest.mark.parametrize("entry", ["55 5a 4889e5 e2f9", "f30f1efa 55 5a 4889e5 e2f5", "f30f1efa 55 5a 4889e5 e2f9"])
+def test_red_zone_prefix_alias_on_prologue_back_edge(entry: str) -> None:
+    # The second trip through PUSH RBP / POP RDX copies this frame's RSP.
+    binary = _MemoryBinary()
+    data = bytes.fromhex(entry + " 48897c24f8 48894708 48894710 48894718 488b42f8 c3")
+    binary.write(0x1000, data)
+    fn = Function("loop", -1, 0x1000, len(data))
+    up = Uplifter("x86_64", binary)
+    up.uplift_function(fn, require_terminator=True)
+    block = fn.basic_blocks[-1]
+    assert not up.isa.can_outline_region(fn, block, block.instructions, 1, 3)
+
+
+@pytest.mark.parametrize(("prefix", "suffix", "safe"), [
+    ("7404 4889e2 c3", "c3", True),  # The alias path returns separately.
+    ("7405 4889e2 eb00", "488b42f8 c3", False),  # One predecessor has an alias.
+    ("7407 4889e2 eb00 eb00", "488b42f8 c3", False),  # Through another block.
+    ("7404 4889e2 c3 e8f7ffffff", "488b42f8 c3", False),  # Local call returns an alias.
+    ("7404 4889e2 c3 488d05f5ffffff ffd0", "488b02 c3", False),  # Indirect local call.
+    ("b801000000 e800000000 ffc8 7504 4889e2 c3", "488b02 c3", False),  # Call inside a block.
+    ("", "eb00 488926 488b16 488b42f8 c3", False),  # Spill before slot dies.
+    ("", "e800100000 eb00 488926 c3", True),  # Original call overwrites slot first.
+])
+def test_red_zone_alias_paths(prefix: str, suffix: str, safe: bool) -> None:
+    binary = _MemoryBinary()
+    before = bytes.fromhex(prefix + " 48897c24f8")
+    data = before + bytes.fromhex("48894708 48894710 48894718 " + suffix)
+    binary.write(0x1000, data)
+    fn = Function("paths", -1, 0x1000, len(data))
+    up = Uplifter("x86_64", binary)
+    up.uplift_function(fn, require_terminator=True)
+    block, start = next(
+        (b, index) for b in fn.basic_blocks for index, inst in enumerate(b.instructions)
+        if inst.address == 0x1000 + len(before)
+    )
+    site = block, block.instructions, start, 3
+    assert up.isa.can_outline_region(fn, *site) is safe
+    assert up.isa._check_outline_regions({}, [site]) == [safe]
+
+
+def test_red_zone_alias_requires_complete_entry_states() -> None:
+    binary = _MemoryBinary()
+    data = bytes.fromhex("7405 4889e2 eb00 48897c24f8 48894708 48894710 48894718 488b42f8 c3")
+    binary.write(0x1000, data)
+    fn = Function("missing_path", -1, 0x1000, len(data))
+    up = Uplifter("x86_64", binary)
+    up.uplift_function(fn, require_terminator=True)
+    entry, alias, site = fn.basic_blocks
+    # Simulate missing fallthrough metadata. The unvisited alias block can
+    # still reach the site, so its absent entry state cannot prove safety.
+    entry.instructions[-1].flows_to.remove(alias.start_location)
+    assert not up.isa.can_outline_region(fn, site, site.instructions, 1, 3)
+
+
+def test_red_zone_alias_cache_distinguishes_functions_at_same_address() -> None:
+    binary = _MemoryBinary()
+    up = Uplifter("x86_64", binary)
+    for prefix, safe in [("4889f2", True), ("4889e2", False), ("4889f2", True)]:
+        data = bytes.fromhex(prefix + " 48897af8 48894708 48894710 48894718 488b42f8 c3")
+        fn = _decode_function(up.isa, binary, "same", 0x1000, data)
+        block, = fn.basic_blocks
+        assert up.isa.can_outline_region(fn, block, block.instructions, 2, 3) is safe
+
+
 def test_red_zone_outliner_keeps_only_dead_slot_sites(red_zone_case) -> None:
     _, _, _, _, _, result = red_zone_case
     selected = _selected_function_names(result)
@@ -390,6 +492,33 @@ def test_no_free_space_leaves_functions_unchanged(x86_64_isa) -> None:
             InstructionType.ARITHMETIC,
             InstructionType.RET,
         ]
+
+
+@pytest.mark.parametrize("count", [2, 3])
+def test_short_branch_retry_keeps_only_profitable_sites(count: int) -> None:
+    binary = _MemoryBinary()
+    up = Uplifter("x86_64", binary)
+    body = bytes.fromhex("8b07 0306 0fafc0 85c0")
+    starts = [0x1000 + 0x100 * i for i in range(count + 1)]
+    for index, start in enumerate(starts):
+        # Moving the first jump back four bytes would require rel8 = 128.
+        code = body + (b"\xeb\x7c" if not index else b"\xeb\x7b")
+        binary.write(start, code)
+        up.uplift_function(Function(f"f{index}", -1, start, len(code)))
+    result = outliner.run_optimizer(binary, up, up.isa, [FreeSpace(Address.absolute(0x3000), 0x100)])
+    assert binary.read(starts[0], 11) == body + b"\xeb\x7c"
+    # A shared body costs ten bytes, and each successful site saves four.
+    if count == 2:
+        assert result.selected_matches == []
+        for start in starts[1:]:
+            assert binary.read(start, 11) == body + b"\xeb\x7b"
+    else:
+        match, = result.selected_matches
+        assert [b.start_location.value for b in match.blocks] == starts[1:]
+        assert match.estimated_savings == 2
+        for start in starts[1:]:
+            assert binary.read(start, 1) == b"\xe8"
+            assert binary.read(start + 5, 2) == b"\xeb\x7f"
 
 
 def test_short_branch_out_of_range_drops_plan(caplog) -> None:

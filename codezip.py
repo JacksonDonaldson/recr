@@ -49,6 +49,21 @@ from uplifter import FunctionExtentError, FunctionFallthroughError, Uplifter
 LOGGER = logging.getLogger("codezip")
 
 
+def overlapping_entries(parsed: ParseResult) -> set[int]:
+    """Find starts of overlapping function ranges, excluding gaps between fragments."""
+    spans = [(f.start_address, f.start_address + f.length) for f in parsed.functions]
+    spans.extend(span for split in parsed.split_functions for span in split.hook_ranges)
+    protected = set()
+    # A nested range can end before the next range that overlaps its owner.
+    widest = None
+    for start, end in sorted(spans):
+        if widest is not None and start < widest[1]:
+            protected.update((widest[0], start))
+        if widest is None or end > widest[1]:
+            widest = start, end
+    return protected
+
+
 def _protected_interiors(uplifter: Uplifter, local_entries: dict[int, int]) -> set[int]:
     """Allow only ELFv2 local entries immediately after a fixed TOC setup."""
     protected = set()
@@ -270,14 +285,6 @@ def run_pipeline(
                 end = start + function.length
                 if scan_interior and not any(lo <= start < end <= hi for lo, hi in executable):
                     raise ValueError(f"function {function.name!r} at {start:#x} is outside file-backed executable memory")
-            if isinstance(binary, PE):
-                ordered = sorted(parsed.functions, key=lambda function: function.start_address)
-                widest = None
-                for function in ordered:
-                    if widest is not None and function.start_address < widest.start_address + widest.length:
-                        protected_entries |= {widest.start_address, function.start_address}
-                    if widest is None or function.start_address + function.length > widest.start_address + widest.length:
-                        widest = function
             protected_entries |= {
                 f.start_address for f in parsed.functions
                 if metadata.protects(f.start_address, f.start_address + f.length)
@@ -381,6 +388,7 @@ def run_pipeline(
         diagnostics.error("cannot initialize ISA %r for %s (export %s). %s", isa_name, args.binary, args.re_file, exc)
         return 1
 
+    protected_entries |= overlapping_entries(parsed)
     functions = []
     ranges_to_preserve = [
         (max(start, base), min(end, base + size))

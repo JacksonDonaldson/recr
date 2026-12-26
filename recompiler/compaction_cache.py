@@ -52,6 +52,7 @@ def entry_path(
         sys.implementation.cache_tag, raw.parsed.isa, sorted(protected), sorted(preserved), raw.parsed.warnings,
         raw.parsed.arm_ranges, raw.parsed.arm_mixed,
         [(f.name, f.start_address, f.file_offset, f.length, f.alignment_gaps, f.arm_state) for f in raw.parsed.functions],
+        [split.hook_ranges for split in raw.parsed.split_functions],
         sorted((f.start_address, ref.to.value, ref.from_.kind.name, ref.from_.value)
                for f in raw.parsed.functions for ref in f.incoming_references),
         raw.parsed.switch_case_ranges, sorted(raw.parsed.thumb_entry_points),

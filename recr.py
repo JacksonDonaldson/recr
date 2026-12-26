@@ -984,12 +984,13 @@ def _replacement_tails(
     parsed: ParseResult, exports: Exports, image: Binary, isa: ISA, diagnostics: Diagnostics, *, verbose: bool,
 ) -> dict[str, tuple[int, int]]:
     """Reclaim replacements, rejecting confirmed references and reporting uncertain ones."""
+    if not hooks:
+        return {}
     target = exports.target
     candidates = {}
+    overlapping = codezip.overlapping_entries(parsed)
     reserved = list(parsed.switch_case_ranges)
     reserved.extend(span for hook in hooks for span in hook.preserved_ranges)
-    for split in parsed.split_functions:
-        reserved.extend(split.hook_ranges)
     addresses = exports.references.union(imports.values())
     if isinstance(image, (ELF, PE)):
         addresses.update(image.loader_metadata.targets)
@@ -1000,12 +1001,9 @@ def _replacement_tails(
         function = selected[hook.name]
         start = hook.start + target.jump_size
         end = function.start_address + function.length
-        if start >= end:
+        if start >= end or function.start_address in overlapping:
             continue
         if any(lo < end and start < hi for lo, hi in reserved):
-            continue
-        if any(other is not function and other.start_address < end and start < other.start_address + other.length
-               for other in parsed.functions):
             continue
         reference = min((a for a in addresses if start <= a < end), default=None)
         if reference is not None:

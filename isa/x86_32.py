@@ -235,23 +235,6 @@ class X86_32ISA(X86ISA):
                 return _StackOp.UNKNOWN, 0
         return super()._stack_operation(instruction)
 
-    def _has_stack_alias(self, instruction: Instruction) -> bool:
-        registers = {
-            state.name for state in instruction.depends_on
-            if state.name in (self.stack_register, self.frame_register)
-        }
-        if not registers:
-            return False
-        if self._creates_stack_alias(instruction):
-            return True
-        if not self._writes_memory(instruction):
-            return False
-        try:
-            resolved = self._resolve(instruction)
-        except _NotAdjustable:
-            return True
-        return any(self._uses_register_as_value(resolved, instruction.original_data, name) for name in registers)
-
     def _accesses_below_rsp(
         self, instruction: Instruction, rsp_delta: int, rbp_delta: int | None,
     ) -> bool:
@@ -262,10 +245,6 @@ class X86_32ISA(X86ISA):
         return True
 
     def _block_entry_states(self, function: "Function") -> dict[int, set[tuple[int, int | None]]] | None:
-        # An escaped stack address can be used in a later block. Tracking
-        # only ESP and EBP cannot prove that such an access misses the slot.
-        if any(self._has_stack_alias(inst) for block in function.basic_blocks for inst in block.instructions):
-            return None
         # An inserted CALL or a reordered instruction must not become the
         # successor of MOV SS, even when the successor starts another block.
         for block in function.basic_blocks:

@@ -167,6 +167,29 @@ def test_set_instruction_target_rejects_instruction_without_target(
         )
 
 
+@pytest.mark.parametrize("encoded", [
+    "67488d0555000000", "678d3df0ffffff", "66678d0d00000000", "64674c8d35ffffffff",
+])
+def test_eip_relative_lea_stays_in_place(x86_64_isa: X86_64ISA, encoded: str) -> None:
+    data = bytes.fromhex(encoded)
+    inst = x86_64_isa._sleigher.parse(data, 0x1000)
+    assert inst is not None and inst.original_data == data
+    assert x86_64_isa.can_encode(inst, inst.address)
+    assert not x86_64_isa.can_encode(inst, 0x2000)
+    assert not x86_64_isa.is_outlinable(inst)
+    with pytest.raises(ValueError, match="cannot relocate"):
+        x86_64_isa.relocate_instruction(inst, 0x2000)
+    with pytest.raises(ValueError, match="cannot encode"):
+        x86_64_isa.required_length(inst, 0x2000)
+
+
+@pytest.mark.parametrize("encoded", ["67488d042555000000", "67488d4555", "488d0567000000"])
+def test_other_lea_forms_remain_relocatable(x86_64_isa: X86_64ISA, encoded: str) -> None:
+    inst = _decode(x86_64_isa, bytes.fromhex(encoded))
+    assert x86_64_isa.can_encode(inst, 0x2000)
+    assert x86_64_isa.is_outlinable(inst)
+
+
 def test_relocate_instruction_preserves_rip_relative_target(
     x86_64_isa: X86_64ISA,
 ) -> None:

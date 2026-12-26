@@ -396,6 +396,162 @@ def test_pipeline_skips_a_fallthrough_extent_and_preserves_its_successor(
     }
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_pipeline_protects_overlapping_extents(tmp_path: Path, reverse: bool) -> None:
+    source, binary, export, output, receipt = (
+        tmp_path / name for name in ("input.s", "input", "input.yaml", "output", "receipt.yaml")
+    )
+    source.write_text("""
+        .global _start
+        .space 16, 0xcc
+        outer: nop
+        inner: ret
+        .byte 0xb8, 0xc3, 0x90, 0x90, 0xb8, 0xc3, 0x90, 0x90, 0x90, 0xc3
+        alias: ret
+        spare: ret
+        ptr: .quad inner
+        _start:
+            call *ptr(%rip)
+            xor %edi, %edi
+            mov $60, %eax
+            syscall
+    """)
+    subprocess.run([
+        "gcc", "-nostdlib", "-static", "-no-pie", "-Wl,--build-id=none,-Ttext=0x401000",
+        source, "-o", binary,
+    ], check=True, capture_output=True)
+    # The second MOV starts inside the first MOV's immediate, after a nested RET.
+    records = [
+        ("outer", 0, 2), ("inner", 1, 1),
+        ("first", 2, 6), ("nested", 3, 1), ("second", 6, 6),
+        ("alias", 12, 1), ("duplicate", 12, 1), ("spare", 13, 1),
+    ]
+    if reverse:
+        records.reverse()
+    export.write_text(yaml.safe_dump({"isa": "x86_64", "functions": {
+        name: dict(start_address=0x401010 + offset, length=size, file_offset=-1)
+        for name, offset, size in records
+    }}, sort_keys=False))
+    assert main([str(binary), str(export), "-o", str(output), "-r", str(receipt)]) == 0
+    expected = bytearray(binary.read_bytes())
+    expected[Binary(binary).virtual_to_file(0x40101d)] = 0xff
+    assert output.read_bytes() == expected
+    assert yaml.safe_load(receipt.read_text()) == {"freed": [{"address": 0x40101d, "length": 1, "permissions": "rx"}]}
+    for program in (binary, output):
+        subprocess.run([program], check=True, timeout=5)
+
+
+def test_pipeline_excludes_overlapping_outline_sites(sample_elf: Path, sample_xml: Path, tmp_path: Path) -> None:
+    export, output, receipt = (tmp_path / name for name in ("input.yaml", "output", "receipt.yaml"))
+    functions = {
+        f.name: dict(start_address=f.start_address, length=f.length, file_offset=-1)
+        for f in parse_re_file(str(sample_xml)).functions
+    }
+    # Each normally profitable caller shares its final RET with another entry.
+    original = Binary(sample_elf)
+    for name in MIX_CALLERS:
+        fn = functions[name]
+        end = fn["start_address"] + fn["length"]
+        assert original.read(end - 1, 1) == b"\xc3"
+        functions[name + "_ret"] = dict(start_address=end - 1, length=1, file_offset=-1)
+    export.write_text(yaml.safe_dump({"isa": "x86_64", "functions": functions}))
+    assert main([str(sample_elf), str(export), "-o", str(output), "-r", str(receipt)]) == 0
+    rewritten = Binary(output)
+    report = yaml.safe_load(receipt.read_text())
+    for name in MIX_CALLERS:
+        fn = functions[name]
+        start, size = fn["start_address"], fn["length"]
+        assert rewritten.read(start, size) == original.read(start, size)
+        for region in report["freed"] + report.get("modified", []):
+            assert region["address"] >= start + size or region["address"] + region["length"] <= start
+    assert subprocess.check_output([output]) == subprocess.check_output([sample_elf])
+
+
+def test_xbegin_abort_target_is_retained(tmp_path: Path) -> None:
+    binary, export, output, receipt = (tmp_path / name for name in ("input", "input.yaml", "output", "receipt"))
+    subprocess.run(
+        ["gcc", "-nostdlib", "-static", "-no-pie", "-x", "assembler", "-", "-o", binary],
+        input=".globl _start\n_start: xbegin abort_path\nret\nabort_path: ret\nspare: ret\n",
+        text=True, check=True,
+    )
+    image = Binary(binary)
+    functions = {
+        name: dict(start_address=image.symbol_address(name), file_offset=-1, length=1)
+        for name in ("abort_path", "spare")
+    }
+    export.write_text(yaml.safe_dump({"isa": "x86_64", "functions": functions}))
+    assert main([str(binary), str(export), "-o", str(output), "-r", str(receipt)]) == 0
+    assert yaml.safe_load(receipt.read_text())["freed"] == [
+        dict(address=image.symbol_address("spare"), length=1, permissions="rx"),
+    ]
+
+
+@pytest.mark.parametrize("alias", [False, True], ids=["dead-slot", "live-alias"])
+def test_red_zone_alias_preserves_native_result(tmp_path: Path, alias: bool) -> None:
+    source, binary, export, output, receipt = (
+        tmp_path / name for name in ("input.s", "input", "input.yaml", "output", "receipt.yaml")
+    )
+    # All three share just the stores. The alias can expose the return address
+    # pushed by an outline call, even though the load does not mention RSP.
+    functions = []
+    for i, reg in enumerate(("rdx", "rcx", "r8")):
+        functions.append(f"""
+        f{i}:
+            mov {reg}, {'rsp' if alias else 'rdi'}
+            mov [rsp-8], {reg}
+            mov [rdi+8], rax
+            mov [rdi+16], rax
+            mov [rdi+24], rax
+            mov rax, [{reg}-8]
+            cmp rax, {reg}
+            ret
+        end{i}:
+        """)
+    source.write_text("""
+        .intel_syntax noprefix
+        .global _start
+        _start:
+            lea rdi, [rip+buffer]
+            mov [rdi-8], rdi
+            call f0
+            jne bad
+            call f1
+            jne bad
+            call f2
+            jne bad
+            xor edi, edi
+            jmp done
+        bad: mov edi, 1
+        done: mov eax, 60
+            syscall
+    """ + "".join(functions) + """
+        spare: .fill 63,1,0x90
+            ret
+        .data
+            .quad 0
+        buffer: .zero 32
+    """)
+    subprocess.run(["gcc", "-nostdlib", "-static", "-no-pie", source, "-o", binary], check=True)
+    image = Binary(binary)
+    records = {"spare": dict(start_address=image.symbol_address("spare"), file_offset=-1, length=64)}
+    sites = []
+    for i in range(3):
+        start = image.symbol_address(f"f{i}")
+        end = image.symbol_address(f"end{i}")
+        records[f"f{i}"] = dict(start_address=start, length=end - start, file_offset=-1)
+        sites.append((start, end))
+    export.write_text(yaml.safe_dump({"isa": "x86_64", "functions": records}))
+    subprocess.run([binary], check=True, timeout=5)
+    assert main([str(binary), str(export), "-o", str(output), "-r", str(receipt)]) == 0
+    rewritten = Binary(output)
+    for start, end in sites:
+        if alias:
+            assert rewritten.read(start, end - start) == image.read(start, end - start)
+        else:
+            assert rewritten.read(start + 8, 1) == b"\xe8"
+    subprocess.run([output], check=True, timeout=5)
+
+
 def test_pipeline_preserves_switch_cases_and_overlapping_functions(tmp_path: Path) -> None:
     source, binary, export, output, receipt = (
         tmp_path / name for name in ("input.s", "input", "input.xml", "output", "receipt.yaml")
