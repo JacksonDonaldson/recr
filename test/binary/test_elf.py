@@ -34,6 +34,37 @@ def test_binary_constructor_routes_elf(sample_elf: Path) -> None:
     assert isinstance(Binary.open(sample_elf), ELF)
 
 
+@pytest.mark.parametrize("kind", ["duplicate", "nested", "partial", "empty", "adjacent"])
+def test_load_overlap_in_unsorted_headers(sample_elf: Path, headers: ELFFile, tmp_path: Path, kind: str) -> None:
+    # Repurpose a later note header to put a load out of virtual address order.
+    index = next(i for i, segment in enumerate(headers.iter_segments()) if segment["p_type"] == "PT_NOTE")
+    first = next(headers.iter_segments(type="PT_LOAD"))
+    start = first["p_vaddr"]
+    end = start + first["p_memsz"]
+    extra = first.header.copy()
+    if kind != "duplicate":
+        extra.update(p_align=1, p_filesz=1, p_memsz=1, p_vaddr=start + 1)
+    if kind == "partial":
+        extra.update(p_vaddr=end - 1, p_memsz=2, p_filesz=2)
+    elif kind == "empty":
+        extra.update(p_memsz=0, p_filesz=0)
+    elif kind == "adjacent":
+        extra.update(p_vaddr=end)
+    data = bytearray(sample_elf.read_bytes())
+    offset = headers["e_phoff"] + index * headers["e_phentsize"]
+    data[offset:offset + headers["e_phentsize"]] = headers.structs.Elf_Phdr.build(extra)
+    path = tmp_path / "loads.elf"
+    path.write_bytes(data)
+    if kind in ("empty", "adjacent"):
+        segments = Binary(path).mapped_segments()
+        assert len(segments) == len(list(headers.iter_segments(type="PT_LOAD"))) + (kind == "adjacent")
+        if kind == "adjacent":
+            assert segments[-1] == (end, first["p_offset"], 1, 1)
+    else:
+        with pytest.raises(ELFError, match="overlapping PT_LOAD"):
+            Binary(path)
+
+
 def test_read_main_function_from_ghidra_export(
     sample_elf: Path, sample_xml: Path, headers: ELFFile,
 ) -> None:

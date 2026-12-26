@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
-from struct import Struct
+from struct import Struct, pack_into
 import subprocess
 import xml.etree.ElementTree as ET
 from zlib import crc32
@@ -15,6 +15,7 @@ from elftools.elf.elffile import ELFFile
 import pytest
 import yaml
 
+import codezip
 from binary.binary import Binary
 from binary.permissions import PermissionRange
 from binary.raw import RawBinary, Region
@@ -54,6 +55,51 @@ def input_image(tmp_path_factory, ghidra_export):
         str(TEST / "sample.c"), str(FIXTURES / "recr_space.S"), str(FIXTURES / "recr_scale.c"), "-o", str(binary),
     ], check=True, capture_output=True)
     return binary, ghidra_export(binary)
+
+
+def check_load_overlap(
+    input_image: tuple[Path, Path], tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    *, compact: bool = False, backend: str | None = None,
+) -> None:
+    binary, export = input_image
+    with binary.open("rb") as stream:
+        elf = ELFFile(stream)
+        loads = [(i, segment) for i, segment in enumerate(elf.iter_segments()) if segment["p_type"] == "PT_LOAD"]
+        (index, first), (_, second) = next(
+            (a, b) for a, b in zip(loads, loads[1:]) if not b[1]["p_flags"] & 1
+        )
+        size_offset = elf["e_phoff"] + index * elf["e_phentsize"] + 40  # ELF64 p_memsz
+        size = second["p_vaddr"] - first["p_vaddr"]
+        assert first["p_memsz"] <= size
+
+    image = bytearray(binary.read_bytes())
+    source, output, receipt = (tmp_path / name for name in ("source", "output", "receipt.yaml"))
+    run = codezip.main if compact else main
+    args = [str(source), str(export)]
+    if not compact:
+        args.append(str(FIXTURES / "sample.re.c"))
+    args.extend(["-o", str(output), "-r", str(receipt)])
+    if backend:
+        args.append(f"--{backend}")
+    # Extend zero fill exactly to the next segment, then one byte into it.
+    pack_into("<Q", image, size_offset, size)
+    source.write_bytes(image)
+    assert run(args) == 0
+    capsys.readouterr()
+    before = output.read_bytes(), receipt.read_bytes()
+    pack_into("<Q", image, size_offset, size + 1)
+    source.write_bytes(image)
+    assert run(args) == 1
+    error = capsys.readouterr().err
+    assert "error:" in error and "warning:" not in error
+    assert "overlapping PT_LOAD" in error and str(source) in error
+    assert f"{first['p_vaddr']:#x}" in error and f"{second['p_vaddr']:#x}" in error
+    assert (output.read_bytes(), receipt.read_bytes()) == before
+
+
+@pytest.mark.parametrize("compact", [True, False], ids=["codezip", "recr"])
+def test_rejects_overlapping_load_segments(input_image, tmp_path, capsys, compact):
+    check_load_overlap(input_image, tmp_path, capsys, compact=compact)
 
 
 def _assert_ghidra_matches_elf(binary: Path, xml: Path, isa: str, *names: str) -> None:

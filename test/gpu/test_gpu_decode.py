@@ -10,7 +10,6 @@ from itertools import chain
 from pathlib import Path
 from random import Random
 import shlex
-from struct import pack_into
 import subprocess
 from threading import Event
 
@@ -33,7 +32,7 @@ from test.isa.test_cortex_m3 import assemble as assemble_thumb
 from test.optimizers.test_aarch64_outliner import BODY as A64_OUTLINE_BODY
 from test.optimizers.test_cortex_m3_outliner import BODY as THUMB_OUTLINE_BODY
 from test.optimizers.test_riscv_outliner import fixture_builder
-from test.test_recr import FIXTURES, input_image
+from test.test_recr import FIXTURES, check_load_overlap, input_image
 from test.test_recr_raw import HOOK, Firmware, firmware
 from uplifter import Uplifter
 
@@ -125,33 +124,7 @@ def test_recr_runs_fresh_compaction_with_required_gpu(
 def test_x86_gpu_requires_unambiguous_elf_mappings(
     gpu_backend: str, input_image: tuple[Path, Path], tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    binary, export = input_image
-    with binary.open("rb") as stream:
-        elf = ELFFile(stream)
-        loads = [(i, segment) for i, segment in enumerate(elf.iter_segments()) if segment["p_type"] == "PT_LOAD"]
-        # Keep executable bytes intact so the lifter can reach the scan.
-        (index, first), (_, second) = next(
-            (a, b) for a, b in zip(loads, loads[1:]) if not b[1]["p_flags"] & 1
-        )
-        size_offset = elf["e_phoff"] + index * elf["e_phentsize"] + 40  # ELF64 p_memsz
-        size = second["p_vaddr"] - first["p_vaddr"]
-        assert first["p_memsz"] <= size
-
-    image = bytearray(binary.read_bytes())
-    source, output, receipt = (tmp_path / name for name in ("source", "output", "receipt.yaml"))
-    args = [str(source), str(export), str(FIXTURES / "sample.re.c"), f"--{gpu_backend}",
-            "-o", str(output), "-r", str(receipt)]
-    # Extend zero fill exactly to the next segment, then one byte into it.
-    pack_into("<Q", image, size_offset, size)
-    source.write_bytes(image)
-    assert recr.main(args) == 0
-    before = output.read_bytes(), receipt.read_bytes()
-    pack_into("<Q", image, size_offset, size + 1)
-    source.write_bytes(image)
-    assert recr.main(args) == 1
-    assert "overlapping image mappings" in capsys.readouterr().err
-    assert (output.read_bytes(), receipt.read_bytes()) == before
-    assert X86_64ISA().device(Binary(source)) is None
+    check_load_overlap(input_image, tmp_path, capsys, backend=gpu_backend)
 
 
 def test_raw_build_matches_cpu(

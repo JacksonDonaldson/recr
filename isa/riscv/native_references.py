@@ -47,7 +47,6 @@ class ImageCache:
     @staticmethod
     def _mapped_image(binary: Binary) -> tuple[bytes, ctypes.Array] | None:
         segments = sorted(binary.mapped_segments())
-        # Overlapping ELF segments can depend on the latest read.
         if not segments or any(left[0] + left[3] > right[0] for left, right in zip(segments, segments[1:])):
             return None
         data = binary.image_bytes()

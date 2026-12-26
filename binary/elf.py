@@ -6,6 +6,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
 from functools import cached_property, lru_cache
 import io
+from itertools import pairwise
 from pathlib import Path
 import shutil
 import struct
@@ -102,6 +103,17 @@ class ELF(Binary):
 
         if not segments:
             raise ELFError(f"ELF {self.path} has no loadable segments")
+
+        # Validate the full mappings, including zero fill, without changing
+        # the program header order exposed by mapped_segments().
+        for left, right in pairwise(sorted(segments, key=lambda s: s.virtual_address)):
+            end = left.virtual_address + left.memory_size
+            if end > right.virtual_address:
+                raise ELFError(
+                    f"overlapping PT_LOAD virtual ranges in {self.path}: "
+                    f"[{left.virtual_address:#x}, {end:#x}) and "
+                    f"[{right.virtual_address:#x}, {right.virtual_address + right.memory_size:#x})"
+                )
 
         return segments, relro
 

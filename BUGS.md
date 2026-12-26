@@ -11,11 +11,12 @@ once when its findings have different priorities. The ranking weighs the
 consequence of a successful run, the conditions needed to trigger it, and how
 far the reported reproduction went. Trigger frequency in real builds is unknown.
 
-**Addressed since the review** · #13, #16, #21, #24, #35, #40 and #81. Compaction preserves
-overlapping functions. x86 decoding enforces the 15-byte limit and includes
+**Addressed since the review** · #13, #16, #21, #24, #27, #35, #40, #81 and #82.
+Compaction preserves overlapping functions. x86 decoding enforces the 15-byte limit and includes
 the XBEGIN abort edge. x86-64 keeps EIP-relative LEA in place and rejects
 outline sites exposed to escaped stack addresses. Codezip requires separate
-binary and receipt destinations. Recr discovers hooks after preprocessing
+binary and receipt destinations. Both tools reject overlapping ELF load
+segments in virtual memory. Recr discovers hooks after preprocessing
 and rejects conflicting active markers for the same name.
 In-place binary output (#23) is intentional.
 Both #20 cases are deferred for the compiler-generated code use case.
@@ -31,7 +32,6 @@ All release blockers from this review have been addressed.
 | #15 x87, CET and MOV SS | Outlining occurred in all three cases. The expected state changes depend on specific instructions or machine features and were inferred from the emitted code. |
 | #9 inflated extent, #17 duplicate entries, #19 ISA mismatch | Inconsistent metadata can give compaction the wrong bytes or decoder. Check these inputs before lifting or reclaiming space. |
 | #91 typedef width, #44 import signature, #92 split length | Generated declarations can give callers the wrong parameter or return types, and the thunk heuristic can choose the wrong function. |
-| #27 segment cache, #82 duplicate receipt ranges | Overlapping ELF mappings can make reads and writes depend on access order or count the same free bytes twice. |
 | #78 second LEA | The scan misses a possible live target. Promote to P0 if a live target reaches the free list. |
 | #42 RISC-V compressed mode | A false positive relaxes alignment and permits compressed padding. A false negative rejects a valid object. |
 | #54 partial output installation | A reported failure can still leave a new binary paired with an old receipt. |

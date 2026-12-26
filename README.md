@@ -264,8 +264,9 @@ Fresh compaction must complete a scan on the requested backend. A failed
 device operation stops the build. Small batches and unsupported instruction
 forms still run on the CPU. Reusing saved raw-image compaction checks
 availability and skips compaction. Add `--cold-cache` to require a fresh scan.
-ELF images with overlapping load segments need CPU scans because the bytes
-read from an overlap can depend on the order of previous reads.
+
+Codezip and recr reject ELF files whose `PT_LOAD` segments overlap in
+virtual memory, including zero-filled bytes. Adjacent segments are valid.
 
 Use `-p FILE` or `--patchstream FILE` to also save a binary patch stream for an
 ELF, PE, or raw image. The stream contains the extension and the rewrites it

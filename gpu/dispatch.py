@@ -125,8 +125,6 @@ class Device:
         """Upload only images whose scalar and device mapping rules agree."""
         segments = sorted((Segment(*row) for row in binary.mapped_segments()),
                           key=lambda segment: segment.virtual_address)
-        # ELF can resolve overlapping segments differently after a previous
-        # read. Independent invocations cannot reproduce that read order.
         if any(left.virtual_address + left.memory_size > right.virtual_address
                for left, right in zip(segments, segments[1:])):
             raise BackendError("overlapping image mappings cannot be scanned on the device")
