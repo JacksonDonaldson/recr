@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import subprocess
 
@@ -31,6 +32,54 @@ def firmware(tmp_path: Path) -> Path:
         "freed": [dict(address=0x400080, length=128, permissions="rx")],
     }))
     return path
+
+
+def test_macro_hook_from_header(firmware: Path, tmp_path: Path, capsys) -> None:
+    source, header = tmp_path / "hook.re.c", tmp_path / "hook.h"
+    source.write_text('#include "hook.h"\nint @original(int x) { return x; }\n')
+    header.write_text(
+        "#warning check-preprocessing\n"
+        "#if FORCE\n#define DECLARE(name) int @@name(int)\n"
+        "#else\n#define DECLARE(name) int @name(int)\n#endif\nDECLARE(original);\n"
+    )
+    args = ["--plan", str(firmware), str(source), "--codezipless"]
+    assert recr.main([*args, "--", "-DFORCE=0"]) == 0
+    result = capsys.readouterr()
+    assert result.err.count("warning: #warning check-preprocessing") == 1
+    assert json.loads(result.out)["success"]
+    assert recr.main([*args, "--", "-DFORCE=1"]) == 1
+    assert "cannot mix @original and @@original" in capsys.readouterr().err
+
+
+def test_preprocessing_flags(firmware: Path, tmp_path: Path) -> None:
+    source, header = tmp_path / "hook.re.c", tmp_path / "hook.h"
+    source.write_text("int HOOK(int x) { return x; }\n")
+    header.write_text("#define UNUSED @@original\n#define HOOK @original\n")
+    args = ["--plan", str(firmware), str(source), "--codezipless", "-Werror"]
+    flags = ["--", "-I", str(tmp_path), "-include", "hook.h"]
+    assert recr.main([*args, "--cc", os.environ.get("ZIG", "zig") + " cc -target x86_64-linux-musl", *flags]) == 0
+    assert recr.main([*args, *flags, "-g3"]) == 0
+
+
+@pytest.mark.parametrize("changed", ["@@original", "@spare"])
+def test_hook_change_after_discovery(firmware: Path, tmp_path: Path, capsys, monkeypatch, changed: str) -> None:
+    source, header = tmp_path / "hook.re.c", tmp_path / "hook.h"
+    source.write_text('#include "hook.h"\nint HOOK(int x) { return x; }\n')
+    header.write_text("#define HOOK @original\n")
+    discover = recr.discover_hooks
+
+    def change_header(*args):
+        result = discover(*args)
+        header.write_text(f"#define HOOK {changed}\n")
+        return result
+
+    monkeypatch.setattr(recr, "discover_hooks", change_header)
+    output, receipt = tmp_path / "out", tmp_path / "receipt"
+    output.write_bytes(b"old image")
+    receipt.write_bytes(b"old receipt")
+    assert recr.main([str(firmware), str(source), "--codezipless", "-o", str(output), "-r", str(receipt)]) == 1
+    assert "hook declarations changed during preprocessing" in capsys.readouterr().err
+    assert output.read_bytes() == b"old image" and receipt.read_bytes() == b"old receipt"
 
 
 def test_header(firmware: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

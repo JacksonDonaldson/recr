@@ -725,7 +725,7 @@ def test_split_section_promotes_a_short_branch_to_a_distant_fragment():
 def test_hook_syntax_preserves_comments_and_literals():
     ignored = '/* @comment @@comment */ char s[] = "@literal @@literal";\n// @@line\n'
     source = ignored + (
-        'int @target(void);\nint @@target(void) { return 0; }\nint @other(void) { return 0; }\n'
+        'int @@target(void);\nint @@target(void) { return 0; }\nint @other(void) { return 0; }\n'
     )
     rewritten, names, forced = rewrite_hooks(source)
     assert rewritten == ignored + (
@@ -1134,10 +1134,10 @@ def test_recr_warns_only_for_imports_using_an_undefined_type(input_image, tmp_pa
 def test_rec_still_requires_declarations_for_other_imports(tmp_path: Path) -> None:
     source = tmp_path / "missing.re.c"
     source.write_text("int @target(void) { return target() + other(); }", encoding="utf-8")
-    rewritten, names, _ = rewrite_hooks(source.read_text(encoding="utf-8"))
+    text = source.read_text(encoding="utf-8")
 
     with pytest.raises(ValueError, match="implicit declaration of function ['‘]other['’]") as exc:
-        compile_rec(source, rewritten, names, {"target": "extern int target(void);"}, [], "gcc", tmp_path, X86_64)
+        compile_rec(source, text, ("target",), {"target": "extern int target(void);"}, [], "gcc", tmp_path, X86_64)
     assert str(exc.value).count("implicit declaration of function ") == 1
 
 

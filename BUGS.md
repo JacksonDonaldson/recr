@@ -11,18 +11,18 @@ once when its findings have different priorities. The ranking weighs the
 consequence of a successful run, the conditions needed to trigger it, and how
 far the reported reproduction went. Trigger frequency in real builds is unknown.
 
-**Addressed since the review** · #13, #16, #21 and #35. Compaction preserves
+**Addressed since the review** · #13, #16, #21, #24, #35, #40 and #81. Compaction preserves
 overlapping functions. x86 decoding enforces the 15-byte limit and includes
 the XBEGIN abort edge. x86-64 keeps EIP-relative LEA in place and rejects
-outline sites exposed to escaped stack addresses. Both #20 cases are
-deferred for the compiler-generated code use case.
+outline sites exposed to escaped stack addresses. Codezip requires separate
+binary and receipt destinations. Recr discovers hooks after preprocessing
+and rejects conflicting active markers for the same name.
+In-place binary output (#23) is intentional.
+Both #20 cases are deferred for the compiler-generated code use case.
 
 ### P0 · Block release
 
-| Order | Findings | Why these come first |
-| --- | --- | --- |
-| 1 | #23 input overwrite, #24 receipt collision | Both commands report success. The first can destroy the only input copy. Reject both path collisions together before writing anything. |
-| 2 | #81 disabled `@@` declaration | The scanner marked an ordinary hook as forced based on inactive source. This relaxes entry checks without an active opt-in. The report stopped before a full build. |
+All release blockers from this review have been addressed.
 
 ### P1 · Address next
 
@@ -34,7 +34,6 @@ deferred for the compiler-generated code use case.
 | #27 segment cache, #82 duplicate receipt ranges | Overlapping ELF mappings can make reads and writes depend on access order or count the same free bytes twice. |
 | #78 second LEA | The scan misses a possible live target. Promote to P0 if a live target reaches the free list. |
 | #42 RISC-V compressed mode | A false positive relaxes alignment and permits compressed padding. A false negative rejects a valid object. |
-| #40 continued comment | Fix alongside disabled declarations. The report shows a spurious hook request. Check whether a commented `@@` can also force an active hook. |
 | #54 partial output installation | A reported failure can still leave a new binary paired with an old receipt. |
 
 ### P2 · Schedule after rewrite and output risks
@@ -117,13 +116,13 @@ The pipeline uses the export or `--isa` override at `codezip.py:243`. For exampl
 
 In a fixed-address x86-64 ELF, declare `90 c3` at `0x401000` as `outer` and its last byte as `inner`. Put a pointer to `0x401001` immediately afterwards and the ELF entry elsewhere. Both revisions recover the pointer to `inner` but mark both bytes of `outer` free (`optimizers/function_remover.py:36–45`). The original pipeline stopped there as designed. HEAD wrote `ff ff`. The overlap checks at `codezip.py:271–278,340–343` do not cover this target.
 
-### #23 · `f49682f` · Codezip can overwrite its input
+### #23 · `f49682f` · Intentional in-place output
 
-On both revisions, passing the source ELF itself to `-o` succeeded and changed an unused RET from `c3` to `ff` in the input file. The writer promises to leave the input untouched, but `codezip.py:568–574` passes the path straight to `binary/elf.py:391–393`. Tested on disposable copies.
+Passing the source binary itself to `-o` requests in-place compaction. This is supported behavior.
 
 ### #24 · `705303d` · A receipt can replace the output binary
 
-On both revisions, using the same destination for `-o` and `--receipt` returned success and left only YAML. Codezip writes the receipt after the binary without checking for a collision (`codezip.py:574–584`).
+On both reviewed revisions, using the same destination for `-o` and `--receipt` returned success and left only YAML. Codezip wrote the receipt after the binary without checking for a collision (`codezip.py:574–584`).
 
 ### #25 · `acfebe3` · The end-to-end verifier accepts a range extending outside the mapping
 

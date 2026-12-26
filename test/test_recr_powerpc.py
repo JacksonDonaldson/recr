@@ -379,7 +379,7 @@ def test_local_and_global_entries_share_hook(name, tmp_path, separate, capsys):
         functions.find("FUNCTION[@NAME='.transform']").set("NAME", "unrelated")
         ET.ElementTree(root).write(xml)
         previous = output.read_bytes()
-        assert main([str(elf), str(xml), str(hook), "-o", str(output)]) == 1
+        assert main(args) == 1
         assert output.read_bytes() == previous
 
 
@@ -391,7 +391,7 @@ def test_context_dependent_entry_rejected(firmware, tmp_path, capsys):
     data[offset:offset + 4] = (0x48000005).to_bytes(4, create_isa(name).byteorder)
     raw.write_bytes(data)
     source.write_text("int @@transform(int value) { return value; }")
-    assert main([str(manifest), str(source), "-o", str(tmp_path / "out")]) == 1
+    assert main([str(manifest), str(source), "--cc", shlex.join(compiler(name)), "-o", str(tmp_path / "out")]) == 1
     assert "cannot move PowerPC control flow" in capsys.readouterr().err
     assert not (tmp_path / "out").exists()
 

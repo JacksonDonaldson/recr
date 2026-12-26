@@ -591,6 +591,50 @@ def test_pipeline_preserves_switch_cases_and_overlapping_functions(tmp_path: Pat
     assert yaml.safe_load(receipt.read_text()) == {"freed": [{"address": 0x401006, "length": 1, "permissions": "rx"}]}
 
 
+@pytest.mark.parametrize("case", ["same", "default", "relative", "symlink", "hardlink"])
+def test_receipt_cannot_replace_output(
+    capsys, sample_elf: Path, sample_xml: Path, tmp_path: Path, case: str,
+) -> None:
+    binary = tmp_path / "input"
+    shutil.copy2(sample_elf, binary)
+    output = tmp_path / "input.codezip"
+    receipt = output
+    args = [str(binary), str(sample_xml)]
+    if case != "default":
+        args.extend(["-o", str(output)])
+    if case == "relative":
+        (tmp_path / "sub").mkdir()
+        receipt = tmp_path / "sub" / ".." / output.name
+    elif case == "symlink":
+        receipt = tmp_path / "receipt"
+        receipt.symlink_to(output.name)
+    elif case == "hardlink":
+        output.write_bytes(b"previous output")
+        receipt = tmp_path / "receipt"
+        receipt.hardlink_to(output)
+
+    assert main([*args, "--receipt", str(receipt)]) == 1
+    error = capsys.readouterr().err
+    assert "receipt and output binary must be different files" in error
+    assert str(output) in error and str(receipt) in error
+    if case == "hardlink":
+        assert output.read_bytes() == receipt.read_bytes() == b"previous output"
+    else:
+        assert not output.exists()
+        assert receipt.is_symlink() == (case == "symlink")
+
+
+def test_in_place_output_with_separate_receipt(
+    sample_elf: Path, sample_xml: Path, tmp_path: Path, expected_receipt,
+) -> None:
+    binary, receipt = tmp_path / "input", tmp_path / "receipt"
+    shutil.copy2(sample_elf, binary)
+    assert main([str(binary), str(sample_xml), "-o", str(binary), "-r", str(receipt)]) == 0
+    assert binary.read_bytes() != sample_elf.read_bytes()
+    assert subprocess.check_output([binary]) == subprocess.check_output([sample_elf])
+    assert yaml.safe_load(receipt.read_text()) == expected_receipt
+
+
 def test_receipt_write_error_reports_published_binary(
     capsys, sample_elf: Path, sample_xml: Path, tmp_path: Path,
 ) -> None:

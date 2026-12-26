@@ -16,12 +16,13 @@ from recompiler.target import Target
 
 HOOK_PREFIX = "__recr_hook_"
 _C_TOKENS = re.compile(
-    r'/\*.*?\*/|//[^\n]*|"(?:\\[\s\S]|[^"\\])*"|'
+    r'/\*.*?\*/|//[^\n]*(?:(?<=\\)\n[^\n]*)*|"(?:\\[\s\S]|[^"\\])*"|'
     r"'(?:\\[\s\S]|[^'\\])*'|@(?P<force>@)?(?P<hook>[A-Za-z_][A-Za-z_0-9]*)",
     re.DOTALL,
 )
+_ACTIVE_TOKENS = re.compile(_C_TOKENS.pattern + r"|^[ \t]*#(?:\\\n|[^\n])*", re.DOTALL | re.MULTILINE)
 _HOOK_TOKENS = re.compile(
-    _C_TOKENS.pattern + rf"|^[ \t]*#(?:\\\n|[^\n])*|\b{HOOK_PREFIX}(?P<original>[A-Za-z_]\w*)\b|[{{}};]",
+    _ACTIVE_TOKENS.pattern + rf"|\b{HOOK_PREFIX}(?P<original>[A-Za-z_]\w*)\b|[{{}};]",
     re.DOTALL | re.MULTILINE,
 )
 _DECLARATION_TOKENS = re.compile(_C_TOKENS.pattern + r"|[(),=]|\b(?:extern|static|inline)\b", re.DOTALL)
@@ -55,7 +56,8 @@ class CompilerError(ValueError):
         _report_output(self.result)
 
 
-def rewrite_hooks(source: str) -> tuple[str, tuple[str, ...], frozenset[str]]:
+def rewrite_hooks(source: str, *, template: bool = False) -> tuple[str, tuple[str, ...], frozenset[str]]:
+    """Resolve markers in active C, or gather names only for an unpreprocessed template."""
     hooks: dict[str, None] = {}
     forced: set[str] = set()
 
@@ -63,19 +65,22 @@ def rewrite_hooks(source: str) -> tuple[str, tuple[str, ...], frozenset[str]]:
         name = match["hook"]
         if name is None:
             return match[0]
+        if not template and name in hooks and bool(match["force"]) != (name in forced):
+            raise ValueError(f"cannot mix @{name} and @@{name}. Use the same marker for every declaration and definition")
         hooks[name] = None
         if match["force"]:
             forced.add(name)
         return HOOK_PREFIX + name
 
-    rewritten = _C_TOKENS.sub(replace, source)
+    tokens = _C_TOKENS if template else _ACTIVE_TOKENS
+    rewritten = tokens.sub(replace, source)
     return rewritten, tuple(hooks), frozenset(forced)
 
 
 def _hook_declarators(
     rewritten: str, missing: set[str],
 ) -> Iterator[tuple[int, re.Match[str], list[str]]]:
-    """Locate file-scope hook declarations and definitions before preprocessing."""
+    """Locate file-scope hook declarations and definitions."""
     depth = start = 0
     originals = []
     for match in _HOOK_TOKENS.finditer(rewritten):
@@ -88,8 +93,13 @@ def _hook_declarators(
             elif token in ("{", ";") and originals:
                 yield start, match, originals
                 originals = []
-            if token in (";", "}") or (not originals and token.lstrip().startswith("#")):
+            if token in (";", "}"):
                 start = match.end()
+            elif not originals and token.lstrip().startswith("#"):
+                # System macros can introduce line markers between the
+                # return type and the hook name. Keep the whole signature.
+                if not token.startswith("# ") or not rewritten[start:match.start()].strip():
+                    start = match.end()
         if token == "{":
             depth += 1
 
@@ -141,6 +151,16 @@ def source_prototypes(rewritten: str, missing: set[str]) -> dict[str, str]:
     return declarations
 
 
+def _line_marker(source: str, position: int) -> str:
+    """Resume a preprocessed translation unit at the original logical line."""
+    marker = source.rfind("\n# ", 0, position) + 1
+    match = re.match(r'# (\d+) ("(?:\\.|[^"\\])*")', source[marker:position])
+    if not match:
+        return ""
+    line = int(match[1]) + source.count("\n", marker, position) - 1
+    return f'# {line} {match[2]}\n'
+
+
 def _declare_originals(rewritten: str, missing: set[str], visibility: str) -> str:
     """Let the C compiler derive an original's type from its hook declarator."""
     parts = []
@@ -149,15 +169,13 @@ def _declare_originals(rewritten: str, missing: set[str], visibility: str) -> st
         # Repeat just the declarator at file scope, after any local
         # includes and typedefs. Let C check the prototype and definition.
         signature = rewritten[start:match.start()]
-        line = 1 + rewritten.count("\n", 0, start)
         parts.append(rewritten[copied:start])
         copied = start if match[0] == "{" else match.end()
-        resume = line + rewritten.count("\n", start, copied)
         parts.append(
-            f"\n{_STRICT_PROTOTYPES}#line {line}\n{signature};\n#pragma GCC diagnostic pop\n"
+            f"\n{_STRICT_PROTOTYPES}{_line_marker(rewritten, start)}{signature};\n#pragma GCC diagnostic pop\n"
         )
         parts.extend(f"extern __typeof__({HOOK_PREFIX}{name}) {name}{visibility};\n" for name in names)
-        parts.append(f"#line {resume}\n")
+        parts.append(_line_marker(rewritten, copied))
     parts.append(rewritten[copied:])
     return "".join(parts)
 
@@ -182,8 +200,8 @@ def _shadowed(stderr: str, header: Path, names: set[str], protected: set[str]) -
     return found
 
 
-def _coff_link_flags(flags: list[str]) -> tuple[list[str], list[str]]:
-    """Separate Clang compile arguments from GNU driver link arguments."""
+def _split_link_flags(flags: list[str]) -> tuple[list[str], list[str]]:
+    """Separate compile arguments from GNU driver link arguments."""
     compile_flags = []
     link_flags = []
     pending = compile_flags
@@ -199,7 +217,7 @@ def _coff_link_flags(flags: list[str]) -> tuple[list[str], list[str]]:
         else:
             compile_flags.append(flag)
     if pending is link_flags:
-        raise ValueError("missing argument for a COFF linker option")
+        raise ValueError("missing argument for a linker option")
     return compile_flags, link_flags
 
 
@@ -224,68 +242,109 @@ def import_header(declarations: dict[str, str]) -> str:
     )
 
 
-def compile_rec(
-    source: Path, rewritten: str, hooks: tuple[str, ...],
-    declarations: dict[str, str], flags: list[str], compiler: str, directory: Path,
-    target: Target, *, shadowed_imports: set[str] | None = None,
-    arm_states: dict[str, str] | None = None,
-) -> Path:
-    header = directory / "imports.h"
-    translation_unit = directory / "extension.c"
-    obj = directory / "extension.o"
-    roots = ["-Wl,--gc-sections", *(f"-Wl,-u,{HOOK_PREFIX}{name}" for name in hooks)] if hooks else []
+def _driver(compiler: str, target: Target) -> list[str]:
     try:
         driver = shlex.split(compiler)
     except ValueError as exc:
         raise ValueError(f"invalid GCC command {compiler!r}. {exc}. Check --cc or CC") from exc
     if not driver:
         raise ValueError(f"missing GCC executable for {target.isa}. Set --cc or CC to a compiler command")
+    return driver
+
+
+def _compile_options(target: Target) -> list[str]:
     pe = target.pe_image_base is not None
-    diagnostic_format = () if Path(driver[0]).name == "zig" else ("-fdiagnostics-format=text",)
     direct_pie = target.position_independent and target.machine in ("EM_X86_64", "EM_AARCH64")
     code_model = () if pe else (
         ("-fPIE",) if direct_pie
         else ("-fno-pie", "-fno-pic")
     )
-    command = [
-        *driver, *target.compiler_flags, "-std=gnu17", "-Os", *code_model,
+    return [
+        *target.compiler_flags, "-std=gnu17", "-Os", *code_model,
         "-fno-builtin", "-fno-stack-protector",
         *(("-fasynchronous-unwind-tables",) if pe else ("-fno-asynchronous-unwind-tables", "-fno-unwind-tables")),
         "-fno-jump-tables", "-ffunction-sections",
         "-fdata-sections", "-fno-lto", "-Werror=implicit-function-declaration",
-        "-iquote", str(source.parent), "-include", str(header), "-static",
+    ]
+
+
+def _run_compiler(command: list[str], target: Target) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(command, capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
+    except FileNotFoundError as exc:
+        raise ValueError(f"{'Clang' if target.guard_cf else 'GCC'} executable {command[0]!r} was not found for {target.isa}. Check PATH or --cc") from exc
+
+
+def _preprocess(
+    source: Path, text: str, header: Path, flags: list[str], driver: list[str], target: Target, *, report: bool,
+) -> tuple[str, tuple[str, ...], frozenset[str]]:
+    translation_unit = header.parent / "extension.c"
+    preprocessed = header.parent / "extension.i"
+    translation_unit.write_text(f"#line 1 {json.dumps(str(source))}\n{text}", encoding="utf-8")
+    options, _ = _split_link_flags(_compile_options(target))
+    compile_flags, _ = _split_link_flags(flags)
+    # With -E these options emit macro or include dumps instead of plain C.
+    compile_flags = [flag for flag in compile_flags if flag not in ("-dD", "-dM", "-dN", "-dI", "-dU")]
+    command = [
+        *driver, *options, "-iquote", str(source.parent), "-include", str(header), *compile_flags,
+        "-E", str(translation_unit), "-o", str(preprocessed),
+    ]
+    result = _run_compiler(command, target)
+    if result.returncode:
+        raise CompilerError(f"failed to preprocess {source} for {target.isa} (exit status {result.returncode}).", result)
+    if report:
+        _report_output(result)
+    return rewrite_hooks(preprocessed.read_text(encoding="utf-8"))
+
+
+def discover_hooks(
+    source: Path, text: str, flags: list[str], compiler: str, directory: Path, target: Target,
+) -> tuple[tuple[str, ...], frozenset[str]]:
+    """Select hooks before their names and types can be used to generate imports."""
+    header = directory / "imports.h"
+    header.write_text(import_header({}), encoding="utf-8")
+    _, hooks, forced = _preprocess(source, text, header, flags, _driver(compiler, target), target, report=True)
+    return hooks, forced
+
+
+def compile_rec(
+    source: Path, text: str, hooks: tuple[str, ...],
+    declarations: dict[str, str], flags: list[str], compiler: str, directory: Path,
+    target: Target, *, forced: frozenset[str] = frozenset(), shadowed_imports: set[str] | None = None,
+    arm_states: dict[str, str] | None = None,
+) -> Path:
+    header = directory / "imports.h"
+    translation_unit = directory / "extension.i"
+    obj = directory / "extension.o"
+    roots = ["-Wl,--gc-sections", *(f"-Wl,-u,{HOOK_PREFIX}{name}" for name in hooks)] if hooks else []
+    driver = _driver(compiler, target)
+    options = _compile_options(target)
+    pe = target.pe_image_base is not None
+    direct_pie = target.position_independent and target.machine in ("EM_X86_64", "EM_AARCH64")
+    command = [
+        *driver, *options, "-static",
         "-r", "-nostdlib", *([] if pe else ["-no-pie"]), *roots,
-        str(translation_unit), *flags, *diagnostic_format, "-fdiagnostics-color=never", "-o", str(obj),
+        str(translation_unit), *flags, "-fdiagnostics-format=text", "-fdiagnostics-color=never", "-o", str(obj),
     ]
     link_command = None
-    if target.guard_cf:
-        compile_flags, link_flags = _coff_link_flags(flags)
-        partial = directory / "guarded.o"
+    # Zig delegates .i linking to the host linker. Compile separately to
+    # keep the target linker, as we also do for CFG with Clang and GNU ld.
+    if target.guard_cf or Path(driver[0]).name == "zig":
+        compile_flags, link_flags = _split_link_flags(flags)
+        partial = directory / "compiled.o"
+        guard = ["-Xclang", "-cfguard", "-fno-optimize-sibling-calls"] if target.guard_cf else []
+        linker = [target.compiler] if target.guard_cf else [*driver, *target.compiler_flags, "-static"]
+        # Clang already consumed include paths and forced headers during -E.
         command = [
-            *driver, *target.compiler_flags, "-std=gnu17", "-Os", "-fno-builtin",
-            "-fno-stack-protector", "-fasynchronous-unwind-tables", "-fno-jump-tables",
-            "-ffunction-sections", "-fdata-sections", "-fno-lto",
-            "-Werror=implicit-function-declaration", "-iquote", str(source.parent),
-            "-include", str(header), *compile_flags, "-Xclang", "-cfguard",
-            "-fno-optimize-sibling-calls", "-fno-color-diagnostics",
+            *driver, *options, *compile_flags, *guard, "-fno-color-diagnostics", "-Qunused-arguments",
             "-c", str(translation_unit), "-o", str(partial),
         ]
         link_command = [
-            target.compiler, "-r", "-nostdlib", *roots, str(partial), *link_flags, "-o", str(obj),
+            *linker, "-r", "-nostdlib", *roots, str(partial), *link_flags, "-o", str(obj),
         ]
     protected = {*hooks, *(HOOK_PREFIX + name for name in hooks)}
     # The placed object binds imports directly to this image or its PLT.
     visibility = ' __attribute__((visibility("hidden")))' if not pe and direct_pie else ""
-    if arm_states:
-        # Keep a single translation unit so that static helpers and globals are shared.
-        for start, match, names in reversed(list(_hook_declarators(rewritten, set(arm_states)))):
-            if match[0] == "{":
-                mode = "thumb" if arm_states[names[0]] == "armv7a_thumb" else "arm"
-                attribute = f' __attribute__((target("{mode}"))) '
-                rewritten = rewritten[:start] + attribute + rewritten[start:]
-    if missing := set(hooks) - declarations.keys():
-        rewritten = _declare_originals(rewritten, missing, visibility)
-    translation_unit.write_text(f"#line 1 {json.dumps(str(source))}\n{rewritten}", encoding="utf-8")
     if visibility:
         declarations = {
             name: declaration.removesuffix(";") + visibility + ";"
@@ -303,18 +362,28 @@ def compile_rec(
             + hook_declarations + "\n#pragma GCC diagnostic pop\n",
             encoding="utf-8",
         )
-        try:
-            result = subprocess.run(
-                command, capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"},
-            )
-        except FileNotFoundError as exc:
-            raise ValueError(f"{'Clang' if target.guard_cf else 'GCC'} executable {driver[0]!r} was not found for {target.isa}. Check PATH or --cc") from exc
+        # Compile exactly the active tokens checked here. Generated imports or
+        # changes to an included file must never silently alter a hook decision.
+        rewritten, active, active_forced = _preprocess(source, text, header, flags, driver, target, report=False)
+        if (active, active_forced) != (hooks, forced):
+            raise ValueError(f"hook declarations changed during preprocessing of {source}")
+        if arm_states:
+            # Keep a single translation unit so that static helpers and globals are shared.
+            for start, match, names in reversed(list(_hook_declarators(rewritten, set(arm_states)))):
+                if match[0] == "{":
+                    mode = "thumb" if arm_states[names[0]] == "armv7a_thumb" else "arm"
+                    attribute = f'\n__attribute__((target("{mode}"))) '
+                    rewritten = rewritten[:start] + attribute + rewritten[start:]
+        if missing := set(hooks) - declarations.keys():
+            rewritten = _declare_originals(rewritten, missing, visibility)
+        translation_unit.write_text(rewritten, encoding="utf-8")
+        result = _run_compiler(command, target)
         if result.returncode == 0:
             _report_output(result)
             if link_command is not None:
                 result = subprocess.run(link_command, capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
                 if result.returncode:
-                    raise CompilerError(f"GNU COFF link failed for {source} (exit status {result.returncode}).", result)
+                    raise CompilerError(f"link failed for {source} (exit status {result.returncode}).", result)
                 _report_output(result)
             return obj
         overridden = _shadowed(result.stderr, header, set(imported), protected)

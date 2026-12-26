@@ -298,7 +298,7 @@ def test_rejects_bti_pac_and_control_flow_at_hook_entry(firmware, tmp_path, caps
     source.write_text("int @transform(int value) { return value + 1; }")
     output.write_bytes(b"previous binary")
     receipt.write_bytes(b"previous receipt")
-    assert main([str(manifest), str(source), "-o", str(output), "-r", str(receipt)]) == 1
+    assert main([str(manifest), str(source), "--cc", shlex.join(compiler()), "-o", str(output), "-r", str(receipt)]) == 1
     assert "cannot move AArch64 control flow or a context-dependent instruction" in capsys.readouterr().err
     assert output.read_bytes() == b"previous binary"
     assert receipt.read_bytes() == b"previous receipt"

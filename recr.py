@@ -55,7 +55,9 @@ from parsers.ghidra_project import locate_database, project_directory
 from parsers.yaml import EXTENSIONS as YAML_EXTENSIONS
 from recompiler import compaction_cache, pe as pe_link, powerpc
 from recompiler.arm_target import A_PROFILE, ArmMapping, application_mapping, context_mapping
-from recompiler.compiler import CompilerError, HOOK_PREFIX, compile_rec, import_header, rewrite_hooks, source_prototypes
+from recompiler.compiler import (
+    CompilerError, HOOK_PREFIX, compile_rec, discover_hooks, import_header, rewrite_hooks, source_prototypes,
+)
 from recompiler.docs import documentation
 from recompiler.exports import IDENTIFIER, Exports, read_exports
 from recompiler.growth import Growth
@@ -1196,15 +1198,15 @@ def _compact(
     return receipt, rewrites
 
 
-def _read_hooks(path: Path) -> tuple[str, tuple[str, ...], frozenset[str]]:
+def _read_source(path: Path) -> str:
     try:
-        return rewrite_hooks(path.read_text(encoding="utf-8"))
+        return path.read_text(encoding="utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError(f"cannot read hook source {path} as UTF-8. Invalid bytes at offset {exc.start:#x}") from exc
 
 
 def _write_template(args: argparse.Namespace, exports: Exports, diagnostics: Diagnostics, raw: RawInput | None) -> None:
-    rewritten, hooks, _ = _read_hooks(args.rec) if args.rec else ("", (), frozenset())
+    rewritten, hooks, _ = rewrite_hooks(_read_source(args.rec), template=True) if args.rec else ("", (), frozenset())
     available = exports.declarations.keys() | set(hooks)
     selected = set()
     errors = []
@@ -1418,7 +1420,11 @@ def _build(
     if args.template:
         _write_template(args, exports, diagnostics, raw)
         return
-    rewritten, names, forced = _read_hooks(args.rec)
+    compiler = args.cc or (
+        os.environ.get("RECR_CFG_CC", "clang --target=x86_64-w64-windows-gnu") if target.guard_cf else target.compiler
+    )
+    source = _read_source(args.rec)
+    names, forced = discover_hooks(args.rec.resolve(), source, flags, compiler, directory, target)
     hook_entries = dict(args.hook_entry)
     if len(hook_entries) != len(args.hook_entry):
         raise ValueError("--hook-entry must specify each hook name only once")
@@ -1430,9 +1436,6 @@ def _build(
     hook_errors: dict[str, str] = {}
     ignored_entries: dict[str, int] = {}
     declarations = dict(exports.declarations)
-    compiler = args.cc or (
-        os.environ.get("RECR_CFG_CC", "clang --target=x86_64-w64-windows-gnu") if target.guard_cf else target.compiler
-    )
     for name in names:
         try:
             function, ignored = _select_hook_function(
@@ -1517,7 +1520,7 @@ def _build(
             exports.addresses["__guard_dispatch_icall_fptr"] = {guard.dispatch}
     shadowed_imports: set[str] = set()
     compiled = compile_rec(
-        args.rec.resolve(), rewritten, names, declarations, flags, compiler, directory, target,
+        args.rec.resolve(), source, names, declarations, flags, compiler, directory, target, forced=forced,
         shadowed_imports=shadowed_imports,
         arm_states={name: current.isa for name, current in hook_targets.items()} if mixed else None,
     )

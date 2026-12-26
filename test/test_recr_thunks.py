@@ -160,6 +160,12 @@ def test_uncommitted_hook_uses_source_prototype(program, tmp_path: Path, capsys)
     assert (out.read_bytes(), receipt.read_bytes()) == before
 
 
+def test_missing_prototype_with_system_macro(program, tmp_path: Path) -> None:
+    program.functions[3].update({"Flags": 0x20, "Return DataType ID": 0})
+    source = "#include <stdbool.h>\nbool @alias(bool a) { return !a; }\n"
+    assert _build(tmp_path, source, "--plan") == 0
+
+
 def test_missing_hook_grouped_declarations(program, tmp_path: Path, capsys) -> None:
     program.functions[3]["Flags"] = program.functions[4]["Flags"] = 0x20
     source = """

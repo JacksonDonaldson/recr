@@ -97,6 +97,9 @@ Run the listed end-to-end targets with `make -C test <target>`.
   compaction and check availability on cache hits. Overlapping ELF mappings
   require scalar scans. MIPS and PowerPC accept `--vulkan` and reject `--cuda`.
   `--codezipless` excludes both options.
+- Codezip supports in-place binary output. The receipt must use a separate
+  file from the output binary, including when the output path defaults to
+  `<binary>.codezip`.
 - Where overlapping function ranges are accepted, compaction skips every
   affected function, including replacement body reuse. Split functions
   protect their individual fragments without reserving unrelated gaps.
@@ -114,6 +117,9 @@ Run the listed end-to-end targets with `make -C test <target>`.
   with CRC32 checks by default. `--yolopatchstream` writes the original diff-only
   format and can be used alongside `--patchstream`.
 - PE rejects CLR images and load configuration features outside classic CFG.
+- Builds, plans and requirements reports discover hooks after target C
+  preprocessing. All active declarations and the definition of a hook must
+  use the same marker. Template extraction still reads source directly.
 - `.re.c` hooks marked `@@` can override fallthrough past the declared function
   extent, unresolved local flow, and heuristic pointer matches. After
   rejoining verified alignment gaps, recr can import a split Ghidra function

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import xml.etree.ElementTree as ET
 
@@ -17,6 +18,7 @@ from recr import main
 from recompiler import compaction_cache
 from recompiler.exports import read_ghidra_exports
 from recompiler.raw import read_raw_input
+from test.aarch64_toolchain import compiler as aarch64_compiler
 from uplifter import FunctionExtentError, Uplifter
 
 
@@ -138,6 +140,54 @@ def _raw(tmp_path: Path, *, entry: int = 0x1040, end: int = 0x1045, permissions:
     </PROGRAM>""")
     source.write_text("extern int helper(void); int @caller(void) { return helper(); }")
     return manifest, xml, source
+
+
+@pytest.mark.parametrize(("prototype", "definition"), [("@", "@@"), ("@@", "@")])
+def test_mixed_hook_markers(tmp_path: Path, capsys, prototype: str, definition: str) -> None:
+    manifest, xml, source = _raw(tmp_path)
+    out, receipt = tmp_path / "out", tmp_path / "receipt"
+    args = [str(manifest), str(xml), str(source), "--codezipless", "-o", str(out), "-r", str(receipt)]
+    (tmp_path / "config.h").write_text("#define DECLARE (ENABLED && UINTPTR_MAX == UINT64_MAX)\n")
+    source.write_text(
+        '#include "config.h"\n#if DECLARE\n'
+        f"int {prototype}caller(void);\n#endif\n"
+        f"int {definition}caller(void);\nint {definition}caller(void) {{ return 1; }}\n"
+    )
+    assert main([*args, "--", "-DENABLED=0"]) == 0
+    assert out.read_bytes()[0] == 0xe9
+    previous = out.read_bytes(), receipt.read_bytes()
+    capsys.readouterr()
+    for options in ([], ["--plan"], ["--requirements"]):
+        assert main([*options, *args, "--", "-DENABLED=1"]) == 1
+        assert "cannot mix @caller and @@caller" in capsys.readouterr().err
+        assert (out.read_bytes(), receipt.read_bytes()) == previous
+
+
+def test_continued_comment_hides_hook(tmp_path: Path) -> None:
+    manifest, xml, source = _raw(tmp_path)
+    source.write_text("// continued \\\nint @gone(void);\nint @caller(void) { return 1; }\n")
+    assert main(["--plan", str(manifest), str(xml), str(source), "--codezipless"]) == 0
+
+
+@pytest.mark.parametrize("inactive", [
+    "#if 0\nint @@helper(void);\n#endif\n",
+    "// continued \\\nint @@helper(void);\n",
+    "#define UNUSED int @@helper(void);\n",
+])
+def test_inactive_marker_cannot_force_split_hook(tmp_path: Path, capsys, inactive: str) -> None:
+    manifest, xml, source = _raw(tmp_path)
+    out, receipt = tmp_path / "out", tmp_path / "receipt"
+    args = [str(manifest), str(xml), str(source), "--codezipless", "-o", str(out), "-r", str(receipt)]
+    source.write_text("int @@helper(void) { return 1; }\n")
+    assert main(args) == 0
+    assert out.read_bytes()[0x40] == 0xe9
+    previous = out.read_bytes(), receipt.read_bytes()
+    source.write_text(inactive + "int @helper(void) { return 1; }\n")
+    assert main(args) == 1
+    assert "Use @@helper" in capsys.readouterr().err
+    assert main([*args, "--hook-entry", "helper=0x1040"]) == 1
+    assert "--hook-entry requires @@" in capsys.readouterr().err
+    assert (out.read_bytes(), receipt.read_bytes()) == previous
 
 
 @pytest.mark.parametrize(("options", "detail"), [
@@ -504,7 +554,7 @@ def test_later_entry_alignment(tmp_path: Path, capsys) -> None:
     helper.findall("ADDRESS_RANGE")[1].set("START", "1041")
     tree.write(xml)
     source.write_text("int @@helper(void) { return 1; }")
-    assert main(["--plan", str(manifest), str(xml), str(source), "--codezipless"]) == 1
+    assert main(["--plan", str(manifest), str(xml), str(source), "--codezipless", "--cc", shlex.join(aarch64_compiler())]) == 1
     assert "requires 4-byte alignment" in capsys.readouterr().err
 
 

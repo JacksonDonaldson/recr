@@ -125,7 +125,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         metavar="PATH",
-        help="write a YAML receipt of freed and rewritten ranges to PATH",
+        help="write a YAML receipt of freed and rewritten ranges to a file separate from the output binary",
     )
     parser.add_argument(
         "--isa",
@@ -220,6 +220,14 @@ def arm_export(image: ELF, parsed: ParseResult) -> ParseResult:
     if result.isa != target.isa:
         raise ValueError(f"export selects {result.isa!r}, but ARM ELF uses {target.isa!r}")
     return result
+
+
+def _same_destination(output: Path, receipt: Path) -> bool:
+    try:
+        return output.samefile(receipt)
+    except FileNotFoundError:
+        # Either destination may be new, including a dangling symlink's target.
+        return output.resolve() == receipt.resolve()
 
 
 def run_pipeline(
@@ -624,6 +632,9 @@ def run_pipeline(
     output = args.output
     if output is None:
         output = args.binary.with_name(args.binary.name + ".codezip")
+    if args.receipt is not None and _same_destination(output, args.receipt):
+        diagnostics.error("receipt and output binary must be different files (%s and %s)", args.receipt, output)
+        return 1
 
     LOGGER.info("writing modified binary to %s", output)
     try:

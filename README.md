@@ -196,7 +196,9 @@ Use named imports in C. Casting a link-time address to a pointer can
 crash a rebased program even when the build succeeds. See `recr --docs pie`.
 
 Prefix a function definition with `@` to hook the
-original function. Use the final component of a qualified Ghidra name, such as
+original function. After preprocessing, all declarations and the definition
+of a given hook must agree on `@` or `@@`.
+Use the final component of a qualified Ghidra name, such as
 `@AppVprintf` for `main_app::AppVprintf`. A hook name usually identifies one
 function. For saved Ghidra programs, recr follows explicit local thunk chains
 and hooks the underlying function. With XML, when exactly two entries match

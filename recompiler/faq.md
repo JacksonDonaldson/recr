@@ -180,6 +180,16 @@ follows its thunk chain. Calls from the extension use the selected original.
 
 ### Understand forced hooks
 
+Use the same marker on every active declaration and definition of a hook.
+For example, `int @read_value(void);` conflicts with a definition of
+`int @@read_value(void)`. An ordinary call to `read_value()` still calls
+the original. Different hooks may use different markers.
+
+Builds, `--plan` and `--requirements` use the target C preprocessor to select
+hooks. Inactive branches, comments and unused macros contribute no hooks.
+Pass the same compiler and flags to each command so that the same branches
+are active. `--template` reads source directly and cannot validate this rule.
+
 @@ can override specific objections about fallthrough, unresolved local
 control flow or a possible pointer to entry bytes. It also permits
 certain split functions and verified x86-64 ELF import stubs. First check
@@ -199,9 +209,9 @@ If the saved signature is uncommitted or the XML omits it, recr warns
 and trusts your hook's C prototype. You can still call the original by
 its plain name inside the hook and after its definition. For an earlier
 call, put a forward declaration like `int @min_int(int, int);` before
-the caller. Write the marked name directly in the source so recr can
-find the declaration before macro expansion. Use `(void)` for functions
-with no parameters.
+the caller. Use `(void)` for functions with no parameters. If you also
+use `--template`, write the marked name directly in the source so that
+template extraction can find it without macro expansion.
 
 Check the ABI yourself when the prototype is missing. Recr still rejects
 unsupported Ghidra signatures. Compiler helpers that require a verified
