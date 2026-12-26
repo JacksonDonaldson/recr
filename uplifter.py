@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import deque
 from collections.abc import Sequence
 from functools import partial
@@ -183,13 +184,14 @@ class Uplifter:
             for instruction in block.instructions
         }
         targets = frozenset(owners)
-        protected = {
-            function.start_address for function in functions
-            if any(
-                function.start_address <= target < function.start_address + function.length
-                for target in fallthrough_targets
-            )
-        }
+        protected: set[int] = set()
+        if fallthrough_targets:
+            fallthroughs = sorted(fallthrough_targets)
+            for function in functions:
+                start = function.start_address
+                index = bisect_left(fallthroughs, start)
+                if index < len(fallthroughs) and fallthroughs[index] < start + function.length:
+                    protected.add(start)
         for start, end in preserved_ranges:
             protected.update(
                 function.start_address for function in functions

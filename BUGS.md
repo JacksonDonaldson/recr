@@ -11,7 +11,7 @@ once when its findings have different priorities. The ranking weighs the
 consequence of a successful run, the conditions needed to trigger it, and how
 far the reported reproduction went. Trigger frequency in real builds is unknown.
 
-**Addressed since the review** · #13, #16, #21, #24, #27, #35, #40, #42, #44, #81, #82 and #91.
+**Addressed since the review** · #13, #16, #21, #24, #27, #35, #40, #42, #44, #52, #81, #82 and #91.
 Compaction preserves overlapping functions. x86 decoding enforces the 15-byte limit and includes
 the XBEGIN abort edge. x86-64 keeps EIP-relative LEA in place and rejects
 outline sites exposed to escaped stack addresses. Codezip requires separate
@@ -21,6 +21,8 @@ and rejects conflicting active markers for the same name. XML imports and
 hooks use the entry's formal prototype and honor explicit non-root typedefs
 that share a Ghidra scalar name. Raw RISC-V targets distinguish compressed
 extensions from names such as `zicsr`.
+The uplifter sorts fallthrough targets once and uses binary search to check
+each function extent.
 In-place binary output (#23) is intentional.
 Both #20 cases are deferred for the compiler-generated code use case.
 
@@ -46,7 +48,7 @@ All release blockers from this review have been addressed.
 | #25 mapping bounds, #29 export cache, #71 PE checksum, #100 optimized audit, #138 prototype tests | These checks can accept invalid results or exercise the wrong input. Tighten #138 alongside the prototype work in P1. |
 | #18 R10, #39 YAML merges, #53 artificial switch labels | Dependency or metadata errors with no demonstrated incorrect rewrite. |
 | #41 RV64 relocation, #71 CFG arguments, #74 Zig name, #99 PowerPC hints, #118 template order, #122 parameter warnings | Valid builds or generated headers can fail, including under `-Werror`. |
-| #17 reference collection, #47 and #52 preservation scans, #69 loader checks, #94 replacement checks, #112 RISC-V targets | Quadratic work can affect large builds. Profile representative inputs before choosing the order within this group. |
+| #17 reference collection, #47 preservation scan, #69 loader checks, #94 replacement checks, #112 RISC-V targets | Quadratic work can affect large builds. Profile representative inputs before choosing the order within this group. |
 | #8 sample export, #30 mutation sampling | Test runs can use stale metadata, fail on spaced paths or hang. |
 
 ### P3 · Backlog

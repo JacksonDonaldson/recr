@@ -257,6 +257,39 @@ def test_require_terminator(isa_name: str, encoded: str, falls_through: bool) ->
         assert uplifter.function_map[Address.absolute(entry)] is function
 
 
+def test_fallthrough_targets_protect_half_open_extents() -> None:
+    # A target can land inside an instruction or in more than one extent.
+    code = bytes.fromhex("90 c3 b8 00 00 00 00 c3 c3 c3 c3")
+    uplifter = Uplifter("x86_64", _CodeBinary(0x1000, code))
+    for start, length in [(0x1008, 1), (0x1002, 6), (0x1000, 2), (0x1001, 1), (0x1009, 1), (0x100a, 1)]:
+        uplifter.uplift_function(Function("fragment", -1, start, length))
+
+    # Use an ordered set view so the input is reliably out of order.
+    targets = dict.fromkeys([0x1009, 0x1004, 0x1001, 0x0fff]).keys()
+    assert uplifter.entries_to_preserve([], fallthrough_targets=targets) == {
+        0x1000, 0x1001, 0x1002, 0x1009,
+    }
+
+
+def test_unmatched_fallthrough_targets_avoid_quadratic_scan() -> None:
+    comparisons = 0
+
+    class Target(int):
+        def __lt__(self, other: int) -> bool:
+            nonlocal comparisons
+            comparisons += 1
+            return super().__lt__(other)
+
+    count = 256
+    uplifter = Uplifter("x86_64", _CodeBinary(0, b"\xc3" * (4 * count)))
+    for i in range(count):
+        uplifter.uplift_function(Function("fragment", -1, 4 * i, 1))
+    targets = {Target(4 * i + 1) for i in range(count)}
+    assert not uplifter.entries_to_preserve([], fallthrough_targets=targets)
+    # Allow sorting and a logarithmic search per function without timing the test.
+    assert comparisons < 4 * count * count.bit_length()
+
+
 def test_uplift_accepts_case_bodies_after_an_indirect_switch_jump(
     monkeypatch, x86_64_isa
 ) -> None:
