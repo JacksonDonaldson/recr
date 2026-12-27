@@ -60,6 +60,32 @@ def test_saved_version_and_program_path(project: Path, monkeypatch: pytest.Monke
     assert (folder / "db.9.gbf").exists()
 
 
+def test_project_under_home(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(project.parent))
+    assert locate_database(f"sample@~/{project.name}") == locate_database(f"sample@{project}")
+
+
+def test_unknown_project_home(tmp_path: Path, capsys) -> None:
+    location = "~recr_missing_user__no_home/project.gpr"
+    selector = f"sample@{location}"
+    with pytest.raises(ParseError, match="home directory"):
+        locate_database(selector)
+
+    output = tmp_path / "out"
+    receipt = tmp_path / "receipt"
+    output.write_bytes(b"previous")
+    receipt.write_bytes(b"previous receipt")
+    for args in (
+        ["sample", selector, "sample.re.c", "-o", str(output), "-r", str(receipt)],
+        ["--extract-gbf", selector, str(output)],
+    ):
+        assert recr.main(args) == 1
+        error = capsys.readouterr().err
+        assert "home directory" in error and location in error and "Traceback" not in error
+        assert output.read_bytes() == b"previous"
+        assert receipt.read_bytes() == b"previous receipt"
+
+
 def test_extract_latest(project: Path, tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("PATH", "")
     selector = f"bin/sample@{project}"

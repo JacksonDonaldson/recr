@@ -18,7 +18,10 @@ class _Item:
 
 def project_directory(location: str) -> Path:
     """Resolve a marker file, repository directory or project stem to the .rep directory."""
-    path = Path(location).expanduser()
+    try:
+        path = Path(location).expanduser()
+    except RuntimeError as exc:
+        raise ParseError(f"cannot determine home directory for Ghidra project {location!r}") from exc
     if path.suffix == ".gpr":
         path = path.with_suffix(".rep")
     elif path.suffix != ".rep":
