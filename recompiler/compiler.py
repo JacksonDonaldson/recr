@@ -141,7 +141,8 @@ def source_prototypes(rewritten: str, missing: set[str]) -> dict[str, str]:
             if name in definitions:
                 raise ValueError(f"cannot choose between multiple definitions of @{name} before preprocessing")
             definitions.add(name)
-        elif name in declarations:
+        # A later definition may depend on symbols introduced after the forward declaration.
+        if name in declarations:
             continue
         signature = _source_prototype(rewritten[start:end.start()], name)
         if signature:

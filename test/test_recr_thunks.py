@@ -224,6 +224,21 @@ def test_template_source_prototypes(program, tmp_path: Path, capsys) -> None:
     assert header.read_text() == selected
 
 
+@pytest.mark.parametrize("hooks", [
+    "int @other(void);\nint @alias(int values[sizeof(other())]);\n",
+    "int @other(int *p);\nint @alias(int values[sizeof(other(0))]);\n"
+    "int @other(int p[sizeof(alias(0))]) { return 0; }\n",
+], ids=["declarations", "forward-declaration"])
+def test_template_source_declaration_order(program, tmp_path: Path, hooks: str) -> None:
+    program.functions[3]["Flags"] = program.functions[4]["Flags"] = 0x20
+    source, header = tmp_path / "hooks.re.c", tmp_path / "api.h"
+    source.write_text(hooks)
+    args = ["--template", str(tmp_path / "input"), "input@saved.gpr", str(source), "-o", str(header)]
+    assert recr.main([*args, "alias", "other"]) == 0
+    subprocess.run(["gcc", "-Werror", "-x", "c", "-fsyntax-only", "-"], text=True, check=True,
+                   cwd=tmp_path, input='#include "api.h"\nint check(int *p) { return alias(p); }')
+
+
 def test_template_source_requires_prototype(program, tmp_path: Path, capsys) -> None:
     program.functions[3]["Flags"] = 0x20
     source = tmp_path / "hooks.re.c"

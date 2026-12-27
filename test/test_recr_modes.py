@@ -214,6 +214,23 @@ def test_header(firmware: Path, tmp_path: Path, capsys: pytest.CaptureFixture[st
     assert header.read_text() == contents
 
 
+@pytest.mark.parametrize("filters", [[], ["a_*", "z_value", "*copy"]])
+def test_template_declaration_order(firmware: Path, tmp_path: Path, filters: list[str]) -> None:
+    doc = yaml.safe_load(firmware.read_text())
+    doc["symbols"] = {
+        "z_value": dict(address=0x400030, declaration="extern int z_value;"),
+        "a_copy": dict(address=0x400034, declaration="extern char a_copy[sizeof(z_value)];"),
+    }
+    firmware.write_text(yaml.safe_dump(doc, sort_keys=False))
+    header = tmp_path / "image.h"
+    assert recr.main(["--template", str(firmware), *filters, "-o", str(header)]) == 0
+    contents = header.read_text()
+    assert contents.count("extern char a_copy") == 1
+    assert ("original(" in contents) == (not filters)
+    subprocess.run(["gcc", "-Werror", "-x", "c", "-fsyntax-only", "-"], text=True, check=True,
+                   cwd=tmp_path, input='#include "image.h"\n_Static_assert(sizeof(a_copy) == sizeof(int), "size");')
+
+
 @pytest.mark.parametrize("bad", ["-o", "-r", "-p", "--yolopatchstream"])
 def test_output_directory_preserves_other_files(firmware: Path, tmp_path: Path, capsys, bad: str) -> None:
     source = tmp_path / "extra.re.c"

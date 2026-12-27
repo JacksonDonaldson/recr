@@ -972,7 +972,10 @@ can produce `extern int min_int(int, int);`.
 Supply case-sensitive names or shell patterns after the inputs. Quote
 patterns so the shell leaves them intact. Use the final component of a
 qualified symbol. Each filter must match a usable declaration. Overlapping
-matches appear once. A failed selection leaves an existing header untouched.
+matches appear once. Filters preserve import declaration order. If a raw
+symbol uses an earlier declaration in `sizeof`, include both symbols in the
+selection. Recr appends missing prototypes from the source in declaration order.
+A failed selection leaves an existing header untouched.
 Recr reports all unmatched filters together. For a broad filter it shows
 up to five matching names and why their declarations were unavailable.
 Use `recr --docs inspect` to look up symbols even when they have no
@@ -1052,6 +1055,9 @@ declarations from the source into the template.
 
 Template generation reads the source without running the C preprocessor.
 Write each marked prototype separately and use `(void)` for no parameters.
+Recr uses the first usable declaration of each inferred hook, even if a
+later definition spells the signature differently. Keep declarations
+consistent across conditional branches.
 Keep one definition per inferred hook, even across `#if` branches.
 Make any required typedefs, tags and macros visible before including the
 header. Recr does not copy function bodies or local type definitions into

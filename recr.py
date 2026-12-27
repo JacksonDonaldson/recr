@@ -1209,7 +1209,8 @@ def _read_source(path: Path) -> str:
 
 def _write_template(args: argparse.Namespace, exports: Exports, diagnostics: Diagnostics, raw: RawInput | None) -> None:
     rewritten, hooks, _ = rewrite_hooks(_read_source(args.rec), template=True) if args.rec else ("", (), frozenset())
-    available = exports.declarations.keys() | set(hooks)
+    # C declarations can depend on earlier imports, even when filters match in reverse order.
+    available = dict.fromkeys(chain(exports.declarations, hooks))
     selected = set()
     errors = []
     manifest = args.re_file.suffix.lower() in YAML_EXTENSIONS
@@ -1232,7 +1233,9 @@ def _write_template(args: argparse.Namespace, exports: Exports, diagnostics: Dia
         raise ValueError("\n  ".join(errors))
     declarations = {}
     missing = set()
-    for name in sorted(selected):
+    for name in available:
+        if name not in selected:
+            continue
         if name in hooks:
             function, _ = _select_hook_function(
                 name, exports.functions.get(name, []), diagnostics, thunk_targets=exports.thunk_targets, template=True,
@@ -1253,7 +1256,6 @@ def _write_template(args: argparse.Namespace, exports: Exports, diagnostics: Dia
         declarations[name] = declaration
     if missing:
         declarations.update(source_prototypes(rewritten, missing))
-        declarations = dict(sorted(declarations.items()))
     header = "#pragma once\n\n" + import_header(declarations)
     with TemporaryDirectory(prefix=".recr-", dir=args.output.parent) as directory:
         pending = Path(directory) / "imports.h"
