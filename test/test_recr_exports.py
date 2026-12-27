@@ -2,18 +2,89 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
 import pytest
 
+from ir import Function
 from parsers import ghidra_xml
+from parsers.base import SplitFunction
 from recr import main
-from recompiler.exports import Segment, read_ghidra_exports
+from recompiler.exports import Exports, Segment, read_ghidra_exports
 from recompiler.ghidra_types import GhidraTypes
 from recompiler.target import AARCH64, X86_32, X86_64, Target
 from recompiler.x86 import PltHook
+
+
+def test_reference_description_preserves_owners() -> None:
+    bodies = [
+        Function("inner", -1, 20, 5), Function("outer", -1, 10, 30),
+        Function("inner", -1, 20, 2), Function("empty", -1, 20, 0),
+    ]
+    splits = [
+        SplitFunction(Function("split", -1, 40, 8), ((18, 22), (40, 44))),
+        SplitFunction(Function("overlap", -1, 19, 6), ((19, 22), (20, 23))),
+    ]
+    exports = Exports({}, {}, {}, [], set(), bodies=bodies, split_functions=splits)
+    assert exports.source_owner(9) == ""
+    assert exports.source_owner(10) == " in 'outer'"
+    assert exports.source_owner(20) == " in 'inner', 'outer', 'inner', 'split', 'overlap'"
+    assert exports.source_owner(22) == " in 'inner', 'outer', 'overlap'"
+    assert exports.source_owner(25) == " in 'outer'"
+    assert exports.source_owner(40) == " in 'split'"
+    assert exports.source_owner(44) == ""
+    exports.reference_details[40] = [(25, "read"), (None, "unknown"), (25, "read"), (44, "write")]
+    assert exports.reference_description(40, loader=True) == (
+        "read from 0x19 in 'outer', unknown, write from 0x2c, loader reference, split function entry"
+    )
+    assert exports.reference_description(18) == ""
+
+
+def test_reference_description_avoids_quadratic_scan() -> None:
+    comparisons = 0
+
+    class Source(int):
+        def __ge__(self, other: int) -> bool:
+            nonlocal comparisons
+            comparisons += 1
+            return super().__ge__(other)
+
+        def __lt__(self, other: int) -> bool:
+            nonlocal comparisons
+            comparisons += 1
+            return super().__lt__(other)
+
+    count = 512
+    bodies = [Function(f"f{i}", -1, 8 * i, 4) for i in range(count)]
+    exports = Exports({}, {}, {}, [], set(), bodies=bodies)
+    exports.reference_details[0] = [(Source(8 * i), "read") for i in range(count)]
+    assert exports.reference_description(0) == ", ".join(
+        f"read from {8 * i:#x} in 'f{i}'" for i in range(count)
+    )
+    assert 0 < comparisons < 4 * count * count.bit_length()
+
+
+def test_reference_description_reuses_indexes() -> None:
+    class Splits(list[SplitFunction]):
+        scans = 0
+
+        def __iter__(self) -> Iterator[SplitFunction]:
+            self.scans += 1
+            return super().__iter__()
+
+    splits = Splits([SplitFunction(Function("split", -1, 4, 4), ((0, 2), (4, 6)))])
+    exports = Exports({}, {}, {}, [], set(), split_functions=splits)
+    assert splits.scans == 0
+    assert exports.reference_description(0) == ""
+    assert exports.reference_description(4) == "split function entry"
+    assert splits.scans == 1
+    assert exports.source_owner(1) == " in 'split'"
+    assert exports.source_owner(2) == ""
+    assert exports.source_owner(5) == " in 'split'"
+    assert splits.scans == 2
 
 
 @pytest.mark.parametrize(("target", "quad", "wide_pointer"), [

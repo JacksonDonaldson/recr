@@ -333,6 +333,9 @@ def _hook(
     switch_case_ranges: list[tuple[int, int]], *, force: bool,
     body_ranges: tuple[tuple[int, int], ...] = (),
 ) -> Hook:
+    target = exports.target
+    if target.arm_mixed and function.arm_state:
+        target = replace(target, isa=function.arm_state)
     entry = function.start_address
     label = f"hook {function.name!r} at {entry:#x}"
     limit = body_ranges[-1][1] if body_ranges else entry + function.length
@@ -345,8 +348,8 @@ def _hook(
         entry_limit = next((hi for lo, hi in body_ranges if lo == entry), None)
         if entry_limit is None:
             raise HookError("invalid-extent", f"{label} requires the entry at the start of a body range")
-        if entry % exports.target.alignment:
-            raise HookError("invalid-extent", f"{label} requires {exports.target.alignment}-byte alignment")
+        if entry % target.alignment:
+            raise HookError("invalid-extent", f"{label} requires {target.alignment}-byte alignment")
     for lo, hi in body_ranges or ((entry, limit),):
         if not any(segment.flags & 1 and segment.start <= lo < hi <= segment.start + segment.size
                    for segment in exports.segments):
@@ -356,7 +359,6 @@ def _hook(
                 f"{label} is not in file-backed executable memory. Its extent ends at {limit:#x} (exclusive)"
             )
             raise HookError("non-executable-extent", message)
-    target = exports.target
     if isinstance(uplifter.isa, MIPS32ISA) and uplifter.isa.in_delay_slot(binary, entry):
         raise HookError("entry-control-flow", f"{label} may start in a MIPS delay slot")
     pad = target.landing_pad
@@ -1394,9 +1396,8 @@ def _inspect(args: argparse.Namespace, raw: RawInput | None, diagnostics: Diagno
                     state = function.arm_state or target.isa
                     if target.arm_mixed and args.isa and args.isa != state:
                         raise HookError("isa", f"--isa {args.isa} disagrees with the hook instruction state {state}")
-                    current = replace(exports, target=replace(target, isa=state)) if target.arm_mixed else exports
                     hook = _hook(
-                        row.name, function, image, lifters[state], current, parsed.switch_case_ranges,
+                        row.name, function, image, lifters[state], exports, parsed.switch_case_ranges,
                         force=force, body_ranges=split.hook_ranges if split else (),
                     )
                 except HookError as exc:
@@ -1509,8 +1510,7 @@ def _build(
         split = split_functions.get(id(function))
         try:
             hook = _hook(
-                name, function, image, lifters[hook_targets[name].isa],
-                replace(exports, target=hook_targets[name]) if mixed else exports, parsed.switch_case_ranges,
+                name, function, image, lifters[hook_targets[name].isa], exports, parsed.switch_case_ranges,
                 force=name in forced, body_ranges=split.hook_ranges if split is not None else (),
             )
         except ValueError as exc:

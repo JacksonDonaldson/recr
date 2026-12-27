@@ -86,6 +86,17 @@ def test_documented_mixed_arm_workflow(
         assert diagnostic in error and "recr --docs raw-arm" in error
         assert Path("patched").read_bytes() == patched
 
+    # The shared export defaults to ARM, but scale still needs Thumb entry checks.
+    receipt = Path("receipt.yaml").read_bytes()
+    image[16:22] = bytes.fromhex("18bf 0230 7047")  # IT NE, ADDNE, BX LR
+    Path("firmware.bin").write_bytes(image)
+    doc = yaml.safe_load(manifest)
+    doc["functions"]["scale"]["length"] = 6
+    path.write_text(yaml.safe_dump(doc))
+    assert main(build) == 1
+    assert "cannot move Thumb control flow or an IT block" in capsys.readouterr().err
+    assert Path("patched").read_bytes() == patched and Path("receipt.yaml").read_bytes() == receipt
+
 
 @pytest.mark.parametrize("isa", PROFILES)
 @pytest.mark.parametrize("raw_input", (True, False))

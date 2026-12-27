@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from itertools import chain
 from pathlib import Path
 import re
@@ -24,6 +25,7 @@ from parsers.ghidra_xml import _address_ranges, _parse_hex, is_switch_case, read
 from recompiler import aarch64, riscv, x86
 from recompiler.c_scalars import TYPE_KEYWORDS
 from recompiler.ghidra_types import CType, GhidraTypes, IDENTIFIER
+from recompiler.source_owners import SourceOwners
 from recompiler.target import X86_64, X86_MACHINES, Target, executable_target
 
 if TYPE_CHECKING:
@@ -83,10 +85,17 @@ class Exports:
     split_import_errors: dict[int, str] = field(default_factory=dict)
     thunk_edges: dict[int, int] = field(default_factory=dict)
 
+    @cached_property
+    def _source_owners(self) -> SourceOwners:
+        return SourceOwners(self.bodies, self.split_functions)
+
+    @cached_property
+    def _split_entries(self) -> set[int]:
+        return {s.function.start_address for s in self.split_functions}
+
     def source_owner(self, source: int) -> str:
         """Identify the containing body without claiming gaps in split functions."""
-        names = [f.name for f in self.bodies if f.start_address <= source < f.start_address + f.length]
-        names.extend(s.function.name for s in self.split_functions if any(lo <= source < hi for lo, hi in s.ranges))
+        names = self._source_owners.names_at(source)
         return " in " + ", ".join(map(repr, names)) if names else ""
 
     def reference_description(self, target: int, *, loader: bool = False) -> str:
@@ -98,7 +107,7 @@ class Exports:
                 descriptions.append(f"{kind} from {source:#x}{self.source_owner(source)}")
         if loader:
             descriptions.append("loader reference")
-        if any(s.function.start_address == target for s in self.split_functions):
+        if target in self._split_entries:
             descriptions.append("split function entry")
         return ", ".join(dict.fromkeys(descriptions))
 
