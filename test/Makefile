@@ -42,14 +42,8 @@ run: $(TARGET)
 	./$(TARGET)
 
 ghidra-xml: $(TARGET)
-	mkdir -p $(GHIDRA_PROJECT_DIR)
-	$(GHIDRA_HOME)/support/analyzeHeadless \
-		$(GHIDRA_PROJECT_DIR) $(GHIDRA_PROJECT) \
-		-import $(abspath $(TARGET)) \
-		-scriptPath $(CURDIR)/ghidra_scripts \
-		-postScript ExportGhidraXml.java $(abspath $(GHIDRA_XML)) \
-		-analysisTimeoutPerFile 300 \
-		-deleteProject
+	"$(PYTHON)" export_sample.py "$(GHIDRA_HOME)/support/analyzeHeadless" \
+		"$(GHIDRA_PROJECT_DIR)" "$(GHIDRA_PROJECT)" "$<" "$(GHIDRA_XML)"
 
 # Opt-in end-to-end check: builds pinned pcre2, rewrites its test executables
 # with codezip, and re-runs pcre2's suite plus the pcre2grep library corpus.

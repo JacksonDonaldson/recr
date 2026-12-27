@@ -11,9 +11,11 @@ once when its findings have different priorities. The ranking weighs the
 consequence of a successful run, the conditions needed to trigger it, and how
 far the reported reproduction went. Trigger frequency in real builds is unknown.
 
-**Addressed since the review** · #9, #13, #15, #16, #17 (reference collection), #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #52, #53, #54, #69, #71 (compiler arguments), #74, #78, #81, #82, #91, #92, #94, #99, #101 and #118.
+**Addressed since the review** · #8, #9, #13, #15, #16, #17 (reference collection), #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #52, #53, #54, #69, #71 (compiler arguments), #74, #78, #81, #82, #91, #92, #94, #99, #101 and #118.
 Recr computes function overlaps once and uses binary search to find
 references and exported labels inside each replacement body.
+The sample export uses a fresh Ghidra project, handles paths with spaces
+and checks the new XML and referenced bytes before replacing the previous files.
 PowerPC accepts both hint values on `lwarx` and, on PPC64, `ldarx`.
 Template headers preserve import declaration order and append missing hook
 prototypes in source order.
@@ -65,7 +67,7 @@ All P1 findings from this review have been addressed.
 | --- | --- |
 | #122 parameter warnings | Valid builds can fail, including under `-Werror`. |
 | #47 preservation scan, #112 RISC-V targets | Quadratic work can affect large builds. Profile representative inputs before choosing the order within this group. |
-| #8 sample export, #30 mutation sampling | Test runs can use stale metadata, fail on spaced paths or hang. |
+| #30 mutation sampling | Test runs can hang. |
 
 ### P3 · Backlog
 
