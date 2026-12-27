@@ -195,6 +195,32 @@ def test_pc_relative_address_references(isa: X86_32ISA) -> None:
     assert list(isa.iter_address_references(image, 0x1000, 0x1006, targets)) == []
 
 
+@pytest.mark.parametrize(("first", "second_target"), [
+    ("8d4320", 0x1035),  # LEA EAX,[EBX+0x20] preserves EBX.
+    ("8d5b20", 0x1055),  # LEA EBX,[EBX+0x20] updates EBX.
+])
+def test_consecutive_lea_references(isa: X86_32ISA, first: str, second_target: int) -> None:
+    data = bytes.fromhex(f"e800000000 5b {first} 8d5330")
+    image = Image(data)
+    targets = {0x1025, 0x1035, 0x1055}
+    assert list(isa.iter_address_references(image, 0x1000, 0x100C, targets)) == [
+        (0x1006, 0x1025), (0x1009, second_target),
+    ]
+
+
+def test_pc_thunk_mixed_address_uses(isa: X86_32ISA) -> None:
+    # The thunk sets EAX to 0x1005. ADD -8, LEA EDX,[EAX+4], ADD 16,
+    # LEA EAX,[EAX-4], LEA ECX,[EAX+1]. Stop at the XOR that clears EAX.
+    data = bytes.fromhex(
+        "e819000000 83c0f8 8d5004 0510000000 8d80fcffffff 8d4801 31c0 8d4802 8b0424c3"
+    )
+    targets = {0x0FFD, 0x1001, 0x100D, 0x1009, 0x100A, 0x100B}
+    assert list(isa.iter_address_references(Image(data), 0x1000, 0x1000 + len(data), targets)) == [
+        (0x1005, 0x0FFD), (0x1008, 0x1001), (0x100B, 0x100D),
+        (0x1010, 0x1009), (0x1016, 0x100A),
+    ]
+
+
 @pytest.mark.parametrize(("split", "permissions", "gap", "found"), [
     (3, 5, 0, True),  # Inside CALL.
     (5, 5, 0, True),  # Between CALL and POP.
@@ -202,14 +228,17 @@ def test_pc_relative_address_references(isa: X86_32ISA) -> None:
     (12, 5, 0, True),  # Between ADDs.
     (15, 5, 0, True),  # Between ADD and LEA.
     (16, 5, 0, True),  # Inside LEA.
+    (18, 5, 0, True),  # Between LEAs.
+    (18, 4, 0, False),
+    (18, 5, 1, False),
     (5, 4, 0, False),
     (5, 5, 1, False),
 ])
 def test_pc_relative_references_across_raw_mappings(
     isa: X86_32ISA, tmp_path: Path, split: int, permissions: int, gap: int, found: bool,
 ) -> None:
-    # CALL next; POP EBX; ADD EBX,1; ADD EBX,1; LEA EAX,[EBX+0x12d].
-    data = bytes.fromhex("e800000000 5b 81c301000000 83c301 8d832d010000")
+    # CALL next; POP EBX; ADD EBX,1; ADD EBX,1; LEA EDX,[EBX+4]; LEA EAX,[EBX+0x12d].
+    data = bytes.fromhex("e800000000 5b 81c301000000 83c301 8d5304 8d832d010000")
     path = tmp_path / "image"
     path.write_bytes(data[:split] + b"unmapped" + data[split:])
     start = 0x1000
@@ -223,11 +252,11 @@ def test_pc_relative_references_across_raw_mappings(
         for address, length in image.mapped_ranges()
         for reference in isa.iter_address_references(image, address, address + length, {0x1134})
     ]
-    assert references == ([(0x100F, 0x1134)] if found else [])
+    assert references == ([(0x1012, 0x1134)] if found else [])
     if found:
-        image.write(0x1011, b"\x2e")
+        image.write(0x1014, b"\x2e")
         assert list(isa.iter_address_references(image, start, start + len(data), {0x1134, 0x1135})) == [
-            (0x100F, 0x1135),
+            (0x1012, 0x1135),
         ]
 
 

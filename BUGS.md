@@ -11,7 +11,7 @@ once when its findings have different priorities. The ranking weighs the
 consequence of a successful run, the conditions needed to trigger it, and how
 far the reported reproduction went. Trigger frequency in real builds is unknown.
 
-**Addressed since the review** · #13, #15, #16, #19, #21, #24, #27, #35, #40, #42, #44, #52, #54, #81, #82 and #91.
+**Addressed since the review** · #13, #15, #16, #19, #21, #24, #27, #35, #40, #42, #44, #52, #54, #78, #81, #82 and #91.
 Compaction preserves overlapping functions. x86 decoding enforces the 15-byte limit and includes
 the XBEGIN abort edge. x86-64 keeps EIP-relative LEA in place and rejects
 outline sites exposed to escaped stack addresses. Codezip requires separate
@@ -36,7 +36,9 @@ Both #20 cases are deferred for the compiler-generated code use case.
 
 ### P0 · Block release
 
-All release blockers from this review have been addressed.
+All release blockers from this review have been addressed. The ELF32
+regression for #78 confirmed that compaction freed a live function reached
+through the second LEA. The fixed scanner keeps it live.
 
 ### P1 · Address next
 
@@ -44,7 +46,6 @@ All release blockers from this review have been addressed.
 | --- | --- |
 | #9 inflated extent | Inconsistent metadata can give compaction bytes outside the declared function body. |
 | #92 split length | The thunk heuristic can choose the wrong function. |
-| #78 second LEA | The scan misses a possible live target. Promote to P0 if a live target reaches the free list. |
 
 ### P2 · Schedule after rewrite and output risks
 

@@ -166,9 +166,10 @@ class X86_32ISA(X86ISA):
             displacement = int.from_bytes(data[immediate:end], "little", signed=True)
             target = (pc + displacement) & 0xFFFFFFFF
             yield base + offset, target
-            if opcode == 0x8D:
-                return
-            pc, offset = target, end
+            # LEA can reuse the base without writing it, unlike ADD.
+            if opcode != 0x8D or (modrm >> 3) & 7 == register:
+                pc = target
+            offset = end
 
     def try_interpret_as_pointer(self, binary: "Binary", offset: int) -> set[Address]:
         if offset >= 0:

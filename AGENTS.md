@@ -146,6 +146,8 @@ Run the listed end-to-end targets with `make -C test <target>`.
   XML imports and hooks use the entry's formal signature and prefer exact
   non-root typedefs over Ghidra scalar names while preserving compiler and
   Windows ABI types. A function datatype can supply a missing import signature.
+- On x86-32, the reference scan tracks consecutive ADD and LEA uses of
+  the same base register after a call/pop sequence or PC thunk.
 - On x86-64, escaped or indexed stack addresses block outlining in their
   blocks and downstream blocks. Local or unresolved calls in such functions
   exclude the entire function. Other paths still need a dead return slot.

@@ -166,6 +166,48 @@ def test_elf32_outline_preserves_observed_eip(tmp_path: Path, inline: bool) -> N
         assert image.read(start + 5, 2) == b"\xeb\x08"
 
 
+def test_elf32_keeps_function_referenced_only_by_second_lea(tmp_path: Path) -> None:
+    binary, export, locations = _build_elf32(tmp_path, r"""
+        .text
+        .globl _start
+        .type _start,@function
+    _start:
+        call 1f
+    1:  pop %ebx
+        lea fn_a-1b(%ebx), %eax
+        lea fn_b-1b(%ebx), %edx
+        xor %ebx, %ebx
+        call *%eax
+        call *%edx
+        call fn_c
+        mov $1, %eax
+        int $0x80
+    2:  jmp 2b
+        .size _start, .-_start
+
+        .macro calc name, value
+        .type \name,@function
+    \name:
+        add $\value, %ebx
+        ret
+        .size \name, .-\name
+        .endm
+        calc fn_a, 1
+        calc fn_b, 2
+        calc fn_c, 4
+        calc spare, 8
+        .section .note.GNU-stack,"",@progbits
+    """)
+    output, receipt = tmp_path / "optimized", tmp_path / "receipt.yaml"
+    assert run_x86(binary) == 7
+    assert codezip.main([str(binary), str(export), "-o", str(output), "-r", str(receipt)]) == 0
+    freed = [(item["address"], item["length"]) for item in yaml.safe_load(receipt.read_text())["freed"]]
+    assert freed == [locations["spare"]]
+    start, length = locations["fn_b"]
+    assert Binary(output).read(start, length) == Binary(binary).read(start, length)
+    assert run_x86(output) == 7
+
+
 def test_elf32_outline_and_keep_absolute_lea_reference(elf32, tmp_path: Path) -> None:
     binary, export, locations = elf32
     output, receipt = tmp_path / "optimized", tmp_path / "codezip.yaml"
