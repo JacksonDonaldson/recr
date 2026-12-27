@@ -206,10 +206,42 @@ def test_ghidra_parser_reports_skipped_entries() -> None:
     result = parse_re_file(str(FIXTURES / "sample_ghidra.xml"))
     warnings = "\n".join(warning.message for warning in result.warnings)
 
+    assert [(s.function.name, s.function.length, s.ranges) for s in result.split_functions] == [
+        ("deregister_tm_clones", 31, ((0x4010B0, 0x4010CE), (0x4010D0, 0x4010D1))),
+        ("__do_global_dtors_aux", 32, ((0x401120, 0x40113F), (0x401140, 0x401141))),
+    ]
     assert "skipping function" in warnings
     assert "artificial memory block" in warnings
     assert "deregister_tm_clones" in warnings
     assert "non-contiguous address ranges are not supported" in warnings
+
+
+@pytest.mark.parametrize("entry", [0xfff, 0x1001, 0x1006, 0x1011, 0x1020])
+@pytest.mark.parametrize("split", [False, True])
+def test_skip_mismatched_ghidra_entry(tmp_path: Path, entry: int, split: bool) -> None:
+    path = tmp_path / "entry.xml"
+    extra = '<ADDRESS_RANGE START="1010" END="1015"/>' if split else ""
+    path.write_text(f"""<PROGRAM>
+      <PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default"/>
+      <FUNCTIONS>
+        <FUNCTION NAME="bad" ENTRY_POINT="{entry:x}">
+          <ADDRESS_RANGE START="1000" END="1005"/>{extra}
+        </FUNCTION>
+        <FUNCTION NAME="good" ENTRY_POINT="1010">
+          <ADDRESS_RANGE START="1010" END="1015"/>
+          <ADDRESS_RANGE START="1000" END="1005"/>
+        </FUNCTION>
+      </FUNCTIONS>
+    </PROGRAM>""")
+    skipped = {}
+    result, root = ghidra_xml.parse_with_program(str(path), skipped_functions=skipped)
+    assert not result.functions
+    good, = result.split_functions
+    assert (good.function.name, good.function.start_address, good.function.length) == ("good", 0x1010, 12)
+    assert good.ranges == ((0x1000, 0x1006), (0x1010, 0x1016))
+    bad = skipped[root.find("FUNCTIONS/FUNCTION")]
+    assert bad in result.warnings and bad.option == "ghidra-entry-point-mismatch"
+    assert "bad" in bad.message and f"{entry:#x}" in bad.message
 
 
 @pytest.mark.parametrize("name", [
@@ -256,6 +288,19 @@ def test_ghidra_rejects_a_switch_case_without_extent_metadata(tmp_path: Path) ->
 def test_ghidra_is_supported() -> None:
     assert ghidra_xml.is_supported(str(FIXTURES / "sample_ghidra.xml"))
     assert not ghidra_xml.is_supported(str(FIXTURES / "sample.yaml"))
+
+
+@pytest.mark.parametrize("encoding", ["nonesuch", "shift_jis"])
+def test_unsupported_xml_encoding(tmp_path: Path, encoding: str) -> None:
+    path = tmp_path / "encoding.xml"
+    path.write_bytes((
+        f'<?xml version="1.0" encoding="{encoding}"?>'
+        '<PROGRAM><PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default"/></PROGRAM>'
+    ).encode("ascii"))
+    assert not ghidra_xml.is_supported(str(path))
+    with pytest.raises(ParseError, match="failed to parse Ghidra XML") as exc:
+        parse_re_file(str(path))
+    assert str(path) in str(exc.value)
 
 
 def test_parse_re_file_rejects_non_ghidra_xml(tmp_path: Path) -> None:
@@ -385,6 +430,20 @@ def test_ghidra_accepts_address_space_qualified_addresses(
     assert result.functions[0].name == "main"
     assert result.functions[0].start_address == 0x1000
     assert result.functions[0].length == 0xC
+
+
+def test_skipped_even_entry_does_not_hide_thumb_record(tmp_path: Path) -> None:
+    path = tmp_path / "thumb.xml"
+    path.write_text("""<PROGRAM>
+      <PROCESSOR LANGUAGE_PROVIDER="ARM:LE:32:Cortex:default"/>
+      <FUNCTIONS>
+        <FUNCTION NAME="f" ENTRY_POINT="1000"><ADDRESS_RANGE START="1002" END="1005"/></FUNCTION>
+        <FUNCTION NAME="f" ENTRY_POINT="1001"><ADDRESS_RANGE START="1001" END="1001"/></FUNCTION>
+      </FUNCTIONS>
+    </PROGRAM>""")
+    result = parse_re_file(str(path))
+    valid, = result.functions
+    assert valid.start_address == 0x1001
 
 
 def test_cortex_export_skips_only_single_byte_duplicates_of_even_thumb_entries(tmp_path: Path) -> None:

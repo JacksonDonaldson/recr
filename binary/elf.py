@@ -145,6 +145,7 @@ class ELF(Binary):
             switch_case_ranges=[(start - bias, end - bias) for start, end in parsed.switch_case_ranges],
             noreturn_entries=frozenset(address - bias for address in parsed.noreturn_entries),
             split_functions=[split.rebased(bias) for split in parsed.split_functions],
+            skipped_ranges=[(lo - bias, hi - bias, name) for lo, hi, name in parsed.skipped_ranges],
         )
 
     @cached_property

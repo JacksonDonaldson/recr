@@ -661,6 +661,62 @@ def test_native_x87_instruction_pointer(tmp_path: Path, observe: bool) -> None:
     assert subprocess.check_output([binary]) == subprocess.check_output([output]) == expected
 
 
+def test_ghidra_entry_must_start_range(tmp_path: Path, capsys) -> None:
+    binary, export, output, receipt = (tmp_path / name for name in ("input", "input.xml", "out", "receipt"))
+    subprocess.run([
+        "gcc", "-nostdlib", "-static", "-no-pie", "-Wl,--build-id=none,-Ttext=0x401000",
+        "-x", "assembler", "-", "-o", binary,
+    ], input=".global _start\n_start: ret\nret\n.fill 15,1,0x90\nret\n", text=True, check=True)
+    args = [str(binary), str(export), "-o", str(output), "--receipt", str(receipt)]
+    template = """<PROGRAM>
+      <PROCESSOR NAME="x86" ADDRESS_MODEL="64-bit"/>
+      <FUNCTIONS>
+        <FUNCTION NAME="spare" ENTRY_POINT="{entry:x}">
+          <ADDRESS_RANGE START="401010" END="401011"/>
+        </FUNCTION>
+        <FUNCTION NAME="valid" ENTRY_POINT="401001">
+          <ADDRESS_RANGE START="401001" END="401001"/>
+        </FUNCTION>
+      </FUNCTIONS>
+    </PROGRAM>"""
+    export.write_text(template.format(entry=0x401010))
+    assert main(args) == 0
+    assert yaml.safe_load(receipt.read_text())["freed"] == [
+        dict(address=0x401001, length=1, permissions="rx"),
+        dict(address=0x401010, length=2, permissions="rx"),
+    ]
+    for entry in (0x40100f, 0x401011):
+        export.write_text(template.format(entry=entry))
+        previous = output.read_bytes(), receipt.read_bytes()
+        assert main([*args, "-Werror=ghidra-entry-point-mismatch"]) == 1
+        assert (output.read_bytes(), receipt.read_bytes()) == previous
+        capsys.readouterr()
+        assert main(args) == 0
+        error = capsys.readouterr().err
+        assert "spare" in error and f"{entry:#x}" in error and "start of a body range" in error
+        assert "[-Wghidra-entry-point-mismatch]" in error
+        assert yaml.safe_load(receipt.read_text())["freed"] == [dict(address=0x401001, length=1, permissions="rx")]
+        assert Binary(output).read(0x40100f, 3) == bytes.fromhex("90 90 c3")
+
+
+def test_skipped_entry_preserves_fallthrough(tmp_path: Path) -> None:
+    binary, export, output = (tmp_path / name for name in ("input", "input.xml", "out"))
+    subprocess.run([
+        "gcc", "-nostdlib", "-static", "-no-pie", "-Wl,--build-id=none,-Ttext=0x401000",
+        "-x", "assembler", "-", "-o", binary,
+    ], input=".global _start\n_start: ret\nnop\nnop\nret\nret\n", text=True, check=True)
+    export.write_text("""<PROGRAM>
+      <PROCESSOR NAME="x86" ADDRESS_MODEL="64-bit"/>
+      <FUNCTIONS>
+        <FUNCTION NAME="bad" ENTRY_POINT="401002"><ADDRESS_RANGE START="401001" END="401002"/></FUNCTION>
+        <FUNCTION NAME="next" ENTRY_POINT="401003"><ADDRESS_RANGE START="401003" END="401003"/></FUNCTION>
+        <FUNCTION NAME="spare" ENTRY_POINT="401004"><ADDRESS_RANGE START="401004" END="401004"/></FUNCTION>
+      </FUNCTIONS>
+    </PROGRAM>""")
+    assert main([str(binary), str(export), "-o", str(output)]) == 0
+    assert Binary(output).read(0x401001, 4) == bytes.fromhex("90 90 c3 ff")
+
+
 def test_pipeline_preserves_switch_cases_and_overlapping_functions(tmp_path: Path) -> None:
     source, binary, export, output, receipt = (
         tmp_path / name for name in ("input.s", "input", "input.xml", "output", "receipt.yaml")

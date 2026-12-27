@@ -441,8 +441,10 @@ def test_saved_free_boundary(program, capsys, start, bad, error, cross_region) -
 
 
 @pytest.mark.parametrize(("target", "overlap"), [(0x40, 0x49), (0x5f, 0x47)])
-def test_saved_split_free_boundary(program, capsys, target, overlap) -> None:
+@pytest.mark.parametrize("entry", [0x40, 0x41])
+def test_saved_split_free_boundary(program, capsys, target, overlap, entry) -> None:
     tables, args, binary, receipt = program
+    tables["Symbols"][3]["Address"] = REL + entry
     tables[BODY][REL + 0x40]["To"] = REL + 0x47
     tables[BODY][REL + 0x50] = {"To": REL + 0x5f, "Value": 3}
     tables["TO REFS"][REL + target] = _ref(0x71)
@@ -457,5 +459,6 @@ def test_saved_split_free_boundary(program, capsys, target, overlap) -> None:
     assert build(0x48) == 0  # The gap itself is available.
     before = binary.read_bytes(), receipt.read_bytes()
     assert build(overlap) == 1
-    assert "overlaps referenced split function 'saved'" in capsys.readouterr().err
+    reason = "referenced split" if entry == 0x40 else "skipped"
+    assert f"overlaps {reason} function 'saved'" in capsys.readouterr().err
     assert before == (binary.read_bytes(), receipt.read_bytes())

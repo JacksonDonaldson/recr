@@ -142,6 +142,26 @@ def _raw(tmp_path: Path, *, entry: int = 0x1040, end: int = 0x1045, permissions:
     return manifest, xml, source
 
 
+def test_split_size_in_hook_selection(tmp_path: Path, capsys) -> None:
+    manifest, xml, source = _raw(tmp_path)
+    tree = ET.parse(xml)
+    other = ET.SubElement(tree.find("FUNCTIONS"), "FUNCTION", NAME="other::helper", ENTRY_POINT="1020")
+    ET.SubElement(other, "ADDRESS_RANGE", START="1020", END="1027")
+    tree.write(xml)
+    source.write_text("int @@helper(void) { return 7; }")
+    out, receipt = tmp_path / "out", tmp_path / "receipt"
+    out.write_bytes(b"old image")
+    receipt.write_bytes(b"old receipt")
+    args = [str(manifest), str(xml), str(source), "--codezipless", "-o", str(out), "-r", str(receipt)]
+    assert main(args) == 1
+    error = capsys.readouterr().err
+    assert "'app::helper' at 0x1040 (12 bytes)" in error
+    assert "'other::helper' at 0x1020 (8 bytes)" in error
+    assert (out.read_bytes(), receipt.read_bytes()) == (b"old image", b"old receipt")
+    assert main([*args, "--hook-entry", "helper=0x1040"]) == 0
+    assert out.read_bytes()[0x40] == 0xe9
+
+
 @pytest.mark.parametrize(("prototype", "definition"), [("@", "@@"), ("@@", "@")])
 def test_mixed_hook_markers(tmp_path: Path, capsys, prototype: str, definition: str) -> None:
     manifest, xml, source = _raw(tmp_path)
@@ -218,10 +238,10 @@ def test_inspect_invalid_split_without_prototype(tmp_path: Path, capsys) -> None
     manifest, xml, _ = _raw(tmp_path, entry=0x1041)
     xml.write_text(xml.read_text().replace("<TYPEINFO_CMT>int helper(void)</TYPEINFO_CMT>", ""))
     assert main(["--inspect", str(manifest), str(xml), "helper", "--json"]) == 0
-    row, = json.loads(capsys.readouterr().out)["entries"]
-    assert "start of a body range" in row["import_error"]
-    assert row["prototype"] == "missing" and row["hook"] is None
-    assert row["forced_error"]["reason"] == "invalid-extent"
+    result = capsys.readouterr()
+    row, = json.loads(result.out)["entries"]
+    assert row["kind"] == "absent" and row["hook"] is None
+    assert "start of a body range" in result.err and "0x1041" in result.err
 
 
 @pytest.mark.parametrize("codezipless", [False, True])
@@ -290,6 +310,23 @@ def test_split_entry_decode(tmp_path: Path, capsys) -> None:
     assert "cannot decode the first instruction" in capsys.readouterr().err
 
 
+def test_rejected_entry_cannot_be_imported_by_alias(tmp_path: Path, capsys) -> None:
+    manifest, xml, source = _raw(tmp_path, entry=0x1041)
+    doc = yaml.safe_load(manifest.read_text())
+    doc["symbols"] = {"alias": {"address": 0x1041, "declaration": "extern int alias(void);"}}
+    manifest.write_text(yaml.safe_dump(doc))
+    raw = read_raw_input(manifest, xml)
+    assert "alias" not in raw.exports.declarations
+    with pytest.raises(ValueError, match="start of a body range"):
+        raw.exports.address("alias")
+    source.write_text("int @caller(void) { return 3; }")
+    args = [str(manifest), str(xml), str(source), "-o", str(tmp_path / "out")]
+    assert main(args) == 0
+    assert capsys.readouterr().err.count("[-Wghidra-entry-point-mismatch]") == 1
+    assert main([*args, "-Wno-ghidra-entry-point-mismatch"]) == 0
+    assert "ghidra-entry-point-mismatch" not in capsys.readouterr().err
+
+
 def test_split_manifest_entry(tmp_path: Path, capsys) -> None:
     manifest, xml, _ = _raw(tmp_path)
     doc = yaml.safe_load(manifest.read_text())
@@ -333,9 +370,12 @@ def test_split_fragment_overlapping_compaction(tmp_path: Path, capsys, monkeypat
     assert "'lib::helper'" in message and "'app::helper'" not in message
 
 
-def test_cached_compaction_respects_changed_split_range(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("entry", [0x1040, 0x1041])
+def test_cached_compaction_respects_changed_split_range(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: int) -> None:
     monkeypatch.setattr(compaction_cache, "_directory", lambda uid: tmp_path / "cache")
-    manifest, xml, source = _raw(tmp_path, first=0x100f, first_end=0x100f)
+    # Leave a one-byte gap after an invalid fragment to rule out direct fallthrough.
+    first = 0x100f if entry == 0x1040 else 0x100e
+    manifest, xml, source = _raw(tmp_path, entry=entry, first=first, first_end=first)
     source.write_text("int @caller(void) { return 1; }")
     tree = ET.parse(xml)
     fn = ET.SubElement(tree.find("FUNCTIONS"), "FUNCTION", NAME="unused", ENTRY_POINT="1010")
@@ -348,7 +388,7 @@ def test_cached_compaction_respects_changed_split_range(tmp_path: Path, monkeypa
     assert output.read_bytes()[0x10:0x16] != original
     assert list((tmp_path / "cache").glob("*.json"))
 
-    # Only the unimported fragment changes, from adjacent to one byte of overlap.
+    # Only the unimported fragment changes, now overlapping by one byte.
     tree.find("FUNCTIONS/FUNCTION[@NAME='app::helper']/ADDRESS_RANGE").set("END", "1010")
     tree.write(xml)
     assert main(args) == 0
@@ -356,9 +396,11 @@ def test_cached_compaction_respects_changed_split_range(tmp_path: Path, monkeypa
 
 
 @pytest.mark.parametrize("overlap", [False, True])
-def test_split_fragment_at_replacement_entry(tmp_path: Path, capsys, overlap: bool) -> None:
+@pytest.mark.parametrize("entry", [0x1040, 0x1041])
+def test_split_fragment_at_replacement_entry(tmp_path: Path, capsys, overlap: bool, entry: int) -> None:
     # Only the entry jump overlaps. The rest of the replacement is disjoint.
-    manifest, xml, source = _raw(tmp_path, first=0x1000, first_end=0x1004) if overlap else _raw(tmp_path)
+    first, last = (0x1000, 0x1004) if overlap else (0x1010, 0x1015)
+    manifest, xml, source = _raw(tmp_path, entry=entry, first=first, first_end=last)
     source.write_text("int @caller(void) { return 1; }")
     assert main(["--plan", str(manifest), str(xml), str(source)]) == 0
     replacements = json.loads(capsys.readouterr().out)["replacements"]
@@ -397,6 +439,17 @@ def test_split_fragment_fallthrough(tmp_path: Path) -> None:
     assert output.read_bytes()[0x45] == 0xc3
 
 
+def test_split_fallthrough_end(tmp_path: Path) -> None:
+    manifest, xml, _ = _raw(tmp_path, end=0x1044)
+    raw = read_raw_input(manifest, xml)
+    split, = raw.parsed.split_functions
+    with pytest.raises(FunctionExtentError, match="falls through") as exc:
+        Uplifter(raw.parsed.isa, raw.binary).uplift_function(
+            split.function, require_terminator=True, body_ranges=split.ranges,
+        )
+    assert exc.value.covered_end == 0x1045
+
+
 def test_earlier_fragment_flow(tmp_path: Path) -> None:
     manifest, xml, _ = _raw(tmp_path)
     path = tmp_path / "a.bin"
@@ -410,8 +463,9 @@ def test_earlier_fragment_flow(tmp_path: Path) -> None:
     first = split.function.basic_blocks[0].instructions[0]
     assert first.address == 0x1010 and first.flows_from == [Address.absolute(0x1040)]
     assert not any(ref.to == Address.absolute(0x1010) for ref in split.function.outgoing_references)
-    with pytest.raises(FunctionExtentError, match="missing entry"):
+    with pytest.raises(FunctionExtentError, match="missing entry") as exc:
         uplifter.uplift_function(replace(split.function, start_address=0x103f), body_ranges=split.ranges)
+    assert exc.value.covered_end == 0x1046
 
 
 @pytest.mark.parametrize(("case", "error"), [

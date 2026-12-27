@@ -130,6 +130,14 @@ def test_thunk_build(
     assert subprocess.run([after], timeout=5).returncode == 12
 
 
+def test_skipped_thunk_target_cannot_be_imported(program, tmp_path: Path, capsys) -> None:
+    entry = (1 << 60) + program.body
+    program.ranges[entry + 1] = program.ranges.pop(entry)
+    source = "extern int alias(void); int @other(void) { return alias(); }"
+    assert _build(tmp_path, source, "--plan", "-Wno-ghidra-entry-point-mismatch") == 1
+    assert "start of a body range" in capsys.readouterr().err
+
+
 def test_uncommitted_hook_uses_source_prototype(program, tmp_path: Path, capsys) -> None:
     program.functions[3].update({"Flags": 0x20, "Return DataType ID": 0})
     source = """

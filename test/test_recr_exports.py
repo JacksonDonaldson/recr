@@ -357,6 +357,62 @@ def test_i386_external_import_convention(tmp_path: Path, convention: str) -> Non
     assert exports.declarations == ({"compute": "extern int compute(int);"} if convention == "__cdecl" else {})
 
 
+def test_skipped_record_leaves_valid_namesake_at_same_address(tmp_path: Path) -> None:
+    xml = tmp_path / "program.xml"
+    xml.write_text("""<PROGRAM>
+      <PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default"/>
+      <FUNCTIONS>
+        <FUNCTION NAME="compute" ENTRY_POINT="1000">
+          <ADDRESS_RANGE START="1000" END="1005"/>
+          <TYPEINFO_CMT>int compute(void)</TYPEINFO_CMT>
+        </FUNCTION>
+        <FUNCTION NAME="compute" ENTRY_POINT="1000">
+          <ADDRESS_RANGE START="1001" END="1005"/>
+          <TYPEINFO_CMT>void compute(void)</TYPEINFO_CMT>
+        </FUNCTION>
+      </FUNCTIONS>
+    </PROGRAM>""")
+    parsed = ghidra_xml.parse(str(xml))
+    exports = read_ghidra_exports(xml, parsed.functions, [], X86_64, rejected_entries=parsed.rejected_ghidra_entries)
+    assert exports.address("compute") == 0x1000
+    assert exports.declarations == {"compute": "extern int compute(void);"}
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_rejected_stub_is_not_recreated(tmp_path: Path, external: bool) -> None:
+    xml = tmp_path / "program.xml"
+    extra = """
+        <FUNCTION NAME="&lt;EXTERNAL&gt;::compute" ENTRY_POINT="7000">
+          <ADDRESS_RANGE START="7000" END="7000"/>
+          <TYPEINFO_CMT>int compute(void)</TYPEINFO_CMT>
+        </FUNCTION>""" if external else ""
+    xml.write_text(f"""<PROGRAM>
+      <PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default"/>
+      <MEMORY_MAP><MEMORY_SECTION ARTIFICIAL="y" START_ADDR="7000" LENGTH="10"/></MEMORY_MAP>
+      <FUNCTIONS>
+        <FUNCTION NAME="&lt;EXTERNAL&gt;::compute" ENTRY_POINT="2000">
+          <ADDRESS_RANGE START="2001" END="2005"/>
+          <TYPEINFO_CMT>int compute(void)</TYPEINFO_CMT>
+        </FUNCTION>{extra}
+      </FUNCTIONS>
+    </PROGRAM>""")
+    parsed = ghidra_xml.parse(str(xml))
+    exports = read_ghidra_exports(
+        xml, parsed.functions, [], X86_64, bias=0x1000, rejected_entries=parsed.rejected_ghidra_entries,
+        imports={"compute": {0x1000}}, plt_hooks={("compute", 0x1000): PltHook(0x1000, 0x3000)},
+    )
+    assert not exports.functions.get("compute")
+    assert not exports.function_declarations and not exports.declarations
+    with pytest.raises(ValueError, match="start of a body range"):
+        exports.address("compute")
+    if not external:
+        pe = read_ghidra_exports(
+            xml, parsed.functions, [], replace(X86_64, pe_image_base=0x140000000),
+            dll_imports={"compute": {0x140001000}}, rejected_entries=parsed.rejected_ghidra_entries,
+        )
+        assert not pe.declarations
+
+
 def test_external_imports_use_qualified_type_information(tmp_path: Path) -> None:
     xml = tmp_path / "program.xml"
     xml.write_text("""<PROGRAM>

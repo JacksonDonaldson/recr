@@ -10,7 +10,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from ir import Address, Function, Reference
-from parsers.base import UNKNOWN_FILE_OFFSET, ParseError, ParseResult, SplitFunction
+from parsers.base import ParseError, ParseResult, SplitFunction
 from parsers.gbf import Database
 from parsers.ghidra_xml import is_switch_case, processor_isa
 
@@ -309,20 +309,23 @@ def _program(db: Database) -> SavedProgram:
         else:
             name = f"FUN_{entry:08x}"
         ranges = tuple(sorted(bodies[key]))
-        if not any(start <= entry < end for start, end in ranges):
+        switch_case = is_switch_case(name)
+        if not ranges or (switch_case and not any(start <= entry < end for start, end in ranges)):
             raise ParseError(f"Ghidra function {name!r} has no body at its entry {entry:#x}")
-        if is_switch_case(name):
+        if switch_case:
             parsed.switch_case_ranges.extend(ranges)
             continue
         if entry in entries:
             raise ParseError(f"duplicate Ghidra function entry {entry:#x}")
+        function = parsed.ghidra_function(name, entry, ranges)
+        if function is None:
+            continue
         entries.add(entry)
         # FunctionDB delegates hasNoReturn() to the terminal thunk target.
         if functions[target].get("Flags", 0) & 0x04:
             noreturn.add(entry)
         signatures[name, entry] = target
-        function = Function(name, UNKNOWN_FILE_OFFSET, entry, ranges[-1][1] - entry)
-        if len(ranges) == 1 and ranges[0][0] == entry:
+        if len(ranges) == 1:
             parsed.functions.append(function)
         else:
             split = SplitFunction(function, ranges)
@@ -350,6 +353,7 @@ def _program(db: Database) -> SavedProgram:
     references = set(sources)
     if isa in ("cortex_m3", "armv7a"):
         parsed.generic_arm_language = True
+        entries.update(parsed.rejected_ghidra_entries)
         entries.update(address for _, address, _ in labels)
         parsed.thumb_entry_points = frozenset(address & ~1 for address in entries | references)
     saved = SavedProgram(

@@ -196,6 +196,11 @@ def _check_saved_free(freed: list[PermissionRange], saved: SavedProgram, parsed:
         if overlaps(start, end) and first_target(start, end) is not None:
             raise ValueError(f"freed range overlaps protected function {function.name!r} at {start:#x}")
 
+    # A mismatched entry leaves no reliable body for assigning saved references.
+    for lo, hi, name in parsed.skipped_ranges:
+        if overlaps(lo, hi):
+            raise ValueError(f"freed range overlaps skipped function {name!r} at {lo:#x}")
+
     # A reference into one fragment keeps every fragment live. An unrelated
     # function or a free range may still occupy the gap between them.
     for split in parsed.split_functions:
@@ -355,7 +360,7 @@ def read_raw_input(
     else:
         exports = read_ghidra_exports(
             xml, parsed.functions, segments, target, image=binary, program=program, saved=saved,
-            split_functions=parsed.split_functions,
+            split_functions=parsed.split_functions, rejected_entries=parsed.rejected_ghidra_entries,
         )
     split_entries = {id(split.function) for split in parsed.split_functions}
     for name, address in symbols.items():

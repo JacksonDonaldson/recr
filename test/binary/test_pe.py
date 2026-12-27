@@ -136,7 +136,10 @@ def test_inspect_preferred_addresses(tmp_path: Path, pe_bytes: bytearray, capsys
 def test_pe_rebase_noreturn(tmp_path: Path, pe_bytes: bytearray) -> None:
     image = PE(write_image(tmp_path, pe_bytes))
     parsed = ParseResult("x86_64", image_base=0x100000, noreturn_entries=frozenset({0x101020}))
-    assert image.normalize_export(parsed).noreturn_entries == {BASE + 0x1020}
+    parsed.skipped_ranges.append((0x101030, 0x101034, "bad"))
+    normalized = image.normalize_export(parsed)
+    assert normalized.noreturn_entries == {BASE + 0x1020}
+    assert normalized.skipped_ranges == [(BASE + 0x1030, BASE + 0x1034, "bad")]
 
 
 def test_pe_mapping_read_write_and_overlay(tmp_path: Path, pe_bytes: bytearray) -> None:

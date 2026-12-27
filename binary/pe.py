@@ -447,6 +447,7 @@ class PE(Binary):
             switch_case_ranges=[(lo - bias, hi - bias) for lo, hi in parsed.switch_case_ranges],
             noreturn_entries=frozenset(address - bias for address in parsed.noreturn_entries),
             split_functions=[split.rebased(bias) for split in parsed.split_functions],
+            skipped_ranges=[(lo - bias, hi - bias, name) for lo, hi, name in parsed.skipped_ranges],
         )
 
     def executable_file_ranges(self) -> list[tuple[int, int]]:

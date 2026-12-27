@@ -18,6 +18,7 @@ def join_alignment_gaps(parsed: ParseResult, image: Binary) -> ParseResult:
     executable = [r for r in image.file_backed_permissions() if r.flags & 1]
     spans = [(f.start_address, f.start_address + f.length) for f in parsed.functions]
     spans.extend(parsed.switch_case_ranges)
+    spans.extend((lo, hi) for lo, hi, _ in parsed.skipped_ranges)
     spans.extend(r for s in parsed.split_functions for r in s.ranges)
     starts = sorted(lo for lo, _ in spans)
     ends = sorted(hi for _, hi in spans)
@@ -49,13 +50,16 @@ def join_alignment_gaps(parsed: ParseResult, image: Binary) -> ParseResult:
         elif not any(r.start <= start and end <= r.end for r in executable):
             reason = f"extent [{start:#x}, {end:#x}) does not fit in one file-backed executable region"
         else:
-            function = replace(split.function, alignment_gaps=tuple((lo, hi) for lo, hi in gaps if lo < hi))
+            # Decode the complete proposed extent, including the gaps under verification.
+            function = replace(
+                split.function, length=end - start, alignment_gaps=tuple((lo, hi) for lo, hi in gaps if lo < hi),
+            )
             try:
                 uplifter.uplift_function(function, require_terminator=True)
             except (ValueError, NotImplementedError) as exc:
                 reason = str(exc) or "instruction decoding is unsupported"
             else:
-                joined.append(replace(split.function, alignment_gaps=function.alignment_gaps))
+                joined.append(replace(split.function, length=function.length, alignment_gaps=function.alignment_gaps))
         if reason:
             rejected = replace(split, join_error=reason)
             remaining.append(rejected)

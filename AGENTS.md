@@ -191,7 +191,12 @@ Run the listed end-to-end targets with `make -C test <target>`.
   prototypes.
 - Codezip and recr warnings have individual `-W` switches. Both enable
   `-Woverlapping-functions` by default when compaction preserves overlapping
-  function ranges. Recr enables
+  function ranges. Both also enable `-Wghidra-entry-point-mismatch` by default.
+  Both skip functions whose entry does not start a body range and preserve
+  their fragments during compaction. For saved programs, declared raw free
+  space must also avoid those fragments. Split sizes sum all ranges until
+  verified alignment gaps are joined.
+  Recr enables
   `-Wundefined-type` by default when a hook or import uses an unsigned integer
   for a Ghidra undefined type. It also enables `-Wraw-pie` for load-time
   fixups in raw builds of x86-64, AArch64 and RISC-V PIEs and shared

@@ -81,9 +81,10 @@ Types:
         padding. Each begins after a terminator and ends on an instruction
         boundary. The padding does not establish reachability of later code.
 
-        For split Ghidra hooks, start_address is the callable entry.
-        Length extends from there to the highest range end. Additional
-        ranges may precede the entry. Only the declared ranges own
+        For split Ghidra hooks, start_address is the callable entry
+        and must start one of the declared ranges. Length sums the
+        sizes of all ranges, including those before the entry. Use
+        the ranges for bounds. Only the declared ranges own
         instructions, and edges between them are internal in either
         direction. The blocks remain in address order. The function
         stays out of compaction.

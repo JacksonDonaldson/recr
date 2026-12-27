@@ -124,10 +124,31 @@ def test_thumb_and_split(tables, tmp_path: Path) -> None:
     assert parsed.thumb_entry_points == {0x100024, 0x40, 0x100034, 2}
     assert not parsed.functions
     assert parsed.split_functions[0].ranges == ((0x100024, 0x100028), (0x100030, 0x100032))
+    assert parsed.split_functions[0].function.length == 6
     tables["Symbols"][1]["Name"] = "caseD_a"
     parsed = ghidra_db.read_program(tmp_path).parsed
     assert parsed.switch_case_ranges == [(0x100024, 0x100028), (0x100030, 0x100032)]
     assert not parsed.functions and not parsed.split_functions
+
+
+def test_saved_entry_in_later_range(tables, tmp_path: Path) -> None:
+    tables[BODY][REL + 0x30] = {"To": REL + 0x31, "Value": 1}
+    tables["Symbols"][1]["Address"] = REL + 0x30
+    split, = ghidra_db.read_program(tmp_path).parsed.split_functions
+    assert (split.function.start_address, split.function.length) == (0x100030, 6)
+
+
+@pytest.mark.parametrize("offset", [0x23, 0x25])
+def test_saved_skips_mismatched_entry(tables, tmp_path: Path, offset: int) -> None:
+    tables["Program"]["Language ID"]["Value"] = "ARM:LE:32:Cortex"
+    tables[BODY] = {REL + offset: {"To": REL + 0x27, "Value": 1}}
+    tables["Function Data"][1]["Flags"] = 4
+    saved = ghidra_db.read_program(tmp_path)
+    assert not saved.parsed.functions and not saved.parsed.split_functions
+    assert not saved.signatures and not saved.parsed.noreturn_entries
+    assert 0x100024 in saved.parsed.thumb_entry_points
+    warning, = saved.parsed.warnings
+    assert warning.option == "ghidra-entry-point-mismatch" and "ns::f" in warning.message
 
 
 def test_external_thunk(tables, tmp_path: Path) -> None:
@@ -147,7 +168,7 @@ def test_external_thunk(tables, tmp_path: Path) -> None:
     ("ADDRESS MAP", {0: {"Deleted": False, "Space Name": "overlay", "Segment": 0}}, "address space"),
     (BODY, {REL + 0x24: {"To": REL + 0x23, "Value": 1}}, "body range"),
     (BODY, {REL + 0x24: {"To": 5 << 60, "Value": 1}}, "body range"),
-    (BODY, {REL + 0x25: {"To": REL + 0x27, "Value": 1}}, "no body"),
+    (BODY, {}, "no body"),
     ("Symbols", {1: {"Symbol Type": 0}}, "function symbol"),
     ("Symbols", {1: {"Symbol Type": 5, "Address": REL + 0x24, "Name": "f", "Namespace": 1}}, "circular.*namespace"),
     ("Symbols", {}, "invalid Ghidra database record"),

@@ -246,16 +246,23 @@ recr resolves the call to 0x92d0. No entry patch or trampoline is needed.
 Use `--template` to check the recorded prototype. If it is missing,
 verify the ABI against callers and supply an ordinary C declaration.
 
-Recr checks that the declared entry starts a body range, the ranges do
-not overlap, and the entry range is file-backed and executable. The
-entry must meet the ISA alignment and its first instruction must decode
-within that range. Verify the entry against the binary's call sites.
+Recr skips a function if its entry does not start one of its body ranges.
+The warning `-Wghidra-entry-point-mismatch` is enabled by default. Use
+`-Werror=ghidra-entry-point-mismatch` to stop the build in that case.
+When comparing same-named hook candidates, recr counts all fragments of
+a split function, including any before the entry, and excludes the gaps.
+
+Recr checks that the ranges do not overlap and that the entry range
+is file-backed and executable. The entry must meet the ISA alignment
+and its first instruction must decode within that range. Verify the
+entry against the binary's call sites.
 These checks cannot establish that Ghidra picked the intended function.
 Recr protects the imported fragments individually and keeps possible
 fallthrough targets alive during compaction. For a saved Ghidra thunk
 chain, these checks apply to each split function along the way.
 A raw free range may occupy an unused gap but must stay clear of every
-fragment.
+fragment. With saved programs this also applies to fragments skipped
+because the entry does not start a body range.
 
 ### Check the ABI
 

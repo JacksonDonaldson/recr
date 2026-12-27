@@ -11,8 +11,11 @@ once when its findings have different priorities. The ranking weighs the
 consequence of a successful run, the conditions needed to trigger it, and how
 far the reported reproduction went. Trigger frequency in real builds is unknown.
 
-**Addressed since the review** · #13, #15, #16, #19, #21, #24, #27, #29, #35, #40, #42, #44, #52, #54, #78, #81, #82 and #91.
+**Addressed since the review** · #9, #13, #15, #16, #19, #21, #24, #27, #29, #35, #40, #42, #44, #52, #54, #78, #81, #82, #91 and #92.
 The end-to-end runner verifies the SHA-256 of cached Ghidra XML before reuse.
+Ghidra functions with mismatched entries are skipped with a warning.
+Split sizes include all fragments and exclude gaps. Unsupported XML encodings
+follow the normal parser error path.
 Compaction preserves overlapping functions. x86 decoding enforces the 15-byte limit and includes
 the XBEGIN abort edge. x86-64 keeps EIP-relative LEA in place and rejects
 outline sites exposed to escaped stack addresses. Codezip requires separate
@@ -43,10 +46,7 @@ through the second LEA. The fixed scanner keeps it live.
 
 ### P1 · Address next
 
-| Findings | Reason |
-| --- | --- |
-| #9 inflated extent | Inconsistent metadata can give compaction bytes outside the declared function body. |
-| #92 split length | The thunk heuristic can choose the wrong function. |
+All P1 findings from this review have been addressed.
 
 ### P2 · Schedule after rewrite and output risks
 
@@ -63,7 +63,7 @@ through the second LEA. The fixed scanner keeps it live.
 
 | Area | Findings |
 | --- | --- |
-| Error handling and diagnostics | #7 IR equality, #9 XML encoding, #11 ELF offset, #59 CUDA probe, #68 space report, #76 outline report, #80 warning column, #121 home expansion |
+| Error handling and diagnostics | #7 IR equality, #11 ELF offset, #59 CUDA probe, #68 space report, #76 outline report, #80 warning column, #121 home expansion |
 | Compatibility and workarounds | #121 saved label type, #123 project suffix, #128 inline enum, #131 parenthesized name, #137 raw symbol queries |
 | Optimization and specialized scaling cases | #105 missed tail savings, #82 permission scans, #126 reference descriptions, #130 Vulkan staging, #133 thunk chains, #137 address lookup |
 | Test infrastructure and accounting | #67 truncated results, #107 SDK path, #108 locale coverage, #113 sectionless baseline, #115 and #132 multiline usage events |

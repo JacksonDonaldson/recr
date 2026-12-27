@@ -77,7 +77,7 @@ def test_bad_gap_before_decode_failure(tmp_path: Path, first: str) -> None:
     path = tmp_path / "input"
     size = path.write_bytes(bytes.fromhex(f"eb 01 {first} eb 01 0f c3"))
     image = RawBinary(path, [Region(0, 0, size, 5)])
-    split = SplitFunction(Function("test", -1, 0, size), ((0, 2), (3, 5), (6, 7)))
+    split = SplitFunction(Function("test", -1, 0, 5), ((0, 2), (3, 5), (6, 7)))
     result = join_alignment_gaps(ParseResult("x86_64", split_functions=[split]), image)
     error = result.split_functions[0].join_error
     if first == "cc":
@@ -88,7 +88,7 @@ def test_bad_gap_before_decode_failure(tmp_path: Path, first: str) -> None:
 
 @pytest.mark.parametrize("case", [
     "join", "adjacent", "non-nop", "fallthrough", "truncated", "unreachable", "overlap",
-    "wrong-entry", "other-function", "switch", "nonexec", "short-map", "other-split", "cold",
+    "wrong-entry", "other-function", "switch", "skipped", "nonexec", "short-map", "other-split", "cold",
     "partial-start", "no-terminator", "context", "marker",
 ])
 def test_alignment_gaps(tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -122,7 +122,7 @@ def test_alignment_gaps(tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPat
     if case == "short-map":
         regions = [Region(0, 0, 16, 5), Region(16, 16, 1, 4)]
     binary = RawBinary(path, regions)
-    fn = Function("test", -1, 0, len(data))
+    fn = Function("test", -1, 0, sum(hi - lo for lo, hi in ranges))
     split = SplitFunction(fn, ranges, thumb_entry_marker=case == "marker")
     parsed = ParseResult("x86_64", split_functions=[split], warnings=[split.warning])
     if case == "context":
@@ -133,12 +133,14 @@ def test_alignment_gaps(tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPat
         monkeypatch.setattr(X86_64ISA, "apply_decode_context", mark_context)
     if case == "other-function":
         parsed.functions.append(Function("other", -1, 12, 1))
+    if case == "skipped":
+        parsed.skipped_ranges.append((12, 13, "bad"))
     if case == "switch":
         parsed.switch_case_ranges.append((12, 13))
     if case in ("other-split", "cold"):
         # A separately owned cold block outside the proposed extent is fine.
         cold = (12, 13) if case == "other-split" else (17, 18)
-        other = SplitFunction(Function("other", -1, 20, 3), (cold, (20, 23)))
+        other = SplitFunction(Function("other", -1, 20, 4), (cold, (20, 23)))
         parsed.split_functions.append(other)
         parsed.warnings.append(other.warning)
     result = join_alignment_gaps(parsed, binary)
@@ -153,7 +155,7 @@ def test_alignment_gaps(tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPat
             assert "gap [0xa, 0x10)" in failed.join_error and "0xd" in failed.join_error
         if case == "fallthrough":
             assert "gap [0x2, 0x8)" in failed.join_error and "falls through" in failed.join_error
-        if case in ("other-function", "switch", "other-split"):
+        if case in ("other-function", "switch", "skipped", "other-split"):
             assert "gap [0xa, 0x10)" in failed.join_error
         return
     assert result.split_functions == parsed.split_functions[1:]
@@ -186,10 +188,11 @@ def test_alignment_isa(tmp_path: Path, isa: str, jump: str, nop: str, ret: str) 
     path.write_bytes(data)
     binary = RawBinary(path, [Region(0, 0, len(data), 5)])
     lo, hi = len(jump) // 2, len(jump + nop) // 2
-    split = SplitFunction(Function("test", -1, 0, len(data)), ((0, lo), (hi, len(data))))
+    split = SplitFunction(Function("test", -1, 0, lo + len(data) - hi), ((0, lo), (hi, len(data))))
     result = join_alignment_gaps(ParseResult(isa, split_functions=[split]), binary)
     assert not result.split_functions
     assert result.functions[0].alignment_gaps == ((lo, hi),)
+    assert result.functions[0].length == len(data)
 
 
 @pytest.mark.parametrize("reference", [
@@ -238,7 +241,10 @@ def test_rejoined_replacement(tmp_path: Path, capsys: pytest.CaptureFixture[str]
     assert pad == entry + 7 and tail == entry + 16
     bias = 0 if fixed else 0x100000
     metadata = ParseResult("x86_64", image_base=bias, noreturn_entries=frozenset({bias + entry}))
-    assert image.normalize_export(metadata).noreturn_entries == {entry}
+    metadata.skipped_ranges.append((bias + pad, bias + tail, "bad"))
+    normalized = image.normalize_export(metadata)
+    assert normalized.noreturn_entries == {entry}
+    assert normalized.skipped_ranges == [(pad, tail, "bad")]
     root = ET.Element("PROGRAM", IMAGE_BASE=f"{bias:x}")
     ET.SubElement(root, "PROCESSOR", LANGUAGE_PROVIDER="x86:LE:64:default:gcc")
     functions = ET.SubElement(root, "FUNCTIONS")

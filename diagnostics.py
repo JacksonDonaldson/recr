@@ -7,9 +7,11 @@ import sys
 from typing import NamedTuple
 
 
+GHIDRA_ENTRY_POINT_MISMATCH = "ghidra-entry-point-mismatch"
 INVALID_FUNCTION_EXTENT = "invalid-function-extent"
 OVERLAPPING_FUNCTIONS = "overlapping-functions"
 OUTLINING_UNSUPPORTED = "outlining-unsupported"
+CODEZIP_DEFAULTS = {OVERLAPPING_FUNCTIONS: True, GHIDRA_ENTRY_POINT_MISMATCH: True}
 CODEZIP_WARNINGS = {
     INVALID_FUNCTION_EXTENT: "a function extent cannot be safely compacted",
     OVERLAPPING_FUNCTIONS: "overlapping functions are excluded from compaction (enabled by default)",
@@ -19,7 +21,7 @@ CODEZIP_WARNINGS = {
     "ghidra-external-function": "an external function record is skipped",
     "ghidra-invalid-address-range": "a function address range is missing or invalid",
     "ghidra-noncontiguous-function": "a function has multiple address ranges",
-    "ghidra-entry-point-mismatch": "a function entry point differs from the start of its address range",
+    GHIDRA_ENTRY_POINT_MISMATCH: "a function entry does not start a body range (enabled by default)",
 }
 
 

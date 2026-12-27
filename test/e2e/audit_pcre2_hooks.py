@@ -94,7 +94,7 @@ def _audit(binary: Path, xml: Path) -> list[Entry]:
     parsed = join_alignment_gaps(image.normalize_export(parsed), image)
     exports = read_exports(
         binary, xml, parsed.functions, bias=bias, pe=image if isinstance(image, PE) else None,
-        split_functions=parsed.split_functions,
+        split_functions=parsed.split_functions, rejected_entries=parsed.rejected_ghidra_entries,
     )
     target = exports.target
     if parsed.isa != target.isa:

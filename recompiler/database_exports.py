@@ -81,7 +81,6 @@ def database_exports(
                 external_types[name].add(types.function(key, name))
             if declaration := types.function(key, name, for_hook=False):
                 prototypes[name].add(declaration)
-    result.add_plt_hooks(external_types)
     for name, choices in prototypes.items():
         if len(choices) != 1:
             result.conflicting_declarations.add(name)
@@ -98,5 +97,7 @@ def database_exports(
         result.declarations[name] = text
         if declaration.assumptions:
             result.import_type_assumptions[imported] = declaration.assumptions
+    result.reject_ghidra_entries(saved.parsed.rejected_ghidra_entries, bias)
+    result.add_plt_hooks(external_types)
     result.validate_split_imports(image)
     return result

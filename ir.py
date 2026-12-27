@@ -151,8 +151,9 @@ class Function:
     """A function recovered from the input description.
 
     Rejoined Ghidra functions retain half-open ranges of alignment NOPs.
-    For split Ghidra hooks, length runs from the callable entry to the
-    highest range end. Earlier ranges can own blocks before the entry
+    For split Ghidra hooks, the callable entry starts one of the ranges.
+    Length sums all fragment sizes, excluding gaps. Use the ranges for
+    address bounds. Earlier ranges can own blocks before the entry
     block in address order. Only the declared ranges own instructions,
     and the function is kept out of compaction.
     After outlining, blocks may be separated by reclaimed space. The declared

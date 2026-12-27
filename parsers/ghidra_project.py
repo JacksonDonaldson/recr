@@ -97,7 +97,7 @@ def _program_folder(data: Path, path: str, item: _Item) -> Path:
         raise ParseError(f"missing Ghidra project item metadata {properties}")
     try:
         root = ET.parse(properties)
-    except ET.ParseError as exc:
+    except (ET.ParseError, LookupError, ValueError) as exc:
         raise ParseError(f"invalid Ghidra project item metadata {properties}. {exc}") from exc
     values = {}
     for node in root.iterfind("BASIC_INFO/STATE"):

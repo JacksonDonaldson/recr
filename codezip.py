@@ -29,7 +29,7 @@ from binary.elf import ELF
 from binary.pe import PE
 from binary.permissions import PermissionRange, format_permissions
 from diagnostics import (
-    CODEZIP_WARNINGS, INVALID_FUNCTION_EXTENT, OUTLINING_UNSUPPORTED, OVERLAPPING_FUNCTIONS,
+    CODEZIP_DEFAULTS, CODEZIP_WARNINGS, INVALID_FUNCTION_EXTENT, OUTLINING_UNSUPPORTED, OVERLAPPING_FUNCTIONS,
     Diagnostics, WarningError, warning_help,
 )
 from gpu import BackendError, fail_on_fallback, prepare as prepare_cuda
@@ -54,6 +54,7 @@ LOGGER = logging.getLogger("codezip")
 def overlapping_entries(parsed: ParseResult, warn: Callable[[str, str], None] | None = None) -> set[int]:
     """Find starts of overlapping function ranges, excluding gaps between fragments."""
     spans = [(f.start_address, f.start_address + f.length, f.name) for f in parsed.functions]
+    spans.extend(parsed.skipped_ranges)
     spans.extend((lo, hi, split.function.name) for split in parsed.split_functions for lo, hi in split.hook_ranges)
     protected = set()
     # A nested range can end before the next range that overlaps its owner.
@@ -273,7 +274,7 @@ def run_pipeline(
     report_space: bool = False,
 ) -> int:
     """Compact an image and write outputs, or fill a caller's in-memory receipt."""
-    diagnostics = diagnostics or Diagnostics("codezip", overrides={OVERLAPPING_FUNCTIONS: True})
+    diagnostics = diagnostics or Diagnostics("codezip", overrides=CODEZIP_DEFAULTS.copy())
     warn = warn or diagnostics.warn
     _configure_logging(args.verbose)
 
@@ -497,16 +498,17 @@ def run_pipeline(
     if scan_interior or uplifter.isa.track_interior_references:
         protected_entries |= _protected_interiors(uplifter, local_entries)
     ranges_to_preserve.extend(rejected_ranges)
-    if parsed.switch_case_ranges:
+    # Neither switch labels nor skipped bodies have a verified terminator.
+    opaque_ranges = parsed.switch_case_ranges + [(lo, hi) for lo, hi, _ in parsed.skipped_ranges]
+    if opaque_ranges:
         mapped_ranges = binary.mapped_ranges()
         ranges_to_preserve.extend(
             (max(start, base), min(end, base + size))
-            for start, end in parsed.switch_case_ranges
+            for start, end in opaque_ranges
             for base, size in mapped_ranges
             if start < base + size and base < end
         )
-        # A switch case can continue into the bytes after its declared body.
-        fallthrough_targets.update(end for _, end in parsed.switch_case_ranges)
+        fallthrough_targets.update(end for _, end in opaque_ranges)
     try:
         for decoder in lifters.values():
             protected_entries |= decoder.entries_to_preserve(
@@ -685,7 +687,7 @@ def run_pipeline(
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args, flags = parser.parse_known_args(argv)
-    diagnostics = Diagnostics(parser.prog, overrides={OVERLAPPING_FUNCTIONS: True})
+    diagnostics = Diagnostics(parser.prog, overrides=CODEZIP_DEFAULTS.copy())
     remaining = diagnostics.configure(flags, CODEZIP_WARNINGS)
     if remaining:
         parser.error("unrecognized arguments: " + " ".join(remaining))

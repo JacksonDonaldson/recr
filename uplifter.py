@@ -58,7 +58,7 @@ class FunctionFallthroughError(FunctionExtentError):
         super().__init__(
             f"cannot uplift function {function.name}: last instruction at "
             f"{last.address:#x} falls through to {target:#x} outside the declared extent{hint}",
-            function.start_address + function.length,
+            last.address + last.length,
         )
         self.target = target
 
@@ -117,7 +117,7 @@ class Uplifter:
             )
 
         start = function.start_address
-        end = start + function.length
+        end = body_ranges[-1][1] if body_ranges else start + function.length
         instructions = self._decode_linear(function, start, end) if not body_ranges else {
             address: instruction
             for lo, hi in body_ranges

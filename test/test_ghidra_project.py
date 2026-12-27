@@ -206,6 +206,8 @@ def test_duplicate_item_metadata(project: Path) -> None:
     ("~journal.dat", "IADD:../path:/bin/sample2\n", "storage ID"),
     ("~journal.dat", "IDEL:\n", "invalid Ghidra journal"),
     ("~journal.dat", "IDEL:/sample.old", "incomplete Ghidra journal"),
+    ("ab/00000ab2.prp", '<?xml version="1.0" encoding="nonesuch"?><FILE_INFO/>', "invalid Ghidra project item metadata"),
+    ("ab/00000ab2.prp", '<?xml version="1.0" encoding="shift_jis"?><FILE_INFO/>', "invalid Ghidra project item metadata"),
     ("ab/00000ab2.prp", "<FILE_INFO>", "invalid Ghidra project item metadata"),
 ])
 def test_invalid_index_records(project: Path, file: str, content: str, message: str) -> None:

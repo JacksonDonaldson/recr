@@ -20,7 +20,7 @@ from ir import Function
 from isa import create_isa
 from parsers.base import UNKNOWN_FILE_OFFSET, ParseError, SplitFunction
 from parsers.ghidra_db import SavedProgram
-from parsers.ghidra_xml import _parse_hex, is_switch_case
+from parsers.ghidra_xml import _address_ranges, _parse_hex, is_switch_case, read_xml_root
 from recompiler import aarch64, riscv, x86
 from recompiler.ghidra_types import CType, GhidraTypes, IDENTIFIER
 from recompiler.target import X86_64, X86_MACHINES, Target, executable_target
@@ -104,6 +104,8 @@ class Exports:
     def add_plt_hooks(self, external_types: dict[str, set[CType | None]]) -> None:
         """Bind verified stubs when Ghidra has no named thunk at the entry."""
         for (name, entry), stub in self.plt_hooks.items():
+            if entry in self.split_import_errors:
+                continue
             choices = external_types.get(name, ())
             if len(choices) != 1 or any(function.start_address == entry for function in self.functions[name]):
                 continue
@@ -148,6 +150,17 @@ class Exports:
                     f"cannot import split function {split.function.name!r} at {entry:#x}. {reason}"
                 )
 
+        self.filter_split_declarations()
+
+    def reject_ghidra_entries(self, errors: dict[int, str], bias: int = 0) -> None:
+        """Keep labels and thunks from reintroducing skipped function entries as imports."""
+        if not errors:
+            return
+        accepted = {f.start_address for f in self.bodies}
+        accepted.update(s.function.start_address for s in self.split_functions)
+        self.split_import_errors.update(
+            (address - bias, message) for address, message in errors.items() if address - bias not in accepted
+        )
         self.filter_split_declarations()
 
     def filter_split_declarations(self) -> None:
@@ -367,6 +380,7 @@ def read_exports(
     binary: Path, xml: Path, functions: list[Function], *, bias: int = 0,
     pe: PE | None = None, image: Binary | None = None, split_functions: Sequence[SplitFunction] = (),
     saved: SavedProgram | None = None, arm_ranges: tuple[tuple[int, int, str], ...] = (),
+    rejected_entries: dict[int, str] | None = None,
 ) -> Exports:
     if pe is not None:
         target = replace(
@@ -376,7 +390,7 @@ def read_exports(
         segments = [Segment(s.address, s.file_size, s.size, s.flags) for s in pe.sections]
         return read_ghidra_exports(
             xml, functions, segments, target, bias=bias, saved=saved, image=pe,
-            dll_imports=pe.imports[0], split_functions=split_functions,
+            dll_imports=pe.imports[0], split_functions=split_functions, rejected_entries=rejected_entries,
         )
     with binary.open("rb") as stream:
         try:
@@ -405,7 +419,7 @@ def read_exports(
         image = Binary(binary)
     return read_ghidra_exports(
         xml, functions, segments, target, imports=imports, bias=bias, image=image,
-        split_functions=split_functions, plt_hooks=plt_hooks, saved=saved,
+        split_functions=split_functions, plt_hooks=plt_hooks, saved=saved, rejected_entries=rejected_entries,
     )
 
 
@@ -416,6 +430,7 @@ def read_ghidra_exports(
     bias: int = 0, dll_imports: dict[str, set[int]] | None = None,
     split_functions: Sequence[SplitFunction] = (),
     plt_hooks: dict[tuple[str, int], x86.PltHook] | None = None,
+    rejected_entries: dict[int, str] | None = None,
 ) -> Exports:
     imports = imports or {}
     dll_imports = dll_imports or {}
@@ -430,7 +445,7 @@ def read_ghidra_exports(
             )
         except (KeyError, TypeError, AttributeError, IndexError) as exc:
             raise ParseError(f"invalid saved Ghidra declaration in {xml}. {exc}") from exc
-    root = ET.parse(xml).getroot() if program is None else program
+    root = read_xml_root(xml) if program is None else program
     types = GhidraTypes(root, target)
     structures: dict[str, set[str]] = defaultdict(set)
     for structure in root.findall("DATATYPES/STRUCTURE"):
@@ -455,6 +470,8 @@ def read_ghidra_exports(
         }
         return next(iter(choices)) if len(choices) == 1 else None
 
+    rejected_entries = rejected_entries or {}
+    nodes = []
     function_nodes = {}
     named_function_nodes = {}
     for node in root.findall("FUNCTIONS/FUNCTION"):
@@ -463,13 +480,23 @@ def read_ghidra_exports(
         entry_point = node.get("ENTRY_POINT")
         if entry_point:
             try:
-                address = _parse_hex(entry_point) - bias
-                function_nodes[address] = node
-                named_function_nodes[address, node.get("NAME")] = node
+                entry = _parse_hex(entry_point)
             except ValueError as exc:
                 raise ValueError(
                     f"invalid ENTRY_POINT {entry_point!r} for function {node.get('NAME', '<unnamed>')!r} in {xml}"
                 ) from exc
+            # A separate, valid record can share the skipped function's entry.
+            if entry in rejected_entries:
+                try:
+                    ranges = _address_ranges(node)
+                except ValueError:
+                    continue
+                if not any(start == entry for start, _ in ranges):
+                    continue
+            address = entry - bias
+            function_nodes[address] = node
+            named_function_nodes[address, node.get("NAME")] = node
+        nodes.append(node)
     by_name: dict[str, list[Function]] = defaultdict(list)
     addresses: dict[str, set[int]] = defaultdict(set)
     prototypes: dict[str, dict[str, frozenset[tuple[str, str]]]] = defaultdict(dict)
@@ -518,7 +545,7 @@ def read_ghidra_exports(
 
     external_types: dict[str, set[CType | None]] = defaultdict(set)
     plt_names = {name for name, _ in plt_hooks}
-    for node in root.findall("FUNCTIONS/FUNCTION"):
+    for node in nodes:
         qualified = node.get("NAME", "")
         if not qualified.startswith("<EXTERNAL>::"):
             continue
@@ -567,7 +594,7 @@ def read_ghidra_exports(
             declarations[name] = declaration
             if assumptions:
                 import_type_assumptions[name] = assumptions
-    for node in root.findall("FUNCTIONS/FUNCTION"):
+    for node in nodes:
         qualified = node.get("NAME", "")
         namespace, _, name = qualified.rpartition("::")
         if not namespace or not IDENTIFIER.fullmatch(name) or name not in dll_imports or name in declarations:
@@ -607,6 +634,7 @@ def read_ghidra_exports(
         import_type_assumptions=import_type_assumptions,
         plt_hooks=plt_hooks,
     )
+    result.reject_ghidra_entries(rejected_entries, bias)
     result.add_plt_hooks(external_types)
     result.validate_split_imports(image)
     return result

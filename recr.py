@@ -33,7 +33,8 @@ import cache
 import codezip
 import gpu
 from diagnostics import (
-    CODEZIP_WARNINGS, INVALID_FUNCTION_EXTENT, OVERLAPPING_FUNCTIONS, Diagnostics, Warning, WarningError, warning_help,
+    CODEZIP_DEFAULTS, CODEZIP_WARNINGS, GHIDRA_ENTRY_POINT_MISMATCH, INVALID_FUNCTION_EXTENT,
+    Diagnostics, Warning, WarningError, warning_help,
 )
 from input_parser import ParseError, ParseResult, parse_re_file
 from ir import Address, AddressKind, FreeSpace, Function, Instruction, InstructionType
@@ -334,7 +335,7 @@ def _hook(
 ) -> Hook:
     entry = function.start_address
     label = f"hook {function.name!r} at {entry:#x}"
-    limit = entry + function.length
+    limit = body_ranges[-1][1] if body_ranges else entry + function.length
     entry_limit = limit
     if body_ranges:
         if not force:
@@ -681,8 +682,8 @@ def _hook_reference_errors(
                 if scan_hook:
                     function = selected[hook.name]
                     entry = function.start_address
-                    limit = entry + function.length
-                    in_body = any(lo <= source < hi for lo, hi in hook.body_ranges or ((entry, limit),))
+                    ranges = hook.body_ranges or ((entry, entry + function.length),)
+                    in_body = any(lo <= source < hi for lo, hi in ranges)
                     if in_body and source not in instruction_starts[hook.name] and target.machine != "EM_MIPS":
                         continue
                     # Calls to the entry are valid. An omitted fragment that
@@ -1260,7 +1261,9 @@ def _write_template(args: argparse.Namespace, exports: Exports, diagnostics: Dia
         pending.replace(args.output)
 
 
-def _read_image(args: argparse.Namespace, raw: RawInput | None) -> tuple[Binary, ParseResult, Exports, int, ArmMapping | None]:
+def _read_image(
+    args: argparse.Namespace, raw: RawInput | None, diagnostics: Diagnostics,
+) -> tuple[Binary, ParseResult, Exports, int, ArmMapping | None]:
     mapping = None
     if raw is None:
         parsed = args.saved.parsed if args.saved else parse_re_file(str(args.re_file))
@@ -1281,12 +1284,19 @@ def _read_image(args: argparse.Namespace, raw: RawInput | None) -> tuple[Binary,
         exports = read_exports(
             args.binary, args.re_file, parsed.functions, bias=bias, pe=image if isinstance(image, PE) else None,
             split_functions=parsed.split_functions, saved=args.saved, image=image, arm_ranges=parsed.arm_ranges,
+            rejected_entries=parsed.rejected_ghidra_entries,
         )
     else:
         parsed, exports, image = raw.parsed, raw.exports, raw.binary
         if parsed.arm_ranges:
             mapping = context_mapping(parsed.arm_ranges, parsed.isa)
         bias = 0
+    # Report skipped entries before selection, including templates and inspections.
+    if parsed.rejected_ghidra_entries:
+        for warning in parsed.warnings:
+            if warning.option == GHIDRA_ENTRY_POINT_MISMATCH:
+                diagnostics.warn(*warning)
+        parsed = replace(parsed, warnings=[w for w in parsed.warnings if w.option != GHIDRA_ENTRY_POINT_MISMATCH])
     target = exports.target
     if target.machine == "EM_MIPS" and args.backend == "cuda":
         raise ValueError("MIPS compaction does not support --cuda")
@@ -1302,8 +1312,8 @@ def _read_image(args: argparse.Namespace, raw: RawInput | None) -> tuple[Binary,
     return image, parsed, exports, bias, mapping
 
 
-def _inspect(args: argparse.Namespace, raw: RawInput | None) -> Inspection:
-    image, parsed, exports, bias, _ = _read_image(args, raw)
+def _inspect(args: argparse.Namespace, raw: RawInput | None, diagnostics: Diagnostics) -> Inspection:
+    image, parsed, exports, bias, _ = _read_image(args, raw, diagnostics)
     manifest = args.re_file.suffix.lower() in YAML_EXTENSIONS
     report = Inspection(str(args.binary), str(args.re_file))
     select_entries(
@@ -1413,7 +1423,7 @@ def _build(
     args: argparse.Namespace, flags: list[str], directory: Path, raw: RawInput | None,
     diagnostics: Diagnostics, plan: BuildPlan | None,
 ) -> None:
-    image, parsed, exports, bias, mapping = _read_image(args, raw)
+    image, parsed, exports, bias, mapping = _read_image(args, raw, diagnostics)
     target = exports.target
     mixed = target.arm_mixed
     if mixed:
@@ -2053,8 +2063,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.inspect and (interspersed or flags or args.cc is not None):
         parser.error("--inspect does not accept compiler arguments or unknown options")
     diagnostics = Diagnostics(parser.prog, overrides={
-        MISSING_PROTOTYPE: True, UNDEFINED_TYPE: True, PARAMETER_STORAGE: True,
-        RAW_PIE: True, REPLACEMENT_REFERENCE: True, NEW_SECTION: True, OVERLAPPING_FUNCTIONS: True,
+        **CODEZIP_DEFAULTS, MISSING_PROTOTYPE: True, UNDEFINED_TYPE: True, PARAMETER_STORAGE: True,
+        RAW_PIE: True, REPLACEMENT_REFERENCE: True, NEW_SECTION: True,
     })
     compiler_flags = diagnostics.configure(interspersed, RECR_WARNINGS, forward_groups=not args.template) + flags
     if args.template and compiler_flags:
@@ -2151,7 +2161,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.saved.check_binary(args.binary)
         if args.inspect:
             with redirect_stdout(sys.stderr):
-                report = _inspect(args, raw)
+                report = _inspect(args, raw, diagnostics)
             print(report.render(args.json))
             return 0
         inputs = {path.resolve() for path in (args.input, args.binary, args.re_file)}
