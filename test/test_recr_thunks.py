@@ -174,6 +174,81 @@ def test_missing_prototype_with_system_macro(program, tmp_path: Path) -> None:
     assert _build(tmp_path, source, "--plan") == 0
 
 
+@pytest.mark.parametrize("declaration, prototype", [
+    ("enum State { off = 3, on } @body(void)", "enum State body(void)"),
+    ("enum State{off = 3, on}@body(void)", "enum State body(void)"),
+    ("int (@body)(void)", "int (body)(void)"),
+    ("int ((@@body))(void)", "int ((body))(void)"),
+])
+def test_hook_declarator_in_template_and_build(program, tmp_path: Path, declaration: str, prototype: str) -> None:
+    program.functions[3]["Flags"] = 0x20
+    source, header = tmp_path / "hooks.re.c", tmp_path / "api.h"
+    # Exercise byte offsets and a call to the original both inside and after the hook.
+    text = ('/* π */ ' + declaration + ' { return body() + 1; }\n'
+            'int after(void) { return body(); }\n')
+    source.write_text(text)
+    assert _build(tmp_path, text) == 0
+    assert subprocess.run([tmp_path / "out"], timeout=5).returncode == 12
+    assert recr.main(["--template", str(tmp_path / "input"), "input@saved.gpr",
+                      str(source), "body", "-o", str(header)]) == 0
+    assert f"extern {prototype};" in header.read_text()
+    assert "off" not in header.read_text()
+    assert _build(tmp_path, '#include "api.h"\n' + text) == 0
+
+
+@pytest.mark.parametrize("text, is_hook", [
+    ("int helper(int @body(void));", False),
+    ("int @body(int @other(void));", True),
+    ("int @other(void); int @body(int a[sizeof(@other())]);", True),
+    ("typedef int @body(void);", False),
+    ("int (*@body)(void);", False),
+    ("int @body(/* no parameters */);", True),
+    ("int @body(int x,);", False),
+    ("int @body(int x)", False),
+    ("int @body(void) = 0;", False),
+    ("void helper(void) { int @body(void); }", False),
+    ("struct { int x; } @body(void);", True),
+])
+def test_template_requires_file_scope_function(program, tmp_path: Path, capsys, text: str, is_hook: bool) -> None:
+    program.functions[3]["Flags"] = 0x20
+    source, header = tmp_path / "hooks.re.c", tmp_path / "api.h"
+    header.write_text("previous header")
+    source.write_text(text)
+    assert recr.main(["--template", str(tmp_path / "input"), "input@saved.gpr",
+                      str(source), "body", "-o", str(header)]) == 1
+    expected = "cannot extract a C prototype for @body" if is_hook else "no usable import declaration matches 'body'"
+    assert expected in capsys.readouterr().err
+    assert header.read_text() == "previous header"
+
+
+def test_template_hook_returning_function_pointer(program, tmp_path: Path) -> None:
+    program.functions[3]["Flags"] = 0x20
+    source, header = tmp_path / "hooks.re.c", tmp_path / "api.h"
+    source.write_text("static inline int (*(@body)(int a[static 2]))(double) { return 0; }")
+    assert recr.main(["--template", str(tmp_path / "input"), "input@saved.gpr",
+                      str(source), "body", "-o", str(header)]) == 0
+    assert "extern int (*(body)(int a[static 2]))(double);" in header.read_text()
+    subprocess.run(["gcc", "-Werror", "-x", "c", "-fsyntax-only", "-"], text=True, check=True,
+                   cwd=tmp_path, input='#include "api.h"\nint call(int *a) { return body(a)(1.0); }')
+
+
+@pytest.mark.parametrize("text", [
+    "int helper(int @body(void));", "typedef int @body(void);", "int @body;", "int before@body;",
+    "int helper(void) { return @body(); }",
+])
+def test_unrelated_markers_reach_compiler(program, tmp_path: Path, capsys, text: str) -> None:
+    program.functions[3]["Flags"] = 0x20
+    out, receipt = tmp_path / "out", tmp_path / "receipt"
+    out.write_bytes(b"previous")
+    receipt.write_bytes(b"receipt")
+    assert _build(tmp_path, text) == 1
+    error = capsys.readouterr().err
+    assert "stray '@' in program" in error and text in error
+    assert "missing-prototype" not in error
+    assert (tmp_path / "hooks.re.c").read_text() == text
+    assert (out.read_bytes(), receipt.read_bytes()) == (b"previous", b"receipt")
+
+
 def test_missing_hook_grouped_declarations(program, tmp_path: Path, capsys) -> None:
     program.functions[3]["Flags"] = program.functions[4]["Flags"] = 0x20
     source = """

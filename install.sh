@@ -134,7 +134,7 @@ check_setup() {
         die "Expected JDK 25 in $JAVA_HOME"
     nasm_supported || die "NASM 2.16.02 or newer is required"
     python -m pip check
-    python -c 'import capstone, elftools, pytest, unicorn, yaml'
+    python -c 'import capstone, elftools, pytest, tree_sitter, tree_sitter_c, unicorn, yaml'
     printf 'Zig '
     zig version
     echo 'Checking native ELF, i386, RV32, Cortex-M3 and PowerPC toolchains'

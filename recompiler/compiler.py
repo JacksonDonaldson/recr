@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from dataclasses import dataclass, field
+from itertools import groupby
 import json
 import os
 from pathlib import Path
@@ -12,22 +12,11 @@ import shlex
 import subprocess
 import sys
 
+from recompiler.c_source import Edit, HOOK_PREFIX, apply_edits, hook_declarations, rewrite_hooks, source_prototypes
 from recompiler.compiler_diagnostics import source_diagnostics
 from recompiler.target import Target
 
 
-HOOK_PREFIX = "__recr_hook_"
-_C_TOKENS = re.compile(
-    r'/\*.*?\*/|//[^\n]*(?:(?<=\\)\n[^\n]*)*|"(?:\\[\s\S]|[^"\\])*"|'
-    r"'(?:\\[\s\S]|[^'\\])*'|@(?P<force>@)?(?P<hook>[A-Za-z_][A-Za-z_0-9]*)",
-    re.DOTALL,
-)
-_ACTIVE_TOKENS = re.compile(_C_TOKENS.pattern + r"|^[ \t]*#(?:\\\n|[^\n])*", re.DOTALL | re.MULTILINE)
-_HOOK_TOKENS = re.compile(
-    _ACTIVE_TOKENS.pattern + rf"|\b{HOOK_PREFIX}(?P<original>[A-Za-z_]\w*)\b|[{{}};]",
-    re.DOTALL | re.MULTILINE,
-)
-_DECLARATION_TOKENS = re.compile(_C_TOKENS.pattern + r"|[(),=]|\b(?:extern|static|inline)\b", re.DOTALL)
 _STRICT_PROTOTYPES = '#pragma GCC diagnostic push\n#pragma GCC diagnostic error "-Wstrict-prototypes"\n'
 _DIAGNOSTIC = re.compile(
     r"^(?P<file>.+?):\d+(?::\d+)?: (?P<kind>error|warning|note): (?P<message>.*)$"
@@ -58,129 +47,74 @@ class CompilerError(ValueError):
         _report_output(self.result)
 
 
-def rewrite_hooks(source: str, *, template: bool = False) -> tuple[str, tuple[str, ...], frozenset[str]]:
-    """Resolve markers in active C, or gather names only for an unpreprocessed template."""
-    hooks: dict[str, None] = {}
-    forced: set[str] = set()
-
-    def replace(match: re.Match[str]) -> str:
-        name = match["hook"]
-        if name is None:
-            return match[0]
-        if not template and name in hooks and bool(match["force"]) != (name in forced):
-            raise ValueError(f"cannot mix @{name} and @@{name}. Use the same marker for every declaration and definition")
-        hooks[name] = None
-        if match["force"]:
-            forced.add(name)
-        return HOOK_PREFIX + name
-
-    tokens = _C_TOKENS if template else _ACTIVE_TOKENS
-    rewritten = tokens.sub(replace, source)
-    return rewritten, tuple(hooks), frozenset(forced)
-
-
-def _hook_declarators(
-    rewritten: str, missing: set[str],
-) -> Iterator[tuple[int, re.Match[str], list[str]]]:
-    """Locate file-scope hook declarations and definitions."""
-    depth = start = 0
-    originals = []
-    for match in _HOOK_TOKENS.finditer(rewritten):
-        token = match[0]
-        if token == "}":
-            depth -= 1
-        if depth == 0:
-            if match["original"] in missing:
-                originals.append(match["original"])
-            elif token in ("{", ";") and originals:
-                yield start, match, originals
-                originals = []
-            if token in (";", "}"):
-                start = match.end()
-            elif not originals and token.lstrip().startswith("#"):
-                # System macros can introduce line markers between the
-                # return type and the hook name. Keep the whole signature.
-                if not token.startswith("# ") or not rewritten[start:match.start()].strip():
-                    start = match.end()
-        if token == "{":
-            depth += 1
-
-
-def _source_prototype(signature: str, name: str) -> str | None:
-    """Keep one function declarator, dropping comments and definition-only specifiers."""
-    depth = copied = 0
-    parts = []
-    for match in _DECLARATION_TOKENS.finditer(signature):
-        token = match[0]
-        if token == "(":
-            depth += 1
-        elif token == ")":
-            depth -= 1
-        elif not depth and token in (",", "="):
-            # A grouped declaration or initializer could leak unrelated symbols.
-            return None
-        elif token.startswith("/") or (not depth and token in ("extern", "static", "inline")):
-            parts.extend((signature[copied:match.start()], " "))
-            copied = match.end()
-    parts.append(signature[copied:])
-    signature = "".join(parts).strip()
-    before, _, after = signature.partition(HOOK_PREFIX + name)
-    if depth or not before or not re.match(r"\s*\(\s*[^)\s]", after) or not signature.endswith(")"):
-        return None
-    return f"extern {before}{name}{after};"
-
-
-def source_prototypes(rewritten: str, missing: set[str]) -> dict[str, str]:
-    """Copy marked C prototypes into a header under the originals' names."""
-    declarations = {}
-    definitions = set()
-    for start, end, names in _hook_declarators(rewritten, missing):
-        if len(names) != 1:
-            continue
-        name, = names
-        if end[0] == "{":
-            if name in definitions:
-                raise ValueError(f"cannot choose between multiple definitions of @{name} before preprocessing")
-            definitions.add(name)
-        # A later definition may depend on symbols introduced after the forward declaration.
-        if name in declarations:
-            continue
-        signature = _source_prototype(rewritten[start:end.start()], name)
-        if signature:
-            declarations[name] = signature
-    if absent := missing - declarations.keys():
-        name = min(absent)
-        raise ValueError(f"cannot extract a C prototype for @{name}. Use a separate declaration and (void) for no parameters")
-    return declarations
-
-
-def _line_marker(source: str, position: int) -> str:
+def _line_marker(source: bytes, position: int, *, typedef: bool = False) -> bytes:
     """Resume a preprocessed translation unit at the original logical line."""
-    marker = source.rfind("\n# ", 0, position) + 1
-    match = re.match(r'# (\d+) ("(?:\\.|[^"\\])*")', source[marker:position])
+    marker = source.rfind(b"\n# ", 0, position) + 1
+    match = re.match(rb'# (\d+) ("(?:\\.|[^"\\])*")', source[marker:position])
     if not match:
-        return ""
-    line = int(match[1]) + source.count("\n", marker, position) - 1
-    return f'# {line} {match[2]}\n'
+        return b""
+    line = int(match[1]) + source.count(b"\n", marker, position) - 1
+    filename = match[2][1:-1]
+    if typedef:
+        # Give the typedef and function distinct diagnostic coordinates
+        # while letting GCC read the same source file for both excerpts.
+        directory, sep, name = filename.rpartition(b"/")
+        filename = directory + sep + b"./" + name
+    return b'# %d "%s"\n' % (line, filename)
 
 
-def _declare_originals(rewritten: str, missing: set[str], visibility: str) -> str:
-    """Let the C compiler derive an original's type from its hook declarator."""
-    parts = []
-    copied = 0
-    for start, match, names in _hook_declarators(rewritten, missing):
-        # Repeat just the declarator at file scope, after any local
-        # includes and typedefs. Let C check the prototype and definition.
-        signature = rewritten[start:match.start()]
-        parts.append(rewritten[copied:start])
-        copied = start if match[0] == "{" else match.end()
-        parts.append(
-            f"\n{_STRICT_PROTOTYPES}{_line_marker(rewritten, start)}{signature};\n#pragma GCC diagnostic pop\n"
-        )
-        parts.extend(f"extern __typeof__({HOOK_PREFIX}{name}) {name}{visibility};\n" for name in names)
-        parts.append(_line_marker(rewritten, copied))
-    parts.append(rewritten[copied:])
-    return "".join(parts)
+def _prepare_hooks(
+    rewritten: str, missing: set[str], visibility: str, arm_states: dict[str, str],
+) -> str:
+    """Apply per-function ARM modes and infer file-scope declarations for originals."""
+    if not missing and not arm_states:
+        return rewritten
+    source = rewritten.encode()
+    edits = []
+    declared = set()
+    definitions = set()
+    for _, group in groupby(hook_declarations(source, missing | arm_states.keys()), key=lambda hook: hook.declaration):
+        # One declaration can introduce several functions.
+        hooks = list(group)
+        hook = hooks[0]
+        start, end = hook.declaration.byte_range
+        mode = b""
+        if hook.body and hook.name in arm_states:
+            definitions.add(hook.name)
+            state = "thumb" if arm_states[hook.name] == "armv7a_thumb" else "arm"
+            mode = f'__attribute__((target("{state}")))\n'.encode()
+
+        names = [item.name for item in hooks if item.name in missing]
+        if not names:
+            if mode:
+                edits.append(Edit(start, start, b"\n" + mode + _line_marker(source, start)))
+            continue
+
+        declared.update(names)
+        stop = hook.body.start_byte if hook.body else end
+        marker = _line_marker(source, start)
+        prefix = b"\n" + _STRICT_PROTOTYPES.encode()
+        signature = source[start:stop]
+        if hook.body and (inline := hook.inline_type()):
+            # An inline definition, even an anonymous one, must introduce
+            # exactly one type shared by the forward declaration and the body.
+            alias = f"__recr_return_{hook.name}".encode()
+            prefix += _line_marker(source, inline.start_byte, typedef=True)
+            prefix += b"typedef " + source[inline.start_byte:inline.end_byte] + b" " + alias + b";\n"
+            signature = source[start:inline.start_byte] + alias + b" "
+            if inline.start_point.row != inline.end_point.row:
+                signature += b"\n" + _line_marker(source, inline.end_byte)
+            signature += source[inline.end_byte:stop]
+        prefix += mode + marker + signature + (b";" if hook.body else b"")
+        prefix += b"\n#pragma GCC diagnostic pop\n"
+        for name in names:
+            prefix += f"extern __typeof__({HOOK_PREFIX}{name}) {name}{visibility};\n".encode()
+        # Keep the user's parameter and local declarations in the same C scope.
+        replacement = mode + marker + signature if hook.body else _line_marker(source, stop)
+        edits.append(Edit(start, stop, prefix + replacement))
+    if absent := (missing - declared) | (arm_states.keys() - definitions):
+        raise ValueError(f"cannot identify a file-scope C hook for @{min(absent)}")
+    return apply_edits(source, edits)
 
 
 def _shadowed(stderr: str, header: Path, names: set[str], protected: set[str]) -> set[str]:
@@ -398,15 +332,7 @@ def compile_rec(
         rewritten, active, active_forced = _preprocess(source, text, header, stages, driver, target, report=False)
         if (active, active_forced) != (hooks, forced):
             raise ValueError(f"hook declarations changed during preprocessing of {source}")
-        if arm_states:
-            # Keep a single translation unit so that static helpers and globals are shared.
-            for start, match, names in reversed(list(_hook_declarators(rewritten, set(arm_states)))):
-                if match[0] == "{":
-                    mode = "thumb" if arm_states[names[0]] == "armv7a_thumb" else "arm"
-                    attribute = f'\n__attribute__((target("{mode}")))\n' + _line_marker(rewritten, start)
-                    rewritten = rewritten[:start] + attribute + rewritten[start:]
-        if missing := set(hooks) - declarations.keys():
-            rewritten = _declare_originals(rewritten, missing, visibility)
+        rewritten = _prepare_hooks(rewritten, set(hooks) - declarations.keys(), visibility, arm_states or {})
         translation_unit.write_text(rewritten, encoding="utf-8")
         result = _run_compiler(command, target)
         overridden = _shadowed(result.stderr, header, set(imported), protected) if result.returncode else set()

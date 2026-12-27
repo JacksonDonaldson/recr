@@ -41,7 +41,7 @@ tests, respectively.
 
 | Workload | Required tools |
 | --- | --- |
-| Python tests and CLIs | Python 3.10+, venv, pip, setuptools 77+ for the editable build, Capstone 6.0.0a11, pyelftools, PyYAML and pytest. The test extra also installs Unicorn 2 and Zig 0.17.1 from the ziglang wheel. See [pyproject.toml](../pyproject.toml) for version constraints. |
+| Python tests and CLIs | Python 3.10+, venv, pip, setuptools 77+ for the editable build, Capstone 6.0.0a11, pyelftools, PyYAML, tree-sitter, tree-sitter-c and pytest. The test extra also installs Unicorn 2 and Zig 0.17.1 from the ziglang wheel. See [pyproject.toml](../pyproject.toml) for version constraints. |
 | Native ELF and raw tests | GNU Make, GCC, glibc headers, GNU binutils including ELF32 support, and NASM 2.16.02 or newer. The x86-32 fixtures compile with `-m32`. The loader tests need GNU ld and glibc with RELR support. |
 | Headless exports | [Ghidra 12.2](https://github.com/NationalSecurityAgency/ghidra/releases/tag/Ghidra_12.2_build) and a full JDK 25, including `javac`. |
 | RV32 and RV64 | RISC-V GNU binutils for both XLENs, cross GCC, an RV64 glibc sysroot with development files and loader, and Zig for the static RV32 musl workload. |

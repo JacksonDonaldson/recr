@@ -9,6 +9,7 @@ import shutil
 import pytest
 
 from recompiler.compiler import CompilerError, compile_rec, discover_hooks
+from recompiler.c_source import rewrite_hooks, source_prototypes
 from recompiler.target import Target, X86_64
 
 
@@ -153,18 +154,99 @@ def test_multiline_range(tmp_path):
     assert re.search(r" @foo; }\n(?:\s*\| )? ~~~~\s*$", output, re.MULTILINE)
 
 
+@pytest.mark.parametrize("compiler", COMPILERS)
+@pytest.mark.parametrize("line, warning", [
+    ("enum State { off, on } (@state)(void) { int unused; return state(); }", "-Wunused-variable"),
+    ("int @state(int unused) { return 0; }", "-Wunused-parameter"),
+])
+def test_inferred_hook_preserves_locations(tmp_path, capsys, compiler, line, warning):
+    source = tmp_path / "hooks.re.c"
+    source.write_text(line + "\n")
+    compile_rec(source, line, ("state",), {}, [warning], compiler, tmp_path, X86_64)
+    _check_location(capsys.readouterr().err, line, 1, "unused", "warning")
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_inline_type_error_location(tmp_path, compiler):
+    line = "enum State { off, on = BAD } @foo(void) { return on; }"
+    source = tmp_path / "hooks.re.c"
+    source.write_text(line + "\n")
+    with pytest.raises(CompilerError) as exc:
+        compile_rec(source, line, ("foo",), {}, [], compiler, tmp_path, X86_64)
+    _check_location(str(exc.value), line, 1, "BAD", "error")
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_inferred_hook_scopes(tmp_path, compiler):
+    text = """
+        struct { int x; } @object(void) { return object(); }
+        union Result {
+            struct { int i; } nested;
+            double d;
+        } @result(void) { return result(); }
+        int (*(@select)(int i))(double) { return select(i); }
+        int @value(int value) { return value; }
+        int @local(void) { int local = 4; return local; }
+        int after(void);
+        int after(void) { return object().x + select(1)(0) + value(2) + local(); }
+    """
+    source = tmp_path / "hooks.re.c"
+    source.write_text(text)
+    hooks = ("object", "result", "select", "value", "local")
+    flags = ["-Werror", "-Wmissing-prototypes", "-Wnested-externs"]
+    compile_rec(source, text, hooks, {}, flags, compiler, tmp_path, X86_64)
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_inferred_hook_rejects_redeclared_parameter(tmp_path, compiler):
+    text = "int @foo(int a) { int a = 3; return a; }"
+    source = tmp_path / "hooks.re.c"
+    source.write_text(text)
+    with pytest.raises(CompilerError, match="redefinition|redeclared"):
+        compile_rec(source, text, ("foo",), {}, [], compiler, tmp_path, X86_64)
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_inferred_hook_type_specifiers(tmp_path, compiler):
+    text = """
+        __typeof__(1 + (int)sizeof(")")) @number(void) { return number(); }
+        _Complex double @value(void) { return value(); }
+        _Atomic(int) @counter(void) { return counter(); }
+        __complex__ double @answer(void) { return answer(); }
+        int @get(int * __attribute__((unused)) a) { return *a; }
+        long __attribute__((unused)) int @result(void) { return 1; }
+        #if defined(__BITINT_MAXWIDTH__)
+        unsigned _BitInt(8) @byte(void) { return 1; }
+        #endif
+    """
+    source = tmp_path / "hooks.re.c"
+    source.write_text(text)
+    hooks, _ = discover_hooks(source, text, [], compiler, tmp_path, X86_64)
+    compile_rec(source, text, hooks, {}, [], compiler, tmp_path, X86_64)
+    rewritten, names, _ = rewrite_hooks(text, template=True)
+    prototypes = source_prototypes(rewritten, set(names))
+    for line in text.splitlines():
+        if "@" in line:
+            signature = line.strip().split(" {")[0].replace("@", "")
+            assert f"extern {signature};" in prototypes.values()
+
+
 @pytest.mark.skipif(not shutil.which("arm-none-eabi-gcc"), reason="needs ARM GCC")
-def test_mixed_arm_attribute_preserves_locations(tmp_path, capsys):
-    line = "int @foo(void) { int unused; return 7; }"
+@pytest.mark.parametrize("line, declarations", [
+    ("int @foo(void) { int unused; return 7; }", {"foo": "extern int foo(void);"}),
+    ("enum State { off, on } (@foo)(void) { int unused; return foo(); }", {}),
+])
+def test_mixed_arm_attribute_preserves_locations(tmp_path, capsys, line, declarations):
     text = line + "\n/* unrelated line */\n"
     source = tmp_path / "hooks.re.c"
     source.write_text(text)
     target = Target("armv7a", "EM_ARM", 32, arm_mixed=True)
     compile_rec(
-        source, text, ("foo",), {"foo": "extern int foo(void);"}, ["-Wunused-variable"], target.compiler,
+        source, text, ("foo",), declarations, ["-Wunused-variable"], target.compiler,
         tmp_path, target, arm_states={"foo": "armv7a_thumb"},
     )
     _check_location(capsys.readouterr().err, line, 1, "unused", "warning")
+    assert '__attribute__((target("thumb")))' in (tmp_path / "extension.i").read_text()
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)

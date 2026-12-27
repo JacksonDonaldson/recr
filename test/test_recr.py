@@ -796,6 +796,54 @@ def test_hook_syntax_preserves_comments_and_literals():
     assert forced == {"target"}
 
 
+@pytest.mark.parametrize("template", [False, True])
+def test_only_function_declarations_register_hooks(template):
+    untouched = (
+        '/* @@ignored */ const char *text = "@target";\n'
+        'int prefix@target, @target, @@variable;\n'
+        'int (*@callback)(void); typedef int @signature(void);\n'
+        'int helper(int @parameter(void)) { int @local; return @other(); }\n'
+    )
+    source = untouched + 'int (@target)(void); int @target(void) { return 1; }\n'
+    rewritten, names, forced = rewrite_hooks(source, template=template)
+    assert names == ("target",) and not forced
+    assert rewritten == untouched + 'int (__recr_hook_target)(void); int __recr_hook_target(void) { return 1; }\n'
+
+
+def test_only_references_to_declared_hooks_are_rewritten():
+    source = (
+        'int @foo(void);\n'
+        'int (*p)(void) = &@foo, (*q)(void) = @foo;\n'
+        'int @bar(int @foo) { int @foo = 0; return @foo() + @other(); }\n'
+    )
+    rewritten, names, forced = rewrite_hooks(source)
+    assert names == ("foo", "bar") and not forced
+    assert rewritten == (
+        'int __recr_hook_foo(void);\n'
+        'int (*p)(void) = &__recr_hook_foo, (*q)(void) = __recr_hook_foo;\n'
+        'int __recr_hook_bar(int @foo) { int @foo = 0; return __recr_hook_foo() + @other(); }\n'
+    )
+
+
+def test_hook_references_in_expressions_and_attributes():
+    source = (
+        'int @@foo(void); int @bar(void);\n'
+        '__typeof__(&@foo) p = &@foo;\n'
+        'int __attribute__((@foo)) x;\n'
+        'int __attribute__((@bar(1))) y;\n'
+        'int f(void) { for (; @foo;) return sizeof(@foo()); return @@bar(); }\n'
+    )
+    rewritten, names, forced = rewrite_hooks(source)
+    assert names == ("foo", "bar") and forced == {"foo"}
+    assert rewritten == (
+        'int __recr_hook_foo(void); int __recr_hook_bar(void);\n'
+        '__typeof__(&__recr_hook_foo) p = &__recr_hook_foo;\n'
+        'int __attribute__((@foo)) x;\n'
+        'int __attribute__((@bar(1))) y;\n'
+        'int f(void) { for (; __recr_hook_foo;) return sizeof(__recr_hook_foo()); return __recr_hook_bar(); }\n'
+    )
+
+
 @pytest.mark.parametrize("metadata", [
     "return-only", "no-entry-types", "empty-parameter-list", "unsupported-formal-return",
 ])

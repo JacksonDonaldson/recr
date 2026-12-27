@@ -11,7 +11,9 @@ once when its findings have different priorities. The ranking weighs the
 consequence of a successful run, the conditions needed to trigger it, and how
 far the reported reproduction went. Trigger frequency in real builds is unknown.
 
-**Addressed since the review** · #8, #9, #13, #15, #16, #17 (reference collection), #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #47, #52, #53, #54, #68, #69, #71 (compiler arguments), #74, #76, #78, #80, #81, #82, #91, #92, #94, #99, #101, #112, #118, #121, #122 and #137 (raw symbol queries).
+**Addressed since the review** · #8, #9, #13, #15, #16, #17 (reference collection), #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #47, #52, #53, #54, #68, #69, #71 (compiler arguments), #74, #76, #78, #80, #81, #82, #91, #92, #94, #99, #101, #112, #118, #121, #122, #128, #131 and #137 (raw symbol queries).
+Recr derives missing original types from the hook in scope, including
+inline enum definitions. Templates recognize parenthesized hook names.
 Saved labels use the decoded RAM address to find their data type across absolute and image-relative encodings.
 Recr reports the Ghidra project path when it cannot resolve a home directory.
 Raw inspection and template generation check for an existing export file
@@ -80,8 +82,6 @@ All P2 findings from this review have been addressed or closed.
 
 | Area | Findings |
 | --- | --- |
-| Error handling and diagnostics | #59 CUDA probe |
-| Compatibility and workarounds | #128 inline enum, #131 parenthesized name |
 | Optimization and specialized scaling cases | #105 missed tail savings, #82 permission scans, #126 reference descriptions, #130 Vulkan staging, #133 thunk chains, #137 address lookup |
 | Test infrastructure and accounting | #67 truncated results, #107 SDK path, #108 locale coverage, #113 sectionless baseline, #115 and #132 multiline usage events |
 
@@ -213,7 +213,7 @@ On both revisions, a raw x86-64 build with a 64-byte spare function and `int ext
 
 The same commit introduced a separate scaling problem. `_mapped_spans` restarts the sorted range walk for each segment (`recompiler/patchstream.py:49–54`). With one matching one-byte range per disjoint segment, 1,000, 2,000 and 4,000 segments took about 0.03, 0.10 and 0.40 CPU seconds on both revisions.
 
-### #59 · `66ba1b3` · A missing CUDA driver symbol interrupts optional backend detection
+### #59 · WONTFIX · `66ba1b3` · A missing CUDA driver symbol interrupts optional backend detection
 
 With `nvcc` discovery stubbed and a simulated driver providing `cuInit` and `cuDeviceGet` but no `cuDeviceComputeCapability`, `gpu.available()` raised `AttributeError` on both revisions. The architecture probe at `gpu/backend.py:53–65` runs before the handler for missing symbols in the compiled kernel library at lines 288–292. The parent had no such probe. No physical CUDA device was tested.
 

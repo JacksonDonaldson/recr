@@ -183,7 +183,10 @@ follows its thunk chain. Calls from the extension use the selected original.
 Use the same marker on every active declaration and definition of a hook.
 For example, `int @read_value(void);` conflicts with a definition of
 `int @@read_value(void)`. An ordinary call to `read_value()` still calls
-the original. Different hooks may use different markers.
+the original. To call the hook itself, use `@read_value()`. You can also
+take its address with `&@read_value`. Only a file-scope function declaration
+or definition registers a hook or selects forced mode. Recr leaves other
+markers, including those in variable names, for the compiler to diagnose.
 
 Builds, `--plan` and `--requirements` use the target C preprocessor to select
 hooks. Inactive branches, comments and unused macros contribute no hooks.
@@ -212,6 +215,9 @@ call, put a forward declaration like `int @min_int(int, int);` before
 the caller. Use `(void)` for functions with no parameters. If you also
 use `--template`, write the marked name directly in the source so that
 template extraction can find it without macro expansion.
+Parentheses around a hook name are allowed. When the hook defines
+its return type inline, the compiler derives the original function type
+from the hook itself.
 
 Check the ABI yourself when the prototype is missing. Recr still rejects
 unsupported Ghidra signatures. Compiler helpers that require a verified
@@ -1064,9 +1070,13 @@ later definition spells the signature differently. Keep declarations
 consistent across conditional branches.
 Keep one definition per inferred hook, even across `#if` branches.
 Make any required typedefs, tags and macros visible before including the
-header. Recr does not copy function bodies or local type definitions into
-it. Regenerate it after changing signatures or inputs. Use `--plan` to
-check C types, hook entry safety and placement.
+header. For an inline definition such as
+`enum State { off, on } @state(void)`, the template uses
+`extern enum State state(void);`. Give anonymous return types a tag or
+a separate typedef when generating a header. Recr does not copy function
+bodies or local type definitions into it. Regenerate it after changing
+signatures or inputs. Use `--plan` to check C types, hook entry safety
+and placement.
 
 ## Build plans
 

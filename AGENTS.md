@@ -126,6 +126,11 @@ Run the listed end-to-end targets with `make -C test <target>`.
   preprocessing. All active declarations and the definition of a hook must
   use the same marker. Recr compiles and links separately regardless of
   the compiler executable name. Template extraction still reads source directly.
+  Both paths use Tree-sitter C to locate file-scope hook declarators,
+  including parenthesized names and inline return types. Templates refer
+  to named aggregate and enum types by tag. Only function declarations
+  and definitions register hooks or select forced mode. Marked references
+  to declared hooks remain valid. Other markers pass through unchanged.
 - `.re.c` hooks marked `@@` can override fallthrough past the declared function
   extent, unresolved local flow, and heuristic pointer matches. After
   rejoining verified alignment gaps, recr can import a split Ghidra function

@@ -116,14 +116,18 @@ def _compiled_lines(
 ) -> tuple[dict[tuple[str, int], str], dict[tuple[str, int], int]]:
     """Follow line directives in the exact input given to the compiler."""
     file, number = "", 1
+    in_source = False
     lines = {}
     physical = {}
     for index, line in enumerate(unit.split("\n"), 1):
         if marker := _MARKER.match(line):
             file = re.sub(r'\\(["\\])', r'\1', marker[2])
+            # Retain separate column maps for the two spellings of a hook
+            # path when an inline type is emitted on its own.
+            in_source = str(Path(file)) == source
             number = int(marker[1])
             continue
-        if file == source or prefix in line:
+        if in_source or prefix in line:
             lines[file, number] = line
             physical[file, index] = number
         number += 1
@@ -164,7 +168,8 @@ def source_diagnostics(
         compiled = compiled_lines.get((file, row))
         if not compiled:
             return None
-        original = originals[row - 1] if file == str(source) and 1 <= row <= len(originals) else restore(compiled)
+        original = (originals[row - 1] if Path(file) == source and 1 <= row <= len(originals)
+                    else restore(compiled))
         return original.expandtabs(tabstop), _columns(compiled, original, encoded, clang, tabstop, byte_columns)
 
     def fixit(match: re.Match[str]) -> str:
@@ -180,7 +185,7 @@ def source_diagnostics(
             if offset < 0:
                 return match[0]
             points.append(f"{row}:{offset + 1}")
-        return f'fix-it:"{path}":{{{points[0]}-{points[1]}}}:{restore(replacement)}'
+        return f'fix-it:"{Path(path)}":{{{points[0]}-{points[1]}}}:{restore(replacement)}'
 
     file = ""
     row = 0
@@ -201,7 +206,7 @@ def source_diagnostics(
             position = f"{number}:{column}" if column else number
             if "static assertion failed" not in message:
                 message = restore(message)
-            lines[i] = f"{file}:{position}: {message}"
+            lines[i] = f"{Path(file)}:{position}: {message}"
             i += 1
             continue
 

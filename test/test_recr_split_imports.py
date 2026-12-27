@@ -189,12 +189,15 @@ def test_continued_comment_hides_hook(tmp_path: Path) -> None:
     assert main(["--plan", str(manifest), str(xml), str(source), "--codezipless"]) == 0
 
 
-@pytest.mark.parametrize("inactive", [
+@pytest.mark.parametrize("prefix", [
     "#if 0\nint @@helper(void);\n#endif\n",
     "// continued \\\nint @@helper(void);\n",
     "#define UNUSED int @@helper(void);\n",
+    "int @helper(void); int (*p)(void) = &@@helper;\n",
+    "int @helper(void); int caller(void) { return @@helper(); }\n",
+    "int @@helper;\n",
 ])
-def test_inactive_marker_cannot_force_split_hook(tmp_path: Path, capsys, inactive: str) -> None:
+def test_only_hook_declarations_can_force_split_hook(tmp_path: Path, capsys, prefix: str) -> None:
     manifest, xml, source = _raw(tmp_path)
     out, receipt = tmp_path / "out", tmp_path / "receipt"
     args = [str(manifest), str(xml), str(source), "--codezipless", "-o", str(out), "-r", str(receipt)]
@@ -202,7 +205,7 @@ def test_inactive_marker_cannot_force_split_hook(tmp_path: Path, capsys, inactiv
     assert main(args) == 0
     assert out.read_bytes()[0x40] == 0xe9
     previous = out.read_bytes(), receipt.read_bytes()
-    source.write_text(inactive + "int @helper(void) { return 1; }\n")
+    source.write_text(prefix + "int @helper(void) { return 1; }\n")
     assert main(args) == 1
     assert "Use @@helper" in capsys.readouterr().err
     assert main([*args, "--hook-entry", "helper=0x1040"]) == 1
