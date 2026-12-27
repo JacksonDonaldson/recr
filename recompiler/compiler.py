@@ -12,6 +12,7 @@ import shlex
 import subprocess
 import sys
 
+from recompiler.compiler_diagnostics import source_diagnostics
 from recompiler.target import Target
 
 
@@ -402,17 +403,20 @@ def compile_rec(
             for start, match, names in reversed(list(_hook_declarators(rewritten, set(arm_states)))):
                 if match[0] == "{":
                     mode = "thumb" if arm_states[names[0]] == "armv7a_thumb" else "arm"
-                    attribute = f'\n__attribute__((target("{mode}"))) '
+                    attribute = f'\n__attribute__((target("{mode}")))\n' + _line_marker(rewritten, start)
                     rewritten = rewritten[:start] + attribute + rewritten[start:]
         if missing := set(hooks) - declarations.keys():
             rewritten = _declare_originals(rewritten, missing, visibility)
         translation_unit.write_text(rewritten, encoding="utf-8")
         result = _run_compiler(command, target)
-        if result.returncode == 0:
-            _report_output(result)
-            break
-        overridden = _shadowed(result.stderr, header, set(imported), protected)
+        overridden = _shadowed(result.stderr, header, set(imported), protected) if result.returncode else set()
         if not overridden:
+            result.stderr = source_diagnostics(
+                result.stderr, source, text, rewritten, HOOK_PREFIX, hooks, forced, stages.compile,
+            )
+            if result.returncode == 0:
+                _report_output(result)
+                break
             raise CompilerError(
                 f"failed to compile {source} for {target.isa} "
                 f"using {shlex.join(driver)} (exit status {result.returncode}).",

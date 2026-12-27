@@ -212,6 +212,8 @@ Run the listed end-to-end targets with `make -C test <target>`.
   When a Ghidra hook prototype is missing, recr enables `-Wmissing-prototype`
   by default and uses the source hook type to declare the original. Unsupported
   signatures remain errors. Other tool warnings are opt-in.
+  Compiler diagnostics show the original `@` and `@@` markers and map
+  locations on rewritten lines back to matching source tokens.
   Recr forwards compiler and linker diagnostics and supports `-Werror`.
 - Parsed SLEIGH tables are reused within a process and cached on disk across
   runs. `--cold-cache` starts a fresh process and bypasses the saved caches.

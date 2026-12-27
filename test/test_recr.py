@@ -893,10 +893,10 @@ def test_source_prototype_declares_original_for_other_hooks(input_image, tmp_pat
 
 
 @pytest.mark.parametrize(("code", "symbol"), [
-    pytest.param("long @min_int(int a, int b) { return a; }", "__recr_hook_min_int", id="return-type"),
-    pytest.param("int @min_int(unsigned a, int b) { return a; }", "__recr_hook_min_int", id="parameter-type"),
-    pytest.param("int @min_int(int a) { return a; }", "__recr_hook_min_int", id="parameter-count"),
-    pytest.param("int @min_int(int a, int b, ...) { return a; }", "__recr_hook_min_int", id="variadic"),
+    pytest.param("long @min_int(int a, int b) { return a; }", "@min_int", id="return-type"),
+    pytest.param("int @min_int(unsigned a, int b) { return a; }", "@min_int", id="parameter-type"),
+    pytest.param("int @min_int(int a) { return a; }", "@min_int", id="parameter-count"),
+    pytest.param("int @min_int(int a, int b, ...) { return a; }", "@min_int", id="variadic"),
     pytest.param("extern int min_int(unsigned a, int b);\n"
                  "int @min_int(int a, int b) { return min_int(a, b); }", "min_int", id="original-redeclaration"),
 ])
@@ -913,7 +913,7 @@ def test_recr_rejects_incompatible_prototypes(
 
     diagnostic = capsys.readouterr().err
     assert f"failed to compile {source} for x86_64" in diagnostic
-    assert re.search(rf"error: .*\b{symbol}\b", diagnostic)
+    assert re.search(rf"error: .*['‘]{symbol}['’]", diagnostic)
     assert output.read_bytes() == b"previous output"
     assert receipt.read_bytes() == b"previous receipt"
 
@@ -1169,7 +1169,7 @@ def test_recr_undefined_hook_type_warns_and_checks_prototype(
     else:
         if source_type == "uint64_t":
             assert f"failed to compile {source} for x86_64" in diagnostic
-            assert re.search(r"error: .*\b__recr_hook_min_int\b", diagnostic)
+            assert re.search(r"error: .*@min_int\b", diagnostic)
         assert (output.read_bytes(), receipt.read_bytes()) == (b"previous output", b"previous receipt")
 
 
@@ -1230,18 +1230,24 @@ def test_rec_still_requires_declarations_for_other_imports(tmp_path: Path) -> No
 def test_compiler_warnings_are_visible_and_can_fail_the_build(input_image, tmp_path, capsys):
     binary, export = input_image
     source, output, receipt = tmp_path / "warning.re.c", tmp_path / "output", tmp_path / "receipt"
-    source.write_text("int @min_int(int a, int b) { int unused; return a < b ? a : b; }\n")
+    line = "int @min_int(int a, int b) { int unused; return a < b ? a : b; }"
+    source.write_text(line + "\n")
+    column = line.index("unused") + 1
     args = [str(binary), str(export), str(source), "--cc", "gcc", "-o", str(output), "-r", str(receipt)]
 
     assert main([*args, "--", "-Wunused-variable"]) == 0
     warning = capsys.readouterr().err
-    assert re.search(rf"{re.escape(str(source))}:1:\d+: warning: .*\[-Wunused-variable\]", warning)
+    assert re.search(rf"{re.escape(str(source))}:1:{column}: warning: .*\[-Wunused-variable\]", warning)
+    assert "__recr_hook_" not in warning
+    assert f"| {line}\n      | {' ' * (column - 1)}^~~~~~" in warning
     previous_output, previous_receipt = output.read_bytes(), receipt.read_bytes()
 
     assert main([*args, "-Werror", "--", "-Wunused-variable"]) == 1
     error = capsys.readouterr().err
     assert f"recr: error: failed to compile {source} for x86_64 using gcc" in error
-    assert re.search(rf"{re.escape(str(source))}:1:\d+: error: .*\[-Werror=unused-variable\]", error)
+    assert re.search(rf"{re.escape(str(source))}:1:{column}: error: .*\[-Werror=unused-variable\]", error)
+    assert "__recr_hook_" not in error
+    assert f"| {line}\n      | {' ' * (column - 1)}^~~~~~" in error
     assert output.read_bytes() == previous_output
     assert receipt.read_bytes() == previous_receipt
 
