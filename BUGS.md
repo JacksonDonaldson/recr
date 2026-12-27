@@ -11,7 +11,9 @@ once when its findings have different priorities. The ranking weighs the
 consequence of a successful run, the conditions needed to trigger it, and how
 far the reported reproduction went. Trigger frequency in real builds is unknown.
 
-**Addressed since the review** · #8, #9, #13, #15, #16, #17 (reference collection), #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #47, #52, #53, #54, #68, #69, #71 (compiler arguments), #74, #76, #78, #80, #81, #82, #91, #92, #94, #99, #101, #112, #118, #121, #122, #126, #128, #130, #131 and #137.
+**Addressed since the review** · #8, #9, #13, #15, #16, #17 (reference collection), #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #47, #52, #53, #54, #68, #69, #71 (compiler arguments), #74, #76, #78, #80, #81, #82, #91, #92, #94, #99, #101, #112, #115, #118, #121, #122, #126, #128, #130, #131, #132 and #137.
+The usability gateway joins each event's `data:` lines before reading token
+counts and costs while forwarding each line unchanged.
 Vulkan resolves overlapping mappings once and uses binary search to find
 the spans that intersect each staging window.
 Recr derives missing original types from the hook in scope, including
@@ -90,7 +92,6 @@ All P2 findings from this review have been addressed or closed.
 | Area | Findings |
 | --- | --- |
 | Optimization and specialized scaling cases | #105 missed tail savings |
-| Test infrastructure and accounting | #107 SDK path, #115 and #132 multiline usage events |
 
 ## Findings
 
@@ -302,7 +303,7 @@ For three PPC32 leaf functions with `n` distinct `addi 3,3,i` instructions and a
 
 Two copies of `00f10100 00f10200 00f10300 0090 7047` saved eight bytes via a shared tail in a Cortex-M3 raw image. Adding `00f10400 0090 7047` reduced savings to zero on both revisions. `_find_tail_matches` groups all three by the final stack store and return, then stops extending when their preceding instructions differ (`optimizers/outliner.py:539–564`). It never tries the longer suffix shared by the first two. The parent did not support tail sharing.
 
-### #107 · `ab816c5` · Fedora’s RISC-V compiler command breaks when `$HOME` contains a space
+### #107 · WONTFIX · `ab816c5` · Fedora’s RISC-V compiler command breaks when `$HOME` contains a space
 
 After sourcing the export from `install.sh:70–80,116`, `RISCV64_CC` contains a bare path. The test runners split it into words (`test/check_setup.py:39`, `test/test_recr_riscv.py:29`, `test/e2e/run_e2e.py:258–269`). With an existing SDK linked under a temporary `test home/opt`, running `configure_riscv` and sourcing its export on both revisions made `test -x "$RISCV64_CC"` succeed, but `_check_executable` reported the truncated `…/test` path missing.
 

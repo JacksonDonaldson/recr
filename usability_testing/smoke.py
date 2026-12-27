@@ -69,7 +69,8 @@ def fake_model(
     ).encode())
 
 
-def test_gateway_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_gateway_usage(monkeypatch: pytest.MonkeyPatch, newline: bytes) -> None:
     stream = (
         b'data: {"usage": null}\n\n'
         b'data: {"usage": {"total_tokens": 12, "cost": 0.001}}\n\n'
@@ -77,22 +78,34 @@ def test_gateway_usage(monkeypatch: pytest.MonkeyPatch) -> None:
         b'data: {"usage": {"total_tokens": 18}}\n\n'
         b'data: [DONE]\n\n'
     )
+    multiline = (
+        b'data: {"usage":\n'
+        b': keep-alive\n'
+        b'data:{"total_tokens": 7, "cost": 0.25}}\n\n'
+        # A newline inside a number or a blank line between fragments invalidates the report.
+        b'data: {"usage": {"total_tokens": 1\n'
+        b'data:2}}\n\n'
+        b'data: {"usage":\n\n'
+        b'data: {"total_tokens": 99, "cost": 1}}\n\n'
+        b'data: [DONE]\n\n'
+    ).replace(b"\n", newline)
     body = b'{"usage": {"total_tokens": 7, "cost": 0}}'
     plain = Reply(body)
     plain.headers = {"Content-Type": "application/json"}
-    replies = iter([Reply(stream), plain, Reply(b"data: [DONE]\n\n")])
+    replies = iter([Reply(stream), Reply(multiline), plain, Reply(b"data: [DONE]\n\n")])
     monkeypatch.setattr(gateway, "urlopen", lambda request, timeout: next(replies))
     requests = []
     with gateway.gateway("model", "test-only", requests) as (port, token):
-        for expected in (stream, body, b"data: [DONE]\n\n"):
+        for expected in (stream, multiline, body, b"data: [DONE]\n\n"):
             request = Request(
                 f"http://127.0.0.1:{port}/api/v1/chat/completions", b'{"model":"model"}',
                 {"Authorization": f"Bearer {token}"},
             )
             with urlopen(request) as response:
                 assert response.read() == expected
-    assert [request.total_tokens for request in requests] == [18, 7, None]
-    assert [request.cost for request in requests] == [Decimal("0.002"), 0, None]
+    assert [(request.total_tokens, request.cost) for request in requests] == [
+        (18, Decimal("0.002")), (7, Decimal("0.25")), (7, 0), (None, None),
+    ]
 
 
 @pytest.mark.parametrize("goals", [

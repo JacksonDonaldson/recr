@@ -83,10 +83,14 @@ def gateway(model: str, key: str, requests: list[RequestUsage]) -> Iterator[tupl
                 self.send_header("Content-Type", response.headers["Content-Type"])
                 self.end_headers()
                 if response.headers["Content-Type"].startswith("text/event-stream"):
+                    event_data: list[bytes] = []
                     for line in response:
-                        if line.startswith(b"data:"):
-                            usage.observe(line[5:])
                         self.wfile.write(line)
+                        if line.startswith(b"data:"):
+                            event_data.append(line[5:].removeprefix(b" ").rstrip(b"\r\n"))
+                        elif line in (b"\n", b"\r\n") and event_data:
+                            usage.observe(b"\n".join(event_data))
+                            event_data.clear()
                 else:
                     body = response.read()
                     usage.observe(body)
