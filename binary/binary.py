@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from bisect import bisect_left
 from collections.abc import Iterable
 from dataclasses import dataclass
+from functools import cached_property
+from itertools import accumulate
 from pathlib import Path
 
 from binary.permissions import PermissionRange
@@ -42,10 +45,27 @@ class LoaderMetadata:
     targets: frozenset[int]
     ranges: tuple[tuple[int, int], ...]
 
+    @cached_property
+    def _sorted_targets(self) -> tuple[int, ...]:
+        return tuple(sorted(self.targets))
+
+    @cached_property
+    def _range_index(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        ranges = sorted(self.ranges)
+        starts = tuple(lo for lo, _ in ranges)
+        # Nested ranges can end before an earlier range that still overlaps.
+        furthest_ends = tuple(accumulate((hi for _, hi in ranges), max))
+        return starts, furthest_ends
+
     def protects(self, start: int, end: int) -> bool:
-        return any(start <= target < end for target in self.targets) or any(
-            lo < end and start < hi for lo, hi in self.ranges
-        )
+        targets = self._sorted_targets
+        index = bisect_left(targets, start)
+        if index < len(targets) and targets[index] < end:
+            return True
+
+        starts, furthest_ends = self._range_index
+        count = bisect_left(starts, end)
+        return count > 0 and start < furthest_ends[count - 1]
 
 
 class Binary(ABC):

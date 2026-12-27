@@ -5,6 +5,7 @@ from pathlib import Path
 from struct import pack_into, unpack_from
 
 import pytest
+import yaml
 
 import codezip
 from binary.binary import Binary
@@ -210,6 +211,36 @@ def test_codezip_protects_windows_loader_entries(tmp_path: Path, pe_bytes: bytea
     expected = bytearray(pe_bytes)
     expected[0x270:0x276] = b"\xff" * 6
     assert output.read_bytes() == expected
+
+
+def test_codezip_runtime_range_boundary(tmp_path: Path, pe_bytes: bytearray, capsys) -> None:
+    original = write_image(tmp_path, pe_bytes)
+    export = tmp_path / "input.yaml"
+    output = tmp_path / "output.exe"
+    receipt = tmp_path / "receipt.yaml"
+    address = BASE + 0x1070
+    export.write_text(yaml.safe_dump({"isa": "x86_64", "functions": {
+        "candidate": dict(start_address=address, length=6, file_offset=-1),
+    }}))
+    args = [str(original), str(export), "-o", str(output), "-r", str(receipt)]
+    for end in (0x1070, 0x1071):
+        pack_into("<II", pe_bytes, 0x440, 0x106f, end)
+        original.write_bytes(pe_bytes)
+        assert codezip.main(args) == 0
+        expected = bytearray(pe_bytes)
+        freed = []
+        if end == 0x1070:
+            expected[0x270:0x276] = b"\xff" * 6
+            freed.append({"address": address, "length": 6, "permissions": "rx"})
+        assert output.read_bytes() == expected
+        assert yaml.safe_load(receipt.read_text()) == {"freed": freed}
+
+    previous = output.read_bytes(), receipt.read_bytes()
+    pack_into("<I", pe_bytes, 0x444, 0x106f)
+    original.write_bytes(pe_bytes)
+    assert codezip.main(args) == 1
+    assert "invalid exception entry at function RVA 0x106f" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == previous
 
 
 @pytest.mark.parametrize(("directory", "offset", "value", "message"), [

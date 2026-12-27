@@ -11,7 +11,7 @@ once when its findings have different priorities. The ranking weighs the
 consequence of a successful run, the conditions needed to trigger it, and how
 far the reported reproduction went. Trigger frequency in real builds is unknown.
 
-**Addressed since the review** · #9, #13, #15, #16, #17 (reference collection), #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #52, #53, #54, #71 (compiler arguments), #74, #78, #81, #82, #91, #92, #99, #101 and #118.
+**Addressed since the review** · #9, #13, #15, #16, #17 (reference collection), #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #52, #53, #54, #69, #71 (compiler arguments), #74, #78, #81, #82, #91, #92, #99, #101 and #118.
 PowerPC accepts both hint values on `lwarx` and, on PPC64, `ldarx`.
 Template headers preserve import declaration order and append missing hook
 prototypes in source order.
@@ -62,7 +62,7 @@ All P1 findings from this review have been addressed.
 | Findings | Reason |
 | --- | --- |
 | #122 parameter warnings | Valid builds can fail, including under `-Werror`. |
-| #47 preservation scan, #69 loader checks, #94 replacement checks, #112 RISC-V targets | Quadratic work can affect large builds. Profile representative inputs before choosing the order within this group. |
+| #47 preservation scan, #94 replacement checks, #112 RISC-V targets | Quadratic work can affect large builds. Profile representative inputs before choosing the order within this group. |
 | #8 sample export, #30 mutation sampling | Test runs can use stale metadata, fail on spaced paths or hang. |
 
 ### P3 · Backlog
@@ -214,9 +214,12 @@ For one case, `_host_comparable` accepted the little-endian signed words `[0, 0,
 
 With one x86-64 RET at `0x1000`, `run_pipeline(..., report_space=True)` reported one reclaimed byte on both revisions. Adding `in_memory_receipt={}` returned success with the same byte in the receipt and empty stderr. The library path returns at `codezip.py:563–566` before the reporting branch at lines 587–600.
 
-### #69 · `56e342f` · Loader metadata checks scale quadratically
+### #69 · `56e342f` · Loader metadata checks scale quadratically · Fixed
 
-Codezip calls `LoaderMetadata.protects` for each function (`codezip.py:279–282`). A miss scans every loader target and range (`binary/binary.py:45–48`). Checking one-byte functions at `4*i+2` against targets at `4*i` with no protected ranges took about 0.022, 0.087 and 0.35 CPU seconds for 1,000, 2,000 and 4,000 of each on both revisions. These timings isolate the lookup.
+`LoaderMetadata.protects` previously scanned all targets and ranges for each
+miss. It now caches sorted targets and range starts, along with the furthest
+end reached through each range. Two binary searches suffice even when ranges
+overlap or nest. The original targets and ranges remain available to callers.
 
 ### #71 · `c1a424b` · CFG compilation loses include paths and PE tests miss dropped checksums
 
