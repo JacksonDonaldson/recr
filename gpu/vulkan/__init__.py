@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from array import array
+from bisect import bisect_right
 from collections.abc import Iterator
+from dataclasses import dataclass
+from heapq import heappop, heappush
+from operator import attrgetter
 from struct import Struct
 
 from gpu.backend import BackendError, Segment
@@ -11,6 +15,39 @@ from gpu.vulkan.runtime import Resident, library
 
 _HIT = Struct("<QQ")
 _MASK = (1 << 32) - 1
+_SPAN_END = attrgetter("end")
+
+
+@dataclass(frozen=True, slots=True)
+class _Span:
+    start: int
+    end: int
+    segment: Segment
+
+
+def _mapped_spans(segments: list[Segment]) -> Iterator[_Span]:
+    """Sweep mapping boundaries, yielding disjoint spans in address order."""
+    starts: dict[int, list[int]] = {}
+    for index, segment in enumerate(segments):
+        if segment.memory_size > 0:
+            starts.setdefault(segment.virtual_address, []).append(index)
+            starts.setdefault(segment.virtual_address + segment.memory_size, [])
+
+    # File order wins, including zero-filled tails. Expired mappings hidden
+    # by an earlier one can stay in the heap until they reach the top.
+    active: list[tuple[int, int]] = []
+    owner = None
+    start = 0
+    for address in sorted(starts):
+        for index in starts[address]:
+            heappush(active, (index, address + segments[index].memory_size))
+        while active and active[0][1] <= address:
+            heappop(active)
+        winner = segments[active[0][0]] if active else None
+        if winner is not owner:
+            if owner is not None:
+                yield _Span(start, address, owner)
+            start, owner = address, winner
 
 
 class Device:
@@ -20,17 +57,17 @@ class Device:
         self._runtime = library()
         self._tables = Resident(tables) if tables is not None else None
         self._image = image
-        self._segments = tuple(segments)
+        self._spans = tuple(_mapped_spans(segments)) if segments else None
         self._targets: Resident | None = None
         self._cached: tuple[int, int, Resident] | None = None
 
     def close(self) -> None:
         self._cached = self._targets = self._tables = None
         self._image = b""
-        self._segments = ()
+        self._spans = None
 
     def _window(self, start: int, size: int) -> tuple[Resident, int]:
-        if not self._segments:
+        if self._spans is None:
             raise BackendError("Vulkan image is closed")
         # Each part is word-aligned, with up to 14 bytes of lookahead for
         # an x86 instruction and a final word for unaligned shader loads.
@@ -38,14 +75,16 @@ class Device:
         if self._cached is not None and self._cached[:2] == (start, size):
             return self._cached[2], stride
         window = bytearray(2 * stride)
-        # Earlier segments win, including their zero-filled tails. Validity
-        # distinguishes those tails from gaps, even across adjacent segments.
-        for segment in reversed(self._segments):
+        end = start + size + 14
+        first = bisect_right(self._spans, start, key=_SPAN_END)
+        for index in range(first, len(self._spans)):
+            span = self._spans[index]
+            if span.start >= end:
+                break
+            segment = span.segment
             base = segment.virtual_address
-            lo = max(start, base)
-            hi = min(start + size + 14, base + segment.memory_size)
-            if hi <= lo:
-                continue
+            lo = max(start, span.start)
+            hi = min(end, span.end)
             offset = segment.file_offset + lo - base
             length = min(hi - lo, max(0, segment.file_size - (lo - base)))
             data = self._image[offset:offset + length]
