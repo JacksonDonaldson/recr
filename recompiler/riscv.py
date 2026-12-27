@@ -101,6 +101,9 @@ def _upper(value: int, xlen: int) -> tuple[int, int]:
 
 
 def _encode_upper(word: int, value: int, xlen: int, *, absolute: bool = False) -> tuple[int, int]:
+    # RV64 LUI sign-extends its result. Keep displacements and overflowing sums unwrapped.
+    if absolute and xlen == 64 and 0 <= value < 1 << 64:
+        value = sign_extend(value, 64)
     high, low = _upper(value, xlen)
     label = "Rounded LUI immediate" if absolute else "Rounded AUIPC displacement"
     return UPPER.encode(word, high, label=label), low

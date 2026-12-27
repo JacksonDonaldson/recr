@@ -661,6 +661,48 @@ def test_recr_invalidates_raw_compaction_when_switch_case_is_added(
     assert json.loads(capsys.readouterr().err.splitlines()[-1]) == {}
 
 
+@pytest.mark.parametrize(("address", "operand", "expected"), [
+    pytest.param(0xffffffffffffe000, "data", "37 e5 ff ff 13 05 05 00", id="unsigned"),
+    pytest.param(0, "data-8192", "37 e5 ff ff 13 05 05 00", id="signed"),
+    pytest.param(0xffffffff7ffff800, "data", "37 05 00 80 13 05 05 80", id="lowest"),
+    pytest.param(0xffffffffffffffff, "data", "37 05 00 00 13 05 f5 ff", id="round-to-zero"),
+    pytest.param(0xffffffff7ffff7ff, "data", None, id="below-range"),
+    pytest.param(0xffffffffffffffff, "data+1", None, id="overflow"),
+    pytest.param(0xffffffffffffe000, None, None, id="pc-relative"),
+])
+def test_recr_rv64_high_addresses(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], address: int, operand: str | None, expected: str | None,
+) -> None:
+    image, manifest, source = (tmp_path / name for name in ("image.bin", "raw.yaml", "extension.re.c"))
+    output, receipt = tmp_path / "output", tmp_path / "receipt"
+    image.write_bytes(bytes(8))
+    manifest.write_text(yaml.safe_dump({
+        "binary": image.name, "isa": "riscv64", "riscv": {"march": "rv64i", "abi": "lp64"},
+        "regions": [dict(start_address=0x400000, file_offset=0, length=8, permissions="rx")],
+        "freed": [dict(address=0x400000, length=8, permissions="rx")],
+        "symbols": {"data": dict(address=address)},
+    }))
+    if operand is None:
+        source.write_text('__asm__("auipc a0,%pcrel_hi(data)");\n')
+    else:
+        source.write_text(f'__asm__("lui a0,%hi({operand}); addi a0,a0,%lo({operand})");\n')
+    output.write_bytes(b"previous output")
+    receipt.write_bytes(b"previous receipt")
+    result = main([
+        str(manifest), str(source), "--cc", shlex.join(RISCV64_CC), "--codezipless",
+        "-o", str(output), "-r", str(receipt),
+    ])
+    diagnostic = capsys.readouterr().err
+    if expected is not None:
+        assert result == 0, diagnostic
+        assert output.read_bytes() == bytes.fromhex(expected)
+    else:
+        assert result == 1
+        assert ("Rounded AUIPC displacement" if operand is None else "Rounded LUI immediate") in diagnostic
+        assert output.read_bytes() == b"previous output"
+        assert receipt.read_bytes() == b"previous receipt"
+
+
 def test_recr_checks_fixed_riscv_hi20_before_compaction(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:

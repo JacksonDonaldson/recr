@@ -11,7 +11,7 @@ once when its findings have different priorities. The ranking weighs the
 consequence of a successful run, the conditions needed to trigger it, and how
 far the reported reproduction went. Trigger frequency in real builds is unknown.
 
-**Addressed since the review** · #9, #13, #15, #16, #18, #19, #21, #24, #27, #29, #35, #40, #42, #44, #52, #54, #71 (compiler arguments), #78, #81, #82, #91 and #92.
+**Addressed since the review** · #9, #13, #15, #16, #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #52, #54, #71 (compiler arguments), #78, #81, #82, #91 and #92.
 The end-to-end runner verifies the SHA-256 of cached Ghidra XML before reuse.
 Ghidra functions with mismatched entries are skipped with a warning.
 Split sizes include all fragments and exclude gaps. Unsupported XML encodings
@@ -28,7 +28,8 @@ Recr discovers hooks after preprocessing
 and rejects conflicting active markers for the same name. XML imports and
 hooks use the entry's formal prototype and honor explicit non-root typedefs
 that share a Ghidra scalar name. Raw RISC-V targets distinguish compressed
-extensions from names such as `zicsr`.
+extensions from names such as `zicsr`. RV64 absolute `HI20` relocations
+accept high addresses representable by a sign-extended LUI and a signed low immediate.
 The uplifter sorts fallthrough targets once and uses binary search to check
 each function extent.
 Codezip validates the selected decoder
@@ -54,9 +55,9 @@ All P1 findings from this review have been addressed.
 | Findings | Reason |
 | --- | --- |
 | #101 failed outline matches | Highest performance priority. The cubic search took about 3.9 CPU seconds for three functions with 160 additions each, up from under 3 ms in the parent, with no savings. |
-| #100 optimized audit, #138 prototype tests | These checks can accept invalid results or exercise the wrong input. Tighten #138 alongside the prototype work in P1. |
+| #100 optimized audit | Running Python with `-O` disables the output comparison. |
 | #39 YAML merges, #53 artificial switch labels | Metadata errors with no demonstrated incorrect rewrite. |
-| #41 RV64 relocation, #74 Zig name, #99 PowerPC hints, #118 template order, #122 parameter warnings | Valid builds or generated headers can fail, including under `-Werror`. |
+| #74 Zig name, #99 PowerPC hints, #118 template order, #122 parameter warnings | Valid builds or generated headers can fail, including under `-Werror`. |
 | #17 reference collection, #47 preservation scan, #69 loader checks, #94 replacement checks, #112 RISC-V targets | Quadratic work can affect large builds. Profile representative inputs before choosing the order within this group. |
 | #8 sample export, #30 mutation sampling | Test runs can use stale metadata, fail on spaced paths or hang. |
 
@@ -340,6 +341,6 @@ Given a raw manifest with `calc@8` at `0x1010` and `read.xml` at `0x1015`, `--in
 
 Exact address queries also rescan all exported names per query (`recompiler/inspection.py:104–119`). With one name and declaration per address and one query for each, `select_entries` took about 0.019, 0.075 and 0.30 CPU seconds for 1,000, 2,000 and 4,000 addresses on both revisions. The synthetic probe timed selection alone and returned one entry per query.
 
-### #138 · `5f48eb8` · The incompatible-prototype test accepts unrelated compiler errors
+### #138 · WONTFIX · `5f48eb8` · The incompatible-prototype test accepts unrelated compiler errors
 
 `test_recr_rejects_incompatible_prototypes` now accepts any compiler error naming the symbol alongside the compile-or-link failure message (`test/test_recr.py:853–857`). A temporary harness simulated the failed driver call, left both output files untouched and supplied real GCC diagnostics. The parent and HEAD both accepted a conflicting return type. Only HEAD also passed when the diagnostic said `__recr_hook_min_int` was undeclared, which does not establish a type conflict. The undefined-type test uses the same relaxed check at `test/test_recr.py:1110–1115`.
