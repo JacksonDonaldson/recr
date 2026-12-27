@@ -87,6 +87,8 @@ def test_lr_must_be_dead_on_every_path(tmp_path, suffix, safe):
     uplifter.uplift_function(function, require_terminator=True)
     block = function.basic_blocks[0]
     assert uplifter.isa.can_outline_region(function, block, block.instructions, 1, 6) == safe
+    ends = uplifter.isa.contiguous_outline_ends(block)
+    assert [item.address in ends for item in block.instructions[1:7]] == [safe] * 6
 
 
 def _run_subset_sites(tmp_path, sites):
@@ -107,9 +109,11 @@ def _run_subset_sites(tmp_path, sites):
 
 
 @pytest.mark.parametrize("usable", [0, 1])
-def test_live_lr_skips_subset_search(tmp_path, monkeypatch, usable):
+@pytest.mark.parametrize("suffix", ["blr", "b 1f\n1: blr", "beq 1f\nmtlr 0\n1: blr"],
+                         ids=["local", "successor", "one-live-path"])
+def test_live_lr_skips_subset_search(tmp_path, monkeypatch, usable, suffix):
     body = "\n".join(f"addi 3,3,{i}" for i in range(1, 161))
-    leaf = assemble(tmp_path, "ppc32", f"{body}\nblr")
+    leaf = assemble(tmp_path, "ppc32", f"{body}\n{suffix}")
     saved = assemble(tmp_path, "ppc32", f"mflr 0\n{body}\nmtlr 0\nblr")
     sites = [leaf] * (3 - usable) + [saved] * usable
 
@@ -171,9 +175,14 @@ def test_calls_and_barriers_around_window(tmp_path, prefix, suffix, safe):
     uplifter = Uplifter("ppc32", Image(raw))
     function = Function("site", 0, BASE, len(raw))
     uplifter.uplift_function(function, require_terminator=True)
-    block = function.basic_blocks[0]
-    start = len(save.splitlines()) + len(prefix.splitlines())
+    # A local BL target can split the prologue before the window.
+    address = BASE + 4 * (len(save.splitlines()) + len(prefix.splitlines()))
+    block, start = next(
+        (b, i) for b in function.basic_blocks for i, item in enumerate(b.instructions)
+        if item.address == address
+    )
     assert uplifter.isa.can_outline_region(function, block, block.instructions, start, 6) == safe
+    assert (block.instructions[start + 5].address in uplifter.isa.contiguous_outline_ends(block)) is safe
 
 
 @pytest.mark.parametrize("name", TARGETS)

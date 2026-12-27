@@ -9,7 +9,8 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, AbstractSet, ClassVar, Iterable, Iterator, Sequence
+from functools import cache
+from typing import TYPE_CHECKING, AbstractSet, Callable, ClassVar, Iterable, Iterator, Sequence
 
 from ir import Address, AddressKind, Instruction, InstructionType, JumpRange
 
@@ -215,7 +216,15 @@ class ISA(ABC):
         Return None for ordinary compaction. Raise ValueError if a required
         jump cannot leave any reusable space before the suffix.
         """
+        if self._needs_outline_skip(function, resume):
+            return self._encode_outline_skip(address, resume)
         return None
+
+    def _needs_outline_skip(self, function: "Function", resume: int) -> bool:
+        return False
+
+    def _encode_outline_skip(self, address: int, resume: int) -> Instruction:
+        raise ValueError(f"outline jumps are disabled for {self.name}")
 
     def uses_red_zone(self, function: "Function") -> bool:
         """Return whether ``function`` accesses memory below the stack pointer."""
@@ -283,3 +292,18 @@ class ISA(ABC):
     def ret_instruction_length(self) -> int:
         """Return the length of the return emitted at an outline target site."""
         raise ValueError(f"outlining is disabled for {self.name}")
+
+
+def indexed_outline_skip(isa: ISA, function: "Function") -> Callable[[int, int], Instruction | None]:
+    """Cache suffix scans, never jump encodings, for an unchanged function."""
+    if getattr(isa.make_outline_skip, "__func__", None) is not ISA.make_outline_skip:
+        return lambda address, resume: isa.make_outline_skip(function, address, resume)
+
+    @cache
+    def needed(resume: int) -> bool:
+        return isa._needs_outline_skip(function, resume)
+
+    def encode(address: int, resume: int) -> Instruction | None:
+        return isa._encode_outline_skip(address, resume) if needed(resume) else None
+
+    return encode

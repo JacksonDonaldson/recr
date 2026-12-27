@@ -212,6 +212,7 @@ def test_link_proof(isa, suffix, allowed):
     Uplifter(isa.name, image).uplift_function(fn)
     bb = fn.basic_blocks[0]
     assert isa.can_outline_region(fn, bb, bb.instructions, 0, 1) == allowed
+    assert (BASE in isa.contiguous_outline_ends(bb)) is allowed
 
 
 def test_outline_operands(isa):

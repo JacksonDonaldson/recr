@@ -85,6 +85,8 @@ def test_thumb_outline_proves_lr_dead_on_every_continuation(tmp_path, suffix, ac
     uplifter.uplift_function(function, require_terminator=True)
     block = function.basic_blocks[0]
     assert uplifter.isa.can_outline_region(function, block, block.instructions, 1, 8) is accepted
+    ends = uplifter.isa.contiguous_outline_ends(block)
+    assert [item.address in ends for item in block.instructions[1:9]] == [accepted] * 8
 
 
 @pytest.mark.parametrize("source", [
@@ -119,3 +121,33 @@ def test_thumb_outline_call_patches_at_gnu_limits(tmp_path):
     for target in (lower - 2, upper + 2, upper - 1):
         with pytest.raises(ValueError, match="displacement|aligned"):
             isa.set_instruction_target(call, Address.absolute(target))
+
+
+def test_subset_shorter_prefix_beats_wide_skip(tmp_path):
+    # The ADR pins the suffix and prevents the final ADD from joining
+    # the full match. Extending the prefix by two bytes widens all three skips.
+    body = "\n".join(f"movw r3,#{i}" for i in range(513))
+    site = assemble(tmp_path, f"""
+        push {{r4,lr}}
+        {body}
+        adds r0,#1
+        adds r0,#2
+        adr.w r2,.+128
+        adds r1,#7
+        pop {{r4,pc}}
+    """)
+    image = WritableImage(bytearray(4096) + bytearray(site * 3), 0x08000000)
+    up = Uplifter("cortex_m3", image)
+    starts = [image.base + 4096 + i * len(site) for i in range(3)]
+    for i, start in enumerate(starts):
+        function = Function(str(i), start - image.base, start, len(site))
+        up.uplift_function(function, require_terminator=True)
+    space = [FreeSpace(Address.absolute(image.base), 4096)]
+    result = outliner.run_optimizer(image, up, up.isa, space)
+    match, = result.selected_matches
+    assert match.is_subset and match.common_length == 2054 and match.block_count == 3
+    assert match.estimated_savings == sum(s.size for s in space) - 4096 == 4088
+    for start in starts:
+        skip = up.isa.decode_flows(image, start + 6)
+        assert skip.length == 2 and skip.flows_to == (Address.absolute(start + 2056),)
+        assert image.read(start + 2056, len(site) - 2056) == site[2056:]

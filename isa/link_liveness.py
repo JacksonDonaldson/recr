@@ -40,18 +40,27 @@ class LinkRegisterISA(ISA):
     def can_reorder_across(self, instruction: Instruction) -> bool:
         return self.is_call_outlinable(instruction)
 
-    def may_outline_at_any_end(self, block: BasicBlock, last_addresses: set[int]) -> bool:
-        """Rule out contiguous windows whose continuations all read the link."""
-        # A contiguous window leaves the suffix in its original order. If
-        # only successors can decide liveness, defer to can_outline_region.
-        dead: bool | None = None
-        for item in reversed(block.instructions):
-            if item.address in last_addresses and dead is not False:
-                return True
+    def contiguous_outline_ends(self, block: BasicBlock) -> set[int]:
+        """Return eligible last instruction addresses among indexed call windows."""
+        function = block.containing_function
+        if function is None:
+            return set()
+        by_address = {i.address: i for bb in function.basic_blocks for i in bb.instructions}
+        if not self._valid_outline_context(function, by_address):
+            return set()
+
+        # All indexed instructions passed is_call_outlinable. Contiguous
+        # windows preserve the original suffix, including its successor edges.
+        items = block.instructions
+        dead = link_dead_after_window(items, len(items), by_address, self._link_is_dead)
+        ends = set()
+        for item in reversed(items):
+            if dead:
+                ends.add(item.address)
             verdict = self._link_is_dead(item)
             if verdict is not None:
                 dead = verdict
-        return False
+        return ends
 
     def can_outline_region(
         self, function: Function, block: BasicBlock, instructions: list[Instruction],

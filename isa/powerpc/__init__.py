@@ -126,10 +126,11 @@ class PPC32ISA(WordScanISA, LinkRegisterISA):
                 return TailOperation.STACK_ACCESS
         return None
 
-    def make_outline_skip(self, function: Function, address: int, resume: int) -> Instruction | None:
-        if not any(i.context_dependent and i.address >= resume
-                   for block in function.basic_blocks for i in block.instructions):
-            return None
+    def _needs_outline_skip(self, function: Function, resume: int) -> bool:
+        return any(i.context_dependent and i.address >= resume
+                   for block in function.basic_blocks for i in block.instructions)
+
+    def _encode_outline_skip(self, address: int, resume: int) -> Instruction:
         if resume <= address + 4:
             raise ValueError("no room for a PowerPC outline jump")
         word = enc.encode(0x48000000, address, resume, self.bits)

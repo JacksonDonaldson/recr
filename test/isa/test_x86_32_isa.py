@@ -350,6 +350,8 @@ def test_outlining_checks_stack_addresses_across_window(prefix: str, suffix: str
     block, = function.basic_blocks
     start = next(i for i, instruction in enumerate(block.instructions) if instruction.address == 0x1000 + len(before))
     assert uplifter.isa.can_outline_region(function, block, block.instructions, start, 6) is safe
+    assert uplifter.isa.contiguous_outline_limit(function, block, start, start + 6) == (start + 6 if safe else start)
+
 
 @pytest.mark.parametrize("encoding", ["8ed2", "668ed2", "8e1424"])
 def test_mov_to_ss_is_an_outline_and_reordering_barrier(isa: X86_32ISA, encoding: str) -> None:

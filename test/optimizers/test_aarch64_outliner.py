@@ -81,6 +81,8 @@ def test_a64_outline_requires_x30_dead_on_every_path(tmp_path, suffix, accepted)
     uplifter.uplift_function(function, require_terminator=True)
     block = function.basic_blocks[0]
     assert uplifter.isa.can_outline_region(function, block, block.instructions, 1, 8) is accepted
+    ends = uplifter.isa.contiguous_outline_ends(block)
+    assert [item.address in ends for item in block.instructions[1:9]] == [accepted] * 8
 
 
 @pytest.mark.parametrize("source", [

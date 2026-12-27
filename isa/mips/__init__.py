@@ -323,9 +323,10 @@ class MIPS32ISA(WordScanISA, LinkRegisterISA):
     def make_tail_branch(self) -> Instruction:
         return self._transfer(2 << 26)
 
-    def make_outline_skip(self, function: Function, address: int, resume: int) -> Instruction | None:
-        if not any(i.context_dependent and i.address >= resume for b in function.basic_blocks for i in b.instructions):
-            return None
+    def _needs_outline_skip(self, function: Function, resume: int) -> bool:
+        return any(i.context_dependent and i.address >= resume for b in function.basic_blocks for i in b.instructions)
+
+    def _encode_outline_skip(self, address: int, resume: int) -> Instruction:
         if address + 8 >= resume:
             raise ValueError("no room for a MIPS outline jump")
         return self._transfer(enc.encode(2 << 26, address, resume, self.bits), address)

@@ -11,7 +11,9 @@ once when its findings have different priorities. The ranking weighs the
 consequence of a successful run, the conditions needed to trigger it, and how
 far the reported reproduction went. Trigger frequency in real builds is unknown.
 
-**Addressed since the review** · #9, #13, #15, #16, #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #52, #53, #54, #71 (compiler arguments), #78, #81, #82, #91 and #92.
+**Addressed since the review** · #9, #13, #15, #16, #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #52, #53, #54, #71 (compiler arguments), #78, #81, #82, #91, #92 and #101.
+The outliner scores contiguous subsets by index and constructs only the
+winning replacement. Link liveness includes successor blocks.
 The end-to-end runner verifies the SHA-256 of cached Ghidra XML before reuse.
 The XML parser skips external entries before checking switch label bodies.
 Ghidra functions with mismatched entries are skipped with a warning.
@@ -55,7 +57,6 @@ All P1 findings from this review have been addressed.
 
 | Findings | Reason |
 | --- | --- |
-| #101 failed outline matches | Highest performance priority. The cubic search took about 3.9 CPU seconds for three functions with 160 additions each, up from under 3 ms in the parent, with no savings. |
 | #39 YAML merges | Metadata errors with no demonstrated incorrect rewrite. |
 | #74 Zig name, #99 PowerPC hints, #118 template order, #122 parameter warnings | Valid builds or generated headers can fail, including under `-Werror`. |
 | #17 reference collection, #47 preservation scan, #69 loader checks, #94 replacement checks, #112 RISC-V targets | Quadratic work can affect large builds. Profile representative inputs before choosing the order within this group. |

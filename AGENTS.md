@@ -159,10 +159,10 @@ Run the listed end-to-end targets with `make -C test <target>`.
   instructions cannot enter shared bodies. An FNSTENV in executable code
   pins x87 instructions at their original addresses throughout the image.
 - The shared outliner tries profitable contiguous subsets of failed
-  matches after assigning blocks to successful full matches. On ARM,
-  AArch64, MIPS and PowerPC, a backward scan skips the search when
-  fewer than two sites could spare the link register. Subsets pass the
-  same ISA safety, layout and placement checks.
+  matches after assigning blocks to successful full matches. It scores
+  intervals using indexed stack or link checks, including successor paths,
+  and actual skip costs. The winning subset passes the same ISA safety,
+  layout and placement checks as full matches.
 - 32-bit ARM and AArch64 can outline around recursive BLs to the entry
   and ADRs targeting addresses outside the function. Both stay at their
   original PCs. Calls into the function interior exclude it from outlining.

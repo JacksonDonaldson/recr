@@ -28,9 +28,9 @@ from ir import (
     Reference,
     StateSpace,
 )
-from isa.link_liveness import LinkRegisterISA
 from isa.mips import MIPS32ISA
 from isa.riscv import RISCV32ISA, RISCV64ISA
+from optimizers import subsets
 
 if TYPE_CHECKING:
     import gpu
@@ -885,7 +885,7 @@ def try_generate_replacement_bytes(
     check_window = compute_window if find_window is None else find_window
     candidate = _find_replacement_sites(match, isa, instruction_order, check_window)
     if candidate is None:
-        candidate = _best_subset(match, isa, encodings_for, check_window)
+        candidate = _best_subset(match, isa, encodings_for, check_window, custom=find_window is not None)
     return candidate.build_plan(isa) if candidate is not None else None
 
 
@@ -936,8 +936,9 @@ def _best_subset(
     match: BasicBlockMatch, isa: ISA,
     encodings_for: Callable[[BasicBlock], dict[bytes, Instruction]],
     find_window: Callable[[BasicBlock, tuple[bytes, ...]], _OutlineWindow | None],
+    *, custom: bool = False,
 ) -> _OutlineCandidate | None:
-    """Find a profitable contiguous part of a failed intersection."""
+    """Rank contiguous intervals, then build and recheck the winning replacement."""
     if len(match.blocks) < 2 or len(match.encodings) < 2:
         return None
     call, ret = isa.call_instruction_length(), isa.ret_instruction_length()
@@ -945,40 +946,67 @@ def _best_subset(
     upper_bound = _outline_savings(longest, len(match.blocks), call, ret)
     if upper_bound <= 0:
         return None
-    if isinstance(isa, LinkRegisterISA):
+
+    def build(blocks: tuple[BasicBlock, ...], order: list[bytes], count: int, length: int) -> _OutlineCandidate | None:
+        source = encodings_for(blocks[0])
+        keys = tuple(order[:count])
+        subset = BasicBlockMatch(
+            blocks, tuple(source[key] for key in keys), frozenset(keys), length,
+            _outline_savings(length, len(blocks), call, ret), is_subset=True,
+        )
+        return _find_replacement_sites(subset, isa, lambda block, encodings: keys, find_window)
+
+    indices = {}
+    if not custom:
         possible = 0
         for block in match.blocks:
-            ends = {item.address for key, item in encodings_for(block).items() if key in match.encodings}
-            if isa.may_outline_at_any_end(block, ends):
+            if block.containing_function is None:
+                continue
+            encodings = encodings_for(block)
+            index = indices[id(block)] = subsets.BlockIndex(block, encodings, isa)
+            if index.ends is None or any(
+                item.address in index.ends for key, item in encodings.items() if key in match.encodings
+            ):
                 possible += 1
-                if possible == 2:
-                    break
-        else:
+        if possible < 2:
             return None
-    best = None
+
+    registers = isa.outline_registers if isinstance(isa, (RISCV32ISA, RISCV64ISA)) else ()
+    best_rank: subsets.Rank | None = None
+    winner: tuple[tuple[BasicBlock, ...], list[bytes], int, int] | None = None
+    candidate = None
     for order, minimum, blocks in _contiguous_orders(match, encodings_for):
         source = encodings_for(blocks[0])
         length = sum(source[key].length for key in order)
+        prefixes = None
         for count in range(len(order), minimum - 1, -1):
             if count < len(order):
                 length -= source[order[count]].length
             if count == len(match.encodings):
                 continue
             savings = _outline_savings(length, len(blocks), call, ret)
-            if savings <= 0 or best is not None and savings < best.match.estimated_savings:
+            if savings <= 0 or best_rank is not None and savings < -best_rank[0]:
                 break
-            keys = tuple(order[:count])
-            subset = BasicBlockMatch(
-                blocks, tuple(source[key] for key in keys), frozenset(keys), length, savings, is_subset=True,
-            )
-            candidate = _find_replacement_sites(subset, isa, lambda block, encodings: keys, find_window)
-            if candidate is None:
-                continue
-            if best is None or _match_sort_key(candidate.match) < _match_sort_key(best.match):
-                best = candidate
-                if best.match.estimated_savings == upper_bound:
-                    return best
-    return best
+            if custom:
+                # A caller-supplied window checker can depend on the entire order.
+                current = build(blocks, order, count, length)
+                rank = _match_sort_key(current.match) if current else None
+            else:
+                if prefixes is None:
+                    prefixes = [
+                        indices[id(block)].prefixes(order[0], count)
+                        for block in blocks if id(block) in indices
+                    ]
+                rank = subsets.prefix_rank(prefixes, count, length, call, ret, registers)
+            if rank is not None and (best_rank is None or rank < best_rank):
+                best_rank = rank
+                if custom:
+                    candidate = current
+                else:
+                    winner = blocks, order, count, length
+                if -rank[0] == upper_bound:
+                    return current if custom else build(blocks, order, count, length)
+    return build(*winner) if winner is not None else candidate
 
 
 def _window_with_skip(
@@ -990,17 +1018,10 @@ def _window_with_skip(
     resume = start + length
     try:
         skip = isa.make_outline_skip(block.containing_function, start + call_length, resume)
+        subsets.check_skip(skip, start + call_length, resume)
     except ValueError:
         return None
-    if skip is None:
-        return window
-    if (
-        skip.type is not InstructionType.BRANCH
-        or skip.flows_to != [Address.absolute(resume)]
-        or skip.length >= length - call_length
-    ):
-        return None
-    return replace(window, skip=skip)
+    return window if skip is None else replace(window, skip=skip)
 
 
 def _find_replacement_sites(
@@ -1097,26 +1118,16 @@ def _find_riscv_sites(
     for sites in by_order.values():
         if per_site * len(sites) - cost <= best_savings:
             continue
-        # Every retained site saves at least one byte after its skip. If
-        # all agree, the first common register is already optimal.
-        common = sites[0][1].links
-        for _, window in sites[1:]:
-            common &= window.links
-        for link in isa.outline_registers:
-            bit = 1 << link
-            if common and not common & bit:
-                continue
-            group = sites if common else [site for site in sites if site[1].links & bit]
-            savings = per_site * len(group) - cost - sum(w.skip.length for _, w in group if w.skip)
-            if savings > best_savings:
-                windows = [w for _, w in group]
-                body = windows[0].selected
-                filtered = replace(match, blocks=tuple(b for b, _ in group),
-                                   common_instructions=tuple(body), estimated_savings=savings)
-                best = _OutlineCandidate(filtered, windows, body.copy(), link)
-                best_savings = savings
-            if common:
-                break
+        costs = [(w.links, w.skip.length if w.skip else 0) for _, w in sites]
+        link, savings = subsets.best_link(isa.outline_registers, costs, per_site, cost)
+        if savings > best_savings:
+            group = [(b, w) for b, w in sites if w.links & (1 << link)]
+            windows = [w for _, w in group]
+            body = windows[0].selected
+            filtered = replace(match, blocks=tuple(b for b, _ in group),
+                               common_instructions=tuple(body), estimated_savings=savings)
+            best = _OutlineCandidate(filtered, windows, body.copy(), link)
+            best_savings = savings
     return best
 
 

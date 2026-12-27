@@ -893,15 +893,30 @@ class X86ISA(ISA):
             # Sites whose stack pointers differ by a partial pointer could
             # have partially overlapping return-address slots.
             return None
+        limit = window_start + window_length
+        end, current_rbp = self._clear_window_end(instructions, window_start, limit, site_rsp, current_rbp)
+        if end != limit:
+            return None
+
+        # The call restores RSP.  The window cannot modify RSP, but its RBP
+        # changes persist after the shared block returns.
+        return _StackWalk(
+            block, instructions, window_start, window_start + window_length, site_rsp, current_rbp,
+        )
+
+    def _clear_window_end(
+        self, instructions: list[Instruction], first: int, limit: int, site_rsp: int, current_rbp: int | None,
+    ) -> tuple[int, int | None]:
+        """Stop before the first unmodelled effect or access to the pushed slot."""
         region_start = site_rsp - self.pointer_size
         region_end = site_rsp
 
-        for instruction in instructions[
-            window_start : window_start + window_length
-        ]:
+        current_rsp = site_rsp
+        for index in range(first, limit):
+            instruction = instructions[index]
             accesses = self._stack_access(instruction).ranges
             if accesses is None:
-                return None
+                return index, current_rbp
             for base, displacement, width in accesses:
                 start, end = self._access_range(
                     base,
@@ -911,23 +926,35 @@ class X86ISA(ISA):
                     current_rbp,
                 )
                 if start is None:
-                    return None
+                    return index, current_rbp
                 if self._overlaps(
                     start, end, region_start, region_end
                 ):
-                    return None
+                    return index, current_rbp
             effect = self._stack_effect(
                 instruction, current_rsp, current_rbp
             )
             if effect is None:
-                return None
+                return index, current_rbp
             current_rsp, current_rbp = effect
 
-        # The call restores RSP.  The window cannot modify RSP, but its RBP
-        # changes persist after the shared block returns.
-        return _StackWalk(
-            block, instructions, window_start, window_start + window_length, site_rsp, current_rbp,
-        )
+        return limit, current_rbp
+
+    def contiguous_outline_limit(self, function: "Function", block: "BasicBlock", start: int, limit: int) -> int:
+        """Check all indexed, contiguous prefixes starting at the same call site."""
+        items = block.instructions
+        walks = self._stack_walks(function, block, items, start, 1)
+        if walks is None:
+            return start
+        for walk in walks:
+            # Indexed instructions fall through and never change SP. Moving
+            # the window end across a slot-free instruction preserves the
+            # continuation's stack state, including changes to BP. The first
+            # overlap (even a covering store) cannot enter the shared body.
+            if not self._region_stays_clear(function, walk):
+                return start
+            limit, _ = self._clear_window_end(items, start + 1, limit, walk.rsp, walk.rbp)
+        return limit
 
     def _region_stays_clear(self, function: "Function", walk: _StackWalk) -> bool:
         start_block = walk.block

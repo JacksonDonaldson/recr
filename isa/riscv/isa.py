@@ -487,13 +487,16 @@ class _RISCVISA(ISA):
         window_end = window_start + window_length
         if any(not self.is_outlinable(item) for item in instructions[window_start:window_end]):
             return 0
+        self._invalidate_changed_exits(function)
+        return self._indexed_link_mask(function, block, instructions, window_start, window_length)
+
+    def _invalidate_changed_exits(self, function: Function) -> None:
         cached = self._outline_liveness.get(id(function))
         if cached is not None and (
             len(cached[0]) != len(function.basic_blocks)
             or any(old is not new.instructions for old, new in zip(cached[0], function.basic_blocks))
         ):
             del self._outline_liveness[id(function)]
-        return self._indexed_link_mask(function, block, instructions, window_start, window_length)
 
     def indexed_outline_checker(self) -> Callable[[Function, BasicBlock, list[Instruction], int, int], int]:
         """Start a planning pass over unchanged CFGs and indexed instructions."""
@@ -504,20 +507,7 @@ class _RISCVISA(ISA):
         self, function: Function, block: BasicBlock, instructions: list[Instruction],
         window_start: int, window_length: int,
     ) -> int:
-        key = id(function)
-        if key not in self._outline_liveness:
-            lists = tuple(block.instructions for block in function.basic_blocks)
-            if self._has_reservation(lists):
-                exits = None
-            else:
-                graph = summarize_link_graph(function, self._definitely_writes_link, self._call_links)
-                exits = (
-                    live_block_exits(function, self._definitely_writes_link, self._call_links)
-                    if graph is None else self._live_exit_masks(function, solve_link_graph(graph))
-                )
-            self._outline_liveness[key] = lists, exits
-        else:
-            exits = self._outline_liveness[key][1]
+        exits = self._outline_exits(function)
         if exits is None:
             return 0
 
@@ -532,6 +522,50 @@ class _RISCVISA(ISA):
             live |= register_mask(item.depends_on) | register_mask(item.modifies)
         return ALL & ~live
 
+    def _outline_exits(self, function: Function) -> dict[int, int] | None:
+        key = id(function)
+        if key not in self._outline_liveness:
+            lists = tuple(block.instructions for block in function.basic_blocks)
+            if self._has_reservation(lists):
+                exits = None
+            else:
+                graph = summarize_link_graph(function, self._definitely_writes_link, self._call_links)
+                exits = (
+                    live_block_exits(function, self._definitely_writes_link, self._call_links)
+                    if graph is None else self._live_exit_masks(function, solve_link_graph(graph))
+                )
+            self._outline_liveness[key] = lists, exits
+        else:
+            exits = self._outline_liveness[key][1]
+        return exits
+
+    def contiguous_outline_links(self, function: Function, block: BasicBlock) -> Callable[[int, int], list[int]]:
+        """Index the suffix once, then accumulate touched registers for each prefix."""
+        self._invalidate_changed_exits(function)
+        exits = self._outline_exits(function)
+        if exits is None:
+            return lambda start, count: [0] * count
+        items = block.instructions
+        live = exits[block.start_location.value]
+        available = [0] * len(items)
+        touched = [0] * len(items)
+        for index in reversed(range(len(items))):
+            item = items[index]
+            available[index] = ALL & ~live
+            touched[index] = register_mask(item.depends_on) | register_mask(item.modifies)
+            reads, passes = link_transfer(item, self._definitely_writes_link, self._call_links)
+            live = reads | (passes & live)
+
+        def prefixes(start: int, count: int) -> list[int]:
+            masks = []
+            used = 0
+            for index in range(start, start + count):
+                used |= touched[index]
+                masks.append(available[index] & ~used)
+            return masks
+
+        return prefixes
+
     def add_extra_stack_space(self, instruction: Instruction, pointer_size: int) -> Instruction:
         # JAL writes its link without pushing a return address.
         return instruction
@@ -542,16 +576,16 @@ class _RISCVISA(ISA):
         data = (0x6F | link << 7).to_bytes(4, "little")
         return Instruction(data, InstructionType.OUTLINE_RESULT_CALL, 4, modifies=[self._state_spaces[link]])
 
-    def make_outline_skip(self, function: Function, address: int, resume: int) -> Instruction | None:
+    def _needs_outline_skip(self, function: Function, resume: int) -> bool:
         # A callee can observe the exact link PC even if it ignores incoming t0.
         if self._call_links is not None:
-            if self._call_links.last_call.get(function.start_address, -1) < resume:
-                return None
-        elif not any(
+            return self._call_links.last_call.get(function.start_address, -1) >= resume
+        return any(
             item.address >= resume and item.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT)
             for block in reversed(function.basic_blocks) for item in reversed(block.instructions)
-        ):
-            return None
+        )
+
+    def _encode_outline_skip(self, address: int, resume: int) -> Instruction:
         if resume <= address + 4:
             raise ValueError("no space for a RISC-V jump before the original call")
         jump = Instruction(b"\x6f\0\0\0", InstructionType.BRANCH, 4, address)

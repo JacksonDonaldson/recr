@@ -285,12 +285,13 @@ class ARMv7AISA(ARMv7AThumbISA):
             return TailOperation.FRAME_RESTORE
         return None
 
-    def make_outline_skip(self, function: Function, address: int, resume: int) -> Instruction | None:
-        if not any(
+    def _needs_outline_skip(self, function: Function, resume: int) -> bool:
+        return any(
             i.address >= resume and i.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT, InstructionType.PC_RELATIVE)
             for block in function.basic_blocks for i in block.instructions
-        ):
-            return None
+        )
+
+    def _encode_outline_skip(self, address: int, resume: int) -> Instruction:
         if resume <= address + 4:
             raise ValueError("no room for an ARM outline jump")
         return self._instruction(self._decode(arm_jump(address, resume), address))

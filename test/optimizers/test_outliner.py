@@ -320,6 +320,7 @@ def test_red_zone_prefix_alias(prefix: str, suffix: str, safe: bool, branch: str
     block = fn.basic_blocks[-1]
     start = next(i for i, inst in enumerate(block.instructions) if inst.address == 0x1000 + len(before))
     assert up.isa.can_outline_region(fn, block, block.instructions, start, 3) is safe
+    assert up.isa.contiguous_outline_limit(fn, block, start, start + 3) == (start + 3 if safe else start)
     assert up.isa._check_outline_regions({}, [(block, block.instructions, start, 3)]) == [safe]
 
 
@@ -360,6 +361,7 @@ def test_red_zone_alias_paths(prefix: str, suffix: str, safe: bool) -> None:
     )
     site = block, block.instructions, start, 3
     assert up.isa.can_outline_region(fn, *site) is safe
+    assert up.isa.contiguous_outline_limit(fn, block, start, start + 3) == (start + 3 if safe else start)
     assert up.isa._check_outline_regions({}, [site]) == [safe]
 
 

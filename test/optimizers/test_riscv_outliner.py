@@ -717,6 +717,7 @@ def test_link_choices_on_every_path(fixture_builder, body, after, expected):
     fn = functions["site"]
     block = fn.basic_blocks[0]
     assert up.isa.outline_link_mask(fn, block, block.instructions, 0, 1) == expected
+    assert up.isa.contiguous_outline_links(fn, block)(0, 1) == [expected]
     assert up.isa.can_outline_region(fn, block, block.instructions, 0, 1) is bool(expected)
     rows = summarize_link_graph(fn, up.isa._definitely_writes_link)
     assert rows is not None

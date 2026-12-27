@@ -422,9 +422,10 @@ class AArch64ISA(LinkRegisterISA):
             return TailOperation.FRAME_RESTORE
         return None
 
-    def make_outline_skip(self, function: Function, address: int, resume: int) -> Instruction | None:
-        if not arm_needs_outline_skip(function, resume):
-            return None
+    def _needs_outline_skip(self, function: Function, resume: int) -> bool:
+        return arm_needs_outline_skip(function, resume)
+
+    def _encode_outline_skip(self, address: int, resume: int) -> Instruction:
         if resume <= address + 4:
             raise ValueError("no room for an AArch64 outline jump")
         return self._instruction(self._decode(jump(address, resume), address))

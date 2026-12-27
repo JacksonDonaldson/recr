@@ -45,14 +45,15 @@ class X86_32ISA(X86ISA):
         maximum = (1 << 32) - 1
         return JumpRange(-maximum, maximum)
 
-    def make_outline_skip(self, function: "Function", address: int, resume: int) -> Instruction | None:
+    def _needs_outline_skip(self, function: Function, resume: int) -> bool:
         # Layout is linear across blocks. Even a call on another path can
         # observe its pushed EIP, so leave every later call in place.
-        if not any(
+        return any(
             item.address >= resume and item.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT)
             for block in reversed(function.basic_blocks) for item in reversed(block.instructions)
-        ):
-            return None
+        )
+
+    def _encode_outline_skip(self, address: int, resume: int) -> Instruction:
         if not 0 <= address < address + 2 < resume < 1 << 32:
             raise ValueError("no room for an x86-32 outline jump")
         template = b"\xeb\x00" if resume - (address + 2) <= 127 else b"\xe9\x00\x00\x00\x00"
