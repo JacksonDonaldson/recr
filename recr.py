@@ -1986,6 +1986,21 @@ def _extract_gbf(argv: list[str]) -> int:
     return 0
 
 
+def _is_raw_export(path: Path) -> bool:
+    """Distinguish optional metadata from the first raw symbol query or filter."""
+    if path.suffix.lower() in (".xml", ".gbf"):
+        return path.is_file()
+    program, _, location = str(path).partition("@")
+    if not program or not location:
+        return False
+    try:
+        project = project_directory(location)
+    except ParseError:
+        # A symbol can contain @~ followed by an unknown username.
+        return False
+    return project.with_suffix(".gpr").is_file() or (project / "idata" / "~index.dat").is_file()
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     original_argv = argv.copy()
@@ -2078,6 +2093,7 @@ def main(argv: list[str] | None = None) -> int:
     compiler_flags = diagnostics.configure(interspersed, RECR_WARNINGS, forward_groups=not args.template) + flags
     if args.template and compiler_flags:
         parser.error(f"--template does not accept compiler arguments or unknown options: {' '.join(compiler_flags)}")
+    is_raw = args.input.suffix.lower() in YAML_EXTENSIONS
     try:
         if args.inspect or args.template:
             if args.inspect and (
@@ -2087,8 +2103,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("--inspect is read-only. Omit output, hook entry and compaction options")
             if args.receipt or args.patchstream or args.yolopatchstream or args.hook_entry:
                 raise ValueError("--template only writes a C header. Omit receipt, patch stream and hook entry options")
-            if (args.input.suffix.lower() in YAML_EXTENSIONS and args.re_file is not None
-                    and args.re_file.suffix.lower() not in (".xml", ".gbf") and "@" not in str(args.re_file)):
+            if is_raw and args.re_file is not None and not _is_raw_export(args.re_file):
                 args.symbols.insert(0, str(args.re_file))
                 args.re_file = None
             if args.inspect:
@@ -2098,7 +2113,6 @@ def main(argv: list[str] | None = None) -> int:
                 args.rec = Path(args.symbols.pop(0)) if args.symbols and args.symbols[0].endswith(".re.c") else None
         if args.codezipless and args.backend:
             raise ValueError(f"--codezipless cannot be combined with --{args.backend}")
-        is_raw = args.input.suffix.lower() in YAML_EXTENSIONS
         if args.codezipless and not is_raw:
             raise ValueError("--codezipless requires a raw-image YAML manifest with a 'freed' list")
         building = not (args.inspect or args.template or args.plan or args.requirements)

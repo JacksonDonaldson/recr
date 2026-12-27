@@ -11,9 +11,11 @@ once when its findings have different priorities. The ranking weighs the
 consequence of a successful run, the conditions needed to trigger it, and how
 far the reported reproduction went. Trigger frequency in real builds is unknown.
 
-**Addressed since the review** · #8, #9, #13, #15, #16, #17 (reference collection), #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #47, #52, #53, #54, #68, #69, #71 (compiler arguments), #74, #76, #78, #80, #81, #82, #91, #92, #94, #99, #101, #112, #118, #121 and #122.
+**Addressed since the review** · #8, #9, #13, #15, #16, #17 (reference collection), #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #47, #52, #53, #54, #68, #69, #71 (compiler arguments), #74, #76, #78, #80, #81, #82, #91, #92, #94, #99, #101, #112, #118, #121, #122 and #137 (raw symbol queries).
 Saved labels use the decoded RAM address to find their data type across absolute and image-relative encodings.
 Recr reports the Ghidra project path when it cannot resolve a home directory.
+Raw inspection and template generation check for an existing export file
+or Ghidra project before consuming the first symbol argument as metadata.
 The parameter storage check counts equivalent i386 `long long` spellings as eight bytes.
 Codezip honors `report_space=True` with an in-memory receipt.
 RISC-V call analysis sorts new destinations once and uses binary search
@@ -78,8 +80,8 @@ All P2 findings from this review have been addressed or closed.
 
 | Area | Findings |
 | --- | --- |
-| Error handling and diagnostics | #11 ELF offset, #59 CUDA probe |
-| Compatibility and workarounds | #123 project suffix, #128 inline enum, #131 parenthesized name, #137 raw symbol queries |
+| Error handling and diagnostics | #59 CUDA probe |
+| Compatibility and workarounds | #128 inline enum, #131 parenthesized name |
 | Optimization and specialized scaling cases | #105 missed tail savings, #82 permission scans, #126 reference descriptions, #130 Vulkan staging, #133 thunk chains, #137 address lookup |
 | Test infrastructure and accounting | #67 truncated results, #107 SDK path, #108 locale coverage, #113 sectionless baseline, #115 and #132 multiline usage events |
 
@@ -99,7 +101,7 @@ In `ir.py:129–160` the generated dataclass equality follows both `Function.bas
 - With `ENTRY_POINT="1000"` and one `ADDRESS_RANGE` from `1010` to `1011`, `parsers/ghidra_xml.py:321–339` warns but returns an 18-byte function. The first 16 bytes lie outside its declared body. If it qualifies for removal, `optimizers/function_remover.py:43` reports the entire length as free. The parser result was reproduced. No binary was rewritten.
 - At `parsers/ghidra_xml.py:30–36,53–55`, XML declarations with `encoding="nonesuch"` or `encoding="shift_jis"` raise `LookupError` or `ValueError`, respectively. These bypass the expected `False` from `is_supported()` and `ParseError` from `parse()`. Both cases reproduced on the introducing commit and HEAD.
 
-### #11 · `c95a923` · Malformed ELF program header offset produces a traceback
+### #11 · WONTFIX · `c95a923` · Malformed ELF program header offset produces a traceback
 
 Setting ELF64 `e_phoff` to `0xffffffffffffffff` in an in-memory copy of `/bin/true` raises `OverflowError` during segment iteration on both revisions. It escapes `binary/elf.py:63,98` and the CLI handler at `codezip.py:613`.
 
@@ -327,7 +329,7 @@ The project selector also leaks an exception for an unknown home directory. On b
 
 For an i386 `int` following a `long long int`, `signed long long` or `unsigned long long int`, both revisions warned that the second parameter belonged at `Stack[0x8]` despite the recorded `Stack[0xc]`. Plain `long long` produced no warning. The probe extended the synthetic built-ins in `test_parameter_storage._compare`. GCC with `-m32 -O2 -S` read `b` at `12(%esp)` for `int f(long long int a, int b) { return b; }`. The width check recognizes only some spellings (`recompiler/parameter_storage.py:92–97,111–120`), so `-Werror` can reject a correct declaration.
 
-### #123 · `af129ff` · A project stem ending in `.gbf` is treated as a standalone file
+### #123 · WONTFIX · `af129ff` · A project stem ending in `.gbf` is treated as a standalone file
 
 After renaming the project fixture to `demo.gbf.gpr`, the selector `sample@/…/demo.gbf` reached `db.1.gbf` on the parent and produced the expected truncated-database diagnostic for the empty fixture. Both #123 and HEAD tried to open the literal `sample@…` path and reported a missing file. The CLI checks the suffix before parsing the selector (`recr.py:1892–1906`). Both `locate_database` and the explicit `.gpr` form still resolved the project.
 

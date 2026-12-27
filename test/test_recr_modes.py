@@ -583,6 +583,41 @@ def test_inspect_read_only(firmware: Path, capsys, monkeypatch) -> None:
     assert {p: p.read_bytes() for p in directory.iterdir()} == before
 
 
+@pytest.mark.parametrize("name", ["calc@8", "read.xml", "state.gbf", "folder.xml", "entry@~no_such_recr_user"])
+def test_inspect_raw_symbol_like_export(firmware: Path, name: str, capsys, monkeypatch) -> None:
+    monkeypatch.chdir(firmware.parent)
+    Path("folder.xml").mkdir()
+    doc = yaml.safe_load(firmware.read_text())
+    doc["symbols"][name] = {"address": 0x400010}
+    firmware.write_text(yaml.safe_dump(doc))
+
+    assert recr.main(["--inspect", "--json", str(firmware), name]) == 0
+    entry, = json.loads(capsys.readouterr().out)["entries"]
+    assert (entry["name"], entry["address"]) == (name, 0x400010)
+
+
+@pytest.mark.parametrize("name", ["read.xml", "state.gbf", "sample@work.gpr", "sample@work.rep", "sample@work"])
+def test_inspect_raw_existing_export_needs_query(firmware: Path, name: str, capsys, monkeypatch) -> None:
+    monkeypatch.chdir(firmware.parent)
+    if name.endswith(".gpr"):
+        Path("work.gpr").touch()
+    elif "@" in name:
+        data = Path("work.rep/idata")
+        data.mkdir(parents=True)
+        (data / "~index.dat").touch()
+    else:
+        Path(name).touch()
+    assert recr.main(["--inspect", str(firmware), name]) == 1
+    assert "--inspect requires one or more symbol names" in capsys.readouterr().err
+
+
+def test_template_raw_filter_like_export(firmware: Path, capsys, monkeypatch) -> None:
+    monkeypatch.chdir(firmware.parent)
+    assert recr.main(["--template", str(firmware), "missing.gbf", "original"]) == 1
+    assert "no usable import declaration matches 'missing.gbf'" in capsys.readouterr().err
+    assert not (firmware.parent / "image.bin.h").exists()
+
+
 def test_inspect_glob_limit(firmware: Path, capsys, monkeypatch) -> None:
     def unexpected(*args, **kwargs):
         pytest.fail("a symbol-only query should not initialize the uplifter")

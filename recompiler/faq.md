@@ -1185,6 +1185,12 @@ recr --inspect ./program functions.xml min_int
 recr --inspect firmware.yaml original counter
 ```
 
+After a raw manifest, `--inspect` and `--template` treat the next argument
+as metadata only if it names an existing `.xml` or `.gbf` file or selects
+a project with a `.gpr` marker or a saved project index. For example,
+`recr --inspect firmware.yaml read.xml` looks up the symbol `read.xml`
+when there is no such file in the working directory.
+
 Supply one or more case-sensitive names, quoted shell patterns or exact
 addresses in decimal or `0x` hexadecimal. Use the final component of a
 qualified name. Each glob shows up to 50 matches in name and address

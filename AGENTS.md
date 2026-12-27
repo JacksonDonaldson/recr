@@ -233,6 +233,8 @@ Run the listed end-to-end targets with `make -C test <target>`.
 - `recr --inspect` reports exported symbols, address translations, prototypes
   and individual hook entry checks as a table or JSON. Use names, address
   queries or bounded globs. It skips hook compilation and placement.
+  For raw manifests, `--inspect` and `--template` recognize optional metadata
+  only when the export file or Ghidra project exists.
 - `recr --template` preserves import declaration order with or without name
   or glob filters. A `.re.c` file before the filters supplies missing Ghidra hook
   prototypes. Unmatched filters are reported together. Templates, plans and
