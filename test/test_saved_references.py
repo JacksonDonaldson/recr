@@ -44,10 +44,12 @@ def program(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(ghidra_db, "Database", lambda _: tables)
     monkeypatch.setattr(recr, "locate_database", lambda _: tmp_path / "db.1.gbf")
     monkeypatch.setattr(compaction_cache, "_directory", lambda uid: tmp_path / "cache")
+    project = tmp_path / "saved.gpr"
+    project.touch()
     hook = tmp_path / "hook.re.c"
     hook.write_text("int @hooked(void) { return 1; }")
     binary, receipt = tmp_path / "out", tmp_path / "receipt"
-    args = [str(manifest), "fw@saved.gpr", str(hook), "-o", str(binary), "-r", str(receipt)]
+    args = [str(manifest), f"fw@{project}", str(hook), "-o", str(binary), "-r", str(receipt)]
     return tables, args, binary, receipt
 
 
