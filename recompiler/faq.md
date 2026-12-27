@@ -562,6 +562,8 @@ Verify that nothing uses those bytes before declaring them free.
 Select a compiler, target ABI, extra objects and compiler flags.
 
 Use `--cc` to choose a compiler command. CC can also set the default.
+Recr compiles the preprocessed source and links the resulting object in
+separate steps. Versioned compiler names such as `zig-0.17` work with `--cc`.
 Pass compiler-only flags, object files and static archives after `--`.
 Use a toolchain and libraries built for the target ABI.
 

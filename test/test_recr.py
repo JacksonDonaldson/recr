@@ -760,7 +760,7 @@ def test_recr_missing_compiler_names_the_executable_and_option(sample_elf, sampl
         str(sample_elf), str(sample_xml), str(rec), "--cc", str(compiler), "-o", str(output),
     ]) == 1
     diagnostic = capsys.readouterr().err
-    assert f"GCC executable {str(compiler)!r} was not found for x86_64" in diagnostic
+    assert f"compiler executable {str(compiler)!r} was not found for x86_64" in diagnostic
     assert "Check PATH or --cc" in diagnostic
     assert not output.exists()
 
@@ -912,7 +912,7 @@ def test_recr_rejects_incompatible_prototypes(
     assert main([str(binary), str(export), str(source), "-o", str(output), "-r", str(receipt)]) == 1
 
     diagnostic = capsys.readouterr().err
-    assert "failed to compile or link" in diagnostic
+    assert f"failed to compile {source} for x86_64" in diagnostic
     assert re.search(rf"error: .*\b{symbol}\b", diagnostic)
     assert output.read_bytes() == b"previous output"
     assert receipt.read_bytes() == b"previous receipt"
@@ -1168,7 +1168,7 @@ def test_recr_undefined_hook_type_warns_and_checks_prototype(
         assert subprocess.check_output([output]) == subprocess.check_output([binary])
     else:
         if source_type == "uint64_t":
-            assert "failed to compile or link" in diagnostic
+            assert f"failed to compile {source} for x86_64" in diagnostic
             assert re.search(r"error: .*\b__recr_hook_min_int\b", diagnostic)
         assert (output.read_bytes(), receipt.read_bytes()) == (b"previous output", b"previous receipt")
 
@@ -1240,7 +1240,7 @@ def test_compiler_warnings_are_visible_and_can_fail_the_build(input_image, tmp_p
 
     assert main([*args, "-Werror", "--", "-Wunused-variable"]) == 1
     error = capsys.readouterr().err
-    assert "recr: error: GCC failed to compile or link" in error
+    assert f"recr: error: failed to compile {source} for x86_64 using gcc" in error
     assert re.search(rf"{re.escape(str(source))}:1:\d+: error: .*\[-Werror=unused-variable\]", error)
     assert output.read_bytes() == previous_output
     assert receipt.read_bytes() == previous_receipt
@@ -1265,7 +1265,7 @@ def test_linker_warnings_are_visible_and_can_fail_the_build(input_image, tmp_pat
 
     assert main([*args, "-Werror", *flags]) == 1
     diagnostics = capsys.readouterr().err
-    assert "recr: error: GCC failed to compile or link" in diagnostics
+    assert f"recr: error: link failed for {source} using gcc" in diagnostics
     assert "warning: multiple common" in diagnostics
     assert output.read_bytes() == previous_output
     assert receipt.read_bytes() == previous_receipt

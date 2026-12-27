@@ -11,7 +11,7 @@ once when its findings have different priorities. The ranking weighs the
 consequence of a successful run, the conditions needed to trigger it, and how
 far the reported reproduction went. Trigger frequency in real builds is unknown.
 
-**Addressed since the review** · #9, #13, #15, #16, #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #52, #53, #54, #71 (compiler arguments), #78, #81, #82, #91, #92 and #101.
+**Addressed since the review** · #9, #13, #15, #16, #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #52, #53, #54, #71 (compiler arguments), #74, #78, #81, #82, #91, #92 and #101.
 The outliner scores contiguous subsets by index and constructs only the
 winning replacement. Link liveness includes successor blocks.
 The end-to-end runner verifies the SHA-256 of cached Ghidra XML before reuse.
@@ -57,8 +57,7 @@ All P1 findings from this review have been addressed.
 
 | Findings | Reason |
 | --- | --- |
-| #39 YAML merges | Metadata errors with no demonstrated incorrect rewrite. |
-| #74 Zig name, #99 PowerPC hints, #118 template order, #122 parameter warnings | Valid builds or generated headers can fail, including under `-Werror`. |
+| #99 PowerPC hints, #118 template order, #122 parameter warnings | Valid builds or generated headers can fail, including under `-Werror`. |
 | #17 reference collection, #47 preservation scan, #69 loader checks, #94 replacement checks, #112 RISC-V targets | Quadratic work can affect large builds. Profile representative inputs before choosing the order within this group. |
 | #8 sample export, #30 mutation sampling | Test runs can use stale metadata, fail on spaced paths or hang. |
 
@@ -161,7 +160,7 @@ For `4889e2 48897c24f8 48894708 48894710 48894718 488b42f8 c3`, the function cop
 
 With three copies varying the alias and saved registers (RDX/RDI, RCX/RSI, R8/R9), the parent commit kept the functions intact. Both #35 and HEAD replaced the three common stores at `0x1008` with a call to `0x3000`. Its return address overwrites the saved value. Verified the emitted bytes in memory, without native execution.
 
-### #39 · `8eb1435` · Duplicate YAML merge keys silently replace function metadata
+### #39 · WONTFIX · `8eb1435` · Duplicate YAML merge keys silently replace function metadata
 
 Two `<<` keys in the same function record bypass duplicate detection (`parsers/yaml.py:37–41`). With each merging a complete record, first at `0x1000` with length 3 and then at `0x2000` with length 4, both revisions returned `True` from `is_supported` and kept only the second extent. This concerns repeated keys, distinct from a single merge with explicit overrides.
 
@@ -222,7 +221,9 @@ Codezip calls `LoaderMetadata.protects` for each function (`codezip.py:279–282
 
 ### #74 · `bccc2cc` · AArch64 compilation depends on Zig's executable name
 
-The new Zig exception at `recompiler/compiler.py:243,257` checks the exact basename `zig`. On both revisions, `compile_rec` built `int value(void){return 17;}` with `zig cc -target aarch64-linux-musl`. Invoking the same Zig 0.17.1 through a symlink named `zig-0.17` added GCC's diagnostic option and failed with `invalid value 'text' in '-fdiagnostics-format text'`.
+Recr now compiles and links separately for all compiler commands, including versioned Zig executables.
+
+The original Zig exception at `recompiler/compiler.py:243,257` checks the exact basename `zig`. On both revisions, `compile_rec` built `int value(void){return 17;}` with `zig cc -target aarch64-linux-musl`. Invoking the same Zig 0.17.1 through a symlink named `zig-0.17` added GCC's diagnostic option and failed with `invalid value 'text' in '-fdiagnostics-format text'`.
 
 ### #76 · `1af6129` · Codezip misreports why it skipped AArch64 outlining
 

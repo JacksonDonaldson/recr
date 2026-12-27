@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import os
 from pathlib import Path
 import shlex
+import shutil
 import xml.etree.ElementTree as ET
 
 from elftools.elf.elffile import ELFFile
@@ -212,6 +214,28 @@ def test_hook_relocates_literal_load_and_calls_original(tmp_path, mode):
     assert output.read_bytes() == _apply_patchstream(image, patch.read_bytes(), "Q")
     assert run(elf) == 18
     assert run(executable) == 23
+
+
+@pytest.mark.parametrize("forced_include", [False, True])
+def test_versioned_zig_driver(firmware, tmp_path: Path, forced_include: bool) -> None:
+    elf, xml, *_ = firmware
+    zig = shutil.which(os.environ.get("ZIG", "zig"))
+    assert zig is not None
+    driver = tmp_path / "zig-0.17"
+    driver.symlink_to(Path(zig).resolve())
+    source, output = tmp_path / "hook.re.c", tmp_path / "patched"
+    flags = []
+    if forced_include:
+        (tmp_path / "value.h").write_text("#define VALUE 17\n")
+        flags = ["-Werror", "--", f"-I{tmp_path}", "-include", "value.h"]
+    value = "VALUE" if forced_include else "17"
+    source.write_text(f"int @transform(int value) {{ return {value}; }}\n")
+    cc = shlex.join([str(driver), "cc", "-target", "aarch64-linux-musl"])
+    assert main([
+        str(elf), str(xml), str(source), "--cc", cc, "-o", str(output), *flags,
+    ]) == 0
+    assert run(elf) == 18
+    assert run(output) == 19
 
 
 def test_rejects_elf_branch_protection(tmp_path, capsys):

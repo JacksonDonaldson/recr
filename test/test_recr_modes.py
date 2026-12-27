@@ -14,7 +14,7 @@ import pytest
 import yaml
 
 import recr
-from recompiler.compiler import HOOK_PREFIX, _split_link_flags, compile_rec, discover_hooks
+from recompiler.compiler import HOOK_PREFIX, _split_flags, compile_rec, discover_hooks
 from recompiler.placement import Object, Relocation, Section, Symbol, validate_relocations
 from recompiler.raw import read_raw_input
 from recompiler.target import AARCH64, X86_64, Target
@@ -62,20 +62,60 @@ def test_macro_hook_from_header(firmware: Path, tmp_path: Path, capsys) -> None:
     ("-resource-dir", "resources.obj"), ("-ivfsoverlay", "overlay.o"), ("-working-directory", "work.lib"),
 ])
 def test_split_link_flags(option: str, value: str) -> None:
-    assert _split_link_flags([option, value, "helper.o"]) == ([option, value], ["helper.o"])
+    flags = _split_flags([option, value, "helper.o"])
+    assert flags.preprocess == [option, value]
+    if option in ("-Xclang", "-resource-dir", "-ivfsoverlay", "-working-directory"):
+        assert flags.compile == [option, value]
+    else:
+        assert flags.compile == []
+    assert flags.link == ["helper.o"]
 
 
 def test_split_joined_flags_and_link_inputs() -> None:
     flags = ["helper.o", "-Iinclude.lib", "other.OBJ", "archive.a", "-DMODULE=foo.o", "library.lib",
              "-L", "directory.lib", "-l", "foo", "-Xlinker", "helper.o", "-Wl,--gc-sections", "-lbar", "-Llib"]
-    compile_flags, link_flags = _split_link_flags(flags)
-    assert compile_flags == ["-Iinclude.lib", "-DMODULE=foo.o"]
-    assert link_flags == ["helper.o", "other.OBJ", "archive.a", "library.lib", "-L", "directory.lib",
+    stages = _split_flags(flags)
+    assert stages.preprocess == ["-Iinclude.lib", "-DMODULE=foo.o"]
+    assert stages.compile == []
+    assert stages.link == ["helper.o", "other.OBJ", "archive.a", "library.lib", "-L", "directory.lib",
                           "-l", "foo", "-Xlinker", "helper.o", "-Wl,--gc-sections", "-lbar", "-Llib"]
 
 
 def test_preprocessing_keeps_option_values_that_look_like_dump_flags() -> None:
-    assert _split_link_flags(["-I", "-dI", "-dM"], preprocess=True) == (["-I", "-dI"], [])
+    flags = _split_flags(["-I", "-dI", "-dM"])
+    assert flags.preprocess == ["-I", "-dI"]
+    assert flags.compile == ["-dM"]
+    assert flags.link == []
+
+
+def test_driver_options_reach_the_linker() -> None:
+    shared = ["--sysroot", "sdk.lib", "-Btools", "-m32", "--specs=nano.specs"]
+    flags = _split_flags([*shared, "-Os", "-fuse-ld=bfd", "-I", "headers.o", "-Wl,--warn-common"])
+    assert flags.preprocess == [*shared, "-Os", "-I", "headers.o"]
+    assert flags.compile == [*shared, "-Os"]
+    assert flags.link == [*shared, "-fuse-ld=bfd", "-Wl,--warn-common"]
+
+
+def test_compile_uses_default_text_for_import_diagnostics() -> None:
+    flags = _split_flags(["-fdiagnostics-format=sarif-stderr", "-Wall"])
+    assert flags.compile == ["-Wall"]
+
+
+def test_linker_keeps_explicit_roots(tmp_path: Path) -> None:
+    source = tmp_path / "hook.re.c"
+    text = "int extra(void) { return 1; } int @original(int x) { return x; }"
+    source.write_text(text)
+    obj = compile_rec(source, text, ("original",), {"original": "extern int original(int);"},
+                      ["-uextra"], "gcc", tmp_path, X86_64)
+    assert "extra" in Object.read(obj, X86_64).symbols
+    assert _split_flags(["-undef"]).preprocess == ["-undef"]
+
+
+def test_cfg_linker_uses_only_link_inputs() -> None:
+    clang = ["-target", "x86_64-w64-windows-gnu", "-mllvm", "option.o", "-m64"]
+    flags = _split_flags([*clang, "-Llib", "helper.o"], separate_linker=True)
+    assert flags.preprocess == flags.compile == clang
+    assert flags.link == ["-Llib", "helper.o"]
 
 
 @pytest.mark.parametrize("option", ["-I", "-D", "-U", "-include", "-isystem", "-iquote", "-Xclang",
@@ -99,12 +139,26 @@ def test_cfg_preprocessing_flags(tmp_path: Path) -> None:
     source = tmp_path / "hook.re.c"
     text = '#include <hook.h>\nint HOOK(int x) { return x; }\n'
     source.write_text(text)
-    flags = ["-I", str(include), "-DMODULE=foo.o"]
+    deps = tmp_path / "hook.d"
+    flags = ["-I", str(include), "-DMODULE=foo.o", "-Werror", "-MMD", "-MP", "-MF", str(deps)]
     hooks, forced = discover_hooks(source, text, flags, compiler, tmp_path, target)
     assert hooks == ("original",) and not forced
     obj = compile_rec(source, text, hooks, {"original": "extern int original(int);"},
                       flags, compiler, tmp_path, target)
     assert HOOK_PREFIX + "original" in Object.read(obj, target).symbols
+    assert "hook.h" in deps.read_text()
+
+
+def test_missing_cfg_linker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    compiler = os.environ.get("RECR_CFG_CC", "clang --target=x86_64-w64-windows-gnu")
+    if not shutil.which(shlex.split(compiler)[0]):
+        pytest.skip("requires Windows-targeted Clang")
+    target = replace(X86_64, pe_image_base=0x180000000, position_independent=True, guard_cf=True)
+    monkeypatch.setattr(Target, "compiler", str(tmp_path / "missing-mingw"))
+    source = tmp_path / "hook.re.c"
+    source.write_text("int value(void) { return 17; }")
+    with pytest.raises(ValueError, match="MinGW linker driver .*missing-mingw.* was not found"):
+        compile_rec(source, source.read_text(), (), {}, [], compiler, tmp_path, target)
 
 
 def test_preprocessing_flags(firmware: Path, tmp_path: Path) -> None:

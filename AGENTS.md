@@ -124,7 +124,8 @@ Run the listed end-to-end targets with `make -C test <target>`.
 - PE rejects CLR images and load configuration features outside classic CFG.
 - Builds, plans and requirements reports discover hooks after target C
   preprocessing. All active declarations and the definition of a hook must
-  use the same marker. Template extraction still reads source directly.
+  use the same marker. Recr compiles and links separately regardless of
+  the compiler executable name. Template extraction still reads source directly.
 - `.re.c` hooks marked `@@` can override fallthrough past the declared function
   extent, unresolved local flow, and heuristic pointer matches. After
   rejoining verified alignment gaps, recr can import a split Ghidra function

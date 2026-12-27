@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
@@ -200,38 +201,62 @@ def _shadowed(stderr: str, header: Path, names: set[str], protected: set[str]) -
     return found
 
 
-_LINK_OPTIONS_WITH_VALUE = {"-l", "-L", "-Xlinker"}
-_COMPILE_OPTIONS_WITH_VALUE = {
+_LINK_OPTIONS_WITH_VALUE = {"-l", "-L", "-Xlinker", "-T", "-u"}
+_PREPROCESS_OPTIONS_WITH_VALUE = {
     "-I", "-D", "-U", "-include", "-include-pch", "-imacros", "-isystem", "-iquote",
     "-idirafter", "-iprefix", "-iwithprefix", "-iwithprefixbefore", "-isystem-after",
-    "-isysroot", "--sysroot", "-iwithsysroot", "-F", "-iframework", "-iframeworkwithsysroot",
-    "-resource-dir", "-ivfsoverlay", "-working-directory", "-Xclang", "-Xpreprocessor",
-    "-Xassembler", "-target", "-x", "-B", "-MF", "-MT", "-MQ",
+    "-iwithsysroot", "-F", "-iframework", "-iframeworkwithsysroot", "-Xpreprocessor",
+    "-MF", "-MT", "-MQ",
 }
+_DRIVER_OPTIONS_WITH_VALUE = {"-isysroot", "--sysroot", "-target", "-B"}
+_OPTIONS_WITH_VALUE = _LINK_OPTIONS_WITH_VALUE | _PREPROCESS_OPTIONS_WITH_VALUE | _DRIVER_OPTIONS_WITH_VALUE | {
+    "-resource-dir", "-ivfsoverlay", "-working-directory", "-Xclang", "-Xassembler", "-x", "-mllvm",
+}
+_PREPROCESS_PREFIXES = ("-Wp,", "-M", *_PREPROCESS_OPTIONS_WITH_VALUE)
 
 
-def _split_link_flags(flags: list[str], *, preprocess: bool = False) -> tuple[list[str], list[str]]:
-    """Separate compile arguments from GNU driver link arguments."""
-    compile_flags: list[str] = []
-    link_flags: list[str] = []
+@dataclass
+class _DriverFlags:
+    preprocess: list[str] = field(default_factory=list)
+    compile: list[str] = field(default_factory=list)
+    link: list[str] = field(default_factory=list)
+
+
+def _split_flags(flags: list[str], *, separate_linker: bool = False) -> _DriverFlags:
+    """Keep option values together when routing flags to each driver invocation."""
+    result = _DriverFlags()
     arguments = iter(flags)
     for flag in arguments:
-        if flag in _LINK_OPTIONS_WITH_VALUE or flag in _COMPILE_OPTIONS_WITH_VALUE:
+        option = [flag]
+        if flag in _OPTIONS_WITH_VALUE:
             value = next(arguments, None)
             if value is None:
                 raise ValueError(f"missing argument for {flag}")
-            destination = link_flags if flag in _LINK_OPTIONS_WITH_VALUE else compile_flags
-            destination.extend((flag, value))
-        elif flag.startswith(("-l", "-L", "-Wl,")):
-            link_flags.append(flag)
-        elif not flag.startswith("-") and flag.lower().endswith((".a", ".o", ".obj", ".lib")):
-            link_flags.append(flag)
-        elif preprocess and flag in ("-dD", "-dM", "-dN", "-dI", "-dU"):
-            # With -E these options emit macro or include dumps instead of plain C.
+            option.append(value)
+        if (
+            flag in _LINK_OPTIONS_WITH_VALUE or flag.startswith(("-l", "-L", "-Wl,", "-fuse-ld=", "-T"))
+            or (flag.startswith("-u") and flag != "-undef")
+            or (not flag.startswith("-") and flag.lower().endswith((".a", ".o", ".obj", ".lib")))
+        ):
+            result.link.extend(option)
             continue
-        else:
-            compile_flags.append(flag)
-    return compile_flags, link_flags
+        # Dump flags replace the C source needed for hook discovery.
+        if flag not in ("-dD", "-dM", "-dN", "-dI", "-dU"):
+            result.preprocess.extend(option)
+        # The .i file already contains the selected headers and expanded macros.
+        if flag == "-undef" or flag.startswith(_PREPROCESS_PREFIXES):
+            continue
+        # _shadowed needs the driver's default text diagnostics for the .i file.
+        if flag.startswith("-fdiagnostics-format="):
+            continue
+        result.compile.extend(option)
+        # A separate MinGW linker must not receive Clang's target options.
+        if not separate_linker and (
+            flag in _DRIVER_OPTIONS_WITH_VALUE or flag.startswith(("--sysroot=", "--target=", "-B", "-specs=", "--specs="))
+            or (flag.startswith("-m") and flag != "-mllvm")
+        ):
+            result.link.extend(option)
+    return result
 
 
 def _optional_import(declaration: str) -> str:
@@ -259,9 +284,9 @@ def _driver(compiler: str, target: Target) -> list[str]:
     try:
         driver = shlex.split(compiler)
     except ValueError as exc:
-        raise ValueError(f"invalid GCC command {compiler!r}. {exc}. Check --cc or CC") from exc
+        raise ValueError(f"invalid compiler command {compiler!r}. {exc}. Check --cc or CC") from exc
     if not driver:
-        raise ValueError(f"missing GCC executable for {target.isa}. Set --cc or CC to a compiler command")
+        raise ValueError(f"missing compiler executable for {target.isa}. Set --cc or CC to a compiler command")
     return driver
 
 
@@ -273,7 +298,8 @@ def _compile_options(target: Target) -> list[str]:
         else ("-fno-pie", "-fno-pic")
     )
     return [
-        *target.compiler_flags, "-std=gnu17", "-Os", *code_model,
+        *(flag for flag in target.compiler_flags if not flag.startswith("-Wl,")),
+        "-std=gnu17", "-Os", *code_model,
         "-fno-builtin", "-fno-stack-protector",
         *(("-fasynchronous-unwind-tables",) if pe else ("-fno-asynchronous-unwind-tables", "-fno-unwind-tables")),
         "-fno-jump-tables", "-ffunction-sections",
@@ -281,23 +307,23 @@ def _compile_options(target: Target) -> list[str]:
     ]
 
 
-def _run_compiler(command: list[str], target: Target) -> subprocess.CompletedProcess[str]:
+def _run_compiler(command: list[str], target: Target, *, linking: bool = False) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(command, capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
     except FileNotFoundError as exc:
-        raise ValueError(f"{'Clang' if target.guard_cf else 'GCC'} executable {command[0]!r} was not found for {target.isa}. Check PATH or --cc") from exc
+        if linking and target.guard_cf:
+            raise ValueError(f"MinGW linker driver {command[0]!r} was not found for {target.isa}. Check PATH") from exc
+        raise ValueError(f"compiler executable {command[0]!r} was not found for {target.isa}. Check PATH or --cc") from exc
 
 
 def _preprocess(
-    source: Path, text: str, header: Path, flags: list[str], driver: list[str], target: Target, *, report: bool,
+    source: Path, text: str, header: Path, flags: _DriverFlags, driver: list[str], target: Target, *, report: bool,
 ) -> tuple[str, tuple[str, ...], frozenset[str]]:
     translation_unit = header.parent / "extension.c"
     preprocessed = header.parent / "extension.i"
     translation_unit.write_text(f"#line 1 {json.dumps(str(source))}\n{text}", encoding="utf-8")
-    options, _ = _split_link_flags(_compile_options(target))
-    compile_flags, _ = _split_link_flags(flags, preprocess=True)
     command = [
-        *driver, *options, "-iquote", str(source.parent), "-include", str(header), *compile_flags,
+        *driver, *_compile_options(target), "-iquote", str(source.parent), "-include", str(header), *flags.preprocess,
         "-E", str(translation_unit), "-o", str(preprocessed),
     ]
     result = _run_compiler(command, target)
@@ -314,7 +340,9 @@ def discover_hooks(
     """Select hooks before their names and types can be used to generate imports."""
     header = directory / "imports.h"
     header.write_text(import_header({}), encoding="utf-8")
-    _, hooks, forced = _preprocess(source, text, header, flags, _driver(compiler, target), target, report=True)
+    _, hooks, forced = _preprocess(
+        source, text, header, _split_flags(flags), _driver(compiler, target), target, report=True,
+    )
     return hooks, forced
 
 
@@ -329,30 +357,20 @@ def compile_rec(
     obj = directory / "extension.o"
     roots = ["-Wl,--gc-sections", *(f"-Wl,-u,{HOOK_PREFIX}{name}" for name in hooks)] if hooks else []
     driver = _driver(compiler, target)
-    options = _compile_options(target)
+    stages = _split_flags(flags, separate_linker=target.guard_cf)
     pe = target.pe_image_base is not None
     direct_pie = target.position_independent and target.machine in ("EM_X86_64", "EM_AARCH64")
+    # Link an object, since some cross drivers delegate .i linking to the host linker.
+    partial = directory / "compiled.o"
+    guard = ["-Xclang", "-cfguard", "-fno-optimize-sibling-calls"] if target.guard_cf else []
     command = [
-        *driver, *options, "-static",
-        "-r", "-nostdlib", *([] if pe else ["-no-pie"]), *roots,
-        str(translation_unit), *flags, "-fdiagnostics-format=text", "-fdiagnostics-color=never", "-o", str(obj),
+        *driver, *_compile_options(target), *stages.compile, *guard, "-fdiagnostics-color=never",
+        "-c", str(translation_unit), "-o", str(partial),
     ]
-    link_command = None
-    # Zig delegates .i linking to the host linker. Compile separately to
-    # keep the target linker, as we also do for CFG with Clang and GNU ld.
-    if target.guard_cf or Path(driver[0]).name == "zig":
-        compile_flags, link_flags = _split_link_flags(flags)
-        partial = directory / "compiled.o"
-        guard = ["-Xclang", "-cfguard", "-fno-optimize-sibling-calls"] if target.guard_cf else []
-        linker = [target.compiler] if target.guard_cf else [*driver, *target.compiler_flags, "-static"]
-        # Clang already consumed include paths and forced headers during -E.
-        command = [
-            *driver, *options, *compile_flags, *guard, "-fno-color-diagnostics", "-Qunused-arguments",
-            "-c", str(translation_unit), "-o", str(partial),
-        ]
-        link_command = [
-            *linker, "-r", "-nostdlib", *roots, str(partial), *link_flags, "-o", str(obj),
-        ]
+    linker = [target.compiler] if target.guard_cf else [*driver, *target.compiler_flags, "-static"]
+    link_command = [
+        *linker, "-r", "-nostdlib", *roots, str(partial), *stages.link, "-o", str(obj),
+    ]
     protected = {*hooks, *(HOOK_PREFIX + name for name in hooks)}
     # The placed object binds imports directly to this image or its PLT.
     visibility = ' __attribute__((visibility("hidden")))' if not pe and direct_pie else ""
@@ -375,7 +393,7 @@ def compile_rec(
         )
         # Compile exactly the active tokens checked here. Generated imports or
         # changes to an included file must never silently alter a hook decision.
-        rewritten, active, active_forced = _preprocess(source, text, header, flags, driver, target, report=False)
+        rewritten, active, active_forced = _preprocess(source, text, header, stages, driver, target, report=False)
         if (active, active_forced) != (hooks, forced):
             raise ValueError(f"hook declarations changed during preprocessing of {source}")
         if arm_states:
@@ -391,16 +409,11 @@ def compile_rec(
         result = _run_compiler(command, target)
         if result.returncode == 0:
             _report_output(result)
-            if link_command is not None:
-                result = subprocess.run(link_command, capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
-                if result.returncode:
-                    raise CompilerError(f"link failed for {source} (exit status {result.returncode}).", result)
-                _report_output(result)
-            return obj
+            break
         overridden = _shadowed(result.stderr, header, set(imported), protected)
         if not overridden:
             raise CompilerError(
-                f"{'Clang' if target.guard_cf else 'GCC'} failed to compile or link {source} for {target.isa} "
+                f"failed to compile {source} for {target.isa} "
                 f"using {shlex.join(driver)} (exit status {result.returncode}).",
                 result,
             )
@@ -408,3 +421,12 @@ def compile_rec(
             shadowed_imports.update(overridden)
         for name in overridden:
             del imported[name]
+
+    result = _run_compiler(link_command, target, linking=True)
+    if result.returncode:
+        raise CompilerError(
+            f"link failed for {source} using {shlex.join(linker)} (exit status {result.returncode}).",
+            result,
+        )
+    _report_output(result)
+    return obj
