@@ -107,6 +107,7 @@ CALL_ARGUMENTS = {
     "RDI",
     "R8",
     "R9",
+    "R10",
     "RSP",
     *(f"ZMM{index}" for index in range(8)),
 }
@@ -272,7 +273,9 @@ def test_direct_branch_does_not_clobber_state(
     assert decoded.depends_on == []
 
 
-@pytest.mark.parametrize("instruction", ["call 0x1234", "call rax"])
+@pytest.mark.parametrize(
+    "instruction", ["call 0x1234", "call rax", "call qword [rax]"]
+)
 def test_call_depends_on_potential_arguments(
     instruction: str,
     sleigher: X86Sleigher,
@@ -285,6 +288,8 @@ def test_call_depends_on_potential_arguments(
         (StateSpaceKind.REGISTER, name) for name in CALL_ARGUMENTS
     } | {RAM}
     assert _state_keys(decoded.depends_on) == expected, instruction
+    # The nested function static chain is an input even though R10 is volatile.
+    assert reg("R10") in _state_keys(decoded.modifies), instruction
 
 
 def test_return_keeps_precise_dependencies(

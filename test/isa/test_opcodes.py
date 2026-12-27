@@ -30,6 +30,7 @@ CALL_ARGUMENTS = {
     reg("RDI"),
     reg("R8"),
     reg("R9"),
+    reg("R10"),
     reg("RSP"),
     *(reg(f"ZMM{index}") for index in range(8)),
 }

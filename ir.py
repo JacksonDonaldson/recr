@@ -109,8 +109,10 @@ class Instruction:
     The outliner can also pin an otherwise relocatable instruction, as with
     a recursive ARM call or a RISC-V call whose link value is observable.
     A direct call's target precedes its continuation in flows_to, even
-    when no-return metadata permits the call to end a function. RISC-V
-    call analysis can prove an indirect target without changing these flows.
+    when no-return metadata permits the call to end a function. On x86-64,
+    direct and indirect calls both depend on and clobber R10, which can
+    carry the static chain of a nested function.
+    RISC-V call analysis can prove an indirect target without changing these flows.
     On RISC-V all GPRs are live at every original RET. A synthesized
     outline call modifies the chosen link register and the matching
     return depends on it, even when raw decoding would report a branch.

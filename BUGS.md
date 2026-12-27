@@ -11,13 +11,14 @@ once when its findings have different priorities. The ranking weighs the
 consequence of a successful run, the conditions needed to trigger it, and how
 far the reported reproduction went. Trigger frequency in real builds is unknown.
 
-**Addressed since the review** · #9, #13, #15, #16, #19, #21, #24, #27, #29, #35, #40, #42, #44, #52, #54, #71 (compiler arguments), #78, #81, #82, #91 and #92.
+**Addressed since the review** · #9, #13, #15, #16, #18, #19, #21, #24, #27, #29, #35, #40, #42, #44, #52, #54, #71 (compiler arguments), #78, #81, #82, #91 and #92.
 The end-to-end runner verifies the SHA-256 of cached Ghidra XML before reuse.
 Ghidra functions with mismatched entries are skipped with a warning.
 Split sizes include all fragments and exclude gaps. Unsupported XML encodings
 follow the normal parser error path.
 Compaction preserves overlapping functions. x86 decoding enforces the 15-byte limit and includes
-the XBEGIN abort edge. x86-64 keeps EIP-relative LEA in place and rejects
+the XBEGIN abort edge. AMD64 calls now include R10 as a possible static
+chain input. x86-64 keeps EIP-relative LEA in place and rejects
 outline sites exposed to escaped stack addresses. Codezip requires separate
 binary and receipt destinations. Both tools reject overlapping ELF load
 segments in virtual memory. Recr checks output destinations before building
@@ -54,7 +55,7 @@ All P1 findings from this review have been addressed.
 | --- | --- |
 | #101 failed outline matches | Highest performance priority. The cubic search took about 3.9 CPU seconds for three functions with 160 additions each, up from under 3 ms in the parent, with no savings. |
 | #100 optimized audit, #138 prototype tests | These checks can accept invalid results or exercise the wrong input. Tighten #138 alongside the prototype work in P1. |
-| #18 R10, #39 YAML merges, #53 artificial switch labels | Dependency or metadata errors with no demonstrated incorrect rewrite. |
+| #39 YAML merges, #53 artificial switch labels | Metadata errors with no demonstrated incorrect rewrite. |
 | #41 RV64 relocation, #74 Zig name, #99 PowerPC hints, #118 template order, #122 parameter warnings | Valid builds or generated headers can fail, including under `-Werror`. |
 | #17 reference collection, #47 preservation scan, #69 loader checks, #94 replacement checks, #112 RISC-V targets | Quadratic work can affect large builds. Profile representative inputs before choosing the order within this group. |
 | #8 sample export, #30 mutation sampling | Test runs can use stale metadata, fail on spaced paths or hang. |

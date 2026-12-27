@@ -404,7 +404,8 @@ ISA contract:
         disassemble models unknown transfers conservatively using the
         architecture's calling convention. On x86-64:
             calls depend on the System V AMD64 argument state (RDI, RSI, RDX,
-            RCX, R8, R9, ZMM0-ZMM7, RAX for varargs, RSP, and memory)
+            RCX, R8, R9, ZMM0-ZMM7, RAX for varargs, R10 for the static
+            chain of nested functions, RSP, and memory)
             calls, returns, and indirect branches clobber every tracked state
             space except callee-saved RBX, RBP, R12-R15
 

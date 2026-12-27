@@ -261,8 +261,8 @@ _CALLEE_SAVED_REGISTERS = frozenset(
     {"RBX", "RBP", "R12", "R13", "R14", "R15"}
 )
 
-# Registers that may carry System V AMD64 arguments.  RAX carries the varargs
-# vector count, and ZMM0-ZMM7 are the canonical forms of XMM0-XMM7.
+# System V AMD64 uses RAX for the varargs vector count and R10 for the
+# static chain of nested functions. ZMM0-ZMM7 are the canonical forms of XMM0-XMM7.
 _CALL_ARGUMENT_REGISTERS = frozenset(
     {
         "RAX",
@@ -272,6 +272,7 @@ _CALL_ARGUMENT_REGISTERS = frozenset(
         "RDI",
         "R8",
         "R9",
+        "R10",
         "RSP",
         *(f"ZMM{index}" for index in range(8)),
     }
