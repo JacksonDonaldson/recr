@@ -208,6 +208,19 @@ def _references(
     return dict(incoming), {t: k for t, k in kinds.items() if k != _Incoming.PROTECTED}
 
 
+def _data_types(db: Database, addresses: _Addresses) -> dict[int, int | None]:
+    # Labels and data can encode the same RAM address with different keys.
+    types: dict[int, int | None] = {}
+    for key, record in db.rows("Data", (0,)).items():
+        address = addresses.decode(key)
+        type_id = record.get("Data Type ID")
+        if address is None or type_id is None:
+            continue
+        if types.setdefault(address, type_id) != type_id:
+            types[address] = None
+    return types
+
+
 def _arm_ranges(db: Database, addresses: _Addresses) -> tuple[tuple[int, int, str], ...]:
     table = "Range Map - Register_contextreg"
     if not db.has_table(table):
@@ -335,14 +348,14 @@ def _program(db: Database) -> SavedProgram:
     parsed.noreturn_entries = frozenset(noreturn)
     parsed.functions.sort(key=lambda f: f.start_address)
     parsed.split_functions.sort(key=lambda s: s.function.start_address)
-    data = db.rows("Data", (0,))
+    data_types = _data_types(db, addresses)
     labels = []
     for record in symbols.values():
         if record["Symbol Type"] != 0 or not record["Name"]:
             continue
         address = addresses.decode(record["Address"])
         if address is not None:
-            labels.append((record["Name"], address, data.get(record["Address"], {}).get("Data Type ID")))
+            labels.append((record["Name"], address, data_types.get(address)))
     details, jumps = _references(db, addresses)
     # The binary scan may miss an indirect jump to an intermediate thunk.
     # Preserve each local hop, including chains ending at an external symbol.

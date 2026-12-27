@@ -11,6 +11,9 @@ import pytest
 from parsers import ghidra_db
 from parsers.base import ParseError, UNKNOWN_FILE_OFFSET
 from parsers.gbf import Database
+from recompiler.database_exports import database_exports
+from recompiler.exports import Segment
+from recompiler.target import X86_64
 from test.test_gbf import _blob, _file, _leaf
 
 
@@ -66,6 +69,39 @@ def test_addresses(tables, tmp_path: Path) -> None:
     image.write_bytes(b"im")
     with pytest.raises(ParseError, match="SHA-256"):
         saved.check_binary(image)
+
+
+@pytest.mark.parametrize(("label", "data"), [
+    (ABS + 0x100041, REL + 0x41),
+    (REL + 0x41, ABS + 0x100041),
+])
+def test_mixed_label_addresses(tables, tmp_path: Path, label: int, data: int) -> None:
+    tables["Symbols"][4]["Address"] = label
+    tables["Data"] = {data: {"Data Type ID": 4}, data + 1: {"Data Type ID": 1}}
+    tables["Built-in datatypes"] = {1: {"Name": "int"}, 4: {"Name": "string"}}
+    for name in ("Calling Conventions", "Pointers", "Typedefs", "Arrays", "Composite Data Types", "Function Definitions"):
+        tables[name] = {}
+    saved = ghidra_db.read_program(tmp_path)
+    assert saved.labels == [("flag", 0x100041, 4)]
+    exports = database_exports(
+        saved, [], [Segment(0x40, 16, 16, 4)], X86_64, bias=0x100000,
+        split_functions=[], imports={}, plt_hooks={}, dll_imports={},
+    )
+    assert exports.address("flag") == 0x41
+    assert exports.declarations["flag"] == "extern char flag[];"
+
+
+@pytest.mark.parametrize(("data", "expected"), [
+    ({}, None),
+    ({REL + 0x42: {"Data Type ID": 4}}, None),
+    ({REL + 0x41: {}}, None),
+    ({REL + 0x41: {"Data Type ID": 4}, ABS + 0x100041: {"Data Type ID": 4}}, 4),
+    ({REL + 0x41: {"Data Type ID": 4}, ABS + 0x100041: {"Data Type ID": 1}}, None),
+])
+def test_label_data_records(tables, tmp_path: Path, data: dict, expected: int | None) -> None:
+    tables["Symbols"][4]["Address"] = ABS + 0x100041
+    tables["Data"] = data
+    assert ghidra_db.read_program(tmp_path).labels == [("flag", 0x100041, expected)]
 
 
 @pytest.mark.parametrize("version", [2, 3, 4, 5, 6])
