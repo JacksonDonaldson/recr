@@ -189,6 +189,8 @@ Run the listed end-to-end targets with `make -C test <target>`.
 - `e2e-hook-audit` reports `@` and `@@` eligibility and rejection reasons for
   Ghidra's auto-analyzed recr pcre2test builds after committing decompiler
   prototypes.
+- The Ghidra XML parser skips external entries before checking switch
+  label bodies or identifying Thumb aliases.
 - Codezip and recr warnings have individual `-W` switches. Both enable
   `-Woverlapping-functions` by default when compaction preserves overlapping
   function ranges. Both also enable `-Wghidra-entry-point-mismatch` by default.

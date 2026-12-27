@@ -11,8 +11,9 @@ once when its findings have different priorities. The ranking weighs the
 consequence of a successful run, the conditions needed to trigger it, and how
 far the reported reproduction went. Trigger frequency in real builds is unknown.
 
-**Addressed since the review** · #9, #13, #15, #16, #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #52, #54, #71 (compiler arguments), #78, #81, #82, #91 and #92.
+**Addressed since the review** · #9, #13, #15, #16, #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #52, #53, #54, #71 (compiler arguments), #78, #81, #82, #91 and #92.
 The end-to-end runner verifies the SHA-256 of cached Ghidra XML before reuse.
+The XML parser skips external entries before checking switch label bodies.
 Ghidra functions with mismatched entries are skipped with a warning.
 Split sizes include all fragments and exclude gaps. Unsupported XML encodings
 follow the normal parser error path.
@@ -55,8 +56,7 @@ All P1 findings from this review have been addressed.
 | Findings | Reason |
 | --- | --- |
 | #101 failed outline matches | Highest performance priority. The cubic search took about 3.9 CPU seconds for three functions with 160 additions each, up from under 3 ms in the parent, with no savings. |
-| #100 optimized audit | Running Python with `-O` disables the output comparison. |
-| #39 YAML merges, #53 artificial switch labels | Metadata errors with no demonstrated incorrect rewrite. |
+| #39 YAML merges | Metadata errors with no demonstrated incorrect rewrite. |
 | #74 Zig name, #99 PowerPC hints, #118 template order, #122 parameter warnings | Valid builds or generated headers can fail, including under `-Werror`. |
 | #17 reference collection, #47 preservation scan, #69 loader checks, #94 replacement checks, #112 RISC-V targets | Quadratic work can affect large builds. Profile representative inputs before choosing the order within this group. |
 | #8 sample export, #30 mutation sampling | Test runs can use stale metadata, fail on spaced paths or hang. |
@@ -261,7 +261,7 @@ With one hook and one exported name per disjoint eight-byte function, `_replacem
 
 GNU `as -mpower8` emitted `7cc12029` for `lwarx 6,1,4,1` and `7c6120a9` for `ldarx 3,1,4,1`. Capstone decoded both, and a PPC64 fixture executed both under QEMU and exited with the expected loaded value of 11. Both #99 and HEAD reported `invalid PowerPC indexed transfer` for each word and accepted both with the hint cleared. The bit-zero check at `isa/powerpc/state.py:84–87` excludes the hint.
 
-### #100 · `4fd11ff` · Optimized Python disables the outlining audit's output check
+### #100 · WONTFIX · `4fd11ff` · Optimized Python disables the outlining audit's output check
 
 The QEMU output comparison at `test/e2e/audit_outlining.py:252–255` uses `assert`, as do checks for file size, fixed instructions and required extractions. On both revisions, a temporary harness changed one byte of the rewritten PPC32 program's captured QEMU output. Ordinary Python rejected the simulated mismatch. Under `python -O`, the audit returned all 30 family results and wrote `results.json` despite the difference. The harness left both binaries unchanged.
 

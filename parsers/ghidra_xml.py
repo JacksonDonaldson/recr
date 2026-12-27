@@ -83,7 +83,9 @@ def parse_with_program(
     )
     warnings = result.warnings
     elements = root.findall("./FUNCTIONS/FUNCTION")
-    thumb_aliases, thumb_markers = _thumb_aliases(elements) if isa in ("cortex_m3", "armv7a") else (set(), set())
+    thumb_aliases, thumb_markers = (
+        _thumb_aliases(elements, artificial_ranges) if isa in ("cortex_m3", "armv7a") else (set(), set())
+    )
     for element in elements:
         name = element.get("NAME", "")
         if element in thumb_aliases:
@@ -95,11 +97,17 @@ def parse_with_program(
             if skipped_functions is not None:
                 skipped_functions[element] = warning
             continue
+        entry = _function_entry(element, artificial_ranges, filename)
+        if isinstance(entry, Warning):
+            warnings.append(entry)
+            if skipped_functions is not None:
+                skipped_functions[element] = entry
+            continue
+        name, start_address = entry
         if is_switch_case(name):
             try:
                 ranges = _address_ranges(element)
-                entry = _parse_hex(element.get("ENTRY_POINT", ""))
-                if not any(start <= entry <= end for start, end in ranges):
+                if not any(start <= start_address <= end for start, end in ranges):
                     raise ValueError("ENTRY_POINT is outside the declared ADDRESS_RANGE elements")
             except ValueError as exc:
                 raise ParseError(f"cannot preserve Ghidra switch case {name!r} in {filename}. {exc}") from exc
@@ -109,7 +117,7 @@ def parse_with_program(
                     f"{name!r} is a protected switch case label", "ghidra-switch-label",
                 )
             continue
-        function = _parse_function(element, result, artificial_ranges)
+        function = _parse_function(element, result, name, start_address)
         if isinstance(function, SplitFunction):
             start = function.function.start_address
             # A one-byte odd entry inside the first Thumb halfword identifies
@@ -168,15 +176,19 @@ def _thumb_entry_points(root: ET.Element) -> frozenset[int]:
     return frozenset(entries)
 
 
-def _thumb_aliases(elements: list[ET.Element]) -> tuple[set[ET.Element], set[int]]:
+def _thumb_aliases(
+    elements: list[ET.Element], artificial_ranges: list[tuple[int, int]],
+) -> tuple[set[ET.Element], set[int]]:
     """Recognize Ghidra's one-byte record for a duplicate Thumb-tagged symbol."""
     entries = set()
     split_halfwords = set()
     candidates = []
     for element in elements:
-        name = element.get("NAME")
+        name = element.get("NAME", "")
         try:
             entry = _parse_hex(element.get("ENTRY_POINT", ""))
+            if _external_warning(name, entry, artificial_ranges):
+                continue
             ranges = sorted(_address_ranges(element))
             if entry & 1:
                 if ranges == [(entry, entry)]:
@@ -308,44 +320,46 @@ def _find_artificial_ranges(root: ET.Element) -> list[tuple[int, int]]:
     return ranges
 
 
-def _parse_function(
+def _function_entry(
     element: ET.Element,
-    result: ParseResult,
     artificial_ranges: list[tuple[int, int]],
-) -> Function | SplitFunction | None:
-    warnings = result.warnings
+    filename: str,
+) -> tuple[str, int] | Warning:
+    """Filter external entries before inspecting function or switch bodies."""
     name = element.get("NAME") or ""
-    entry_point = element.get("ENTRY_POINT")
-
-    if not entry_point:
-        warnings.append(Warning(
-            f"skipping function {name or '<unnamed>'}: missing ENTRY_POINT", "ghidra-invalid-entry-point",
-        ))
-        return None
+    entry_point = element.get("ENTRY_POINT", "")
 
     try:
         start_address = _parse_hex(entry_point)
-    except ValueError:
-        warnings.append(Warning(
-            f"skipping function {name or '<unnamed>'}: invalid ENTRY_POINT {entry_point!r}",
-            "ghidra-invalid-entry-point",
-        ))
-        return None
+    except ValueError as exc:
+        if is_switch_case(name):
+            raise ParseError(f"cannot preserve Ghidra switch case {name!r} in {filename}. {exc}") from exc
+        reason = f"invalid ENTRY_POINT {entry_point!r}" if entry_point else "missing ENTRY_POINT"
+        return Warning(f"skipping function {name or '<unnamed>'}: {reason}", "ghidra-invalid-entry-point")
 
     if not name:
         name = f"sub_{start_address:x}"
+    return _external_warning(name, start_address, artificial_ranges) or (name, start_address)
 
+
+def _external_warning(
+    name: str, start_address: int, artificial_ranges: list[tuple[int, int]],
+) -> Warning | None:
     if any(start <= start_address < end for start, end in artificial_ranges):
-        warnings.append(Warning(
+        return Warning(
             f"skipping function {name}: address is in an artificial memory block", "ghidra-external-function",
-        ))
-        return None
+        )
 
     # Older or stripped exports may not mark the external block as artificial.
     if not artificial_ranges and name.startswith("<EXTERNAL>::"):
-        warnings.append(Warning(f"skipping external function {name}", "ghidra-external-function"))
-        return None
+        return Warning(f"skipping external function {name}", "ghidra-external-function")
+    return None
 
+
+def _parse_function(
+    element: ET.Element, result: ParseResult, name: str, start_address: int,
+) -> Function | SplitFunction | None:
+    warnings = result.warnings
     try:
         ranges = tuple((start, end + 1) for start, end in sorted(_address_ranges(element)))
     except ValueError as exc:

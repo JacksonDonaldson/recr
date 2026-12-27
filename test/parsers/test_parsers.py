@@ -272,6 +272,62 @@ def test_ghidra_preserves_all_ranges_of_a_switch_case(tmp_path: Path, name: str)
     assert result.switch_case_ranges == [(0xB01B7FD0, 0xB01B7FDE), (0xB01B8072, 0xB01B8084)]
 
 
+@pytest.mark.parametrize("body", ['<ADDRESS_RANGE START="1000" END="100f"/>', ""])
+def test_ghidra_skips_artificial_switch_cases(tmp_path: Path, body: str) -> None:
+    path = tmp_path / "switch.xml"
+    path.write_text(f"""<PROGRAM>
+      <PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default"/>
+      <MEMORY_MAP>
+        <MEMORY_SECTION NAME="EXTERNAL" START_ADDR="ram:1000" LENGTH="0x100" ARTIFICIAL="y"/>
+      </MEMORY_MAP>
+      <FUNCTIONS>
+        <FUNCTION NAME="caseD_0" ENTRY_POINT="ram:1000">{body}</FUNCTION>
+        <FUNCTION NAME="&lt;EXTERNAL&gt;::switchD_1100::default" ENTRY_POINT="1100">
+          <ADDRESS_RANGE START="1100" END="1103"/>
+        </FUNCTION>
+      </FUNCTIONS>
+    </PROGRAM>""")
+    skipped = {}
+    result, root = ghidra_xml.parse_with_program(str(path), skipped_functions=skipped)
+    artificial, real = root.findall("FUNCTIONS/FUNCTION")
+    assert not result.functions and not result.split_functions
+    assert result.switch_case_ranges == [(0x1100, 0x1104)]
+    assert result.warnings == [skipped[artificial]]
+    assert skipped[artificial].option == "ghidra-external-function"
+    assert skipped[real].option == "ghidra-switch-label"
+
+
+@pytest.mark.parametrize("memory_map", [
+    "",
+    '<MEMORY_MAP><MEMORY_SECTION NAME="EXTERNAL" START_ADDR="2000" ARTIFICIAL="y"/></MEMORY_MAP>',
+])
+def test_ghidra_skips_external_switch_label_without_artificial_ranges(tmp_path: Path, memory_map: str) -> None:
+    path = tmp_path / "switch.xml"
+    path.write_text(f"""<PROGRAM>
+      <PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default"/>
+      {memory_map}
+      <FUNCTIONS>
+        <FUNCTION NAME="&lt;EXTERNAL&gt;::caseD_0" ENTRY_POINT="1000"/>
+      </FUNCTIONS>
+    </PROGRAM>""")
+    result = parse_re_file(str(path))
+    assert not result.switch_case_ranges
+    assert [w.option for w in result.warnings] == ["ghidra-external-function"]
+
+
+@pytest.mark.parametrize("entry", ["", 'ENTRY_POINT="invalid"', 'ENTRY_POINT="1010"'])
+def test_ghidra_rejects_unverified_switch_entry(tmp_path: Path, entry: str) -> None:
+    path = tmp_path / "switch.xml"
+    path.write_text(f"""<PROGRAM>
+      <PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default"/>
+      <FUNCTIONS>
+        <FUNCTION NAME="caseD_0" {entry}><ADDRESS_RANGE START="1000" END="100f"/></FUNCTION>
+      </FUNCTIONS>
+    </PROGRAM>""")
+    with pytest.raises(ParseError, match="cannot preserve Ghidra switch case 'caseD_0'"):
+        parse_re_file(str(path))
+
+
 def test_ghidra_rejects_a_switch_case_without_extent_metadata(tmp_path: Path) -> None:
     path = tmp_path / "switch.xml"
     path.write_text("""<PROGRAM>
@@ -430,6 +486,28 @@ def test_ghidra_accepts_address_space_qualified_addresses(
     assert result.functions[0].name == "main"
     assert result.functions[0].start_address == 0x1000
     assert result.functions[0].length == 0xC
+
+
+def test_artificial_switch_label_cannot_supply_thumb_entry_marker(tmp_path: Path) -> None:
+    path = tmp_path / "thumb.xml"
+    path.write_text("""<PROGRAM>
+      <PROCESSOR LANGUAGE_PROVIDER="ARM:LE:32:Cortex:default"/>
+      <MEMORY_MAP>
+        <MEMORY_SECTION NAME="EXTERNAL" START_ADDR="1001" LENGTH="1" ARTIFICIAL="y"/>
+      </MEMORY_MAP>
+      <FUNCTIONS>
+        <FUNCTION NAME="f" ENTRY_POINT="1000">
+          <ADDRESS_RANGE START="1000" END="1000"/>
+          <ADDRESS_RANGE START="1002" END="1003"/>
+        </FUNCTION>
+        <FUNCTION NAME="caseD_0" ENTRY_POINT="1001"><ADDRESS_RANGE START="1001" END="1001"/></FUNCTION>
+      </FUNCTIONS>
+    </PROGRAM>""")
+    result = parse_re_file(str(path))
+    split, = result.split_functions
+    assert not split.thumb_entry_marker
+    assert split.hook_ranges == ((0x1000, 0x1001), (0x1002, 0x1004))
+    assert result.warnings[-1].option == "ghidra-external-function"
 
 
 def test_skipped_even_entry_does_not_hide_thumb_record(tmp_path: Path) -> None:

@@ -717,6 +717,37 @@ def test_skipped_entry_preserves_fallthrough(tmp_path: Path) -> None:
     assert Binary(output).read(0x401001, 4) == bytes.fromhex("90 90 c3 ff")
 
 
+def test_switch_label_at_artificial_block_boundary(tmp_path: Path, capsys) -> None:
+    binary, export, output, receipt = (tmp_path / name for name in ("input", "input.xml", "out", "receipt"))
+    subprocess.run([
+        "gcc", "-nostdlib", "-static", "-no-pie", "-Wl,--build-id=none,-Ttext=0x401000",
+        "-x", "assembler", "-", "-o", binary,
+    ], input=".global _start\n_start: ret\nret\n", text=True, check=True)
+    template = """<PROGRAM>
+      <PROCESSOR NAME="x86" ADDRESS_MODEL="64-bit"/>
+      <MEMORY_MAP>
+        <MEMORY_SECTION NAME="EXTERNAL" START_ADDR="400f00" LENGTH="0x100" ARTIFICIAL="y"/>
+      </MEMORY_MAP>
+      <FUNCTIONS>
+        <FUNCTION NAME="caseD_0" ENTRY_POINT="{entry}"/>
+        <FUNCTION NAME="spare" ENTRY_POINT="401001"><ADDRESS_RANGE START="401001" END="401001"/></FUNCTION>
+      </FUNCTIONS>
+    </PROGRAM>"""
+    args = [str(binary), str(export), "-o", str(output), "-r", str(receipt), "-Wghidra-external-function"]
+    export.write_text(template.format(entry="400fff"))
+    assert main(args) == 0
+    assert "caseD_0: address is in an artificial memory block" in capsys.readouterr().err
+    assert Binary(output).read(0x401000, 2) == bytes.fromhex("c3 ff")
+    assert yaml.safe_load(receipt.read_text())["freed"] == [dict(address=0x401001, length=1, permissions="rx")]
+
+    previous = output.read_bytes(), receipt.read_bytes()
+    export.write_text(template.format(entry="401000"))
+    assert main(args) == 1
+    error = capsys.readouterr().err
+    assert "cannot preserve Ghidra switch case 'caseD_0'" in error and "no ADDRESS_RANGE" in error
+    assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+
 def test_pipeline_preserves_switch_cases_and_overlapping_functions(tmp_path: Path) -> None:
     source, binary, export, output, receipt = (
         tmp_path / name for name in ("input.s", "input", "input.xml", "output", "receipt.yaml")
