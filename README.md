@@ -90,7 +90,8 @@ uplifted function. The command writes the modified binary to `-o` (default:
 `<binary>.codezip`). Verification is not implemented yet.
 
 The temporary `--report-outline-matches` option prints every profitable
-basic-block match and exits with status 1 without writing an output binary.
+basic-block match or explains why Codezip skipped outlining. It exits with
+status 1 without writing an output binary or receipt.
 
 Pass `--receipt PATH` to also write a YAML receipt of the freed ranges and the
 live code ranges rewritten by outlining. Freed ranges record their runtime

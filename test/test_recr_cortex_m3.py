@@ -333,7 +333,7 @@ def test_thumb_raw_movt_entry_invalidates_cached_placement(firmware, tmp_path, m
 
 
 @pytest.mark.parametrize("guard", ["interior_reference", "unwind_recipe"])
-def test_codezip_guards_thumb_outline_sites(tmp_path, guard):
+def test_codezip_guards_thumb_outline_sites(tmp_path, guard, capsys):
     unwind = guard == "unwind_recipe"
     source = r"""
 .syntax unified
@@ -382,6 +382,9 @@ end _start
             records[name] = {"start_address": symbol["st_value"] & ~1, "length": symbol["st_size"], "file_offset": -1}
         assert codezip._has_arm_unwind(image) is unwind
     export.write_text(yaml.safe_dump({"isa": "cortex_m3", "functions": records}))
+    if unwind:
+        assert codezip.main([str(elf), str(export), "--report-outline-matches"]) == 1
+        assert capsys.readouterr().out.strip() == "outlining skipped: ARM ELF has EHABI unwind data"
     assert codezip.main([str(elf), str(export), "-o", str(output), "-r", str(receipt)]) == 0
     assert output.stat().st_size == elf.stat().st_size
     assert _run(output) == _run(elf)

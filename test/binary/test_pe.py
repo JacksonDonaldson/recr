@@ -213,6 +213,14 @@ def test_codezip_protects_windows_loader_entries(tmp_path: Path, pe_bytes: bytea
     assert output.read_bytes() == expected
 
 
+def test_codezip_outline_report_pe(tmp_path: Path, pe_bytes: bytearray, capsys) -> None:
+    original = write_image(tmp_path, pe_bytes)
+    export = tmp_path / "input.yaml"
+    export.write_text("isa: x86_64\nfunctions: {}\n")
+    assert codezip.main([str(original), str(export), "--report-outline-matches"]) == 1
+    assert capsys.readouterr().out.strip() == "outlining skipped: Codezip cannot update PE unwind and exception ranges"
+
+
 def test_codezip_runtime_range_boundary(tmp_path: Path, pe_bytes: bytearray, capsys) -> None:
     original = write_image(tmp_path, pe_bytes)
     export = tmp_path / "input.yaml"

@@ -246,6 +246,8 @@ def test_rejects_elf_branch_protection(tmp_path, capsys):
     .asciz "GNU"
     .long 0xc0000000, 4, 1, 0
     """)
+    assert codezip.main([str(elf), str(xml), "--report-outline-matches"]) == 1
+    assert capsys.readouterr().out.strip() == "outlining skipped: AArch64 ELF has GNU branch protection properties"
     source, output, receipt = (tmp_path / name for name in ("hook.re.c", "output", "receipt"))
     source.write_text("int @transform(int value) { return value + 1; }")
     output.write_bytes(b"previous binary")

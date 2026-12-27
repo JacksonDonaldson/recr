@@ -151,7 +151,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--report-outline-matches",
         action="store_true",
         help=(
-            "temporary: print every profitable outline match and exit "
+            "temporary: print every profitable outline match or explain why outlining was skipped, then exit "
             "with status 1 without writing an output binary"
         ),
     )
@@ -302,12 +302,12 @@ def run_pipeline(
 
     target = None
     scan_interior = isinstance(binary, PE) or isinstance(binary, ELF) and binary.position_independent
-    # Moving Windows code requires updating its unwind and exception ranges.
-    outline_image = not isinstance(binary, PE)
+    outline_skip_reason = None
     unwind_ranges: Sequence[tuple[int, int]] = ()
     if isinstance(binary, (ELF, PE)):
         try:
             if isinstance(binary, PE):
+                outline_skip_reason = "Codezip cannot update PE unwind and exception ranges"
                 binary.require_rewritable()
                 if isa_name != "x86_64":
                     raise ValueError(f"the PE image uses x86_64, but the export selects {isa_name!r}")
@@ -365,12 +365,14 @@ def run_pipeline(
                         for symbol in section.iter_symbols() if symbol["st_shndx"] != "SHN_UNDEF"
                     )
                 if target.machine == "EM_ARM" and _has_arm_unwind(elf):
-                    outline_image = False
-                    LOGGER.info("skipping ARM outlining for an ELF with EHABI unwind recipes")
+                    outline_skip_reason = "ARM ELF has EHABI unwind data"
                 if target.isa in (AARCH64.isa, X86_32.isa) or binary.machine in ("EM_MIPS", *PPC_MACHINES):
                     unwind = binary.unwind_info.coverage
-                    outline_image = unwind is not None and (target.isa != AARCH64.isa or not has_branch_protection(elf))
-                    unwind_ranges = unwind or []
+                    if unwind is None:
+                        outline_skip_reason = "unable to recover ELF unwind ranges"
+                    elif target.isa == AARCH64.isa and has_branch_protection(elf):
+                        outline_skip_reason = "AArch64 ELF has GNU branch protection properties"
+                    unwind_ranges = unwind or ()
             for function in parsed.functions:
                 start = function.start_address
                 end = start + function.length
@@ -557,8 +559,6 @@ def run_pipeline(
         warn(message, OUTLINING_UNSUPPORTED)
 
     def outline(*, report: bool) -> outliner.ExtractionResult | None:
-        if not outline_image:
-            return None
         combined = None
         for state, decoder in lifters.items():
             excluded = outline_entries
@@ -586,7 +586,13 @@ def run_pipeline(
                 combined.layouts.update(result.layouts)
         return combined
 
-    if args.report_outline_matches:
+    if outline_skip_reason is not None:
+        if args.report_outline_matches:
+            print(f"outlining skipped: {outline_skip_reason}")
+            return 1
+        LOGGER.info("outlining skipped: %s", outline_skip_reason)
+        outline_result = None
+    elif args.report_outline_matches:
         LOGGER.info("searching for profitable outline matches")
         try:
             outline_result = outline(report=True)
@@ -606,13 +612,13 @@ def run_pipeline(
                 for line in outliner.format_match(match):
                     print(line)
         return 1
-
-    LOGGER.info("outlining repeated instruction regions")
-    try:
-        outline_result = outline(report=False)
-    except (ValueError, NotImplementedError) as exc:
-        diagnostics.error("outlining failed for %s using %s. %s", args.binary, isa_name, exc)
-        return 1
+    else:
+        LOGGER.info("outlining repeated instruction regions")
+        try:
+            outline_result = outline(report=False)
+        except (ValueError, NotImplementedError) as exc:
+            diagnostics.error("outlining failed for %s using %s. %s", args.binary, isa_name, exc)
+            return 1
 
     if outline_result is not None:
         LOGGER.info(

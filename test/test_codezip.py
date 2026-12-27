@@ -168,6 +168,28 @@ def test_outline_report_prints_matches_and_exits(
     assert "source blocks:" in stdout
 
 
+@pytest.mark.parametrize(("segment_type", "expected"), [
+    pytest.param(0, "0 profitable basic-block match(es)", id="no-unwind-header"),
+    pytest.param(0x6474E550, "outlining skipped: unable to recover ELF unwind ranges", id="gnu-eh-frame"),
+])
+def test_outline_report_sectionless_aarch64(tmp_path: Path, capsys, segment_type: int, expected: str) -> None:
+    binary, export, output, receipt = (tmp_path / name for name in ("in", "in.yaml", "out", "receipt"))
+    # The same RET with a PT_NULL or PT_GNU_EH_FRAME program header and no section table.
+    ident = b"\x7fELF\x02\x01\x01" + bytes(9)
+    header = struct.pack("<HHIQQQIHHHHHH", 2, 183, 1, 0x1000, 64, 0, 0, 64, 56, 2, 0, 0, 0)
+    load = struct.pack("<IIQQQQQQ", 1, 5, 176, 0x1000, 0x1000, 8, 8, 4)
+    extra = struct.pack("<IIQQQQQQ", segment_type, 4, 180, 0x1004, 0x1004, 4, 4, 4)
+    binary.write_bytes(ident + header + load + extra + bytes.fromhex("c0035fd6 01ffffff"))
+    export.write_text("isa: aarch64\nfunctions:\n  entry: {start_address: 0x1000, file_offset: 176, length: 4}\n")
+    output.write_bytes(b"prior binary")
+    receipt.write_bytes(b"prior receipt")
+
+    assert main([str(binary), str(export), "--report-outline-matches", "-o", str(output), "-r", str(receipt)]) == 1
+    assert capsys.readouterr().out.strip() == expected
+    assert output.read_bytes() == b"prior binary"
+    assert receipt.read_bytes() == b"prior receipt"
+
+
 def test_receipt_records_freed_and_modified_ranges(
     sample_elf: Path, sample_xml: Path, expected_receipt, tmp_path: Path
 ) -> None:

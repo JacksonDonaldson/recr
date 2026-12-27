@@ -11,7 +11,7 @@ once when its findings have different priorities. The ranking weighs the
 consequence of a successful run, the conditions needed to trigger it, and how
 far the reported reproduction went. Trigger frequency in real builds is unknown.
 
-**Addressed since the review** · #8, #9, #13, #15, #16, #17 (reference collection), #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #47, #52, #53, #54, #68, #69, #71 (compiler arguments), #74, #78, #81, #82, #91, #92, #94, #99, #101, #112, #118 and #122.
+**Addressed since the review** · #8, #9, #13, #15, #16, #17 (reference collection), #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #47, #52, #53, #54, #68, #69, #71 (compiler arguments), #74, #76, #78, #81, #82, #91, #92, #94, #99, #101, #112, #118 and #122.
 The parameter storage check counts equivalent i386 `long long` spellings as eight bytes.
 Codezip honors `report_space=True` with an in-memory receipt.
 RISC-V call analysis sorts new destinations once and uses binary search
@@ -74,7 +74,7 @@ All P2 findings from this review have been addressed or closed.
 
 | Area | Findings |
 | --- | --- |
-| Error handling and diagnostics | #11 ELF offset, #59 CUDA probe, #76 outline report, #80 warning column, #121 home expansion |
+| Error handling and diagnostics | #11 ELF offset, #59 CUDA probe, #80 warning column, #121 home expansion |
 | Compatibility and workarounds | #121 saved label type, #123 project suffix, #128 inline enum, #131 parenthesized name, #137 raw symbol queries |
 | Optimization and specialized scaling cases | #105 missed tail savings, #82 permission scans, #126 reference descriptions, #130 Vulkan staging, #133 thunk chains, #137 address lookup |
 | Test infrastructure and accounting | #67 truncated results, #107 SDK path, #108 locale coverage, #113 sectionless baseline, #115 and #132 multiline usage events |
@@ -238,6 +238,8 @@ Recr now compiles and links separately for all compiler commands, including vers
 The original Zig exception at `recompiler/compiler.py:243,257` checks the exact basename `zig`. On both revisions, `compile_rec` built `int value(void){return 17;}` with `zig cc -target aarch64-linux-musl`. Invoking the same Zig 0.17.1 through a symlink named `zig-0.17` added GCC's diagnostic option and failed with `invalid value 'text' in '-fdiagnostics-format text'`.
 
 ### #76 · `1af6129` · Codezip misreports why it skipped AArch64 outlining
+
+Codezip now reports why it skipped outlining for an image, including when it cannot recover ELF unwind ranges.
 
 With one RET in an AArch64 ELF without a section table, `--report-outline-matches` printed `0 profitable basic-block match(es)`. Adding a `PT_GNU_EH_FRAME` header changed the message to `outlining is not supported by this ISA` on both revisions. The backend supports outlining. Codezip disabled it for this image because it could not recover the unwind ranges (`codezip.py:84–88,329–332,504–514`). Both commands returned the documented status of 1.
 
