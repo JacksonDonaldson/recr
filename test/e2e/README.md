@@ -228,7 +228,8 @@ compaction, room for the loader headers and
 the compiled extension's requirements. The audit reads the original binary and
 uses the recr build prerequisites through Ghidra export. It requires no target
 emulator. `REUSE_BUILDS=1` uses existing workload binaries from the pinned source
-checkouts and reuses Ghidra exports keyed by binary and export-script hashes.
+checkouts. The runner reuses Ghidra exports when the processor setting and
+the hashes of the binary, export scripts and cached XML match the manifest.
 
 The audit assumes the hook source supplies any missing prototypes.
 Unsupported exported signatures still count as rejections.
@@ -403,9 +404,10 @@ running the targets.
 4. Builds the `pcre2grep` library corpus (see below) and captures its output.
    Cross builds include the real target ELF in the corpus cache key.
 5. Exports `pcre2test` and `pcre2grep` with the repository's
-   `ExportGhidraXml.java`, unless an export already matches the binary and
-   script hashes recorded in
-   `test/build/e2e/<arch>/results/ghidra-exports.json`. It also verifies that
+   `ExportGhidraXml.java`, unless the processor setting and SHA-256 hashes of
+   the binary, script and cached XML match
+   `test/build/e2e/<arch>/results/ghidra-exports.json`. Entries without an
+   XML hash trigger a fresh export. The runner also verifies that
    Ghidra selected a `RISCV` language for RISC-V and parses each export with
    the production parser, recording the function count in the summary.
 6. Runs codezip on both binaries with `--receipt`.

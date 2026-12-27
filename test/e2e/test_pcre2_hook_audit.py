@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 import subprocess
 import xml.etree.ElementTree as ET
@@ -11,6 +13,40 @@ import pytest
 from audit_pcre2_hooks import _audit, _report
 from binary.elf import ELF
 import run_e2e
+
+
+@pytest.mark.parametrize("commit_prototypes", [False, True], ids=["ordinary", "prototypes"])
+def test_export_cache_verifies_xml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commit_prototypes: bool,
+) -> None:
+    layout = run_e2e.Layout(tmp_path, tmp_path, tmp_path, tmp_path, tmp_path)
+    target = run_e2e.Target("x86_64", None, "", None, None, True)
+    (tmp_path / "fixture").write_bytes(b"binary")
+    key = "fixture.prototypes" if commit_prototypes else "fixture"
+    runs = 0
+
+    def export(command: list[str], **_kwargs: object) -> None:
+        nonlocal runs
+        runs += 1
+        output = Path(command[command.index("-postScript") + 2])
+        output.write_text(f'<PROGRAM NAME="export{runs}"/>')
+
+    def get_export() -> Path:
+        return run_e2e._ghidra_export(layout, target, "fixture", commit_prototypes=commit_prototypes)
+
+    monkeypatch.setattr(run_e2e, "_run", export)
+    xml = get_export()
+    xml.write_text('<PROGRAM NAME="changed"/>')
+    assert get_export().read_text() == '<PROGRAM NAME="export2"/>'
+    assert get_export() == xml
+    assert runs == 2
+
+    manifest = json.loads(layout.export_manifest.read_text())
+    assert manifest[key].pop("xml_sha256") == hashlib.sha256(xml.read_bytes()).hexdigest()
+    layout.export_manifest.write_text(json.dumps(manifest))
+    assert get_export().read_text() == '<PROGRAM NAME="export3"/>'
+    assert get_export() == xml
+    assert runs == 3
 
 
 def test_prototype_export_has_its_own_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

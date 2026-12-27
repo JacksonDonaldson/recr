@@ -627,7 +627,7 @@ def _ghidra_export(
     if commit_prototypes:
         expected["prototype_script_sha256"] = _sha256(script)
     exports = _read_json(layout.export_manifest)
-    if output.is_file() and exports.get(key) == expected:
+    if output.is_file() and exports.get(key) == {**expected, "xml_sha256": _sha256(output)}:
         print(f"reusing Ghidra export {output}")
         return output
 
@@ -664,7 +664,7 @@ def _ghidra_export(
     if not output.is_file():
         _fail(f"Ghidra did not write {output}")
 
-    exports[key] = expected
+    exports[key] = {**expected, "xml_sha256": _sha256(output)}
     _write_json(layout.export_manifest, exports)
     return output
 

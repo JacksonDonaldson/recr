@@ -11,7 +11,8 @@ once when its findings have different priorities. The ranking weighs the
 consequence of a successful run, the conditions needed to trigger it, and how
 far the reported reproduction went. Trigger frequency in real builds is unknown.
 
-**Addressed since the review** · #13, #15, #16, #19, #21, #24, #27, #35, #40, #42, #44, #52, #54, #78, #81, #82 and #91.
+**Addressed since the review** · #13, #15, #16, #19, #21, #24, #27, #29, #35, #40, #42, #44, #52, #54, #78, #81, #82 and #91.
+The end-to-end runner verifies the SHA-256 of cached Ghidra XML before reuse.
 Compaction preserves overlapping functions. x86 decoding enforces the 15-byte limit and includes
 the XBEGIN abort edge. x86-64 keeps EIP-relative LEA in place and rejects
 outline sites exposed to escaped stack addresses. Codezip requires separate
@@ -52,7 +53,7 @@ through the second LEA. The fixed scanner keeps it live.
 | Findings | Reason |
 | --- | --- |
 | #101 failed outline matches | Highest performance priority. The cubic search took about 3.9 CPU seconds for three functions with 160 additions each, up from under 3 ms in the parent, with no savings. |
-| #25 mapping bounds, #29 export cache, #71 PE checksum, #100 optimized audit, #138 prototype tests | These checks can accept invalid results or exercise the wrong input. Tighten #138 alongside the prototype work in P1. |
+| #71 PE checksum, #100 optimized audit, #138 prototype tests | These checks can accept invalid results or exercise the wrong input. Tighten #138 alongside the prototype work in P1. |
 | #18 R10, #39 YAML merges, #53 artificial switch labels | Dependency or metadata errors with no demonstrated incorrect rewrite. |
 | #41 RV64 relocation, #71 CFG arguments, #74 Zig name, #99 PowerPC hints, #118 template order, #122 parameter warnings | Valid builds or generated headers can fail, including under `-Werror`. |
 | #17 reference collection, #47 preservation scan, #69 loader checks, #94 replacement checks, #112 RISC-V targets | Quadratic work can affect large builds. Profile representative inputs before choosing the order within this group. |
@@ -135,7 +136,7 @@ Passing the source binary itself to `-o` requests in-place compaction. This is s
 
 On both reviewed revisions, using the same destination for `-o` and `--receipt` returned success and left only YAML. Codezip wrote the receipt after the binary without checking for a collision (`codezip.py:574–584`).
 
-### #25 · `acfebe3` · The end-to-end verifier accepts a range extending outside the mapping
+### #25 · WONTFIX · `acfebe3` · The end-to-end verifier accepts a range extending outside the mapping
 
 With a single 56-byte PT_LOAD at `0x401000` and more bytes in the file, claim two freed bytes at `0x401037` and fill both corresponding file bytes with `ff`. Both versions of `_verify_codezipped` counted two verified bytes. Only the first is mapped. The check at `test/e2e/run_e2e.py:745–755` translates the first address and checks the remaining length against the file size.
 
