@@ -28,6 +28,7 @@ from ir import (
     Reference,
     StateSpace,
 )
+from isa.link_liveness import LinkRegisterISA
 from isa.mips import MIPS32ISA
 from isa.riscv import RISCV32ISA, RISCV64ISA
 
@@ -944,6 +945,16 @@ def _best_subset(
     upper_bound = _outline_savings(longest, len(match.blocks), call, ret)
     if upper_bound <= 0:
         return None
+    if isinstance(isa, LinkRegisterISA):
+        possible = 0
+        for block in match.blocks:
+            ends = {item.address for key, item in encodings_for(block).items() if key in match.encodings}
+            if isa.may_outline_at_any_end(block, ends):
+                possible += 1
+                if possible == 2:
+                    break
+        else:
+            return None
     best = None
     for order, minimum, blocks in _contiguous_orders(match, encodings_for):
         source = encodings_for(blocks[0])

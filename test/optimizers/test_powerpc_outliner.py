@@ -89,6 +89,62 @@ def test_lr_must_be_dead_on_every_path(tmp_path, suffix, safe):
     assert uplifter.isa.can_outline_region(function, block, block.instructions, 1, 6) == safe
 
 
+def _run_subset_sites(tmp_path, sites):
+    original = bytes(1024) + b"".join(sites)
+    path = tmp_path / "image"
+    path.write_bytes(original)
+    image = RawBinary(path, [Region(BASE, 0, len(original), 5)])
+    up = Uplifter("ppc32", image)
+    starts = []
+    start = BASE + 1024
+    for i, site in enumerate(sites):
+        starts.append(start)
+        up.uplift_function(Function(str(i), start - BASE, start, len(site)))
+        start += len(site)
+    up.build_xrefs()
+    result = outliner.run_optimizer(image, up, up.isa, [FreeSpace(Address.absolute(BASE), 1024)])
+    return result, image, up.isa, starts
+
+
+@pytest.mark.parametrize("usable", [0, 1])
+def test_live_lr_skips_subset_search(tmp_path, monkeypatch, usable):
+    body = "\n".join(f"addi 3,3,{i}" for i in range(1, 161))
+    leaf = assemble(tmp_path, "ppc32", f"{body}\nblr")
+    saved = assemble(tmp_path, "ppc32", f"mflr 0\n{body}\nmtlr 0\nblr")
+    sites = [leaf] * (3 - usable) + [saved] * usable
+
+    def unexpected_search(*args):
+        pytest.fail("enumerated subsets with fewer than two possible sites")
+
+    monkeypatch.setattr(outliner, "_contiguous_orders", unexpected_search)
+    result, image, _, _ = _run_subset_sites(tmp_path, sites)
+    match, = result.matches
+    assert match.block_count == 3 and len(match.encodings) == 160
+    assert not result.selected_matches
+    assert image.image_bytes() == bytes(1024) + b"".join(sites)
+
+
+@pytest.mark.parametrize("live_suffix", ["blr", "b 1f\n1: blr"], ids=["local", "successor"])
+def test_subset_keeps_local_and_successor_lr_restores(tmp_path, live_suffix):
+    # The extra ADDI cannot cross MTLR or MFLR. Only the first two
+    # sites restore LR after the common body, one in a successor block.
+    sites = [
+        assemble(tmp_path, "ppc32", f"mflr 0\n{_BODY}\nmtlr 0\naddi 3,3,42\nblr"),
+        assemble(tmp_path, "ppc32", f"addi 3,3,42\nmflr 0\n{_BODY}\nb 1f\n1: mtlr 0\nblr"),
+        assemble(tmp_path, "ppc32", f"addi 3,3,42\nmflr 0\n{_BODY}\n{live_suffix}"),
+    ]
+    result, image, isa, starts = _run_subset_sites(tmp_path, sites)
+    match, = result.selected_matches
+    assert match.is_subset and match.block_count == 2 and match.estimated_savings == 12
+    shared, = result.extracted_instructions
+    assert image.read(shared.start_location.value, 28) == assemble(tmp_path, "ppc32", _BODY + "\nblr")
+    for start, offset in zip(starts[:2], (4, 8), strict=True):
+        call = isa.decode_flows(image, start + offset)
+        assert call.type is InstructionType.CALL
+        assert call.flows_to == (shared.start_location, Address.absolute(start + offset + 4))
+    assert image.read(starts[2], len(sites[2])) == sites[2]
+
+
 @pytest.mark.parametrize("prefix,suffix,safe", [
     ("bl .+1024\nbctrl", "", True),
     ("bl .-12", "", True),  # Recursion targets the fixed entry.
