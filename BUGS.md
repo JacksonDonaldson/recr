@@ -11,7 +11,8 @@ once when its findings have different priorities. The ranking weighs the
 consequence of a successful run, the conditions needed to trigger it, and how
 far the reported reproduction went. Trigger frequency in real builds is unknown.
 
-**Addressed since the review** · #9, #13, #15, #16, #17 (reference collection), #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #52, #53, #54, #71 (compiler arguments), #74, #78, #81, #82, #91, #92, #101 and #118.
+**Addressed since the review** · #9, #13, #15, #16, #17 (reference collection), #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #52, #53, #54, #71 (compiler arguments), #74, #78, #81, #82, #91, #92, #99, #101 and #118.
+PowerPC accepts both hint values on `lwarx` and, on PPC64, `ldarx`.
 Template headers preserve import declaration order and append missing hook
 prototypes in source order.
 The outliner scores contiguous subsets by index and constructs only the
@@ -60,7 +61,7 @@ All P1 findings from this review have been addressed.
 
 | Findings | Reason |
 | --- | --- |
-| #99 PowerPC hints, #122 parameter warnings | Valid builds can fail, including under `-Werror`. |
+| #122 parameter warnings | Valid builds can fail, including under `-Werror`. |
 | #47 preservation scan, #69 loader checks, #94 replacement checks, #112 RISC-V targets | Quadratic work can affect large builds. Profile representative inputs before choosing the order within this group. |
 | #8 sample export, #30 mutation sampling | Test runs can use stale metadata, fail on spaced paths or hang. |
 

@@ -10,8 +10,10 @@ from isa.powerpc.encoding import NOP
 
 # Indexed memory operations, keyed by extended opcode. The update forms
 # modify RA even though it appears as an input in assembler syntax.
-_LOAD = {23, 55, 87, 119, 279, 311, 343, 375, 534, 790, 21, 53, 341, 373, 532, 20, 84}
-_STORE = {151, 183, 215, 247, 407, 439, 662, 918, 149, 181, 660, 150, 214}
+_LOAD_RESERVE = {20, 84}
+_STORE_CONDITIONAL = {150, 214}
+_LOAD = {23, 55, 87, 119, 279, 311, 343, 375, 534, 790, 21, 53, 341, 373, 532} | _LOAD_RESERVE
+_STORE = {151, 183, 215, 247, 407, 439, 662, 918, 149, 181, 660} | _STORE_CONDITIONAL
 _FLOAT_LOAD = {535, 567, 599, 631}
 _FLOAT_STORE = {663, 695, 727, 759, 983}
 _UPDATE = {55, 119, 311, 375, 53, 373, 183, 247, 439, 181, 567, 631, 695, 759}
@@ -83,8 +85,11 @@ def classify(word: int, wide: bool) -> Form:
             return Form.MULTIPLE
     elif 32 <= op <= 55 or op in (58, 62) or op == 31 and xo in _LOAD | _STORE | _FLOAT_LOAD | _FLOAT_STORE:
         load, floating, update = _memory_format(word)
-        if op == 31 and (not wide and xo in _DOUBLE or bool(word & 1) != (xo in (150, 214))):
-            raise ValueError(f"invalid PowerPC indexed transfer {word:#010x}")
+        if op == 31:
+            # The low bit is an optional hint on lwarx and ldarx.
+            invalid_bit = xo not in _LOAD_RESERVE and bool(word & 1) != (xo in _STORE_CONDITIONAL)
+            if (not wide and xo in _DOUBLE) or invalid_bit:
+                raise ValueError(f"invalid PowerPC indexed transfer {word:#010x}")
         if op in (58, 62) and (not wide or word & 3 > (2 if op == 58 else 1)):
             raise ValueError(f"invalid PowerPC DS-form transfer {word:#010x}")
         if not update or a and (not load or floating or t != a):
@@ -209,7 +214,7 @@ class State:
             load, floating, update = _memory_format(word)
             if op == 31:
                 reads.add(rb)
-                if xo in (20, 84, 150, 214):
+                if xo in _LOAD_RESERVE or xo in _STORE_CONDITIONAL:
                     fixed = True
                     writes.add(self.reservation)
                     if not load:

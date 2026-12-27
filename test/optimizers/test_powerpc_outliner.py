@@ -167,6 +167,7 @@ def test_subset_keeps_local_and_successor_lr_restores(tmp_path, live_suffix):
     ("sync", "", True),
     ("isync", "eieio", True),
     ("sync", "lwarx 5,0,6", False),
+    ("lwarx 5,0,6,1", "", False),
     ("lwarx 5,0,6\nstwcx. 5,0,6", "", False),
 ])
 def test_calls_and_barriers_around_window(tmp_path, prefix, suffix, safe):

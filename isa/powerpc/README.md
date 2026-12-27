@@ -40,8 +40,9 @@ Capstone decodes against the supported forms and the target word size.
   conversions. PPC64 also accepts indexed LXVW4X, LXVD2X, STXVW4X, STXVD2X
   and XXLAND, XXLANDC, XXLOR, XXLXOR and XXLNOR.
 - CR logic and transfers, LR, CTR and XER moves, direct B and BC including
-  absolute and link variants, BCLR, BCCTR, traps and SC. Reservation pairs
-  and SYNC, ISYNC and EIEIO are barriers.
+  absolute and link variants, BCLR, BCCTR, traps and SC. LWARX and PPC64
+  LDARX accept both hint values. Reservation pairs and SYNC, ISYNC and
+  EIEIO are barriers.
 
 Other forms, including VLE, prefixed instructions and processor-specific
 system registers, are outside this subset. A failed decode in a declared

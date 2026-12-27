@@ -9,6 +9,7 @@ import pytest
 from ir import Address, BasicBlock, Function, InstructionType as Kind
 from isa import create_isa
 from isa.isa import DecodedFlow
+from isa.powerpc.state import classify
 from test.powerpc_toolchain import TARGETS, assemble
 
 
@@ -82,6 +83,7 @@ _GROUPS = [
     ("fneg fmr fabs fnabs frsp fctiw fctiwz fsqrt fsqrts fres frsqrte", "3,4", "f4 fpscr", "f3 fpscr"),
     ("fcmpu fcmpo", "1,4,5", "f4 f5 fpscr", "cr fpscr"),
     ("lwarx", "3,4,5", "r4 r5 memory", "r3 reservation"),
+    ("lwarx", "6,1,4,1", "r1 r4 memory", "r6 reservation"),
     ("stwcx.", "3,4,5", "r3 r4 r5 xer reservation", "cr memory reservation"),
     ("sync isync eieio", "", "memory", "memory"),
 ]
@@ -95,6 +97,7 @@ _WIDE = [
     ("stdx stdbrx", "3,4,5", "r3 r4 r5", "memory"),
     ("stdux", "3,4,5", "r3 r4 r5", "memory r4"),
     ("ldarx", "3,4,5", "r4 r5 memory", "r3 reservation"),
+    ("ldarx", "3,1,4,1", "r1 r4 memory", "r3 reservation"),
     ("stdcx.", "3,4,5", "r3 r4 r5 xer reservation", "cr memory reservation"),
     ("mulld mulhd mulhdu divd divdu sld srd", "3,4,5", "r4 r5", "r3"),
     ("srad", "3,4,5", "r4 r5", "r3 xer"),
@@ -135,7 +138,7 @@ def cases(wide):
 def test_assembled_state_inventory_and_relocation(isa, tmp_path):
     wide = isa.bits == 64
     inventory = list(cases(wide))
-    assert len(inventory) == (352 if wide else 303)
+    assert len(inventory) == (354 if wide else 304)
     data = assemble(tmp_path, isa.name, "\n".join(row[0] for row in inventory))
     assert len(data) == 4 * len(inventory)
     assert len(set(row[0] for row in inventory)) == len(inventory)
@@ -159,6 +162,7 @@ def test_assembled_state_inventory_and_relocation(isa, tmp_path):
         assert item.context_dependent == fixed, assembly
         assert isa.can_encode(item, BASE + 0x4000) != fixed
         if fixed:
+            assert not isa.is_outlinable(item)
             with pytest.raises(ValueError):
                 isa.relocate_instruction(item, BASE + 0x4000)
         else:
@@ -250,6 +254,17 @@ def test_control_flow_and_call_state(isa, tmp_path):
     assert len(flows) == end - start and sum(f is not None for f in flows) == len(cases)
 
 
+@pytest.mark.parametrize("word", [
+    0x7C64282F,  # lwzx with reserved low bit set
+    0x7C64292C,  # stwcx. without the required record bit
+    0x7C6429AC,  # stdcx. without the required record bit
+])
+def test_invalid_indexed_transfer_low_bit(word: int) -> None:
+    # Capstone can reject these before the backend sees them.
+    with pytest.raises(ValueError, match="invalid PowerPC indexed transfer"):
+        classify(word, wide=True)
+
+
 def test_malformed_encodings_and_context(isa, tmp_path):
     invalid = [
         0, 0x04000000, 0x84600004, 0x84630004, 0x94600004, 0x7C63086E, 0x4E000420,
@@ -258,6 +273,7 @@ def test_malformed_encodings_and_context(isa, tmp_path):
     ]
     if isa.bits == 32:
         invalid.extend([0xE8010010, 0xF821FFE1, 0x7C6307B4, 0x790807C6, 0x2C230000])
+        invalid.extend([0x7C6120A8, 0x7C6120A9])  # ldarx with either hint
     for word in invalid:
         image = Image(word.to_bytes(4, isa.byteorder))
         assert list(isa.decode_range(image, BASE, BASE + 4)) == [None] * 4, hex(word)
