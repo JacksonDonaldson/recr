@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import deque
 from collections.abc import Collection, Iterator, Set
 from itertools import chain
@@ -102,10 +103,13 @@ def indirect_targets(functions: Collection[Function], xlen: int) -> Iterator[tup
     # A proven call can itself enter another address calculation halfway
     # through. Adding entry points only removes constants, so one recheck
     # covers all such bypasses, independent of function order.
-    extra = {target for _, sites in proofs for _, target in sites} - entries
+    extra = sorted({target for _, sites in proofs for _, target in sites} - entries)
     entries.update(extra)
     for fn, sites in proofs:
-        if sites and any(fn.start_address < pc < fn.start_address + fn.length for pc in extra):
+        if not sites:
+            continue
+        index = bisect_right(extra, fn.start_address)
+        if index < len(extra) and extra[index] < fn.start_address + fn.length:
             yield from _function_targets(fn, entries, xlen)
         else:
             yield from sites

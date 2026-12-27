@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import re
 import subprocess
+from unittest.mock import patch
 
 import pytest
 import yaml
@@ -14,6 +15,7 @@ from binary.raw import RawBinary, Region
 import codezip
 from ir import Address, FreeSpace, Function, InstructionType
 from isa import create_isa
+from isa.riscv import call_targets
 from isa.riscv import isa as riscv
 from isa.riscv.liveness import live_block_exits, solve_link_graph, summarize_link_graph
 from optimizers import outliner
@@ -302,6 +304,30 @@ def test_indirect_call_paths(fixture_builder, setup: str, expected: str | None):
         assert links.targets.get(id(site)) == (callers[expected].start_address if expected else None)
         assert bool(up.isa.outline_link_mask(subject, first, first.instructions, 0, 1) & (1 << 5)) is (expected == "helper")
     assert site.type is InstructionType.CALL_INDIRECT and site.flows_to == original
+
+
+def test_indirect_targets_at_function_ends_avoid_quadratic_scan(fixture_builder) -> None:
+    comparisons = 0
+
+    class Start(int):
+        def __lt__(self, other: int) -> bool:
+            nonlocal comparisons
+            comparisons += 1
+            return super().__lt__(other)
+
+    count = 64
+    names = tuple(f"fn{i}" for i in range(count))
+    # Leave each destination outside the function and distinct from the next entry.
+    source = "".join(f"{name}: call {name}_end\nret\n{name}_end: ret\n" for name in names)
+    _, up, functions = fixture_builder(source, names)
+    for fn in functions.values():
+        fn.start_address = Start(fn.start_address)
+
+    with patch.object(call_targets, "_function_targets", wraps=call_targets._function_targets) as analyze:
+        targets = [target for _, target in call_targets.indirect_targets(functions.values(), up.isa.xlen)]
+    assert targets == [fn.start_address + fn.length for fn in functions.values()]
+    assert analyze.call_count == count
+    assert comparisons < 4 * count * count.bit_length()
 
 
 @pytest.mark.parametrize("bypass", ["none", "branch", "pair", "pointer", "opaque-setup", "opaque-call"])
