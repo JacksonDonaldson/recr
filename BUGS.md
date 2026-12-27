@@ -88,8 +88,8 @@ All P2 findings from this review have been addressed or closed.
 
 | Area | Findings |
 | --- | --- |
-| Optimization and specialized scaling cases | #105 missed tail savings, #133 thunk chains, #137 address lookup |
-| Test infrastructure and accounting | #67 truncated results, #107 SDK path, #108 locale coverage, #113 sectionless baseline, #115 and #132 multiline usage events |
+| Optimization and specialized scaling cases | #105 missed tail savings, #137 address lookup |
+| Test infrastructure and accounting | #67 truncated results, #107 SDK path, #113 sectionless baseline, #115 and #132 multiline usage events |
 
 ## Findings
 
@@ -305,7 +305,7 @@ Two copies of `00f10100 00f10200 00f10300 0090 7047` saved eight bytes via a sha
 
 After sourcing the export from `install.sh:70–80,116`, `RISCV64_CC` contains a bare path. The test runners split it into words (`test/check_setup.py:39`, `test/test_recr_riscv.py:29`, `test/e2e/run_e2e.py:258–269`). With an existing SDK linked under a temporary `test home/opt`, running `configure_riscv` and sourcing its export on both revisions made `test -x "$RISCV64_CC"` succeed, but `_check_executable` reported the truncated `…/test` path missing.
 
-### #108 · `f1999b2` · A glibc compiler override still skips PCRE2’s French locale test
+### #108 · WONTFIX · `f1999b2` · A glibc compiler override still skips PCRE2’s French locale test
 
 With `X86_CC='gcc -m32'`, the preprocessor reported `__GLIBC__` but `_target` still chose `i686-linux-musl` (`test/e2e/run_e2e.py:154–160`). A temporary Makefile recording `_run_check` arguments saw an empty selector on the parent and `~3` on both #108 and HEAD (`test/e2e/run_e2e.py:566–572`). This excludes RunTest 3 even with glibc. The probe checked test selection only.
 
@@ -359,7 +359,7 @@ With an XML function named `state` and no recorded prototype, `int (@state)(void
 
 With the mock response from #115, both #132 and HEAD recorded a cost of 0.25 for a single-line event but left the cost unset for the equivalent two-line event. The cost parser requires a complete JSON object and the streaming handler supplies one line at a time (`usability_testing/gateway.py:24–38,85–89`). The framing issue predates this commit, which introduced cost reporting.
 
-### #133 · `a646894` · Filtering split declarations repeatedly follows the same thunk chain
+### #133 · WONTFIX · `a646894` · Filtering split declarations repeatedly follows the same thunk chain
 
 For each exported name, `filter_split_declarations` follows the remaining path to a rejected split entry independently (`recompiler/exports.py:152–174`). For synthetic chains of 1,000, 2,000 and 4,000 named entries ending at one rejected split, the filter alone took 0.034, 0.139 and 0.535 CPU seconds on #133 and 0.035, 0.142 and 0.574 on HEAD. It removed all the affected declarations correctly.
 
