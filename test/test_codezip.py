@@ -218,8 +218,21 @@ def test_yaml_and_ghidra_produce_the_same_sample_output(
     assert (rewritten.stdout, rewritten.stderr) == (original.stdout, original.stderr)
 
 
+@pytest.fixture(scope="module")
+def expected_space_report(sample_ranges) -> str:
+    freed, _ = sample_ranges
+    remaining = sum(size for _, size in freed)
+    used = len(SHARED_BLOCK)
+    return (
+        f"codezip reclaimed {remaining + used} bytes, used {used} bytes for outlined code, "
+        f"and left {remaining} bytes free in {len(freed)} ranges."
+    )
+
+
+@pytest.mark.parametrize("report_space", [False, True])
 def test_in_memory_pipeline_captures_receipt_and_rewrites_without_writes(
     sample_elf: Path, sample_xml: Path, sample_ranges, expected_receipt, tmp_path: Path,
+    report_space: bool, expected_space_report: str, capsys,
 ) -> None:
     output, receipt_path = tmp_path / "image", tmp_path / "receipt.yaml"
     options = build_arg_parser().parse_args([
@@ -227,7 +240,9 @@ def test_in_memory_pipeline_captures_receipt_and_rewrites_without_writes(
     ])
     image = Binary(sample_elf)
     receipt = {}
-    assert run_pipeline(options, binary=image, in_memory_receipt=receipt) == 0
+    assert run_pipeline(options, binary=image, in_memory_receipt=receipt, report_space=report_space) == 0
+    reports = [line for line in capsys.readouterr().err.splitlines() if line.startswith("codezip reclaimed")]
+    assert reports == ([expected_space_report] if report_space else [])
     assert receipt == expected_receipt
     freed, _ = sample_ranges
     assert not output.exists() and not receipt_path.exists()
@@ -301,7 +316,7 @@ def test_default_output_is_binary_path_plus_codezip(
 
 
 def test_non_verbose_mode_does_not_pretty_print(
-    capsys, sample_elf: Path, sample_xml: Path, sample_ranges, tmp_path: Path
+    capsys, sample_elf: Path, sample_xml: Path, expected_space_report: str, tmp_path: Path
 ) -> None:
     result = main(
         [str(sample_elf), str(sample_xml), "-o", str(tmp_path / "out")]
@@ -310,13 +325,7 @@ def test_non_verbose_mode_does_not_pretty_print(
     assert result == 0
     captured = capsys.readouterr()
     assert captured.out == ""
-    freed, _ = sample_ranges
-    remaining = sum(size for _, size in freed)
-    used = len(SHARED_BLOCK)
-    assert captured.err.splitlines()[-1] == (
-        f"codezip reclaimed {remaining + used} bytes, used {used} bytes for outlined code, "
-        f"and left {remaining} bytes free in {len(freed)} ranges."
-    )
+    assert captured.err.splitlines()[-1] == expected_space_report
 
 
 def test_missing_export_is_reported_as_an_error(

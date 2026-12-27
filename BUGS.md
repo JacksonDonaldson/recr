@@ -11,7 +11,8 @@ once when its findings have different priorities. The ranking weighs the
 consequence of a successful run, the conditions needed to trigger it, and how
 far the reported reproduction went. Trigger frequency in real builds is unknown.
 
-**Addressed since the review** · #8, #9, #13, #15, #16, #17 (reference collection), #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #47, #52, #53, #54, #69, #71 (compiler arguments), #74, #78, #81, #82, #91, #92, #94, #99, #101, #112 and #118.
+**Addressed since the review** · #8, #9, #13, #15, #16, #17 (reference collection), #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #47, #52, #53, #54, #68, #69, #71 (compiler arguments), #74, #78, #81, #82, #91, #92, #94, #99, #101, #112 and #118.
+Codezip honors `report_space=True` with an in-memory receipt.
 RISC-V call analysis sorts new destinations once and uses binary search
 to find functions with new interior entries.
 Recr computes function overlaps once and uses binary search to find
@@ -69,20 +70,19 @@ All P1 findings from this review have been addressed.
 | Findings | Reason |
 | --- | --- |
 | #122 parameter warnings | Valid builds can fail, including under `-Werror`. |
-| #30 mutation sampling | Test runs can hang. |
 
 ### P3 · Backlog
 
 | Area | Findings |
 | --- | --- |
-| Error handling and diagnostics | #7 IR equality, #11 ELF offset, #59 CUDA probe, #68 space report, #76 outline report, #80 warning column, #121 home expansion |
+| Error handling and diagnostics | #11 ELF offset, #59 CUDA probe, #76 outline report, #80 warning column, #121 home expansion |
 | Compatibility and workarounds | #121 saved label type, #123 project suffix, #128 inline enum, #131 parenthesized name, #137 raw symbol queries |
 | Optimization and specialized scaling cases | #105 missed tail savings, #82 permission scans, #126 reference descriptions, #130 Vulkan staging, #133 thunk chains, #137 address lookup |
 | Test infrastructure and accounting | #67 truncated results, #107 SDK path, #108 locale coverage, #113 sectionless baseline, #115 and #132 multiline usage events |
 
 ## Findings
 
-### #7 · `079cac9` · Equality recurses through IR ownership
+### #7 · WONTFIX · `079cac9` · Equality recurses through IR ownership
 
 In `ir.py:129–160` the generated dataclass equality follows both `Function.basic_blocks` and `BasicBlock.containing_function`. For a function with a block pointing back to its owner, `function == copy.deepcopy(function)` raises `RecursionError` on both revisions. No CLI trigger was identified.
 
@@ -160,7 +160,7 @@ With synthetic segments mapping `ABCDE` at 100 and `abcde` at 103, single-byte r
 
 After a simulated successful export, replacing the XML with the text `unrelated` still produced a cache hit on both revisions. The key covers inputs but the cached file itself only has to exist (`test/e2e/run_e2e.py:609–618`). A stale, parseable export could silently change the workload. This check used a stub exporter.
 
-### #30 · `a2601ad` · Mutation sampling can loop forever on overlapping file ranges
+### #30 · WONTFIX · `a2601ad` · Mutation sampling can loop forever on overlapping file ranges
 
 `test/e2e/mutation_check.py:94–124,145–164` sums PT_LOAD sizes but selects distinct file offsets. With ranges [0, 2) and [1, 3), four flips pass the size check even though only three offsets exist. A bounded random generator stopped both revisions after 1,000 draws with the loop still running.
 

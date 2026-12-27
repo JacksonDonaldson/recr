@@ -524,7 +524,7 @@ remote: bx lr
     assert fragment.data == expected
 
 
-def test_mixed_outline_groups_and_references(tmp_path, monkeypatch):
+def test_mixed_outline_groups_and_references(tmp_path, monkeypatch, capsys):
     from optimizers import outliner
 
     build_index = outliner._build_instruction_index
@@ -565,6 +565,11 @@ def test_mixed_outline_groups_and_references(tmp_path, monkeypatch):
     metadata.write_text(yaml.safe_dump(document))
     assert _run(elf) == 15
     assert codezip.main([str(elf), str(metadata), "-o", str(out)]) == 0
+    # Each shared body contains nine additions and a return, 40 ARM bytes and 20 Thumb bytes.
+    assert capsys.readouterr().err.splitlines()[-1] == (
+        "codezip reclaimed 398 bytes, used 60 bytes for outlined code, "
+        "and left 338 bytes free in 7 ranges."
+    )
     shared = {"arm": set(), "thumb": set()}
     image = Binary(out)
     for name in names:

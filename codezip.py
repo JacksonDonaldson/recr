@@ -581,6 +581,7 @@ def run_pipeline(
             else:
                 combined.matches.extend(result.matches)
                 combined.selected_matches.extend(result.selected_matches)
+                combined.extracted_instructions.extend(result.extracted_instructions)
                 combined.modified_ranges.extend(result.modified_ranges)
                 combined.layouts.update(result.layouts)
         return combined
@@ -643,29 +644,28 @@ def run_pipeline(
     if in_memory_receipt is not None:
         in_memory_receipt.clear()
         in_memory_receipt.update(_receipt_data(freed, modified_ranges))
-        return 0
-
-    output = args.output
-    if output is None:
-        output = args.binary.with_name(args.binary.name + ".codezip")
-    if args.receipt is not None and _same_destination(output, args.receipt):
-        diagnostics.error("receipt and output binary must be different files (%s and %s)", args.receipt, output)
-        return 1
-
-    LOGGER.info("writing modified binary to %s", output)
-    try:
-        binary.write_to_disk(output)
-    except OSError as exc:
-        diagnostics.error("cannot write modified binary to %s. %s", output, exc)
-        return 1
-
-    if args.receipt is not None:
-        LOGGER.info("writing receipt to %s", args.receipt)
-        try:
-            args.receipt.write_text(_render_receipt(freed, modified_ranges), encoding="utf-8")
-        except OSError as exc:
-            diagnostics.error("modified binary written to %s, but cannot write receipt to %s. %s", output, args.receipt, exc)
+    else:
+        output = args.output
+        if output is None:
+            output = args.binary.with_name(args.binary.name + ".codezip")
+        if args.receipt is not None and _same_destination(output, args.receipt):
+            diagnostics.error("receipt and output binary must be different files (%s and %s)", args.receipt, output)
             return 1
+
+        LOGGER.info("writing modified binary to %s", output)
+        try:
+            binary.write_to_disk(output)
+        except OSError as exc:
+            diagnostics.error("cannot write modified binary to %s. %s", output, exc)
+            return 1
+
+        if args.receipt is not None:
+            LOGGER.info("writing receipt to %s", args.receipt)
+            try:
+                args.receipt.write_text(_render_receipt(freed, modified_ranges), encoding="utf-8")
+            except OSError as exc:
+                diagnostics.error("modified binary written to %s, but cannot write receipt to %s. %s", output, args.receipt, exc)
+                return 1
 
     if report_space:
         remaining = sum(space.size for space in free_space)
