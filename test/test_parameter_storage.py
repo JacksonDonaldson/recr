@@ -44,7 +44,7 @@ class _StorageTables(_Tables):
 
 def _compare(
     target: Target, ids: list[int], storage: str | None, *, cc: str = "gcc", flags: tuple[str, ...] = (),
-    address: int = _VARIABLE + 5, variadic: bool = False, language: str = "",
+    address: int = _VARIABLE + 5, variadic: bool = False, language: str = "", builtin: str | None = None,
 ) -> list[str]:
     db = _StorageTables(storage)
     function = Function("ns::f", -1, 0x100, 8)
@@ -55,12 +55,47 @@ def _compare(
     }
     functions = {7: {"Return DataType ID": 1, "Flags": 0x38 | variadic, "Calling Convention ID": 0}}
     types = DatabaseTypes(db, target, symbols, functions)
+    if builtin is not None:
+        types.builtins[8] = {"Name": builtin}
     saved = SavedProgram(
         database=db, parsed=ParseResult(target.isa), symbols=symbols, functions=functions,
         signatures={("ns::f", 0x1100): 7}, externals={}, labels=[], references=set(), local_jumps=set(), digest="",
         language=language,
     )
     return list(ParameterStorage(saved, types, 0x1000).mismatches(function, cc, list(flags)))
+
+
+@pytest.mark.parametrize("name", [
+    "long long", "long long int", "signed long long", "signed long long int",
+    "unsigned long long", "unsigned long long int", "unsigned long int long", "const long long int",
+    "long long unsigned", "const double", "volatile uint64_t", "const int64_t", "const qword", "volatile float8",
+])
+def test_i386_wide_storage(name: str) -> None:
+    assert not _compare(X86_32, [8, 1], "Stack[0xc]:4", builtin=name)
+    warning, = _compare(X86_32, [8, 1], "Stack[0x8]:4", builtin=name)
+    assert "parameter 2" in warning and "expects Stack[0xc]" in warning
+
+
+@pytest.mark.parametrize("name", ["unsigned long int", "long long int *"])
+def test_i386_word_storage(name: str) -> None:
+    assert not _compare(X86_32, [8, 1], "Stack[0x8]:4", builtin=name)
+    warning, = _compare(X86_32, [8, 1], "Stack[0xc]:4", builtin=name)
+    assert "parameter 2" in warning and "expects Stack[0x8]" in warning
+
+
+@pytest.mark.parametrize("name", ["const long double", "double long", "volatile float16", "const float2"])
+def test_unmodelled_scalar_stops_storage_check(name: str) -> None:
+    assert not _compare(X86_32, [8, 1], "Stack[0x10]:4", builtin=name)
+
+
+@pytest.mark.parametrize("name", ["volatile float", "const double", "const float4"])
+def test_qualified_float_storage(name: str) -> None:
+    assert not _compare(X86_64, [8], "register:00001200:8", builtin=name)
+    assert not _compare(X86_64, [8, 1], "register:00000038:4", builtin=name)
+    warning, = _compare(X86_64, [8], "register:00000038:8", builtin=name)
+    assert "expects XMM0" in warning
+    warning, = _compare(X86_64, [8], "register:00001200:8", builtin=name + " *")
+    assert "expects RDI" in warning
 
 
 def test_ppc_e500_storage() -> None:

@@ -267,7 +267,11 @@ because the entry does not start a body range.
 ### Check the ABI
 
 Recr follows Ghidra typedefs and translates pointer types, including
-Zig pointer spellings. When XML specifies a non-root datatype namespace,
+Zig pointer spellings. Recr writes equivalent C scalar types in a common
+form. For example, `long unsigned int` becomes `unsigned long`. Parameter
+location checks ignore top-level qualifiers such as `const` and `volatile`.
+Generated declarations preserve qualifiers on the value and each pointer.
+When XML specifies a non-root datatype namespace,
 an exact typedef takes precedence over a Ghidra scalar name. For example,
 `/types/uint16` can alias `ushort` even though Ghidra's built-in `uint16`
 is 16 bytes wide. Compiler and Windows ABI types retain their usual meanings.

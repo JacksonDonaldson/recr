@@ -52,7 +52,7 @@ class DatabaseTypes:
             if pointer["Length"] not in (-1, self.scalars.target.bits // 8):
                 return None
             pointee = pointer["Data Type ID"]
-            base = CType("void {}") if pointee == -1 else self._type(pointee, True, seen | {key})
+            base = CType.from_scalar("void") if pointee == -1 else self._type(pointee, True, seen | {key})
             return base.pointer() if base else None
         if key in self.arrays:
             array = self.arrays[key]
@@ -60,7 +60,7 @@ class DatabaseTypes:
             if count <= 0 or array["Length"] != -1:
                 return None
             element = self._type(array["Data Type ID"], False, seen | {key})
-            if element is None or element.render() == "void":
+            if element is None or element.is_void:
                 return None
             return replace(element, pattern=element.pattern.format(f"{{}}[{count}]"), postfix=True)
         if indirect and (key in self.records or key in self.callbacks):
@@ -74,7 +74,7 @@ class DatabaseTypes:
         if self.builtins.get(type_id, {}).get("Name") == "string":
             return CType("char {}[]", postfix=True)
         result = self._type(type_id)
-        return result if result and result.render() != "void" else None
+        return result if result and not result.is_void else None
 
     def arguments(self, key: int) -> list[tuple[dict, CType]] | None:
         params = self.parameters.get(key, ())
@@ -84,7 +84,7 @@ class DatabaseTypes:
         args = []
         for param in sorted(params, key=lambda p: p["Variable Offset"]):
             arg = self._type(param["Datatype"])
-            if arg is None or arg.postfix or arg.render() == "void":
+            if arg is None or arg.postfix or arg.is_void:
                 return None
             args.append((param, arg))
         return args
@@ -124,7 +124,7 @@ class DatabaseTypes:
         result = self._type(record["Return DataType ID"])
         if result is None or result.postfix:
             return None
-        if result.render() == "void" and _RUNTIME_VALUE_RESULT.fullmatch(name):
+        if result.is_void and _RUNTIME_VALUE_RESULT.fullmatch(name):
             return None
         params = self.arguments(key)
         if params is None:
@@ -134,6 +134,6 @@ class DatabaseTypes:
             if not args:
                 return None
             if not for_hook and name == "printf" and len(args) == 1 and args[0].render() == "char *":
-                args[0] = CType("const char * {}")
+                args[0] = CType.from_scalar("char", "const").pointer()
             args.append(CType("...{}"))
         return result.function(args)

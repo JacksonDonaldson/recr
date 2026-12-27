@@ -84,6 +84,21 @@ def test_database_declarators() -> None:
     assert types.data(163) is None
 
 
+def test_saved_scalar_typedef_and_qualified_void() -> None:
+    types = _signature((0, 20), result=8)
+    types.builtins[8] = {"Name": "long unsigned int"}
+    types.builtins[9] = {"Name": "long long const unsigned"}
+    types.pointers[10]["Data Type ID"] = 9
+    assert types.function(7, "f").render("f") == "unsigned long f(const unsigned long long *)"
+    types.builtins[9] = {"Name": "volatile void"}
+    assert types.function(7, "f").render("f") == "unsigned long f(volatile void *)"
+    assert types.data(9) is None
+    types.functions[7]["Return DataType ID"] = 9
+    assert types.function(7, "__addtf3") is None
+    types.typedefs[21]["Data Type ID"] = 9
+    assert types.function(7, "f") is None
+
+
 @pytest.mark.parametrize("flags", [0, 0x10, 0x30, 0x40])
 def test_database_committed_signatures(flags: int) -> None:
     assert _signature(flags=flags).function(7, "f").render("f") == "int f(void)"

@@ -86,8 +86,8 @@ def _locations(
 
     gp = fp = 0
     for i, (_, arg) in enumerate(args):
-        name = arg.render()
-        if not arg.is_pointer and name in ("long double", "__float128", "__int128", "unsigned __int128", "_Float16"):
+        name = None if arg.is_pointer else arg.scalar
+        if name in ("long double", "__float128", "__int128", "unsigned __int128", "_Float16"):
             return
         is_float = name in ("float", "double")
         wide = name in ("double", "long long", "unsigned long long", "int64_t", "uint64_t")

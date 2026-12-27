@@ -11,7 +11,8 @@ once when its findings have different priorities. The ranking weighs the
 consequence of a successful run, the conditions needed to trigger it, and how
 far the reported reproduction went. Trigger frequency in real builds is unknown.
 
-**Addressed since the review** · #8, #9, #13, #15, #16, #17 (reference collection), #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #47, #52, #53, #54, #68, #69, #71 (compiler arguments), #74, #78, #81, #82, #91, #92, #94, #99, #101, #112 and #118.
+**Addressed since the review** · #8, #9, #13, #15, #16, #17 (reference collection), #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #47, #52, #53, #54, #68, #69, #71 (compiler arguments), #74, #78, #81, #82, #91, #92, #94, #99, #101, #112, #118 and #122.
+The parameter storage check counts equivalent i386 `long long` spellings as eight bytes.
 Codezip honors `report_space=True` with an in-memory receipt.
 RISC-V call analysis sorts new destinations once and uses binary search
 to find functions with new interior entries.
@@ -67,9 +68,7 @@ All P1 findings from this review have been addressed.
 
 ### P2 · Schedule after rewrite and output risks
 
-| Findings | Reason |
-| --- | --- |
-| #122 parameter warnings | Valid builds can fail, including under `-Werror`. |
+All P2 findings from this review have been addressed or closed.
 
 ### P3 · Backlog
 

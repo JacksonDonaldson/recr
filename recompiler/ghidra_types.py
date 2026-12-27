@@ -7,15 +7,11 @@ from dataclasses import dataclass, replace
 import re
 import xml.etree.ElementTree as ET
 
+from recompiler.c_scalars import QUALIFIERS, canonical_scalar
 from recompiler.target import Target
 
 
 IDENTIFIER = re.compile(r"[A-Za-z_]\w*", re.ASCII)
-_SCALAR = re.compile(
-    r"(?:void|_Bool|char|short|int|long|float|double|unsigned|signed|"
-    r"u?int(?:8|16|32|64)_t|size_t|ssize_t|u?intptr_t|ptrdiff_t|wchar_t)"
-    r"(?:\s+(?:char|short|int|long|double))*",
-)
 _TYPE_NAMES = {
     "bool": "_Bool", "byte": "unsigned char", "sbyte": "signed char",
     "uchar": "unsigned char", "ushort": "unsigned short", "uint": "unsigned int",
@@ -24,7 +20,6 @@ _TYPE_NAMES = {
     "sword": "int16_t", "sdword": "int32_t", "sqword": "int64_t",
     "float4": "float", "float8": "double", "longdouble": "long double",
 }
-_QUALIFIERS = {"const", "volatile", "restrict", "__restrict", "__restrict__"}
 _CONFLICT_SUFFIX = re.compile(r"\.conflict\d*$")
 _C_POINTER = re.compile(r"(?<![?\[])\*(?!\[)")
 _ZIG_POINTER = re.compile(r"(?:\?(?:\*|\[\*(?::0)?\])|\[\*(?::0)?\])(?:align\(([1-9]\d*)\)_)?(.+)")
@@ -39,34 +34,61 @@ _UNDEFINED_TYPES = {
 class CType:
     pattern: str
     tags: frozenset[str] = frozenset()
-    is_pointer: bool = False
     assumptions: frozenset[tuple[str, str]] = frozenset()
     definitions: frozenset[str] = frozenset()
     postfix: bool = False
+    scalar: str | None = None
+    function_base: bool = False
+    # The base type comes first, followed by one entry per pointer level.
+    qualifiers: tuple[frozenset[str], ...] = (frozenset(),)
+
+    @classmethod
+    def from_scalar(cls, name: str, *qualifiers: str) -> CType:
+        return cls(f"{name} {{}}", scalar=name, qualifiers=(frozenset(qualifiers),))
+
+    @property
+    def pointer_depth(self) -> int:
+        return len(self.qualifiers) - 1
+
+    @property
+    def is_pointer(self) -> bool:
+        return self.pointer_depth > 0
+
+    @property
+    def is_void(self) -> bool:
+        return self.scalar == "void" and not self.is_pointer
 
     def render(self, declarator: str = "") -> str:
+        # Merge all qualifiers on this level before embedding it in another declarator.
+        text = " ".join(sorted(self.qualifiers[-1]))
+        if text and self.is_pointer:
+            declarator = f"{text} {declarator}".rstrip()
+        elif text:
+            return (text + " " + self.pattern.format(declarator)).strip()
         return self.pattern.format(declarator).strip()
 
     def pointer(self) -> CType:
         declarator = "(* {})" if self.postfix else "* {}"
-        return replace(self, pattern=self.pattern.format(declarator), is_pointer=True, postfix=False)
+        return replace(
+            self, pattern=self.render(declarator), postfix=False, qualifiers=self.qualifiers + (frozenset(),),
+        )
 
-    def qualified(self, qualifiers: str) -> CType | None:
-        if "restrict" in qualifiers and not self.is_pointer:
+    def qualified(self, *words: str) -> CType | None:
+        qualifiers = frozenset("restrict" if word.startswith("__restrict") else word for word in words)
+        if "restrict" in qualifiers and (not self.is_pointer or (self.function_base and self.pointer_depth == 1)):
             return None
-        pattern = self.pattern.format(qualifiers + " {}") if self.is_pointer else qualifiers + " " + self.pattern
-        return replace(self, pattern=pattern)
+        return replace(self, qualifiers=(*self.qualifiers[:-1], self.qualifiers[-1] | qualifiers))
 
     def function(self, arguments: list[CType], *, pointer: bool = False) -> CType:
         args = ", ".join(argument.render() for argument in arguments) or "void"
         tags = self.tags.union(*(argument.tags for argument in arguments))
         assumptions = self.assumptions.union(*(argument.assumptions for argument in arguments))
         definitions = self.definitions.union(*(argument.definitions for argument in arguments))
-        declarator = "(* {})" if pointer else "{}"
-        return CType(
-            self.pattern.format(f"{declarator}({args})"), tags, is_pointer=pointer,
-            assumptions=assumptions, definitions=definitions, postfix=not pointer,
+        function = CType(
+            self.render(f"{{}}({args})"), tags, assumptions=assumptions, definitions=definitions,
+            postfix=True, function_base=True,
         )
+        return function.pointer() if pointer else function
 
 
 class GhidraTypes:
@@ -88,17 +110,17 @@ class GhidraTypes:
             return None
         seen = seen | {key}
         base, *pointers = (part.split() for part in _C_POINTER.split(text))
-        qualifiers = " ".join("restrict" if word.startswith("__restrict") else word for word in base if word in _QUALIFIERS)
-        name = " ".join(word for word in base if word not in _QUALIFIERS)
+        qualifiers = [word for word in base if word in QUALIFIERS]
+        name = " ".join(word for word in base if word not in QUALIFIERS)
         result = self._base(name, namespace, indirect or bool(pointers), seen)
         if result is not None and qualifiers:
-            result = result.qualified(qualifiers)
+            result = result.qualified(*qualifiers)
         for words in pointers:
-            if result is None or any(word not in _QUALIFIERS for word in words):
+            if result is None or any(word not in QUALIFIERS for word in words):
                 return None
             result = result.pointer()
             if words:
-                result = result.qualified(" ".join("restrict" if word.startswith("__restrict") else word for word in words))
+                result = result.qualified(*words)
         return result
 
     def _base(
@@ -106,8 +128,8 @@ class GhidraTypes:
     ) -> CType | None:
         # Ghidra can export names such as size_t both from DWARF and from an archive.
         # The compiler's own ABI types apply to these built-in C spellings.
-        if _SCALAR.fullmatch(name):
-            return CType(f"{name} {{}}")
+        if scalar := canonical_scalar(name):
+            return CType.from_scalar(scalar)
         plain_name = _CONFLICT_SUFFIX.sub("", name)
         if plain_name in ("__builtin_va_list", "__gnuc_va_list") or (
             plain_name == "__va_list" and self.target.machine in ("EM_ARM", "EM_AARCH64")
@@ -129,7 +151,7 @@ class GhidraTypes:
             return resolved.pointer() if resolved is not None else None
         if indirect and (match := _ARRAY.fullmatch(name)):
             element = self.resolve(match[1], namespace, seen=seen)
-            if element is not None and element.render() != "void":
+            if element is not None and not element.is_void:
                 return replace(element, pattern=element.pattern + match[2], postfix=True)
             return None
         if indirect and re.fullmatch(r"(?:struct|union) [A-Za-z_]\w*", name, re.ASCII):
@@ -149,41 +171,41 @@ class GhidraTypes:
 
     def _ghidra_scalar(self, name: str, namespace: str | None, indirect: bool) -> CType | None:
         if name in _TYPE_NAMES:
-            return CType(f"{_TYPE_NAMES[name]} {{}}")
+            return CType.from_scalar(_TYPE_NAMES[name])
         if name == "undefined" and indirect:
-            return CType("void {}")
+            return CType.from_scalar("void")
         if name in _UNDEFINED_TYPES and namespace in (None, "/"):
             scalar = _UNDEFINED_TYPES[name]
-            return CType(f"{scalar} {{}}", assumptions=frozenset({(name, scalar)}))
+            return replace(CType.from_scalar(scalar), assumptions=frozenset({(name, scalar)}))
         if name in ("int16", "uint16"):
             if self.target.bits == 64 and self.target.pe_image_base is None:
                 scalar = "__int128" if name == "int16" else "unsigned __int128"
-                return CType(f"{scalar} {{}}")
+                return CType.from_scalar(scalar)
             if indirect and self.target.machine in ("EM_386", "EM_RISCV"):
                 tag = "struct recr_int128" if name == "int16" else "struct recr_uint128"
                 return CType(f"{tag} {{}}", frozenset({tag}))
         if name == "float16":
             if self.target.machine in ("EM_RISCV", "EM_AARCH64"):
-                return CType("long double {}")
+                return CType.from_scalar("long double")
             if self.target.machine in ("EM_386", "EM_X86_64") and self.target.pe_image_base is None:
-                return CType("__float128 {}")
+                return CType.from_scalar("__float128")
         if name == "float2" and self.target.machine in ("EM_386", "EM_X86_64", "EM_RISCV", "EM_AARCH64"):
-            return CType("_Float16 {}")
+            return CType.from_scalar("_Float16")
         return None
 
     def _windows_type(self, name: str) -> CType | None:
         # Windows headers use long for DWORD even when producer debug info
         # describes it as unsigned int. Preserve the SDK's C type on LLP64.
         if name in ("DWORD", "PDWORD", "LPDWORD"):
-            result = CType("unsigned long {}")
+            result = CType.from_scalar("unsigned long")
             return result if name == "DWORD" else result.pointer()
         if name == "__time64_t":
-            return CType("long long {}")
+            return CType.from_scalar("long long")
         if name == "_onexit_t":
-            return CType("int {}").function([], pointer=True)
+            return CType.from_scalar("int").function([], pointer=True)
         if name == "LPTOP_LEVEL_EXCEPTION_FILTER":
             tag = "struct _EXCEPTION_POINTERS"
-            return CType("long {}").function([CType(f"{tag} * {{}}", frozenset({tag}), True)], pointer=True)
+            return CType.from_scalar("long").function([CType(f"{tag} {{}}", frozenset({tag})).pointer()], pointer=True)
         return None
 
     def _enum(self, node: ET.Element, name: str) -> CType | None:
@@ -194,13 +216,13 @@ class GhidraTypes:
         }:
             scalar = {"0x4": "int32_t", "0x8": "int64_t"}.get(node.get("SIZE", ""))
             if scalar is not None:
-                return CType(f"{scalar} {{}}")
+                return CType.from_scalar(scalar)
         if (
             name == "mem.Alignment" and namespace == "/DWARF/mem.zig" and node.get("SIZE") == "0x1"
             and values and all(key == str(1 << index) and value == hex(index)
                                for index, (key, value) in enumerate(values.items()))
         ):
-            return CType("uint8_t {}")
+            return CType.from_scalar("uint8_t")
         if (
             self.target.pe_image_base is not None and name == "_EXCEPTION_DISPOSITION"
             and namespace == "/excpt.h" and node.get("SIZE") == "0x4"
@@ -304,8 +326,9 @@ class GhidraTypes:
             and [field.get("DATATYPE") for field in node.findall("RETURN_TYPE") + node.findall("PARAMETER")]
             == ["c_int", "anyopaque *", "anyopaque *", "?*anyopaque"]
         ):
-            const_pointer = CType("const void * {}", is_pointer=True)
-            return CType("int {}").function([const_pointer, const_pointer, CType("void * {}", is_pointer=True)])
+            void = CType.from_scalar("void")
+            const_pointer = CType.from_scalar("void", "const").pointer()
+            return CType.from_scalar("int").function([const_pointer, const_pointer, void.pointer()])
         if not IDENTIFIER.fullmatch(name):
             return None
         # FUNCTION_DEF does not export the callback's calling convention or

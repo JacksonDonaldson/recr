@@ -580,3 +580,77 @@ def test_ghidra_undefined_types_preserve_exact_widths_and_assumptions(tmp_path: 
     assert exports.declarations["storage"] == "extern uint32_t storage[2];"
     assert exports.import_type_assumptions["storage"] == {("undefined4", "uint32_t")}
     assert set(exports.unsupported_hook_prototypes) == {("odd_width", 0x1010)}
+
+
+@pytest.mark.parametrize(("parameter", "expected"), [
+    ("long unsigned", "unsigned long"), ("long long unsigned", "unsigned long long"),
+    ("int unsigned", "unsigned int"), ("long long unsigned int x", "unsigned long long"),
+    ("unsigned float", None), ("unsigned signed", None), ("long long long", None),
+    ("long restrict", None), ("double _Complex", None), ("unsigned __int128", None),
+    ("signed __int128", None), ("long _Float16", None), ("unsigned __float128", None),
+    ("void x", None), ("void x, long", None), ("const void", None),
+    ("void", "void"), ("const void *x", "const void *"),
+])
+def test_scalar_parameter_spelling(tmp_path: Path, parameter: str, expected: str | None) -> None:
+    xml = tmp_path / "scalar.xml"
+    xml.write_text(f"""<PROGRAM>
+      <PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default:gcc" />
+      <FUNCTIONS><FUNCTION NAME="f" ENTRY_POINT="1000">
+        <ADDRESS_RANGE START="1000" END="100f" />
+        <TYPEINFO_CMT>int f({parameter})</TYPEINFO_CMT>
+      </FUNCTION></FUNCTIONS>
+    </PROGRAM>""")
+    exports = read_ghidra_exports(xml, ghidra_xml.parse(str(xml)).functions, [], X86_64)
+    if expected is None:
+        assert exports.unsupported_hook_prototypes == {("f", 0x1000): f"int f({parameter})"}
+        assert not exports.declarations and not exports.function_declarations
+    else:
+        declaration = f"extern int f({expected});"
+        assert exports.declarations == {"f": declaration}
+        assert exports.function_declarations == {("f", 0x1000): declaration}
+
+
+def test_scalar_hook_cli(tmp_path: Path, capsys) -> None:
+    xml, manifest, source = (tmp_path / name for name in ("program.xml", "image.yaml", "hook.re.c"))
+    program = """<PROGRAM>
+      <PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default:gcc" />
+      <FUNCTIONS><FUNCTION NAME="identity" ENTRY_POINT="1000">
+        <ADDRESS_RANGE START="1000" END="100f" />
+        <TYPEINFO_CMT>long unsigned identity(long unsigned)</TYPEINFO_CMT>
+      </FUNCTION></FUNCTIONS>
+    </PROGRAM>"""
+    xml.write_text(program)
+    (tmp_path / "image.bin").write_bytes(b"\x90" * 12 + b"\x48\x89\xf8\xc3" + bytes(128))
+    manifest.write_text("""binary: image.bin
+regions: [{start_address: 0x1000, file_offset: 0, length: 144}]
+freed: [{address: 0x1010, length: 128, permissions: rx}]
+""")
+    source.write_text("unsigned long @identity(unsigned long x) { return identity(x); }")
+    out, receipt = tmp_path / "out", tmp_path / "receipt"
+    args = [str(manifest), str(xml), str(source), "--codezipless", "-o", str(out), "-r", str(receipt)]
+    assert main(args) == 0
+    before = out.read_bytes(), receipt.read_bytes()
+    xml.write_text(program.replace("(long unsigned)", "(long unsigned signed)"))
+    assert main(args) == 1
+    assert "cannot translate the exported signature" in capsys.readouterr().err
+    assert (out.read_bytes(), receipt.read_bytes()) == before
+
+
+def test_scalar_qualifiers_merge_across_typedefs() -> None:
+    types = GhidraTypes(ET.fromstring("""<PROGRAM><DATATYPES>
+      <TYPE_DEF NAME="Q" DATATYPE="const int"/>
+      <TYPE_DEF NAME="A" NAMESPACE="/a" DATATYPE="volatile Q"/>
+      <TYPE_DEF NAME="A" NAMESPACE="/b" DATATYPE="volatile const int"/>
+      <TYPE_DEF NAME="P" DATATYPE="long unsigned * volatile"/>
+      <TYPE_DEF NAME="B" NAMESPACE="/a" DATATYPE="const P"/>
+      <TYPE_DEF NAME="B" NAMESPACE="/b" DATATYPE="unsigned long * volatile const"/>
+    </DATATYPES></PROGRAM>"""), X86_64)
+    assert types.resolve("A").render() == "const volatile int"
+    assert types.resolve("B").render() == "unsigned long * const volatile"
+    assert types.resolve("const B *").render() == "unsigned long * const volatile *"
+
+
+def test_restrict_requires_object_pointer() -> None:
+    types = GhidraTypes(None, replace(X86_64, pe_image_base=0x140000000))
+    assert types.resolve("restrict _onexit_t") is None
+    assert types.resolve("_onexit_t * restrict").render("p") == "int (* * restrict p)(void)"

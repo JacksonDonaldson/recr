@@ -22,6 +22,7 @@ from parsers.base import UNKNOWN_FILE_OFFSET, ParseError, SplitFunction
 from parsers.ghidra_db import SavedProgram
 from parsers.ghidra_xml import _address_ranges, _parse_hex, is_switch_case, read_xml_root
 from recompiler import aarch64, riscv, x86
+from recompiler.c_scalars import TYPE_KEYWORDS
 from recompiler.ghidra_types import CType, GhidraTypes, IDENTIFIER
 from recompiler.target import X86_64, X86_MACHINES, Target, executable_target
 
@@ -335,7 +336,7 @@ def _signature(
         return None
     # Auto-analysis can omit the indirect result of a compiler runtime helper.
     # A void prototype for a value-returning helper would shift its arguments.
-    if returned.render() == "void" and _RUNTIME_VALUE_RESULT.fullmatch(name):
+    if returned.is_void and _RUNTIME_VALUE_RESULT.fullmatch(name):
         return None
     arguments = []
     if match is None:
@@ -360,19 +361,24 @@ def _signature(
             field = fields[index] if len(fields) == len(parameters) - (parameters[-1] == "...") else None
             argument = _formal_type(parameter, types, field)
             if argument is None and (identifier := re.search(r"[A-Za-z_]\w*$", parameter)):
+                # A final type keyword cannot be the name of a parameter.
+                if identifier[0] in TYPE_KEYWORDS:
+                    return None
                 spelling = parameter[:identifier.start()].strip()
                 argument = _formal_type(spelling, types, field, *variables[identifier[0]])
-            if argument is None:
+                if argument is not None and argument.is_void:
+                    return None
+            if argument is None or (argument.is_void and (len(parameters) != 1 or argument.qualifiers[0])):
                 return None
             arguments.append(argument)
     if re.search(r"\.\.\.\s*\)\s*$", text):
         arguments.append(CType("...{}"))
     if not for_hook and name == "printf" and [argument.render() for argument in arguments] == ["char *", "..."]:
-        arguments[0] = CType("const char * {}")
+        arguments[0] = CType.from_scalar("char", "const").pointer()
     if receiver is not None:
         # Ghidra omits the automatic receiver from TYPEINFO_CMT.
         tag = f"struct {receiver}"
-        arguments.insert(0, CType(f"{tag} * {{}}", frozenset({tag})))
+        arguments.insert(0, CType(f"{tag} {{}}", frozenset({tag})).pointer())
     return returned.function(arguments)
 
 
@@ -578,7 +584,7 @@ def read_ghidra_exports(
         if data is None or not (datatype := data.get("DATATYPE")):
             continue
         if datatype == "string":
-            add_prototype(name, f"extern char {name}[];", CType("char {}"))
+            add_prototype(name, f"extern char {name}[];", CType.from_scalar("char"))
             continue
         array = re.fullmatch(r"(.+?)\s*((?:\[\d+\])+)", datatype)
         represented = types.resolve(array[1] if array else datatype, data.get("DATATYPE_NAMESPACE"))
