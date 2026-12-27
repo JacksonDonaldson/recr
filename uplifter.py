@@ -349,7 +349,7 @@ class Uplifter:
         *, body_ranges: tuple[tuple[int, int], ...] = (),
     ) -> tuple[list[BasicBlock], list[Reference]]:
         """Recover predecessors, outgoing references, and basic blocks."""
-        outgoing_references: list[Reference] = []
+        outgoing_references: dict[Reference, None] = {}
         leaders = {start}
         visited: set[int] = set()
         pending = deque([start])
@@ -390,9 +390,7 @@ class Uplifter:
                 if target.kind is not AddressKind.ABSOLUTE:
                     if target.kind is AddressKind.UNK_LOCAL:
                         accepted_unknown_local = True
-                    _append_unique(
-                        outgoing_references, Reference(source, target)
-                    )
+                    outgoing_references[Reference(source, target)] = None
                     continue
 
                 target_address = target.value
@@ -401,9 +399,7 @@ class Uplifter:
                 else:
                     internal = start <= target_address < end
                 if not internal:
-                    _append_unique(
-                        outgoing_references, Reference(source, target)
-                    )
+                    outgoing_references[Reference(source, target)] = None
                     continue
 
                 if target_address not in instructions:
@@ -442,7 +438,7 @@ class Uplifter:
 
         return (
             self._build_basic_blocks(function, instructions, leaders),
-            outgoing_references,
+            list(outgoing_references),
         )
 
     @staticmethod

@@ -290,6 +290,31 @@ def test_unmatched_fallthrough_targets_avoid_quadratic_scan() -> None:
     assert comparisons < 4 * count * count.bit_length()
 
 
+def test_outgoing_references_avoid_quadratic_scan(monkeypatch) -> None:
+    comparisons = 0
+    equal = Reference.__eq__
+
+    def counted_equal(left: Reference, right: object) -> bool:
+        nonlocal comparisons
+        comparisons += 1
+        return equal(left, right)
+
+    count = 256
+    code = b"\xff\xd0" * count
+    uplifter = Uplifter("x86_64", _CodeBinary(0, code))
+    function = Function("calls", -1, 0, len(code))
+    instructions = uplifter._decode_linear(function, 0, len(code))
+    # Repeat both the unknown call target and the out-of-function fallthrough.
+    instructions[len(code) - 2].flows_to *= 2
+    monkeypatch.setattr(Reference, "__eq__", counted_equal)
+    _, outgoing = uplifter._recover_flow(function, instructions, 0, len(code), set())
+
+    expected = [Reference(Address.absolute(2 * i), Address.unknown_nonlocal()) for i in range(count)]
+    expected.append(Reference(Address.absolute(len(code) - 2), Address.absolute(len(code))))
+    assert outgoing == expected
+    assert comparisons < 4 * count
+
+
 def test_uplift_accepts_case_bodies_after_an_indirect_switch_jump(
     monkeypatch, x86_64_isa
 ) -> None:

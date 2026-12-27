@@ -11,7 +11,7 @@ once when its findings have different priorities. The ranking weighs the
 consequence of a successful run, the conditions needed to trigger it, and how
 far the reported reproduction went. Trigger frequency in real builds is unknown.
 
-**Addressed since the review** · #9, #13, #15, #16, #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #52, #53, #54, #71 (compiler arguments), #74, #78, #81, #82, #91, #92, #101 and #118.
+**Addressed since the review** · #9, #13, #15, #16, #17 (reference collection), #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #52, #53, #54, #71 (compiler arguments), #74, #78, #81, #82, #91, #92, #101 and #118.
 Template headers preserve import declaration order and append missing hook
 prototypes in source order.
 The outliner scores contiguous subsets by index and constructs only the
@@ -40,7 +40,8 @@ each function extent.
 Codezip validates the selected decoder
 against the ELF header. x86-64 outlining excludes shadow stack instructions
 and functions with MOV to SS. FNSTENV in executable code pins x87 instructions.
-Duplicate entry handling (#17) is deferred. Compaction warns about overlaps
+Outgoing references (#17) are deduplicated in discovery order using a dictionary.
+Duplicate entry handling is WONTFIX because compaction warns about overlaps
 and keeps those functions intact.
 In-place binary output (#23) is intentional.
 Both #20 cases are deferred for the compiler-generated code use case.
@@ -60,7 +61,7 @@ All P1 findings from this review have been addressed.
 | Findings | Reason |
 | --- | --- |
 | #99 PowerPC hints, #122 parameter warnings | Valid builds can fail, including under `-Werror`. |
-| #17 reference collection, #47 preservation scan, #69 loader checks, #94 replacement checks, #112 RISC-V targets | Quadratic work can affect large builds. Profile representative inputs before choosing the order within this group. |
+| #47 preservation scan, #69 loader checks, #94 replacement checks, #112 RISC-V targets | Quadratic work can affect large builds. Profile representative inputs before choosing the order within this group. |
 | #8 sample export, #30 mutation sampling | Test runs can use stale metadata, fail on spaced paths or hang. |
 
 ### P3 · Backlog
@@ -112,7 +113,7 @@ Building on the classification in #13, this commit introduced an incorrect `flow
 
 ### #17 · `405aef7` · Duplicate function entries change reclaimed space with input order
 
-- `uplifter.py:136` overwrites a function at the same entry. With `75 01 c3 c3` at `0x1000`, both 3-byte and 4-byte declarations lift. Reversing their order changes the retained extent on both revisions. HEAD's in-memory pipeline succeeds and reports either 3 or 4 free bytes.
+- **Duplicate function entries · WONTFIX.** `uplifter.py:136` overwrites a function at the same entry. With `75 01 c3 c3` at `0x1000`, both 3-byte and 4-byte declarations lift. Reversing their order changes the retained extent on both revisions. HEAD's in-memory pipeline succeeds and reports either 3 or 4 free bytes.
 - **Quadratic reference collection.** Each new outbound reference triggers a linear list search (`uplifter.py:379–381,469–472`). Synthetic flow recovery with 1,000, 2,000 and 4,000 indirect calls took about 0.04, 0.16 and 0.66 CPU seconds, respectively, on both revisions.
 
 ### #18 · `ad52216` · AMD64 call dependencies omit the nested function static chain
