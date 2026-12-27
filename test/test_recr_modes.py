@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import replace
 import json
 import os
@@ -14,7 +15,9 @@ import pytest
 import yaml
 
 import recr
+from recompiler import inspection
 from recompiler.compiler import HOOK_PREFIX, _split_flags, compile_rec, discover_hooks
+from recompiler.exports import Exports
 from recompiler.placement import Object, Relocation, Section, Symbol, validate_relocations
 from recompiler.raw import read_raw_input
 from recompiler.target import AARCH64, X86_64, Target
@@ -556,6 +559,62 @@ def test_plan_compiler_failure(firmware: Path, tmp_path: Path, capsys, mode: str
     output = capsys.readouterr()
     assert not json.loads(output.out)["success"]
     assert "compiler-message" in output.err
+
+
+def test_inspect_mixed_queries() -> None:
+    exports = Exports(
+        {}, {"multi": {32, 16}, "__imp_alias": {16}, "0": {32}, "zero": {0}},
+        {"alias": "extern int alias;", "unplaced": "extern int unplaced;"}, [], set(),
+    )
+    report = inspection.Inspection("image", "export")
+    queries = ["multi", "0X10", "alias", "16", "0X10", "17", "0", "unplaced", "m?lt[i]", "Multi"]
+    inspection.select_entries(report, exports, queries, bias=100, manifest_symbols=frozenset())
+    assert [(row.query, row.name, row.address) for row in report.entries] == [
+        ("multi", "multi", 16), ("multi", "multi", 32),
+        ("0X10", "__imp_alias", 16), ("0X10", "alias", 16), ("0X10", "multi", 16),
+        ("alias", "alias", 16),
+        ("16", "__imp_alias", 16), ("16", "alias", 16), ("16", "multi", 16),
+        ("17", "", None), ("0", "zero", 0), ("unplaced", "unplaced", None),
+        ("m?lt[i]", "multi", 16), ("m?lt[i]", "multi", 32), ("Multi", "", None),
+    ]
+    assert report.entries[3].ghidra_address == 116
+    assert report.entries[3].declaration == "extern int alias;"
+
+
+def test_inspect_addresses_avoid_quadratic_scan() -> None:
+    visits = 0
+
+    class Addresses(set[int]):
+        def __contains__(self, value: object) -> bool:
+            nonlocal visits
+            visits += 1
+            return super().__contains__(value)
+
+        def __iter__(self) -> Iterator[int]:
+            nonlocal visits
+            visits += 1
+            return super().__iter__()
+
+    count = 256
+    addresses = {f"x{i}": Addresses([i]) for i in range(count)}
+    exports = Exports({}, addresses, {}, [], set())
+    report = inspection.Inspection("image", "export")
+    queries = [hex(i) for i in range(count * 2)]
+    inspection.select_entries(report, exports, queries, bias=None, manifest_symbols=frozenset())
+    assert [row.address for row in report.entries] == [*range(count), *([None] * count)]
+    assert visits <= 2 * count
+
+
+def test_inspect_exact_names_skip_glob_matching(monkeypatch) -> None:
+    def unexpected(name: str, query: str) -> bool:
+        pytest.fail(f"matched exact query {query!r} against {name!r} as a glob")
+
+    monkeypatch.setattr(inspection, "fnmatchcase", unexpected)
+    addresses = {f"x{i}": {i} for i in range(256)}
+    exports = Exports({}, addresses, {}, [], set())
+    report = inspection.Inspection("image", "export")
+    inspection.select_entries(report, exports, [*addresses, "missing"], bias=None, manifest_symbols=frozenset())
+    assert [row.name for row in report.entries] == [*addresses, ""]
 
 
 def test_inspect_read_only(firmware: Path, capsys, monkeypatch) -> None:

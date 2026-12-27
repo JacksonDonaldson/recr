@@ -11,7 +11,7 @@ once when its findings have different priorities. The ranking weighs the
 consequence of a successful run, the conditions needed to trigger it, and how
 far the reported reproduction went. Trigger frequency in real builds is unknown.
 
-**Addressed since the review** · #8, #9, #13, #15, #16, #17 (reference collection), #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #47, #52, #53, #54, #68, #69, #71 (compiler arguments), #74, #76, #78, #80, #81, #82, #91, #92, #94, #99, #101, #112, #118, #121, #122, #126, #128, #130, #131 and #137 (raw symbol queries).
+**Addressed since the review** · #8, #9, #13, #15, #16, #17 (reference collection), #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #47, #52, #53, #54, #68, #69, #71 (compiler arguments), #74, #76, #78, #80, #81, #82, #91, #92, #94, #99, #101, #112, #118, #121, #122, #126, #128, #130, #131 and #137.
 Vulkan resolves overlapping mappings once and uses binary search to find
 the spans that intersect each staging window.
 Recr derives missing original types from the hook in scope, including
@@ -20,6 +20,7 @@ Saved labels use the decoded RAM address to find their data type across absolute
 Recr reports the Ghidra project path when it cannot resolve a home directory.
 Raw inspection and template generation check for an existing export file
 or Ghidra project before consuming the first symbol argument as metadata.
+Inspection indexes requested addresses in one pass and looks up exact names directly.
 The parameter storage check counts equivalent i386 `long long` spellings as eight bytes.
 Codezip honors `report_space=True` with an in-memory receipt.
 RISC-V call analysis sorts new destinations once and uses binary search
@@ -88,7 +89,7 @@ All P2 findings from this review have been addressed or closed.
 
 | Area | Findings |
 | --- | --- |
-| Optimization and specialized scaling cases | #105 missed tail savings, #137 address lookup |
+| Optimization and specialized scaling cases | #105 missed tail savings |
 | Test infrastructure and accounting | #107 SDK path, #115 and #132 multiline usage events |
 
 ## Findings

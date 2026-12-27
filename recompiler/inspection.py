@@ -101,6 +101,13 @@ def select_entries(
     report: Inspection, exports: Exports, queries: list[str], *, bias: int | None, manifest_symbols: frozenset[str],
 ) -> None:
     """Match exact exported addresses only. Never infer an entry from an interior address."""
+    unique_queries = dict.fromkeys(queries)
+    numeric = {
+        query: int(query, 16 if query.lower().startswith("0x") else 10)
+        for query in unique_queries if re.fullmatch(r"0[xX][0-9a-fA-F]+|[0-9]+", query)
+    }
+    # Keep aliases only for requested addresses, including names resolved via __imp_.
+    by_address: dict[int, list[str]] = {address: [] for address in numeric.values()}
     names = exports.addresses.keys() | exports.functions.keys() | exports.declarations.keys()
     addresses = {}
     for name in names:
@@ -108,17 +115,23 @@ def select_entries(
         if not values and name in exports.declarations:
             values = exports.addresses.get(f"__imp_{name}")
         addresses[name] = values or {None}
-    for query in dict.fromkeys(queries):
-        if re.fullmatch(r"0[xX][0-9a-fA-F]+|[0-9]+", query):
-            address = int(query, 16 if query.lower().startswith("0x") else 10)
-            matches = sorted((name, address) for name, values in addresses.items() if address in values)
-        else:
+        if by_address and values:
+            for address in values:
+                if address in by_address:
+                    by_address[address].append(name)
+    for query in unique_queries:
+        if query in numeric:
+            address = numeric[query]
+            matches = sorted((name, address) for name in by_address[address])
+        elif any(c in query for c in "*?["):
             matches = sorted(
                 (name, address) for name in names if fnmatchcase(name, query) for address in addresses[name]
             )
-            if any(c in query for c in "*?[") and len(matches) > GLOB_LIMIT:
+            if len(matches) > GLOB_LIMIT:
                 report.omitted[query] = len(matches) - GLOB_LIMIT
                 matches = matches[:GLOB_LIMIT]
+        else:
+            matches = sorted((query, address) for address in addresses.get(query, ()))
         if not matches:
             report.entries.append(Entry(query, "", None, None, "absent"))
         for name, address in matches:
