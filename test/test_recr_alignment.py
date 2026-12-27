@@ -195,8 +195,37 @@ def test_alignment_isa(tmp_path: Path, isa: str, jump: str, nop: str, ret: str) 
     assert result.functions[0].length == len(data)
 
 
+def test_replacement_addresses_avoid_quadratic_scan(tmp_path: Path) -> None:
+    comparisons = 0
+
+    class Target(int):
+        def __lt__(self, other: int) -> bool:
+            nonlocal comparisons
+            comparisons += 1
+            return super().__lt__(other)
+
+    count = 256
+    path = tmp_path / "image"
+    size = path.write_bytes((b"\x90" * 7 + b"\xc3") * count)
+    image = RawBinary(path, [Region(0, 0, size, 5)])
+    functions = [Function(f"f{i}", -1, 8 * i, 8) for i in range(count)]
+    selected = {f.name: f for f in functions}
+    hooks = [recr.Hook(f.name, f.start_address, (), b"") for f in functions]
+    labels = {f.name: {Target(f.start_address)} for f in functions}
+    references = {Target(f.start_address) for f in functions}
+    exports = recr.Exports({}, labels, {}, [], references)
+    tails = recr._replacement_tails(
+        hooks, selected, {}, ParseResult("x86_64", functions), exports, image, X86_64ISA(),
+        recr.Diagnostics("recr"), verbose=False,
+    )
+    assert tails == {f"f{i}": (8 * i + 5, 8 * i + 8) for i in range(count)}
+    # Allow sorting and logarithmic lookups, but no full scan of either collection per hook.
+    assert comparisons < 8 * count * count.bit_length()
+
+
 @pytest.mark.parametrize("reference", [
     "none", "branch", "address", "fixed-address", "scan", "markup", "markup-no-source", "symbol", "loader", "cold",
+    "markup-start", "markup-end",
 ])
 def test_rejoined_replacement(tmp_path: Path, capsys: pytest.CaptureFixture[str], reference: str) -> None:
     asm, binary, xml, source, output, receipt = (
@@ -261,26 +290,39 @@ def test_rejoined_replacement(tmp_path: Path, capsys: pytest.CaptureFixture[str]
         ref = ET.SubElement(ET.SubElement(root, "MARKUP"), "MEMORY_REFERENCE", TO_ADDRESS=f"{tail+bias:x}")
         if reference == "markup":
             ref.set("ADDRESS", f"{start+bias:x}")
+    if reference in ("markup-start", "markup-end"):
+        markup = ET.SubElement(root, "MARKUP")
+        for address in ([tail, entry + 5] if reference == "markup-start" else [end]):
+            ET.SubElement(markup, "MEMORY_REFERENCE", TO_ADDRESS=f"{address+bias:x}")
     if reference == "symbol":
-        ET.SubElement(ET.SubElement(root, "SYMBOL_TABLE"), "SYMBOL", NAME="caseD_a", ADDRESS=f"{tail+bias:x}")
+        symbols = ET.SubElement(root, "SYMBOL_TABLE")
+        for i, address in enumerate((tail, end, entry + 5, tail)):
+            ET.SubElement(symbols, "SYMBOL", NAME=f"caseD_{i}", ADDRESS=f"{address+bias:x}")
     ET.ElementTree(root).write(xml)
     source.write_text("int @original(void) { return 17; }")
     output.write_bytes(b"old image")
     receipt.write_bytes(b"old receipt")
     args = [str(binary), str(xml), str(source), "-o", str(output), "-r", str(receipt)]
+    if reference == "symbol":
+        args.append("-v")
     if reference != "cold":
         args.append("-Werror=ghidra-noncontiguous-function")
     args.extend(["--", "-fcf-protection=none"])
     result = recr.main(args)
     diag = capsys.readouterr().err
-    if reference in ("branch", "address", "fixed-address", "markup", "markup-no-source", "loader"):
+    if reference in ("branch", "address", "fixed-address", "markup", "markup-no-source", "markup-start", "loader"):
         assert result == 1
-        assert "reference into replacement body" in diag and f"{tail:#x}" in diag
+        assert "reference into replacement body of 'original'" in diag
+        if reference in ("branch", "address", "fixed-address"):
+            assert f"to {tail:#x}" in diag
+        else:
+            target = entry + 5 if reference == "markup-start" else tail
+            assert f"at {target:#x}" in diag
         if reference == "markup":
             assert f"XML memory reference from {start:#x}" in diag
         if reference == "loader":
             assert "loader" in diag
-        elif reference == "markup-no-source":
+        elif reference in ("markup-no-source", "markup-start"):
             assert "XML memory reference" in diag and "'_start'" not in diag
         else:
             assert "'_start'" in diag
@@ -288,6 +330,8 @@ def test_rejoined_replacement(tmp_path: Path, capsys: pytest.CaptureFixture[str]
         return
     assert result == 0, diag
     assert ("[-Wreplacement-reference]" in diag) == (reference in ("scan", "symbol"))
+    if reference == "symbol":
+        assert f"symbol ({entry + 5:#x}, {tail:#x})" in diag
     assert subprocess.run([binary]).returncode == 3
     assert subprocess.run([output]).returncode == 17
     assert output.stat().st_size == binary.stat().st_size

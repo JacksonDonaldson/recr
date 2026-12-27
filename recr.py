@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, redirect_stdout
@@ -998,6 +998,8 @@ def _replacement_tails(
     addresses = exports.references.union(imports.values())
     if isinstance(image, (ELF, PE)):
         addresses.update(image.loader_metadata.targets)
+    references = sorted(addresses)
+    labels = sorted(set(chain.from_iterable(exports.addresses.values())))
     possible: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
     for hook in hooks:
         if hook.name in imports or hook.body_ranges or hook.plt_slot is not None:
@@ -1009,8 +1011,9 @@ def _replacement_tails(
             continue
         if any(lo < end and start < hi for lo, hi in reserved):
             continue
-        reference = min((a for a in addresses if start <= a < end), default=None)
-        if reference is not None:
+        index = bisect_left(references, start)
+        if index < len(references) and references[index] < end:
+            reference = references[index]
             loader = isinstance(image, (ELF, PE)) and reference in image.loader_metadata.targets
             details = [exports.reference_description(reference, loader=loader)]
             details.extend(f"import {name!r}" for name, address in imports.items() if address == reference)
@@ -1022,9 +1025,10 @@ def _replacement_tails(
             continue
         # An unused exported label (for example a switch case) need not be
         # referenced from outside the function.
-        labels = sorted({a for values in exports.addresses.values() for a in values if start <= a < end})
-        if labels:
-            possible[hook.name]["symbol"].extend(f"{a:#x}" for a in labels)
+        first = bisect_left(labels, start)
+        stop = bisect_left(labels, end, first)
+        if first < stop:
+            possible[hook.name]["symbol"].extend(f"{a:#x}" for a in labels[first:stop])
         candidates[hook.name] = (start, end)
 
     # Scan the original image once for all hooks, including locations absent
