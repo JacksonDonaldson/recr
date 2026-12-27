@@ -6,12 +6,15 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import subprocess
 
 import pytest
 import yaml
 
 import recr
+from recompiler.compiler import HOOK_PREFIX, _split_link_flags, compile_rec, discover_hooks
 from recompiler.placement import Object, Relocation, Section, Symbol, validate_relocations
 from recompiler.raw import read_raw_input
 from recompiler.target import AARCH64, X86_64, Target
@@ -51,12 +54,67 @@ def test_macro_hook_from_header(firmware: Path, tmp_path: Path, capsys) -> None:
     assert "cannot mix @original and @@original" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("option,value", [
+    ("-I", "include.lib"), ("-D", "MODULE=foo.o"), ("-U", "NAME"),
+    ("-include", "header.a"), ("-isystem", "system.obj"), ("-iquote", "quote.lib"),
+    ("-Xclang", "-load"), ("-isystem-after", "include.lib"), ("-iwithsysroot", "root.a"),
+    ("-F", "framework.o"), ("-iframework", "framework.lib"), ("-iframeworkwithsysroot", "system.a"),
+    ("-resource-dir", "resources.obj"), ("-ivfsoverlay", "overlay.o"), ("-working-directory", "work.lib"),
+])
+def test_split_link_flags(option: str, value: str) -> None:
+    assert _split_link_flags([option, value, "helper.o"]) == ([option, value], ["helper.o"])
+
+
+def test_split_joined_flags_and_link_inputs() -> None:
+    flags = ["helper.o", "-Iinclude.lib", "other.OBJ", "archive.a", "-DMODULE=foo.o", "library.lib",
+             "-L", "directory.lib", "-l", "foo", "-Xlinker", "helper.o", "-Wl,--gc-sections", "-lbar", "-Llib"]
+    compile_flags, link_flags = _split_link_flags(flags)
+    assert compile_flags == ["-Iinclude.lib", "-DMODULE=foo.o"]
+    assert link_flags == ["helper.o", "other.OBJ", "archive.a", "library.lib", "-L", "directory.lib",
+                          "-l", "foo", "-Xlinker", "helper.o", "-Wl,--gc-sections", "-lbar", "-Llib"]
+
+
+def test_preprocessing_keeps_option_values_that_look_like_dump_flags() -> None:
+    assert _split_link_flags(["-I", "-dI", "-dM"], preprocess=True) == (["-I", "-dI"], [])
+
+
+@pytest.mark.parametrize("option", ["-I", "-D", "-U", "-include", "-isystem", "-iquote", "-Xclang",
+                                    "-l", "-L", "-Xlinker"])
+def test_missing_flag_argument(firmware: Path, tmp_path: Path, capsys, option: str) -> None:
+    source = tmp_path / "hook.re.c"
+    source.write_text("int @original(int x) { return x; }")
+    args = ["--plan", str(firmware), str(source), "--codezipless", "-Werror", "--", option]
+    assert recr.main(args) == 1
+    assert f"missing argument for {option}" in capsys.readouterr().err
+
+
+def test_cfg_preprocessing_flags(tmp_path: Path) -> None:
+    compiler = os.environ.get("RECR_CFG_CC", "clang --target=x86_64-w64-windows-gnu")
+    target = replace(X86_64, pe_image_base=0x180000000, position_independent=True, guard_cf=True)
+    if not shutil.which(shlex.split(compiler)[0]) or not shutil.which(target.compiler):
+        pytest.skip("requires Windows-targeted Clang and MinGW-w64")
+    include = tmp_path / "include.lib"
+    include.mkdir()
+    (include / "hook.h").write_text("#ifdef MODULE\n#define HOOK @original\n#endif\n")
+    source = tmp_path / "hook.re.c"
+    text = '#include <hook.h>\nint HOOK(int x) { return x; }\n'
+    source.write_text(text)
+    flags = ["-I", str(include), "-DMODULE=foo.o"]
+    hooks, forced = discover_hooks(source, text, flags, compiler, tmp_path, target)
+    assert hooks == ("original",) and not forced
+    obj = compile_rec(source, text, hooks, {"original": "extern int original(int);"},
+                      flags, compiler, tmp_path, target)
+    assert HOOK_PREFIX + "original" in Object.read(obj, target).symbols
+
+
 def test_preprocessing_flags(firmware: Path, tmp_path: Path) -> None:
-    source, header = tmp_path / "hook.re.c", tmp_path / "hook.h"
+    include = tmp_path / "include.lib"
+    include.mkdir()
+    source, header = tmp_path / "hook.re.c", include / "hook.h"
     source.write_text("int HOOK(int x) { return x; }\n")
     header.write_text("#define UNUSED @@original\n#define HOOK @original\n")
     args = ["--plan", str(firmware), str(source), "--codezipless", "-Werror"]
-    flags = ["--", "-I", str(tmp_path), "-include", "hook.h"]
+    flags = ["--", "-I", str(include), "-include", "hook.h"]
     assert recr.main([*args, "--cc", os.environ.get("ZIG", "zig") + " cc -target x86_64-linux-musl", *flags]) == 0
     assert recr.main([*args, *flags, "-g3"]) == 0
 

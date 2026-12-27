@@ -200,24 +200,37 @@ def _shadowed(stderr: str, header: Path, names: set[str], protected: set[str]) -
     return found
 
 
-def _split_link_flags(flags: list[str]) -> tuple[list[str], list[str]]:
+_LINK_OPTIONS_WITH_VALUE = {"-l", "-L", "-Xlinker"}
+_COMPILE_OPTIONS_WITH_VALUE = {
+    "-I", "-D", "-U", "-include", "-include-pch", "-imacros", "-isystem", "-iquote",
+    "-idirafter", "-iprefix", "-iwithprefix", "-iwithprefixbefore", "-isystem-after",
+    "-isysroot", "--sysroot", "-iwithsysroot", "-F", "-iframework", "-iframeworkwithsysroot",
+    "-resource-dir", "-ivfsoverlay", "-working-directory", "-Xclang", "-Xpreprocessor",
+    "-Xassembler", "-target", "-x", "-B", "-MF", "-MT", "-MQ",
+}
+
+
+def _split_link_flags(flags: list[str], *, preprocess: bool = False) -> tuple[list[str], list[str]]:
     """Separate compile arguments from GNU driver link arguments."""
-    compile_flags = []
-    link_flags = []
-    pending = compile_flags
-    for flag in flags:
-        if pending is link_flags:
+    compile_flags: list[str] = []
+    link_flags: list[str] = []
+    arguments = iter(flags)
+    for flag in arguments:
+        if flag in _LINK_OPTIONS_WITH_VALUE or flag in _COMPILE_OPTIONS_WITH_VALUE:
+            value = next(arguments, None)
+            if value is None:
+                raise ValueError(f"missing argument for {flag}")
+            destination = link_flags if flag in _LINK_OPTIONS_WITH_VALUE else compile_flags
+            destination.extend((flag, value))
+        elif flag.startswith(("-l", "-L", "-Wl,")):
             link_flags.append(flag)
-            pending = compile_flags
-        elif flag in ("-l", "-L", "-Xlinker"):
+        elif not flag.startswith("-") and flag.lower().endswith((".a", ".o", ".obj", ".lib")):
             link_flags.append(flag)
-            pending = link_flags
-        elif flag.startswith(("-l", "-L", "-Wl,")) or flag.lower().endswith((".a", ".o", ".obj", ".lib")):
-            link_flags.append(flag)
+        elif preprocess and flag in ("-dD", "-dM", "-dN", "-dI", "-dU"):
+            # With -E these options emit macro or include dumps instead of plain C.
+            continue
         else:
             compile_flags.append(flag)
-    if pending is link_flags:
-        raise ValueError("missing argument for a linker option")
     return compile_flags, link_flags
 
 
@@ -282,9 +295,7 @@ def _preprocess(
     preprocessed = header.parent / "extension.i"
     translation_unit.write_text(f"#line 1 {json.dumps(str(source))}\n{text}", encoding="utf-8")
     options, _ = _split_link_flags(_compile_options(target))
-    compile_flags, _ = _split_link_flags(flags)
-    # With -E these options emit macro or include dumps instead of plain C.
-    compile_flags = [flag for flag in compile_flags if flag not in ("-dD", "-dM", "-dN", "-dI", "-dU")]
+    compile_flags, _ = _split_link_flags(flags, preprocess=True)
     command = [
         *driver, *options, "-iquote", str(source.parent), "-include", str(header), *compile_flags,
         "-E", str(translation_unit), "-o", str(preprocessed),

@@ -1530,6 +1530,9 @@ def _build(
         if guard.dispatch:
             exports.addresses["__guard_dispatch_icall_fptr"] = {guard.dispatch}
     shadowed_imports: set[str] = set()
+    # Let discovery catch a trailing option with no value before adding linker flags.
+    if diagnostics.warnings_as_errors:
+        flags = [*flags, "-Wl,--fatal-warnings"]
     compiled = compile_rec(
         args.rec.resolve(), source, names, declarations, flags, compiler, directory, target, forced=forced,
         shadowed_imports=shadowed_imports,
@@ -2069,8 +2072,6 @@ def main(argv: list[str] | None = None) -> int:
     compiler_flags = diagnostics.configure(interspersed, RECR_WARNINGS, forward_groups=not args.template) + flags
     if args.template and compiler_flags:
         parser.error(f"--template does not accept compiler arguments or unknown options: {' '.join(compiler_flags)}")
-    if diagnostics.warnings_as_errors:
-        compiler_flags.append("-Wl,--fatal-warnings")
     try:
         if args.inspect or args.template:
             if args.inspect and (
