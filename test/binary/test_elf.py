@@ -56,10 +56,18 @@ def test_load_overlap_in_unsorted_headers(sample_elf: Path, headers: ELFFile, tm
     path = tmp_path / "loads.elf"
     path.write_bytes(data)
     if kind in ("empty", "adjacent"):
-        segments = Binary(path).mapped_segments()
+        image = Binary(path)
+        segments = image.mapped_segments()
         assert len(segments) == len(list(headers.iter_segments(type="PT_LOAD"))) + (kind == "adjacent")
         if kind == "adjacent":
             assert segments[-1] == (end, first["p_offset"], 1, 1)
+            # The adjacent byte precedes the next load in memory but follows it in the headers.
+            next_start = segments[1][0]
+            mappings = image.file_backed_permissions()
+            assert image.permissions_for([(end, next_start + 1)]) == [
+                PermissionRange(next_start, next_start + 1, mappings[1].flags),
+                PermissionRange(end, end + 1, first["p_flags"] & 7),
+            ]
     else:
         with pytest.raises(ELFError, match="overlapping PT_LOAD"):
             Binary(path)

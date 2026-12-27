@@ -41,7 +41,9 @@ the XBEGIN abort edge. AMD64 calls now include R10 as a possible static
 chain input. x86-64 keeps EIP-relative LEA in place and rejects
 outline sites exposed to escaped stack addresses. Codezip requires separate
 binary and receipt destinations. Both tools reject overlapping ELF load
-segments in virtual memory. Recr checks output destinations before building
+segments in virtual memory. Permission lookups use binary search to find
+the mappings that intersect each extent and preserve their original order.
+Recr checks output destinations before building
 and skips expired patch ranges as it walks the segments. Output writes
 remain separate, so a later I/O failure can still leave partial results.
 Recr discovers hooks after preprocessing
@@ -82,7 +84,7 @@ All P2 findings from this review have been addressed or closed.
 
 | Area | Findings |
 | --- | --- |
-| Optimization and specialized scaling cases | #105 missed tail savings, #82 permission scans, #126 reference descriptions, #130 Vulkan staging, #133 thunk chains, #137 address lookup |
+| Optimization and specialized scaling cases | #105 missed tail savings, #126 reference descriptions, #130 Vulkan staging, #133 thunk chains, #137 address lookup |
 | Test infrastructure and accounting | #67 truncated results, #107 SDK path, #108 locale coverage, #113 sectionless baseline, #115 and #132 multiline usage events |
 
 ## Findings

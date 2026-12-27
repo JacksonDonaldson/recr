@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from binary.permissions import PermissionRange
 from binary.raw import RawBinary, Region
 
 
@@ -28,3 +29,41 @@ def test_raw_virtual_neighbors_can_be_disjoint_in_the_file(tmp_path: Path) -> No
     image.write_to_disk(output)
     assert output.read_bytes() == b"headXY-gap-ABCDtail"
     assert path.read_bytes() == b"headEF-gap-ABCDtail"
+
+
+def test_permissions_preserve_extent_order_and_backing_boundaries(tmp_path: Path) -> None:
+    path = tmp_path / "image.bin"
+    path.write_bytes(bytes(12))
+    image = RawBinary(path, [Region(4, 4, 4, 5), Region(8, 0, 4, 5), Region(16, 8, 4, 6)])
+    extents = [(17, 21), (12, 16), (6, 18), (9, 9), (7, 5), (4, 8), (17, 21)]
+    assert image.permissions_for(iter(extents)) == [
+        PermissionRange(17, 20, 6),
+        PermissionRange(6, 8, 5),
+        PermissionRange(8, 12, 5),
+        PermissionRange(16, 18, 6),
+        PermissionRange(4, 8, 5),
+        PermissionRange(17, 20, 6),
+    ]
+
+
+def test_permissions_avoid_quadratic_scan(tmp_path: Path) -> None:
+    comparisons = 0
+
+    class Address(int):
+        def __lt__(self, other: int) -> bool:
+            nonlocal comparisons
+            comparisons += 1
+            return super().__lt__(other)
+
+        def __gt__(self, other: int) -> bool:
+            nonlocal comparisons
+            comparisons += 1
+            return super().__gt__(other)
+
+    count = 256
+    path = tmp_path / "image.bin"
+    path.write_bytes(bytes(4 * count))
+    image = RawBinary(path, [Region(8 * i, 4 * i, 4, 5) for i in range(count)])
+    extents = [(Address(8 * i + 1), Address(8 * i + 3)) for i in reversed(range(count))]
+    assert image.permissions_for(extents) == [PermissionRange(lo, hi, 5) for lo, hi in extents]
+    assert comparisons < 4 * count * count.bit_length()

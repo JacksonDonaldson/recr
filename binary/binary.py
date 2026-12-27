@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import cached_property
@@ -100,18 +100,27 @@ class Binary(ABC):
 
     @abstractmethod
     def file_backed_permissions(self) -> list[PermissionRange]:
-        """Return file-backed address ranges with their runtime permissions."""
+        """Return disjoint file-backed address ranges with their runtime permissions."""
         raise NotImplementedError
 
     def permissions_for(self, extents: Iterable[tuple[int, int]]) -> list[PermissionRange]:
         """Intersect (start, end) extents with permission and backing boundaries."""
         mappings = self.file_backed_permissions()
+        # Disjoint mappings have the same address order at both endpoints.
+        order = sorted(range(len(mappings)), key=lambda i: mappings[i].start)
+        starts = [mappings[i].start for i in order]
+        ends = [mappings[i].end for i in order]
         ranges = []
         for start, end in extents:
-            for mapping in mappings:
+            if start >= end:
+                continue
+            first = bisect_right(ends, start)
+            stop = bisect_left(starts, end, first)
+            # Preserve backend order even for out-of-order ELF program headers.
+            for i in sorted(order[first:stop]):
+                mapping = mappings[i]
                 lower, upper = max(start, mapping.start), min(end, mapping.end)
-                if lower < upper:
-                    ranges.append(PermissionRange(lower, upper, mapping.flags))
+                ranges.append(PermissionRange(lower, upper, mapping.flags))
         return ranges
 
     @abstractmethod
