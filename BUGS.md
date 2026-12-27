@@ -89,7 +89,7 @@ All P2 findings from this review have been addressed or closed.
 | Area | Findings |
 | --- | --- |
 | Optimization and specialized scaling cases | #105 missed tail savings, #137 address lookup |
-| Test infrastructure and accounting | #67 truncated results, #107 SDK path, #113 sectionless baseline, #115 and #132 multiline usage events |
+| Test infrastructure and accounting | #107 SDK path, #115 and #132 multiline usage events |
 
 ## Findings
 
@@ -223,7 +223,7 @@ The same commit introduced a separate scaling problem. `_mapped_spans` restarts 
 
 With `nvcc` discovery stubbed and a simulated driver providing `cuInit` and `cuDeviceGet` but no `cuDeviceComputeCapability`, `gpu.available()` raised `AttributeError` on both revisions. The architecture probe at `gpu/backend.py:53–65` runs before the handler for missing symbols in the compiled kernel library at lines 288–292. The parent had no such probe. No physical CUDA device was tested.
 
-### #67 · `0b8773d` · Truncated Cortex-M3 test results produce a traceback
+### #67 · WONTFIX · `0b8773d` · Truncated Cortex-M3 test results produce a traceback
 
 For one case, `_host_comparable` accepted the little-endian signed words `[0, 0, -1, -1]`. Removing the final matcher status raised `StopIteration`. With `[0, 0, 1, 0]`, a missing capture endpoint raised `RuntimeError: generator raised StopIteration`. Both revisions diagnose surplus records but fail to identify incomplete ones (`test/e2e/run_cortex_m3.py:151–169,205–206`).
 
@@ -313,7 +313,7 @@ With `X86_CC='gcc -m32'`, the preprocessor reported `__GLIBC__` but `_target` st
 
 `isa/riscv/call_targets.py:105–110` scans every newly proven destination for each function with a resolved call. Synthetic RV64 functions containing `lui t0,imm`, `jalr ra,0(t0)` and `ret` called distinct addresses outside all listed functions. On both revisions, `indirect_targets` took about 0.04, 0.16 and 0.61 CPU seconds for 1,000, 2,000 and 4,000 functions. It returned one result per function and no function needed a second pass.
 
-### #113 · `1fa6290` · Sectionless ELF builds share a compactness baseline
+### #113 · WONTFIX · `1fa6290` · Sectionless ELF builds share a compactness baseline
 
 Two x86-64 programs linked with GNU `ld -z nosectionheader` differed in their exit codes. `input_id` hashed the empty byte string for both because it iterates only ELF sections (`test/e2e/compactness.py:27–37`). With a temporary minima file and synthetic savings of eight then six bytes under one workload key, both revisions reported a two-byte regression for the second build instead of identifying a new build. The probe used specially linked files. No current workload was shown to produce them.
 
