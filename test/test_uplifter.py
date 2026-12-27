@@ -290,6 +290,47 @@ def test_unmatched_fallthrough_targets_avoid_quadratic_scan() -> None:
     assert comparisons < 4 * count * count.bit_length()
 
 
+def test_preserved_ranges_protect_half_open_extents(monkeypatch) -> None:
+    code = bytes.fromhex("90 c3 90 90 c3 c3 c3 c3 c3 c3 c3 90 90 c3 c3 c3")
+    uplifter = Uplifter("x86_64", _CodeBinary(0, code))
+    for start, length in [(11, 3), (0, 2), (2, 3), (3, 2), (14, 1), (15, 1)]:
+        uplifter.uplift_function(Function("fragment", -1, start, length))
+    for start in range(5, 11):
+        uplifter.uplift_function(Function("fragment", -1, start, 1))
+
+    scans = []
+    decode = uplifter.isa.decode_control_flow_range
+
+    def record_scan(binary, start: int, end: int):
+        scans.append((start, end))
+        return decode(binary, start, end)
+
+    monkeypatch.setattr(uplifter.isa, "decode_control_flow_range", record_scan)
+    ranges = [(12, 13), (7, 10), (4, 8), (5, 6), (12, 13), (13, 14), (15, 16)]
+    assert uplifter.entries_to_preserve(ranges, fallthrough_targets={0}) == {
+        0, 2, 3, 5, 6, 7, 8, 9, 11, 15,
+    }
+    assert scans == ranges
+
+
+def test_disjoint_preserved_ranges_avoid_quadratic_scan() -> None:
+    comparisons = 0
+
+    class End(int):
+        def __gt__(self, other: int) -> bool:
+            nonlocal comparisons
+            comparisons += 1
+            return super().__gt__(other)
+
+    count = 256
+    uplifter = Uplifter("x86_64", _CodeBinary(0, b"\xc3" * (4 * count)))
+    for i in range(count):
+        uplifter.uplift_function(Function("fragment", -1, 4 * i, 1))
+    ranges = [(4 * i + 1, End(4 * i + 2)) for i in range(count)]
+    assert not uplifter.entries_to_preserve(ranges)
+    assert comparisons < 4 * count * count.bit_length()
+
+
 def test_outgoing_references_avoid_quadratic_scan(monkeypatch) -> None:
     comparisons = 0
     equal = Reference.__eq__

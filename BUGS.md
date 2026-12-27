@@ -11,7 +11,7 @@ once when its findings have different priorities. The ranking weighs the
 consequence of a successful run, the conditions needed to trigger it, and how
 far the reported reproduction went. Trigger frequency in real builds is unknown.
 
-**Addressed since the review** · #8, #9, #13, #15, #16, #17 (reference collection), #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #52, #53, #54, #69, #71 (compiler arguments), #74, #78, #81, #82, #91, #92, #94, #99, #101, #112 and #118.
+**Addressed since the review** · #8, #9, #13, #15, #16, #17 (reference collection), #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #47, #52, #53, #54, #69, #71 (compiler arguments), #74, #78, #81, #82, #91, #92, #94, #99, #101, #112 and #118.
 RISC-V call analysis sorts new destinations once and uses binary search
 to find functions with new interior entries.
 Recr computes function overlaps once and uses binary search to find
@@ -42,8 +42,9 @@ hooks use the entry's formal prototype and honor explicit non-root typedefs
 that share a Ghidra scalar name. Raw RISC-V targets distinguish compressed
 extensions from names such as `zicsr`. RV64 absolute `HI20` relocations
 accept high addresses representable by a sign-extended LUI and a signed low immediate.
-The uplifter sorts fallthrough targets once and uses binary search to check
-each function extent.
+The uplifter uses binary search to check each function extent against sorted
+fallthrough targets and merged protected ranges. Reference scans retain the
+original range boundaries.
 Codezip validates the selected decoder
 against the ELF header. x86-64 outlining excludes shadow stack instructions
 and functions with MOV to SS. FNSTENV in executable code pins x87 instructions.
@@ -68,7 +69,6 @@ All P1 findings from this review have been addressed.
 | Findings | Reason |
 | --- | --- |
 | #122 parameter warnings | Valid builds can fail, including under `-Werror`. |
-| #47 preservation scan | Quadratic work can affect large builds. |
 | #30 mutation sampling | Test runs can hang. |
 
 ### P3 · Backlog

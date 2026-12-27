@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import deque
 from collections.abc import Sequence
 from functools import partial
@@ -192,12 +192,20 @@ class Uplifter:
                 index = bisect_left(fallthroughs, start)
                 if index < len(fallthroughs) and fallthroughs[index] < start + function.length:
                     protected.add(start)
-        for start, end in preserved_ranges:
-            protected.update(
-                function.start_address for function in functions
-                if function.start_address < end
-                and start < function.start_address + function.length
-            )
+        if preserved_ranges:
+            # Merge only for overlap queries. ISA scans need the original boundaries.
+            merged: list[tuple[int, int]] = []
+            for start, end in sorted(preserved_ranges):
+                if merged and start <= merged[-1][1]:
+                    lo, hi = merged[-1]
+                    merged[-1] = lo, max(hi, end)
+                else:
+                    merged.append((start, end))
+            for function in functions:
+                start = function.start_address
+                index = bisect_right(merged, start, key=lambda span: span[1])
+                if index < len(merged) and merged[index][0] < start + function.length:
+                    protected.add(start)
         for start, end in reference_ranges(self.binary, preserved_ranges):
             protected.update(
                 owners[target]
