@@ -26,12 +26,14 @@ The numbers prefixed with `#` identify commits in this review. The order weighs
 what a successful run can change, how specific the trigger is and how far the
 reproduction went. Frequency in real builds is unknown.
 
-**Addressed since the review** · #15, #20 (signed immediate), #23, #30, #36,
+**Addressed since the review** · #15, #17, #20 (signed immediate), #23, #30, #36,
 both #37 findings, #67, #71, #74, #78, #91, #99, #112, #121 (saved data label),
 #131, #139 and #140. The x86-64 outliner now keeps x87 instructions at their
 original addresses when executable code
 contains FXSAVE, FXSAVE64, FNSAVE or FSAVE. The x86-64 pointer scan now
 checks both zero-extended and sign-extended 32-bit values.
+Flow recovery now deduplicates targets per source instruction, preserving
+predecessor order without repeatedly scanning the incoming edges.
 Codezip and recr now warn about overlapping ELF file
 ranges and preserve both segments. The grep corpus
 runner rejects a timed-out baseline and reports a timeout during comparison.

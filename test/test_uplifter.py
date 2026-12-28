@@ -331,6 +331,34 @@ def test_disjoint_preserved_ranges_avoid_quadratic_scan() -> None:
     assert comparisons < 4 * count * count.bit_length()
 
 
+def test_predecessors_avoid_quadratic_scan(monkeypatch) -> None:
+    comparisons = 0
+    equal = Address.__eq__
+
+    def counted_equal(left: Address, right: object) -> bool:
+        nonlocal comparisons
+        comparisons += 1
+        return equal(left, right)
+
+    # Every JE targets the RET.
+    count = 256
+    code = b"".join(
+        b"\x0f\x84" + (6 * i).to_bytes(4, "little") for i in reversed(range(count))
+    ) + b"\xc3"
+    uplifter = Uplifter("x86_64", _CodeBinary(0, code))
+    function = Function("branches", -1, 0, len(code))
+    instructions = uplifter._decode_linear(function, 0, len(code))
+    # Supply duplicate edges explicitly since the decoder can merge them.
+    instructions[0].flows_to *= 2
+    monkeypatch.setattr(Address, "__eq__", counted_equal)
+    _, outgoing = uplifter._recover_flow(function, instructions, 0, len(code), set())
+
+    assert not outgoing
+    assert comparisons < 4 * count
+    assert instructions[6].flows_from == [Address.absolute(0)]
+    assert instructions[6 * count].flows_from == [Address.absolute(6 * i) for i in range(count)]
+
+
 def test_outgoing_references_avoid_quadratic_scan(monkeypatch) -> None:
     comparisons = 0
     equal = Reference.__eq__

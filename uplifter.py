@@ -434,6 +434,9 @@ class Uplifter:
             visited.add(address)
             source = Address.absolute(address)
 
+            # Each source is visited once, so only repeated targets of this
+            # instruction can add the same predecessor twice.
+            seen_targets: set[int] = set()
             for target in instruction.flows_to:
                 if target.kind is not AddressKind.ABSOLUTE:
                     if target.kind is AddressKind.UNK_LOCAL:
@@ -442,6 +445,9 @@ class Uplifter:
                     continue
 
                 target_address = target.value
+                if target_address in seen_targets:
+                    continue
+                seen_targets.add(target_address)
                 if body_ranges:
                     internal = target_address in instructions or any(lo <= target_address < hi for lo, hi in body_ranges)
                 else:
@@ -463,9 +469,7 @@ class Uplifter:
                 if target_address != instruction.address + instruction.length:
                     leaders.add(target_address)
 
-                target_instruction = instructions[target_address]
-                if source not in target_instruction.flows_from:
-                    target_instruction.flows_from.append(source)
+                instructions[target_address].flows_from.append(source)
                 if target_address not in visited:
                     pending.append(target_address)
 
