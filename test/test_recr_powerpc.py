@@ -23,7 +23,7 @@ from recompiler.placement import Fragment, Relocation, Section, Symbol
 from recompiler.raw import read_raw_input
 from recompiler.target import PPC_TARGETS
 from test.e2e.run_e2e import verify_retained_tail
-from test.powerpc_toolchain import TARGETS, build, compiler, run
+from test.powerpc_toolchain import TARGETS, assemble, build, compiler, run
 from test.test_recr import _apply_patchstream
 
 
@@ -120,6 +120,85 @@ def test_codezip_powerpc(firmware, tmp_path):
     freed = yaml.safe_load(receipt.read_text())["freed"]
     assert [(r["address"], r["length"]) for r in freed] == [
         (records["spare"]["start_address"], records["spare"]["length"])
+    ]
+
+
+@pytest.mark.parametrize("name", ["ppc64", "ppc64le"])
+def test_raw_addis_indirect_destination(name, tmp_path):
+    raw, manifest, source, output, receipt = (
+        tmp_path / part for part in ("image.bin", "image.yaml", "empty.re.c", "out", "receipt.yaml")
+    )
+    data = assemble(tmp_path, name, """
+        li 12,0x1234
+        addis 2,12,1
+        addi 12,2,4
+        mtctr 12
+        bctr
+        blr
+        blr
+        blr
+    """)
+    raw.write_bytes(data)
+    manifest.write_text(yaml.safe_dump({
+        "isa": name, "binary": raw.name, "entry_points": [0x1000],
+        "regions": [
+            dict(start_address=start, file_offset=offset, length=size, permissions="rx")
+            for start, offset, size in ((0x1000, 0, 20), (0x11008, 20, 4), (0x11238, 24, 8))
+        ],
+        "functions": {
+            "caller": dict(start_address=0x1000, length=20),
+            "from_entry": dict(start_address=0x11008, length=4),
+            "from_register": dict(start_address=0x11238, length=4),
+            "spare": dict(start_address=0x1123C, length=4),
+        },
+    }))
+    source.write_text("")
+    assert main([str(manifest), str(source), "--cc", shlex.join(compiler(name)),
+                 "-o", str(output), "-r", str(receipt)]) == 0
+    assert output.read_bytes() == data[:-4] + b"\xff" * 4
+    assert yaml.safe_load(receipt.read_text())["freed"] == [
+        {"address": 0x1123C, "length": 4, "permissions": "rx"}
+    ]
+
+
+@pytest.mark.parametrize("name", ["ppc64", "ppc64le"])
+def test_addis_both_paths_execute(name, tmp_path):
+    # Fall through with r12 = 0x1234, then re-enter at the ADDIS with r12 = its PC.
+    script = tmp_path / "fixture.ld"
+    script.write_text("SECTIONS { .text 0x10000 : { *(.text) } }")
+    elf = build(tmp_path, name, """
+        .global _start
+    _start:
+        li 12,0x1234
+    dispatch:
+        addis 2,12,1
+        addi 12,2,4
+        mtctr 12
+        bctr
+        .org 0x1238
+        lis 12,1
+        addi 12,12,4
+        b dispatch
+        blr
+        .org 0x10008
+        li 3,42
+        li 0,1
+        sc
+        b .
+    """, "fixture.elf", "-Wl,-e,_start", f"-Wl,-T,{script}")
+    manifest, output, receipt = (tmp_path / part for part in ("functions.yaml", "out", "receipt.yaml"))
+    manifest.write_text(f"""isa: {name}
+functions:
+  _start: {{start_address: 0x10000, file_offset: -1, length: 20}}
+  from_register: {{start_address: 0x11238, file_offset: -1, length: 12}}
+  spare: {{start_address: 0x11244, file_offset: -1, length: 4}}
+  from_entry: {{start_address: 0x20008, file_offset: -1, length: 16}}
+""")
+    assert run(name, elf) == 42
+    assert codezip.main([str(elf), str(manifest), "-o", str(output), "-r", str(receipt)]) == 0
+    assert run(name, output) == 42
+    assert yaml.safe_load(receipt.read_text())["freed"] == [
+        {"address": 0x11244, "length": 4, "permissions": "rx"}
     ]
 
 

@@ -180,6 +180,8 @@ Run the listed end-to-end targets with `make -C test <target>`.
 - MIPS reference scans follow SLL address calculations in both byte orders
   and sign-extend the 32-bit result on MIPS64. The scan retains the original
   base across in-place SLL and index additions or ORs, up to 4,096 values.
+- PPC64 reference scans follow `addis r2,r12,imm` using both the tracked
+  values of r12 and the possible ELFv2 global entry address.
 - The shared outliner tries profitable contiguous subsets of failed
   matches after assigning blocks to successful full matches. It scores
   intervals using indexed stack or link checks, including successor paths,

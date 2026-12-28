@@ -168,7 +168,7 @@ class PPC32ISA(WordScanISA, LinkRegisterISA):
                     return False
 
         words = ((i.address, int.from_bytes(i.original_data, self.byteorder)) for i in by_address.values())
-        if any(target in by_address and target != function.start_address for _, target in self._constructions(words)):
+        if any(target != function.start_address for _, target in self._constructions(words, by_address.keys())):
             return False
 
         return True
@@ -269,16 +269,14 @@ class PPC32ISA(WordScanISA, LinkRegisterISA):
         after = (end + 3) & ~3
         if after - 4 >= start:
             words = chain(words, self._words(binary, after, after + 4))
-        for source, target in self._constructions(words, after):
-            if target in targets:
-                yield source, target
+        yield from self._constructions(words, targets, after)
 
     def _constructions(
-        self, words: Iterable[tuple[int, int]], after: int | None = None,
+        self, words: Iterable[tuple[int, int]], targets: AbstractSet[int], after: int | None = None,
     ) -> Iterator[tuple[int, int]]:
         # Track constant-building instructions through register copies. Keep
         # potential bases across unrelated instructions, never across holes.
-        values: dict[int, int] = {}
+        values: dict[int, set[int]] = {}
         link = previous = None
         for address, word in words:
             if previous != address - 4:
@@ -297,31 +295,33 @@ class PPC32ISA(WordScanISA, LinkRegisterISA):
                 link = None
                 continue
             if word & 0xFC1FFFFF == 0x7C0802A6 and link is not None:  # mflr
-                dest, result = t, link
+                dest, results = t, {link & self.mask}
             elif op == 31 and word >> 1 & 1023 == 444 and t == b and t in values:  # mr
-                dest, result = a, values[t]
+                dest, results = a, values[t]
             elif op in (24, 25) and t in values:  # ori / oris
-                dest, result = a, values[t] | (low << (16 if op == 25 else 0))
+                immediate = low << (16 if op == 25 else 0)
+                dest, results = a, {value | immediate for value in values[t]}
             elif self.bits == 64 and word & 0xFC00FFFF == 0x780007C6 and t in values:  # sldi 32
-                dest, result = a, values[t] << 32
+                dest, results = a, {(value << 32) & self.mask for value in values[t]}
             elif op in (14, 15) or 32 <= op <= 55 or op in (58, 62):
-                if self.bits == 64 and word >> 16 == 0x3C4C:  # ELFv2 global entry, r12 = entry
-                    base = address
-                elif a == 0:
-                    base = 0
-                elif a in values:
-                    base = values[a]
-                else:
+                bases = {0} if a == 0 else values.get(a, set())
+                if self.bits == 64 and op == 15 and t == 2 and a == 12:
+                    # ADDIS r2,r12 can use the preceding r12 or be entered
+                    # directly with r12 equal to the ELFv2 global entry.
+                    bases = bases | {address}
+                if not bases:
                     continue
                 offset = enc.signed(low & (~3 if op in (58, 62) else -1), 16)
-                result = base + (offset << (16 if op == 15 else 0))
+                if op == 15:
+                    offset <<= 16
+                results = {(base + offset) & self.mask for base in bases} if offset else bases
                 dest = t if op < 32 else None
             else:
                 continue
-            result &= self.mask
             if dest is not None:
-                values[dest] = result
-            yield (address - 4 if address == after else address), result
+                values[dest] = results
+            for result in sorted(results & targets):
+                yield (address - 4 if address == after else address), result
 
 
 class PPC64ISA(PPC32ISA):

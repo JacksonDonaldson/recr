@@ -54,10 +54,15 @@ Pointer scans read native and 32-bit values at every byte in target order.
 Control-flow scans inspect aligned words. The address scan tracks LI/LIS,
 ADDI/ADDIS, ORI/ORIS, MR, displacement loads and stores, link-address
 materialization with MFLR, and PPC64 SLDI by 32 and standard ELFv2 TOC
-setup. It follows the latest constant construction in each register across
-intervening instructions within a scanned range. A final ADDI, ORI or
-ORIS may be in the next adjacent mapping. It does not evaluate
-arbitrary data flow, jump tables, or values loaded from memory.
+setup. For PPC64 `addis r2,r12,imm`, it considers both the tracked values
+of r12 and the instruction address supplied in r12 on entry to an ELFv2
+function. It follows all results of the latest constant construction in
+each register across intervening instructions within a scanned range.
+Repeatedly feeding r2 back into r12 can grow the set by one address per
+ADDIS. The scan keeps every candidate, so long chains can take quadratic
+time. A final ADDI, ORI or ORIS may be in the next adjacent mapping.
+The scan does not evaluate arbitrary data flow, jump tables, or values
+loaded from memory.
 
 Relative B reaches offsets from −33,554,432 to +33,554,428 bytes. Relative
 BC reaches −32,768 to +32,764. Both use the instruction address and require

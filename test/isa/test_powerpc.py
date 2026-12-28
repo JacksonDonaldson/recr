@@ -339,6 +339,87 @@ def test_reference_recovery(isa, tmp_path):
         ]
 
 
+@pytest.mark.parametrize("reg", [2, 9])
+def test_addis_bases(isa, reg, tmp_path):
+    data = assemble(tmp_path, isa.name, f"""
+        li 12,0x1234
+        addis {reg},12,1
+        addi 12,{reg},4
+        mtctr 12
+        bctr
+    """)
+    image = Image(data, 0x1000)
+    targets = {0x11234, 0x11238, 0x11004, 0x11008}
+    # The final ADDI may also be the first word of an adjacent mapping.
+    for end, consumer in ((0x1014, 0x1008), (0x1008, 0x1004)):
+        expected = [(0x1004, 0x11234), (consumer, 0x11238)]
+        if isa.bits == 64 and reg == 2:
+            expected.extend([(0x1004, 0x11004), (consumer, 0x11008)])
+        refs = isa.iter_address_references(image, 0x1000, end, targets)
+        assert sorted(refs) == sorted(expected)
+
+
+@pytest.mark.parametrize("name", ["ppc64", "ppc64le"])
+def test_addis_entry_does_not_redefine_r12(name, tmp_path):
+    isa = create_isa(name)
+    data = assemble(tmp_path, name, """
+        li 12,0x1004
+        addis 2,12,1
+        addis 2,12,1
+        addi 2,12,4
+        addis 2,11,1
+    """)
+    targets = {0x11004, 0x11008, 0x1008, 0x100C, 0x1010, 0x11010}
+    refs = isa.iter_address_references(Image(data, 0x1000), 0x1000, 0x1014, targets)
+    assert sorted(refs) == [
+        (0x1004, 0x11004),  # The two bases agree here.
+        (0x1008, 0x11004), (0x1008, 0x11008),
+        (0x100C, 0x1008),
+    ]
+
+
+@pytest.mark.parametrize("name", ["ppc64", "ppc64le"])
+def test_addis_chained_candidates(name, tmp_path):
+    isa = create_isa(name)
+    data = assemble(tmp_path, name, """
+        li 12,0x1234
+        addis 2,12,1
+        mr 12,2
+        addis 2,12,-1
+        ori 9,2,0x40
+        oris 9,9,2
+        sldi 9,9,32
+        ld 3,4(9)
+    """)
+    # Either ADDIS can be a global entry, or both can use the preceding value.
+    expected = [
+        (0x100C, 0xFFFFFFFFFFFF100C),
+        (0x1018, 0xFFFF104C00000000),
+        (0x101C, 0x2104400000004),
+        (0x101C, 0x2127400000004),
+        (0x101C, 0xFFFF104C00000004),
+    ]
+    targets = {target for _, target in expected}
+    assert list(isa.iter_address_references(Image(data, 0x1000), 0x1000, 0x1020, targets)) == expected
+
+
+@pytest.mark.parametrize("name", ["ppc64", "ppc64le"])
+def test_addis_long_chain(name, tmp_path):
+    isa = create_isa(name)
+    data = assemble(tmp_path, name, """
+        .rept 4097
+        addis 2,12,0
+        mr 12,2
+        .endr
+        addi 3,2,4
+    """)
+    # Each ADDIS contributes one more possible entry, all used by the final ADDI.
+    targets = {BASE + 4, BASE + 2048 * 8 + 4, BASE + 4096 * 8 + 4}
+    end = BASE + len(data)
+    refs = isa.iter_address_references(Image(data), BASE, end, targets)
+    assert list(refs) == [(end - 4, target) for target in sorted(targets)]
+
+
 def test_link_address_recovery_stops_at_restore(isa, tmp_path):
     data = assemble(tmp_path, isa.name, """
         bl .+1024

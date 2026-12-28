@@ -27,7 +27,7 @@ what a successful run can change, how specific the trigger is and how far the
 reproduction went. Frequency in real builds is unknown.
 
 **Addressed since the review** · #23, #30, #36, both #37 findings, #67, #71,
-#74, #112 and #139. Codezip and recr now warn about overlapping ELF file
+#74, #99, #112 and #139. Codezip and recr now warn about overlapping ELF file
 ranges and preserve both segments. The grep corpus
 runner rejects a timed-out baseline and reports a timeout during comparison.
 Recr rejects hooks and imports for Ghidra overlay functions and functions
@@ -35,6 +35,8 @@ intersecting RAM overlays. Compaction preserves their fragments.
 Thumb reference recovery now recognizes MOVS followed by MOVT.
 PE pointer scans now resolve ordinary 32-bit RVAs against the preferred image base.
 The AArch64 scan now recognizes ADRP with 32-bit immediate ADD and SUB.
+The PPC64 scan follows both the tracked `r12` values and the possible
+ELFv2 entry address for `addis r2,r12,imm`.
 The MIPS scanner tracks addresses formed with `SLL` in both byte orders.
 The RISC-V reference scan combines GP candidates across mappings and tracks
 logical right shifts by immediate counts. The outliner only uses callee

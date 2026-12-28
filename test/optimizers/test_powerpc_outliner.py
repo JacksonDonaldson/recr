@@ -92,6 +92,27 @@ def test_lr_must_be_dead_on_every_path(tmp_path, suffix, safe):
     assert [item.address in ends for item in block.instructions[1:7]] == [safe] * 6
 
 
+@pytest.mark.parametrize("name", ["ppc64", "ppc64le"])
+@pytest.mark.parametrize("offset,safe", [(0, True), (8, False)])
+def test_addis_interior_reference_blocks_outlining(tmp_path, name, offset, safe):
+    raw = assemble(tmp_path, name, f"""
+        mflr 0
+        {_BODY}
+        li 12,0x1000
+        addis 2,12,1
+        addi 9,2,{offset}
+        mtlr 0
+        blr
+    """)
+    start = 0x11000
+    uplifter = Uplifter(name, Image(raw, start))
+    function = Function("site", 0, start, len(raw))
+    uplifter.uplift_function(function, require_terminator=True)
+    block, = function.basic_blocks
+    assert uplifter.isa.can_outline_region(function, block, block.instructions, 1, 6) is safe
+    assert uplifter.isa.tail_context(function) is safe
+
+
 def _run_subset_sites(tmp_path, sites):
     original = bytes(1024) + b"".join(sites)
     path = tmp_path / "image"
