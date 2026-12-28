@@ -30,7 +30,7 @@ The validity map distinguishes zero-filled storage from unmapped bytes.
 
 | Module | Work |
 | --- | --- |
-| `scan.slang` | Address windows, pointer scans, RISC-V, Thumb and AArch64 flow candidates, Thumb and AArch64 decode |
+| `scan.slang` | Address windows, pointer scans, and range decoding and flow candidates for RISC-V, Thumb, A32 and AArch64 |
 | `mips.slang` | MIPS32 and MIPS64 word classification and branch candidates for both byte orders |
 | `powerpc.slang` | Big-endian pointers, PowerPC word classification and flow candidates for both byte orders |
 | `decode.slang` | x86 flow decode and RISC-V scalar effects using the SLEIGH interpreter in `sleigh.slang` |
@@ -41,6 +41,13 @@ uses up to three input buffers and one output buffer. The
 shaders use pairs of 32-bit words for 64-bit addresses and masks so they
 do not require `shaderInt64`. The CPU checks flow candidates, resolves
 deferred work and retains responsibility for rewriting and placement.
+
+The RISC-V range shader reads each even address independently, including
+the second parcel of a possible 32-bit instruction. It resolves direct
+branches and jumps, zero-base JALR, AUIPC, LUI, ADDI and NOPs. SLEIGH
+checks deferred encodings. The A32 range shader resolves B, BL and immediate
+BLX. The separate A32 target scan includes possible fallthroughs from
+predicated writes to PC for Capstone to check.
 
 ## Rebuild and test
 

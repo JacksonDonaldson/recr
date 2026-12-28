@@ -31,6 +31,7 @@ from gpu.dispatch import (
     require_backend,
     require_cuda,
     riscv_link_liveness,
+    scan_required,
     use_backend,
 )
 from gpu.tables import GpuTables, build_tables
@@ -63,5 +64,6 @@ __all__ = [
     "require_backend",
     "require_cuda",
     "riscv_link_liveness",
+    "scan_required",
     "use_backend",
 ]

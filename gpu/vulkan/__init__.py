@@ -140,10 +140,20 @@ class Device:
             "riscvStates", start, size // 2, 2, 4, xlen // 8, root=root, context=context, recipes=recipes,
         )
 
+    def decode_riscv(self, start: int, parcels: int, pointer_size: int) -> bytes:
+        if start & 1 or pointer_size not in (4, 8):
+            raise BackendError("Vulkan RISC-V decode requires an even start and a 4-byte or 8-byte pointer")
+        return self._run("decodeRiscv", start, parcels, 2, 16, pointer_size)
+
     def decode_thumb(self, start: int, parcels: int) -> bytes:
         if start & 1:
             raise BackendError("Vulkan Thumb decode requires an even start address")
         return self._run("decodeThumb", start, parcels, 2, 12, 4)
+
+    def decode_a32(self, start: int, count: int) -> bytes:
+        if start & 3:
+            raise BackendError("Vulkan A32 decode requires a word-aligned start address")
+        return self._run("decodeA32", start, count, 4, 16, 4)
 
     def decode_a64(self, start: int, count: int) -> bytes:
         if start & 3:
@@ -167,8 +177,8 @@ class Device:
         self, start: int, count: int, pointer_size: int, flow_isa: int, *, big_endian: bool = False,
     ) -> list[tuple[int, int]]:
         pointers = "scanPointersBE" if big_endian else "scanPointers"
-        kernel = (pointers, "scanRiscv", "scanThumb", "scanA64", "scanPpc", "scanMips")[flow_isa]
-        step = (1, 2, 2, 4, 4, 4)[flow_isa]
+        kernel = (pointers, "scanRiscv", "scanThumb", "scanA64", "scanPpc", "scanMips", "scanA32")[flow_isa]
+        step = (1, 2, 2, 4, 4, 4, 4)[flow_isa]
         skip = -start % step
         items = (count - skip + step - 1) // step
         if items <= 0:

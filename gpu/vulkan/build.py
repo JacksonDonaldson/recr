@@ -8,7 +8,10 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 _MODULES = {
-    "scan": ("checkAddresses", "scanPointers", "scanRiscv", "scanThumb", "scanA64", "decodeThumb", "decodeA64"),
+    "scan": (
+        "checkAddresses", "scanPointers", "scanRiscv", "scanThumb", "scanA32", "scanA64",
+        "decodeRiscv", "decodeThumb", "decodeA32", "decodeA64",
+    ),
     "mips": ("decodeMips", "scanMips"),
     "powerpc": ("scanPointersBE", "decodePpc", "scanPpc"),
     "decode": ("decodeRange", "riscvStates"),

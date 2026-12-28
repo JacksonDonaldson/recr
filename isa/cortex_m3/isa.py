@@ -216,10 +216,12 @@ class ArmISA(LinkRegisterISA):
     track_interior_references = True
     supports_outlining = True
     _RANGE_CHUNK = _SCAN_CHUNK
+    _VULKAN_MIN_BYTES = 4096
 
     def __init__(self) -> None:
         self._decoder = self._new_decoder()
         self._gpu_image: tuple[Binary, int, str, gpu.Device | None] | None = None
+        self._pointer_targets: tuple[frozenset[int], frozenset[int]] | None = None
 
     @classmethod
     def _new_decoder(cls) -> Cs:
@@ -321,6 +323,18 @@ class ArmISA(LinkRegisterISA):
         self._gpu_image = (binary, binary.image_revision(), gpu.backend_name(), None)
         gpu.fail_on_fallback(error)
 
+    def _scan_device(
+        self, binary: Binary, start: int, end: int, targets: AbstractSet[int] | None = None,
+    ) -> gpu.Device | None:
+        if not 0 <= start < end <= 1 << 32:
+            return None
+        # For small ranges, dispatch and preparing a target table can each
+        # cost more than reading the range directly.
+        if gpu.backend_name() == "vulkan" and not gpu.scan_required():
+            if end - start < self._VULKAN_MIN_BYTES or targets is not None and end - start < len(targets):
+                return None
+        return self.device(binary)
+
     def _gpu_flow(self, address: int, word: int, info: int, target: int) -> DecodedFlow | None:
         length, kind = info & 255, info >> 8
         if not length:
@@ -340,7 +354,7 @@ class ArmISA(LinkRegisterISA):
         return self._flow(decoded)
 
     def decode_range(self, binary: Binary, start: int, end: int) -> Iterator[DecodedFlow | None]:
-        device = self.device(binary) if 0 <= start < end <= 1 << 32 else None
+        device = self._scan_device(binary, start, end)
         if device is not None:
             while start < end:
                 stop = min(start + self._RANGE_CHUNK, end)
@@ -748,17 +762,27 @@ class ArmISA(LinkRegisterISA):
             return set()
         return {Address.absolute(value & ~1)}
 
+    def _encoded_pointers(self, targets: AbstractSet[int]) -> frozenset[int]:
+        # Reuse the same object so the device can keep its sorted table.
+        cached = self._pointer_targets
+        if cached is not None and cached[0] is targets:
+            return cached[1]
+        encoded = frozenset(
+            pointer for target in targets if 0 <= target <= _ADDRESS_MASK and not target & 1
+            for pointer in (target, target | 1)
+        )
+        if type(targets) is frozenset:
+            self._pointer_targets = (targets, encoded)
+        return encoded
+
     def iter_pointer_references(
         self, binary: Binary, start: int, end: int, targets: AbstractSet[int],
     ) -> Iterator[tuple[int, int]]:
         if not targets or start >= end:
             return
-        device = self.device(binary) if 0 <= start < end <= 1 << 32 else None
+        device = self._scan_device(binary, start, end, targets)
         if device is not None:
-            encoded = frozenset(
-                pointer for target in targets if 0 <= target <= _ADDRESS_MASK and not target & 1
-                for pointer in (target, target | 1)
-            )
+            encoded = self._encoded_pointers(targets)
             while start < end:
                 count = min(self._RANGE_CHUNK, end - start)
                 try:
@@ -782,7 +806,7 @@ class ArmISA(LinkRegisterISA):
     ) -> Iterator[tuple[int, int]]:
         if not targets or start >= end:
             return
-        device = self.device(binary) if 0 <= start < end <= 1 << 32 else None
+        device = self._scan_device(binary, start, end, targets)
         if device is not None:
             entries = frozenset(targets)
             while start < end:

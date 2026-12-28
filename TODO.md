@@ -21,13 +21,11 @@
 
 ## 3. Complete Vulkan coverage
 
-- [ ] Implement Vulkan A32 range decoding and direct control-flow scans in
-  [ARMv7-A ARM state](isa/armv7a.py). The current device path requires CUDA.
-  Verify Vulkan dispatch independently of pointer scans.
-- [ ] Batch `decode_range` and `decode_control_flow_range` on Vulkan for
-  [RV32 and RV64](isa/riscv/isa.py). Both currently use the CPU even though
-  the targeted reference scan already uses Vulkan.
-- [ ] Extend the [GPU parity tests](test/gpu/test_gpu_decode.py) to assert
+- [x] Implement Vulkan A32 range decoding and direct control-flow scans in
+  [ARMv7-A ARM state](isa/armv7a.py). Verify dispatch independently of pointer scans.
+- [x] Batch `decode_range` and `decode_control_flow_range` on Vulkan for
+  [RV32 and RV64](isa/riscv/isa.py).
+- [x] Extend the [GPU parity tests](test/gpu/test_gpu_decode.py) to assert
   shader execution for each required operation and compare results with the
   scalar implementation. Cover malformed encodings, mapping boundaries and
   CPU fallback. [Rebuild and validate the shaders](gpu/vulkan/README.md#rebuild-and-test)

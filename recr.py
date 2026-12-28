@@ -2141,14 +2141,7 @@ def main(argv: list[str] | None = None) -> int:
         if building:
             _check_writable_output(args.output)
         if args.cold_cache and os.environ.get("_RECR_COLD_CACHE") != "1":
-            # Start with fresh process state, and keep the rebuilt CUDA
-            # library in a directory removed when the command exits.
-            with TemporaryDirectory(prefix="recr-cold-") as directory:
-                env = {
-                    **os.environ, "_RECR_COLD_CACHE": "1", "TMPDIR": directory,
-                    "CUDA_CACHE_DISABLE": "1", "CCACHE_DISABLE": "1",
-                    "SCCACHE_DIR": str(Path(directory) / "sccache"),
-                }
+            with cache.cold_environment() as env:
                 return subprocess.run([sys.executable, str(Path(__file__).resolve()), *original_argv], env=env).returncode
         if args.cold_cache:
             cache.PERSISTENT = False

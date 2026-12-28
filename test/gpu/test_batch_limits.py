@@ -83,6 +83,22 @@ def test_state_parcels_require_alignment(gpu_backend: str) -> None:
         device.riscv_states(1, 2, tables.root, isa.context, recipes, isa.xlen)
 
 
+def test_vulkan_range_limits(gpu_backend: str) -> None:
+    if gpu_backend != "vulkan":
+        pytest.skip("Vulkan range decoders")
+    device = gpu.Device(None, bytes(8), [gpu.Segment(0, 0, 8, 8)])
+    with pytest.raises(gpu.BackendError, match="did not run"):
+        with gpu.require_backend("vulkan"):
+            assert device.decode_a32(0, 0) == device.decode_riscv(0, 0, 4) == b""
+            assert device.scan_a32_flow_candidates(1, 3, {4}) == []
+    with pytest.raises(gpu.BackendError, match="word-aligned"):
+        device.decode_a32(2, 1)
+    with pytest.raises(gpu.BackendError, match="even start"):
+        device.decode_riscv(1, 1, 4)
+    with pytest.raises(gpu.BackendError, match="pointer"):
+        device.decode_riscv(0, 1, 2)
+
+
 def test_intersection_profit_and_mask_width(gpu_backend: str) -> None:
     # The anchor has 64 encodings, the second signature has an extra one.
     anchor = [(i << 8) + 1 for i in range(1, 65)]

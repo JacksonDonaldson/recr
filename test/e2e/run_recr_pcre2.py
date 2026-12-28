@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import shlex
@@ -22,6 +23,7 @@ from run_e2e import (
     _git_head, _layout, _prepare_dirs, _read_receipt, _run, _target, _verify_codezipped, mips_flags, pcre2_cmake_flags,
 )
 from arm_pcre2 import PROFILES, arm_compiler, join_thumb_aliases
+import cache
 from binary.binary import Binary
 from binary.pe import GUARD_CF, GUARD_FUNCTION_TABLE, LOAD_CONFIG, GuardCF, PE
 from binary.permissions import format_permissions
@@ -534,10 +536,14 @@ def _run_recr(
 
     def run(script: Path, flags: list[str], directory: Path, log: str) -> None:
         outputs = [arg for flag, path in paths.items() for arg in (flag, str(directory / path.name))]
-        _run([sys.executable, str(script), *inputs, *flags, *outputs, *extension],
-             cwd=layout.root, log_name=log, logs=layout.logs)
+        # Both commands already start fresh processes. Set up their cold
+        # environments here so neither relaunches and loses the CPU overrides.
+        with cache.cold_environment() if backend else nullcontext() as env:
+            cold = ["--cold-cache"] if backend else []
+            _run([sys.executable, str(script), *inputs, *flags, *cold, *outputs, *extension],
+                 cwd=layout.root, log_name=log, logs=layout.logs, env=env)
 
-    flags = [f"--{backend}", "--cold-cache"] if backend else []
+    flags = [f"--{backend}"] if backend else []
     run(PROJECT_ROOT / "recr.py", flags, layout.results, log_name)
     if backend:
         reference = layout.results / "cpu"

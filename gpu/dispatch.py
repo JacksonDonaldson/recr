@@ -32,6 +32,12 @@ def backend_name() -> str:
     return _run.get().name
 
 
+def scan_required() -> bool:
+    """Return whether the current build still needs its first device scan."""
+    run = _run.get()
+    return run.required and not run.scanned
+
+
 def _driver():
     if backend_name() == "vulkan":
         from gpu import vulkan
@@ -173,6 +179,16 @@ class Device:
         self._record_scan()
         return result
 
+    def decode_riscv(self, start: int, parcels: int, pointer_size: int) -> bytes:
+        if parcels <= 0:
+            return b""
+        if self._backend != "vulkan":
+            raise BackendError("RISC-V range decode requires Vulkan")
+        with self._lock:
+            result = self._image.decode_riscv(start, parcels, pointer_size)
+        self._record_scan()
+        return result
+
     def decode_thumb(self, start: int, parcels: int) -> bytes:
         if parcels <= 0:
             return b""
@@ -241,6 +257,14 @@ class Device:
         """Return aligned A64 words that could reference an entry."""
         return self._scan_references(start, count, entries, 8, flow_isa=3)
 
+    def scan_a32_flow_candidates(
+        self, start: int, count: int, entries: Collection[int],
+    ) -> list[tuple[int, int]]:
+        """Return aligned A32 words that could reference an entry."""
+        if self._backend != "vulkan":
+            raise BackendError("A32 candidate scans require Vulkan")
+        return self._scan_references(start, count, entries, 4, flow_isa=6)
+
     def scan_mips_flow_candidates(
         self, start: int, count: int, entries: Collection[int], pointer_size: int, *, big_endian: bool,
     ) -> list[tuple[int, int]]:
@@ -259,7 +283,7 @@ class Device:
         self, start: int, count: int, entries: Collection[int], pointer_size: int, *,
         flow_isa: int, big_endian: bool = False,
     ) -> list[tuple[int, int]]:
-        alignment = (1, 2, 2, 4, 4, 4)[flow_isa]
+        alignment = (1, 2, 2, 4, 4, 4, 4)[flow_isa]
         if count <= -start % alignment or not entries:
             return []
         if pointer_size not in (4, 8):

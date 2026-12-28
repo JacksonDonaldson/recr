@@ -98,6 +98,10 @@ Run the listed end-to-end targets with `make -C test <target>`.
 - The `--vulkan` and `--cuda` options require a device scan on fresh
   compaction and check availability on cache hits. MIPS and PowerPC accept
   `--vulkan` and reject `--cuda`. `--codezipless` excludes both options.
+  ARM and Thumb reuse immutable pointer targets. After the required scan,
+  Vulkan leaves small ARM and Thumb ranges to the CPU.
+  Vulkan batches range decoding and direct control-flow scans for
+  ARMv7-A in both states, RV32 and RV64.
 - Codezip and recr reject overlapping ELF `PT_LOAD` virtual memory ranges,
   including zero fill. When disjoint loads share file bytes, both tools
   enable `-Woverlapping-segments` by default and preserve every affected

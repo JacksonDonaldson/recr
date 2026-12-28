@@ -32,6 +32,14 @@ if TYPE_CHECKING:
 
 _WORD = Struct("<I")
 _DOUBLEWORD = Struct("<Q")
+_GPU_FLOW = Struct("<IIQ")
+# Flow tags from riscvFlow in gpu/vulkan/scan.slang. The jump is the only
+# transfer with no continuation. A zero tag defers to SLEIGH.
+_GPU_JUMP = 4
+_GPU_TYPES = (
+    None, InstructionType.ARITHMETIC, InstructionType.NOP, InstructionType.PC_RELATIVE,
+    InstructionType.BRANCH, InstructionType.BRANCH, InstructionType.CALL, InstructionType.CALL_INDIRECT,
+)
 _GPU_MIN_BLOCKS_PER_FUNCTION = 4
 _GPU_MAX_BLOCKS_PER_FUNCTION = 1024
 _GPU_MIN_LINK_BATCH_BLOCKS = 32
@@ -206,9 +214,49 @@ class _RISCVISA(ISA):
                 return None
         return target
 
+    def _gpu_flow(self, address: int, word: int, info: int, target: int) -> DecodedFlow | None:
+        length, kind = info & 255, info >> 8
+        if not length:
+            return None
+        if not kind:
+            raw = word.to_bytes(length, "little")
+            try:
+                return self.spec.decode_flow(raw, address, self._resolve(raw, address))
+            except ValueError:
+                return None
+        following = (address + length) & self.address_mask
+        if kind < _GPU_JUMP:
+            flows = (Address.absolute(following),)
+        else:
+            flows = (Address.absolute(target),)
+            if kind != _GPU_JUMP and target != following:
+                flows += (Address.absolute(following),)
+        return DecodedFlow(address, length, _GPU_TYPES[kind], flows)
+
     def decode_range(
         self, binary: Binary, start: int, end: int,
     ) -> Iterator[DecodedFlow | None]:
+        import gpu
+
+        device = self.device(binary) if gpu.backend_name() == "vulkan" and 0 <= start < end < 1 << 63 else None
+        while device is not None and start < end:
+            stop = min(end, start + self._RANGE_CHUNK)
+            aligned = start + (start & 1)
+            try:
+                rows = device.decode_riscv(aligned, (stop - aligned + 1) // 2, self.pointer_size)
+            except gpu.BackendError as exc:
+                self._gpu_image = (binary, binary.image_revision(), gpu.backend_name(), None)
+                gpu.fail_on_fallback(exc)
+                break
+            if start != aligned:
+                yield None
+            for i, (word, info, target) in enumerate(_GPU_FLOW.iter_unpack(rows)):
+                address = aligned + 2 * i
+                yield self._gpu_flow(address, word, info, target)
+                if address + 1 < stop:
+                    yield None
+            start = stop
+
         if start >= end:
             return
         data = self._read_scan_range(binary, start, end)

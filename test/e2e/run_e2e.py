@@ -239,6 +239,7 @@ def _run(
     cwd: Path,
     log_name: str,
     logs: Path,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run ``command``, tee its output to a log, and fail on a nonzero status."""
     log_path = logs / log_name
@@ -253,6 +254,7 @@ def _run(
         result = subprocess.run(
             command,
             cwd=cwd,
+            env=env,
             stdout=log,
             stderr=subprocess.STDOUT,
         )

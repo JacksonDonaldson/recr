@@ -8,6 +8,8 @@ and an atomic rename so concurrent runs see only complete entries.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import tempfile
@@ -15,6 +17,17 @@ from typing import Callable
 
 CACHE_ROOT = Path(tempfile.gettempdir()) / "codezip-cuda"
 PERSISTENT = True
+
+
+@contextmanager
+def cold_environment() -> Iterator[dict[str, str]]:
+    """Isolate build caches for a fresh recr --cold-cache process."""
+    with tempfile.TemporaryDirectory(prefix="recr-cold-") as directory:
+        yield {
+            **os.environ, "_RECR_COLD_CACHE": "1", "TMPDIR": directory,
+            "CUDA_CACHE_DISABLE": "1", "CCACHE_DISABLE": "1",
+            "SCCACHE_DIR": str(Path(directory) / "sccache"),
+        }
 
 
 def entry_path(namespace: str, key: str, suffix: str) -> Path:

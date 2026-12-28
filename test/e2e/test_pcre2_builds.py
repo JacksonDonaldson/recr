@@ -4,14 +4,20 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+import runpy
 import shlex
 import subprocess
+import sys
 import xml.etree.ElementTree as ET
 from types import ModuleType, SimpleNamespace
 
 import pytest
 
 from arm_pcre2 import PROFILES, arm_compiler, join_thumb_aliases
+import cache
+import codezip
+import gpu
+import recr
 import run_cortex_m3
 import run_e2e
 import run_recr_pcre2
@@ -20,29 +26,37 @@ from recompiler.exports import read_ghidra_exports
 from recompiler.target import X86_64
 
 
+@pytest.mark.parametrize("backend", ["vulkan", "cuda"])
 @pytest.mark.parametrize("difference", [None, "-o", "-r", "--patchstream"])
 def test_accelerated_recr_requires_identical_outputs(
-    difference: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    backend: str, difference: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr(run_e2e, "BUILD_ROOT", tmp_path)
     layout = run_e2e._layout("x86_64")
     layout.results.mkdir(parents=True)
     commands = []
+    environments = []
 
-    def build(command: list[str], **kwargs: object) -> None:
+    def build(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
         commands.append(command)
+        env = kwargs.get("env")
+        assert isinstance(env, dict)
+        assert Path(env["TMPDIR"]).is_dir()
+        environments.append(env)
         for flag in ("-o", "-r", "--patchstream"):
             path = Path(command[command.index(flag) + 1])
-            changed = flag == difference and "--vulkan" in command
+            changed = flag == difference and f"--{backend}" in command
             path.write_bytes(flag.encode() + bytes([changed]))
+        return subprocess.CompletedProcess(command, 0)
 
-    monkeypatch.setattr(run_recr_pcre2, "_run", build)
+    monkeypatch.setattr(subprocess, "run", build)
     output, receipt, patch = (layout.results / name for name in ("binary", "receipt", "patch"))
 
     def compare() -> None:
         run_recr_pcre2._run_recr(
             layout, ["image", "metadata", "hooks.re.c"], ["--", "subject.o"], output, receipt,
-            backend="vulkan", log_name="recr.log", patch=patch,
+            backend=backend, log_name="recr.log", patch=patch,
         )
 
     if difference is None:
@@ -55,9 +69,49 @@ def test_accelerated_recr_requires_identical_outputs(
     accelerated, cpu = commands
     assert accelerated[2:5] == cpu[2:5] == ["image", "metadata", "hooks.re.c"]
     assert accelerated[-2:] == cpu[-2:] == ["--", "subject.o"]
-    assert "--vulkan" in accelerated and "--cold-cache" in accelerated
+    assert f"--{backend}" in accelerated and "--cold-cache" in accelerated
     assert Path(cpu[1]).name == "recr_cpu.py"
     assert "--vulkan" not in cpu and "--cuda" not in cpu
+    assert "--cold-cache" in cpu
+    assert environments[0]["TMPDIR"] != environments[1]["TMPDIR"]
+    for env in environments:
+        assert env["_RECR_COLD_CACHE"] == env["CCACHE_DISABLE"] == env["CUDA_CACHE_DISABLE"] == "1"
+        assert Path(env["SCCACHE_DIR"]) == Path(env["TMPDIR"]) / "sccache"
+        assert not Path(env["TMPDIR"]).exists()
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+def test_recr_cpu_cold_launch(prepared: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    script = run_recr_pcre2.HERE / "recr_cpu.py"
+    argv = [str(script), "image", "metadata.xml", "hooks.re.c", "--cold-cache", "-o", str(tmp_path / "out")]
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(cache, "PERSISTENT", True)
+    monkeypatch.setattr(gpu, "available", lambda: True)
+    monkeypatch.setattr(codezip, "prepare_cuda", lambda: pytest.fail("CPU build prepared CUDA"))
+    if prepared:
+        monkeypatch.setenv("_RECR_COLD_CACHE", "1")
+    else:
+        monkeypatch.delenv("_RECR_COLD_CACHE", raising=False)
+    calls = []
+
+    def launch(command, *, env):
+        assert command == [sys.executable, *argv]
+        assert env["_RECR_COLD_CACHE"] == "1"
+        calls.append("relaunch")
+        return subprocess.CompletedProcess(command, 0)
+
+    def build(*args):
+        assert not cache.PERSISTENT and not gpu.available()
+        codezip.prepare_cuda()
+        calls.append("build")
+
+    monkeypatch.setattr(subprocess, "run", launch)
+    monkeypatch.setattr(recr, "_build", build)
+    with pytest.raises(SystemExit) as result:
+        runpy.run_path(str(script), run_name="__main__")
+    assert result.value.code == 0
+    assert calls == (["build"] if prepared else ["relaunch"])
 
 
 @pytest.mark.parametrize(("arch", "selector"), [

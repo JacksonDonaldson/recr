@@ -41,7 +41,52 @@ void scanRiscv(uint3 id : SV_DispatchThreadID) {
     }
 }
 
-// Thumb and A64 result kinds follow the packed rows consumed by the ISAs.
+// Each row carries the original word, length and flow kind, and a full
+// XLEN target. Leave unclassified parcels to the host SLEIGH decoder.
+static const uint RV_ARITHMETIC = 1, RV_NOP = 2, RV_PC_RELATIVE = 3;
+static const uint RV_JUMP = 4, RV_CONDITIONAL = 5, RV_CALL = 6, RV_CALL_INDIRECT = 7;
+uint4 riscvFlow(uint offset) {
+    uint2 address = addressAt(offset);
+    uint length;
+    uint word = riscvWord(offset, address, length);
+    if (length == 0) return 0;
+    uint kind = 0;
+    uint2 target;
+    if (riscvTarget(word, length, address, target)) {
+        if (length == 2) {
+            uint op = word >> 13;
+            kind = op >= 6 ? RV_CONDITIONAL : op == 1 ? RV_CALL : RV_JUMP;
+        } else {
+            uint rd = (word >> 7) & 31, funct3 = (word >> 12) & 7;
+            bool link = rd == 1 || rd == 5;
+            switch (word & 0x7f) {
+            case 0x63:
+                if (funct3 != 2 && funct3 != 3) kind = RV_CONDITIONAL;
+                break;
+            case 0x6f:
+                kind = link ? RV_CALL : RV_JUMP;
+                break;
+            case 0x67: // JALR with zero base
+                if (funct3 == 0) kind = link ? RV_CALL_INDIRECT : RV_JUMP;
+                break;
+            }
+        }
+    } else if (word == 0x13 || word == 1) kind = RV_NOP;
+    else if ((word & 0x7f) == 0x17) kind = RV_PC_RELATIVE;
+    else if ((word & 0x7f) == 0x37 || (word & 0x707f) == 0x13) kind = RV_ARITHMETIC;
+    return uint4(word, length | (kind << 8), target);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void decodeRiscv(uint3 id : SV_DispatchThreadID) {
+    uint i = args.first + id.x;
+    if (i >= args.count) return;
+    uint4 flow = riscvFlow(i * 2);
+    [unroll] for (uint j = 0; j < 4; ++j) result[4 * i + j] = flow[j];
+}
+
+// ARM result kinds follow the packed rows consumed by the ISAs.
 static const uint THUMB_BRANCH = 3, THUMB_CONDITIONAL = 4, THUMB_CALL = 5;
 uint3 thumbFlow(uint offset) {
     uint2 address = addressAt(offset);
@@ -110,6 +155,46 @@ void scanThumb(uint3 id : SV_DispatchThreadID) {
     uint next = address.x + (flow.y & 255);
     if ((kind >= THUMB_BRANCH && containsTarget(uint2(flow.z, 0))) ||
         ((kind == THUMB_CONDITIONAL || next < address.x) && containsTarget(uint2(next, 0)))) {
+        recordHit(address, uint2(flow.x, 0));
+    }
+}
+
+static const uint A32_BRANCH = 4, A32_CONDITIONAL = 5, A32_CALL = 6;
+uint4 a32Flow(uint offset) {
+    uint2 address = addressAt(offset);
+    if (address.y != 0 || !mapped(offset)) return 0;
+    uint word = wordAt(offset);
+    if ((word & 0x0e000000) != 0x0a000000) return uint4(word, 1, 0, 0);
+    uint cond = word >> 28;
+    uint target = address.x + 8 + uint(signExtend(word & 0xffffff, 24) * 4);
+    // With cond=1111, bit 24 is BLX's H bit instead of the link flag.
+    if (cond == 15) target += (word >> 23) & 2;
+    uint kind = cond == 15 || (word & 0x01000000) != 0 ? A32_CALL :
+                cond < 14 ? A32_CONDITIONAL : A32_BRANCH;
+    return uint4(word, kind, target, 0);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void decodeA32(uint3 id : SV_DispatchThreadID) {
+    uint i = args.first + id.x;
+    if (i >= args.count) return;
+    uint4 flow = a32Flow(i * 4);
+    [unroll] for (uint j = 0; j < 4; ++j) result[4 * i + j] = flow[j];
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void scanA32(uint3 id : SV_DispatchThreadID) {
+    uint i = args.first + id.x;
+    if (i >= args.count) return;
+    uint4 flow = a32Flow(i * 4);
+    if (flow.y == 0) return;
+    uint2 address = addressAt(i * 4);
+    // A predicated write to PC can also be an indirect branch. Capstone
+    // checks these candidates before the host reports their fallthrough.
+    if ((flow.y >= A32_BRANCH && containsTarget(flow.zw)) ||
+        (flow.x >> 28 < 14 && containsTarget(uint2(address.x + 4, 0)))) {
         recordHit(address, uint2(flow.x, 0));
     }
 }

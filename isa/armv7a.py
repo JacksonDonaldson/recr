@@ -50,9 +50,15 @@ def _branch(word: int) -> bool:
     return word >> 28 != 15 and word & 0x0E000000 == 0x0A000000
 
 
+def _branch_target(address: int, word: int) -> int | None:
+    if not _branch(word):
+        return None
+    return (address + 8 + sign_extend(word & 0xFFFFFF, 24) * 4) & _MASK
+
+
 def _branch_flow(address: int, word: int, target: int) -> DecodedFlow:
     following = Address.absolute((address + 4) & _MASK)
-    if word & 0x1000000:
+    if word & 0x1000000 or word >> 28 == 15:
         return DecodedFlow(address, 4, InstructionType.CALL, (Address.absolute(target), following))
     fallback = (following,) if word >> 28 < 14 else ()
     return DecodedFlow(address, 4, InstructionType.BRANCH, (Address.absolute(target), *fallback))
@@ -146,8 +152,8 @@ class ARMv7AISA(ARMv7AThumbISA):
         conditional = word >> 28 < 14
         following = Address.absolute((address + 4) & _MASK)
         fallback = (following,) if conditional else ()
-        if _branch(word):
-            return _branch_flow(address, word, (address + 8 + sign_extend(word & 0xFFFFFF, 24) * 4) & _MASK)
+        if (target := _branch_target(address, word)) is not None:
+            return _branch_flow(address, word, target)
         elif word >> 25 == 0x7D:  # BLX immediate, including its H bit
             kind, flows = InstructionType.CALL, (Address.absolute(insn.operands[0].imm & _MASK), following)
         elif insn.id in _EXCEPTIONS or insn.id == arm.ARM_INS_BLX:
@@ -180,23 +186,35 @@ class ARMv7AISA(ARMv7AThumbISA):
     def apply_decode_context(self, instructions: Sequence[Instruction]) -> None:
         pass
 
-    def _rows(self, binary: Binary, start: int, end: int) -> Iterator[tuple[int, int, int | None]]:
-        device = self.device(binary) if gpu.backend_name() == "cuda" and 0 <= start < end <= 1 << 32 else None
+    def _rows(
+        self, binary: Binary, start: int, end: int, targets: AbstractSet[int] | None = None,
+    ) -> Iterator[tuple[int, int, int | None]]:
+        start, end = max(start, 0), min(end, 1 << 32)
+        device = self._scan_device(binary, start, end, targets)
+        entries = None
+        if device is not None and targets is not None and gpu.backend_name() == "vulkan":
+            entries = frozenset(targets)
         while device is not None and start < end:
             stop = min(end, start + self._RANGE_CHUNK)
             aligned = (start + 3) & ~3
             try:
-                rows = device.decode_a32(aligned, (stop - aligned + 3) // 4)
+                if entries is not None:
+                    hits = device.scan_a32_flow_candidates(start, stop - start, entries)
+                else:
+                    rows = device.decode_a32(aligned, (stop - aligned + 3) // 4)
             except gpu.BackendError as exc:
                 self._gpu_failed(binary, exc)
                 break
-            for i, (word, kind, target) in enumerate(_ROW.iter_unpack(rows)):
-                if kind:
-                    yield aligned + 4 * i, word, target if kind >= 4 else None
+            if entries is not None:
+                for address, word in sorted(hits):
+                    yield address, word, _branch_target(address, word)
+            else:
+                for i, (word, kind, target) in enumerate(_ROW.iter_unpack(rows)):
+                    if kind:
+                        yield aligned + 4 * i, word, target if kind >= 4 else None
             start = stop
         for address, word in _words(binary, start, end):
-            target = (address + 8 + sign_extend(word & 0xFFFFFF, 24) * 4) & _MASK if _branch(word) else None
-            yield address, word, target
+            yield address, word, _branch_target(address, word)
 
     def decode_range(self, binary: Binary, start: int, end: int) -> Iterator[DecodedFlow | None]:
         for address, word, target in self._rows(binary, start, end):
@@ -217,7 +235,9 @@ class ARMv7AISA(ARMv7AThumbISA):
     def iter_control_flow_references(
         self, binary: Binary, start: int, end: int, targets: AbstractSet[int],
     ) -> Iterator[tuple[int, int]]:
-        for address, word, target in self._rows(binary, start, end):
+        if not targets:
+            return
+        for address, word, target in self._rows(binary, start, end, targets):
             if word >> 25 == 0x7D:
                 target = (address + 8 + sign_extend(word & 0xFFFFFF, 24) * 4 + ((word >> 23) & 2)) & _MASK
             if target in targets:

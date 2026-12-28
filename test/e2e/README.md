@@ -181,9 +181,10 @@ manifests. Normal compaction must reclaim the spares itself. The
 of their ELF segments. Only newly reclaimed space gets filled with `0xff`.
 Use `make -C test e2e-recr VULKAN=1` or `make -C test e2e-recr CUDA=1`
 to require that backend during compaction. The same options work with
-`e2e-recr-pe` and `e2e-recr-pe-cfg`. Each accelerated build starts with
-`--cold-cache`. The runner builds the same input again on the CPU and
-requires identical output images, receipts and patch streams. It saves
+`e2e-recr-pe` and `e2e-recr-pe-cfg`. The runner launches the accelerated build
+and CPU reference with `--cold-cache`, each in one fresh Python process
+with its own temporary cache directory. It disables CUDA for the CPU
+reference and requires identical images, receipts and patch streams. It saves
 the reference files under `results/cpu/`. Both builds read the same
 linked input so link timestamps cannot affect the comparison.
 

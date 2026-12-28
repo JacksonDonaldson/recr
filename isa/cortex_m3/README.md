@@ -73,11 +73,17 @@ endings with immediate-offset word loads and stores through SP. The
 ending can include a narrow ADD to SP and a wide POP restoring LR.
 The branch preserves SP and LR even if a stack access faults.
 
-CUDA scans Thumb pointers and direct flow candidates from the mapped image.
+CUDA and Vulkan scan Thumb pointers and direct flow candidates from the mapped image.
 Range decoding classifies direct flows and common narrow arithmetic and NOP
 encodings on the device. Capstone validates direct flows and classifies the
-other encodings. The backend uses the shared CUDA outline matcher and falls
-back to scalar scans on ordinary runs when CUDA is unavailable.
+other encodings. The backend uses the shared GPU outline matcher and falls
+back to scalar scans on ordinary runs when acceleration is unavailable.
+
+For both ARM and Thumb, the decoder reuses the most recent immutable set of
+pointer targets with both encodings of the Thumb bit. It rebuilds the set
+for mutable inputs. Vulkan uses scalar scans for ranges smaller than 4 KiB
+or with more targets than bytes. A build requiring a device scan still
+dispatches its first eligible range, even on a small image.
 
 Run the [Cortex-M3 pcre2 workload](../../test/e2e/README.md#cortex-m3-pcre2-firmware)
 with `make -C test e2e-cortex-m3`. It executes three calls to an outlined
@@ -129,5 +135,6 @@ instructions independently of the calling convention.
 
 Run `make -C test e2e-recr-arm` for the ARM workloads. The end-to-end tests
 use QEMU user mode for Linux-compatible code and Unicorn M-profile models
-for the DSP hook. CUDA can batch A32 direct branches. Vulkan uses scalar
-A32 flow recovery with accelerated pointer scans and outline matching.
+for the DSP hook. CUDA and Vulkan batch A32 direct branches. Vulkan also
+scans for matching B, BL and immediate BLX targets and possible conditional
+fallthroughs. Capstone checks predicated indirect branches.

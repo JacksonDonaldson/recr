@@ -535,8 +535,13 @@ def test_riscv_control_flow_candidates_match_scalar(xlen: int, gpu_backend: str)
     device = isa.device(binary)
     assert device is not None
     for start, stop in ((binary.base, end + 1), (binary.base + 2, binary.base + 9)):
-        expected = list(ISA.iter_control_flow_references(isa, binary, start, stop, targets))
-        assert expected == list(isa.iter_control_flow_references(binary, start, stop, targets))
+        expected = [
+            hit for flow in ISA.decode_range(isa, binary, start, stop)
+            if flow and flow.type not in (InstructionType.ARITHMETIC, InstructionType.NOP)
+            for hit in flow.references(targets)
+        ]
+        with gpu.require_backend(gpu_backend):
+            assert expected == list(isa.iter_control_flow_references(binary, start, stop, targets))
         assert isa.device(binary) is device
 
 
@@ -594,6 +599,7 @@ def test_thumb_gpu_flow_matches_scalar_corpus(tmp_path: Path, gpu_backend: str, 
     ranges = [(image.base, image.base + len(image.data)),
               (image.base + len(parcels) + 1, image.base + len(image.data) - 3)]
     isa = create_isa("cortex_m3")
+    monkeypatch.setattr(isa, "_VULKAN_MIN_BYTES", 0)
     assert isa.device(image) is not None
     launches = []
     decode = gpu.Device.decode_thumb
@@ -641,6 +647,7 @@ def test_thumb_gpu_crosses_mappings_and_resumes_on_failure(
     ])
     isa = create_isa("cortex_m3")
     monkeypatch.setattr(isa, "_RANGE_CHUNK", 5)
+    monkeypatch.setattr(isa, "_VULKAN_MIN_BYTES", 0)
     device = isa.device(image)
     assert device is not None
     assert device.scan_thumb_flow_candidates(base + 2, 1, {target})
@@ -1463,26 +1470,244 @@ def test_thumb_scan_does_not_carry_vector_predicates_between_addresses(gpu_backe
         assert list(isa.decode_range(image, image.base, end)) == expected
 
 
-def test_arm_state_gpu_flow_and_pointers(tmp_path, gpu_backend, monkeypatch):
+def test_arm_state_gpu_flow_and_pointers(tmp_path, gpu_backend):
     data = assemble_thumb(tmp_path, ".arm\nb .+64\nbl .-16\nbne .+12\n.word 0xffffffff\n.word 0x1040\n", "cortex-a9")
     image = _ImageBinary(data, 0x1000)
     isa = create_isa("armv7a")
     start, end = 0xFFF, 0x1017
     expected = list(ISA.decode_range(isa, image, start, end))
+    with gpu.require_backend(gpu_backend):
+        assert list(isa.decode_range(image, start, end)) == expected
+    with gpu.require_backend(gpu_backend):
+        assert list(isa.iter_pointer_references(image, start, end, {0x1040})) == [(0x1010, 0x1040)]
+    with gpu.require_backend(gpu_backend):
+        assert list(isa.iter_control_flow_references(image, start, end, {0x1040, 0xFF4, 0x1014})) == [
+            (0x1000, 0x1040), (0x1004, 0xFF4), (0x1008, 0x1014)]
+
+
+@pytest.mark.parametrize("name", ["armv7a", "armv7a_thumb", "cortex_m3"])
+def test_arm_reuses_encoded_pointer_targets(
+    name: str, gpu_backend: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    isa = create_isa(name)
+    base, first, second = 0x1000, 0x12345678, 0xabcdef00
+    data = (first | 1).to_bytes(4, "little") + second.to_bytes(4, "little")
+    image = _ImageBinary(data.ljust(8192, b"\xff"), base)
     device = isa.device(image)
     assert device is not None
+    upload = device._image.set_reference_targets
+    uploads = []
+
+    def record(entries):
+        uploads.append(tuple(entries))
+        return upload(entries)
+
+    monkeypatch.setattr(device._image, "set_reference_targets", record)
+
+    def scan(targets: set[int] | frozenset[int]) -> list[tuple[int, int]]:
+        with gpu.require_backend(gpu_backend):
+            return list(isa.iter_pointer_references(image, base, base + len(image.data), targets))
+
+    frozen = frozenset((first, second | 1, -2, 1 << 32))
+    assert scan(frozen) == scan(frozen) == [(base, first)]
+    assert uploads == [(first, first | 1)]
+    mutable = {first}
+    assert scan(mutable) == [(base, first)]
+    mutable.clear()
+    mutable.add(second)
+    assert scan(mutable) == [(base + 4, second)]
+    assert scan(frozen) == [(base, first)]
+    assert scan(frozenset((second,))) == [(base + 4, second)]
+
+
+@pytest.fixture
+def vulkan_kernels(gpu_backend: str, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    if gpu_backend != "vulkan":
+        pytest.skip("Vulkan shader dispatch")
     launches = []
-    if gpu_backend == "cuda":
-        decode = device.decode_a32
+    runtime = gpu.library()
+    run = runtime.run
 
-        def track(address, count):
-            launches.append(address)
-            return decode(address, count)
+    def record(kernel, *args, **kwargs):
+        result = run(kernel, *args, **kwargs)
+        launches.append(kernel)
+        return result
 
-        monkeypatch.setattr(device, "decode_a32", track)
-    assert list(isa.decode_range(image, start, end)) == expected
-    assert list(isa.iter_pointer_references(image, start, end, {0x1040})) == [(0x1010, 0x1040)]
-    assert list(isa.iter_control_flow_references(image, start, end, {0x1040, 0xFF4, 0x1014})) == [
-        (0x1000, 0x1040), (0x1004, 0xFF4), (0x1008, 0x1014)]
-    if gpu_backend == "cuda":
-        assert launches == [0x1000, 0x1000]
+    monkeypatch.setattr(runtime, "run", record)
+    return launches
+
+
+@pytest.mark.parametrize("name,branch", [("armv7a", "000000ea"), ("armv7a_thumb", "02e0")])
+def test_vulkan_small_arm_ranges(name: str, branch: str, vulkan_kernels: list[str]) -> None:
+    isa = create_isa(name)
+    base = 0x1000
+    target = base + 8
+    targets = frozenset((target,))
+    # Both the branch and the unaligned pointer extend past the requested range.
+    data = bytes.fromhex(branch).ljust(5, b"\xff") + (target | 1).to_bytes(4, "little")
+    image = _ImageBinary(data.ljust(4096, b"\xff"), base)
+    expected = list(ISA.decode_range(isa, image, base, base + 1))
+    assert list(isa.decode_range(image, base, base + 1)) == expected
+    assert list(isa.iter_control_flow_references(image, base, base + 1, targets)) == [(base, target)]
+    assert list(isa.iter_pointer_references(image, base, base + 4095, targets)) == [(base + 5, target)]
+    dense = targets.union(range(0x4000, 0x6000, 2))
+    assert len(dense) == 4097
+    assert list(isa.iter_pointer_references(image, base, base + 4096, dense)) == [(base + 5, target)]
+    assert vulkan_kernels == []
+
+    with gpu.require_backend("vulkan"):
+        assert list(isa.iter_pointer_references(image, base + 5, base + 6, targets)) == [(base + 5, target)]
+        assert list(isa.iter_pointer_references(image, base + 5, base + 6, targets)) == [(base + 5, target)]
+        assert list(isa.decode_range(image, base, base + 1)) == expected
+        assert list(isa.iter_control_flow_references(image, base, base + 1, targets)) == [(base, target)]
+    assert vulkan_kernels == ["scanPointers"]
+    assert list(isa.iter_pointer_references(image, base, base + 4096, targets)) == [(base + 5, target)]
+    assert vulkan_kernels == ["scanPointers", "scanPointers"]
+
+
+@pytest.mark.parametrize("name", ["armv7a", "riscv32", "riscv64"])
+def test_vulkan_range_flows(name: str, vulkan_kernels: list[str]) -> None:
+    isa = create_isa(name)
+    if name == "armv7a":
+        # All condition codes, BLX with both H bits and displacement limits.
+        data = b"".join(
+            (cond << 28 | op << 24 | imm).to_bytes(4, "little")
+            for cond in range(16) for op in (10, 11) for imm in (0, 0x7fffff, 0x800000, 0xffffff)
+        )
+        data += bytes.fromhex("10ff2f11 1eff2fe1 00f020e3 04008fe2 3fff2fe1 ffffffff 0000ea")
+        kernel = "decodeA32"
+    else:
+        # Every first parcel, including C.JAL vs C.ADDIW and reserved operands.
+        data = b"".join(i.to_bytes(2, "little") for i in range(1 << 16))
+        data += bytes.fromhex(
+            "17050000 ef024000 6f030001 e310b5fe 6700d0ff 67800200 73000000 "
+            "73002030 63240000 63340000 67100000 67900000 0280 0240 1f00 ef00"
+        )
+        kernel = "decodeRiscv"
+    image = _ImageBinary(data, 0x1000)
+    start, end = image.base - 1, image.base + len(data)
+    expected = list(ISA.decode_range(isa, image, start, end))
+    control = [f for f in expected if f and f.type not in (InstructionType.ARITHMETIC, InstructionType.NOP)]
+    with gpu.require_backend("vulkan"):
+        assert list(isa.decode_range(image, start, end)) == expected
+    assert vulkan_kernels == [kernel]
+    with gpu.require_backend("vulkan"):
+        assert list(isa.decode_control_flow_range(image, start, end)) == control
+    assert vulkan_kernels == [kernel, kernel]
+
+
+@pytest.mark.parametrize("name", ["riscv32", "riscv64"])
+def test_vulkan_riscv_last_parcel(name: str, vulkan_kernels: list[str]) -> None:
+    # All bytes are mapped. Only RV64 can read the second JAL parcel and
+    # start new instructions beyond the 32-bit address space.
+    isa = create_isa(name)
+    start = 0xfffffffe
+    image = _ImageBinary(bytes.fromhex("ef008000 01a0"), start)
+    expected = list(ISA.decode_range(isa, image, start, start + 6))
+    assert (expected[0] is None) == (name == "riscv32")
+    with gpu.require_backend("vulkan"):
+        assert list(isa.decode_range(image, start, start + 6)) == expected
+    assert vulkan_kernels == ["decodeRiscv"]
+
+
+@pytest.mark.parametrize("name,encodings", [
+    ("armv7a", "000000ea 0000001a ffffffeb 000000fa 000000fb"),
+    ("riscv32", "8525 01a0 01c0 63040000 ef024000 e700d0ff 17050000"),
+    ("riscv64", "01a0 01c0 63040000 ef024000 e700d0ff 17050000"),
+])
+def test_vulkan_direct_flows_without_scalar_decode(
+    name: str, encodings: str, vulkan_kernels: list[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    isa = create_isa(name)
+    cpu = create_isa(name)
+    base = 0xfffffffc
+
+    def unexpected(data, address):
+        pytest.fail(f"deferred {data.hex()} at {address:#x}")
+
+    monkeypatch.setattr(isa, "_decode" if name == "armv7a" else "_resolve", unexpected)
+    for encoding in encodings.split():
+        image = _ImageBinary(bytes.fromhex(encoding), base)
+        expected = cpu.decode_flows(image, base)
+        with gpu.require_backend("vulkan"):
+            assert list(isa.decode_control_flow_range(image, base, base + 1)) == [expected]
+    assert len(vulkan_kernels) == len(encodings.split())
+
+
+def test_vulkan_a32_scan_edges(vulkan_kernels: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    isa = create_isa("armv7a")
+    # BNE, predicated BX, return, invalid BLX pc, BLX H=0/1, BL, BNE to its own continuation.
+    image = _ImageBinary(bytes.fromhex(
+        "1000001a 10ff2f11 1eff2f11 3fff2f11 000080fa ffff7ffb ffffffeb ffffff1a"
+    ), 0x1000)
+    start, end = 0xfff, 0x101d
+    for targets, expected in (
+        ({0x1048}, [(0x1000, 0x1048)]),
+        ({0x1004, 0x1008, 0x100c, 0x1010}, [(0x1000, 0x1004), (0x1004, 0x1008)]),
+        ({0xfe001018}, [(0x1010, 0xfe001018)]),
+        ({0x200101a}, [(0x1014, 0x200101a)]),
+        ({0x101c, 0x1020}, [(0x1018, 0x101c), (0x101c, 0x1020), (0x101c, 0x1020)]),
+    ):
+        with monkeypatch.context() as cpu:
+            cpu.setattr(gpu, "available", lambda: False)
+            assert list(isa.iter_control_flow_references(image, start, end, targets)) == expected
+        vulkan_kernels.clear()
+        with gpu.require_backend("vulkan"):
+            assert list(isa.iter_control_flow_references(image, start, end, targets)) == expected
+        assert vulkan_kernels == ["scanA32"]
+
+
+@pytest.mark.parametrize("name,encoding,decode,scan", [
+    ("armv7a", "0000001a", "decodeA32", "scanA32"),
+    ("riscv32", "63040000", "decodeRiscv", "scanRiscv"),
+    ("riscv64", "63040000", "decodeRiscv", "scanRiscv"),
+])
+@pytest.mark.parametrize("method", ["decode_range", "decode_control_flow_range", "iter_control_flow_references"])
+def test_vulkan_range_mappings_and_resume(
+    name: str, encoding: str, decode: str, scan: str, method: str, vulkan_kernels: list[str],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Split the first branch across adjacent regions. The third crosses a
+    # hole, and the last starts on the final byte of the requested range.
+    base = 0xfffffff0
+    path = tmp_path / "split.bin"
+    branch = bytes.fromhex(encoding)
+    path.write_bytes(branch * 2 + branch[:3] + branch)
+    image = RawBinary(path, [
+        Region(base, 0, 1, 5), Region(base + 1, 1, 10, 5), Region(base + 12, 11, 4, 5),
+    ])
+    isa = create_isa(name)
+    monkeypatch.setattr(type(isa), "_RANGE_CHUNK", 5)
+    if name == "armv7a":
+        monkeypatch.setattr(isa, "_VULKAN_MIN_BYTES", 0)
+    args = (image, base - 1, base + 13)
+    kernel = decode
+    if method == "iter_control_flow_references":
+        args += ({base + 8, base + 12, 4, 0x100000004},)
+        kernel = scan
+    read = getattr(isa, method)
+    with monkeypatch.context() as cpu:
+        cpu.setattr(gpu, "available", lambda: False)
+        expected = list(read(*args))
+    assert expected
+    with gpu.require_backend("vulkan"):
+        assert list(read(*args)) == expected
+    assert vulkan_kernels == [kernel] * 3
+
+    runtime = gpu.library()
+    run = runtime.run
+    attempts = []
+
+    def fail_second(shader, *args, **kwargs):
+        attempts.append(shader)
+        if len(attempts) == 2:
+            raise gpu.BackendError("injected range failure")
+        return run(shader, *args, **kwargs)
+
+    monkeypatch.setattr(runtime, "run", fail_second)
+    assert list(read(*args)) == expected
+    assert attempts == [kernel, kernel]
+    attempts.clear()
+    with pytest.raises(gpu.BackendError, match="injected range failure"):
+        with gpu.require_backend("vulkan"):
+            list(getattr(create_isa(name), method)(*args))
