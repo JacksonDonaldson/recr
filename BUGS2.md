@@ -26,15 +26,16 @@ The numbers prefixed with `#` identify commits in this review. The order weighs
 what a successful run can change, how specific the trigger is and how far the
 reproduction went. Frequency in real builds is unknown.
 
-**Addressed since the review** · #23, #30, #67, #71 and #74. Codezip and recr now warn about
+**Addressed since the review** · #23, #30, #67, #71, #74 and #139. Codezip and recr now warn about
 overlapping ELF file ranges and preserve both segments. The grep corpus
 runner rejects a timed-out baseline and reports a timeout during comparison.
 Thumb reference recovery now recognizes MOVS followed by MOVT.
 PE pointer scans now resolve ordinary 32-bit RVAs against the preferred image base.
 The AArch64 scan now recognizes ADRP with 32-bit immediate ADD and SUB.
+The MIPS scanner tracks addresses formed with `SLL` in both byte orders.
 
-**WONTFIX** · #20 (direct branch), #43 (skipped raw extent), #112 (RISC-V alternate link),
-#115 (joined Ghidra ranges) and #159 (GCC response files).
+**WONTFIX** · #20 (direct branch), #43 (skipped raw extent), #102 (x86-32 call/pop),
+#112 (RISC-V alternate link), #115 (joined Ghidra ranges) and #159 (GCC response files).
 The separate #20 signed-immediate finding remains open.
 
 Next, fix **#36** (Ghidra XML overlays).
@@ -56,7 +57,7 @@ first, then weighs the evidence for each affected target.
 | 7 | #71 PE RVA tables | An ordinary image-relative table entry can be the only reference to live code. The rewritten indirect jump faults. |
 | 8 | #112 RISC-V alternate link · WONTFIX | A return through `ra` bypasses the assumed overwrite after `jal t0`. Outlining corrupts `s0` on both RV32 and RV64. |
 | 9 | #76 AArch64 call movement | Moving a nonrecursive `BL` changes the link value a callee observes even when the previous X30 value is dead. |
-| 10 | #102 x86-32 call/pop | The scanner finds the address, but outlining moves the target and leaves a local data pointer reading cleared bytes. |
+| 10 | #102 x86-32 call/pop · WONTFIX | The scanner finds the address, but outlining moves the target and leaves a local data pointer reading cleared bytes. |
 | 11 | #159 GCC response files · WONTFIX | Omitting an object at link time can bind the hook to an image function with the same name. Both builds can succeed and return different values. |
 | 12 | #37 stripped RISC-V GP | Initialization and use in separate mappings lose the destination when the symbol is absent. Codezip clears the target. |
 | 13 | #74 AArch64 narrow ADD | The scan misses the zero-extended W-register result after `ADRP`. The rewritten program faults. |
@@ -249,7 +250,7 @@ The address scanner substitutes the instruction address for `r12` on every `addi
 
 After `Uplifter.build_xrefs`, the function remover with `0x1000` protected marked the entire destination free on #99 and main, in both byte orders. Changing only the intermediate register from `r2` to `r9` kept the destination. This probe stopped at the free list.
 
-### #102 · `ae20839` · Outlining leaves an x86-32 call/pop pointer aimed at reclaimed bytes
+### #102 · WONTFIX · `ae20839` · Outlining leaves an x86-32 call/pop pointer aimed at reclaimed bytes
 
 #102 allows outlining after a call to the next instruction followed by a register POP. The parent treated the stack effect as unknown (`isa/x86_32.py:224–238,249–257`). The scanner recovers addresses formed from the pushed EIP, but the uplifter drops references to the same function's interior (`uplifter.py:273–281`).
 

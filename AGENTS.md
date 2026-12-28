@@ -171,6 +171,9 @@ Run the listed end-to-end targets with `make -C test <target>`.
   Functions loading SS with MOV are excluded from outlining. Shadow stack
   instructions cannot enter shared bodies. An FNSTENV in executable code
   pins x87 instructions at their original addresses throughout the image.
+- MIPS reference scans follow SLL address calculations in both byte orders
+  and sign-extend the 32-bit result on MIPS64. The scan retains the original
+  base across in-place SLL and index additions or ORs, up to 4,096 values.
 - The shared outliner tries profitable contiguous subsets of failed
   matches after assigning blocks to successful full matches. It scores
   intervals using indexed stack or link checks, including successor paths,

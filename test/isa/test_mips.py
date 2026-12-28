@@ -256,6 +256,61 @@ def test_forward_references(isa):
     ]
 
 
+def test_sll_address_references(isa, tmp_path: Path) -> None:
+    # The two paths shift 1 or 2 into bit 31 or past the end of the word.
+    image = Image(assemble(tmp_path, isa.name, """
+        addiu $8,$zero,1
+        beq $4,$zero,1f
+        nop
+        addiu $8,$zero,2
+    1:  sll $9,$8,31
+        sll $10,$9,0
+        ori $11,$10,0x20
+    """))
+    high = 0x80000000 if isa.bits == 32 else 0xffffffff80000000
+    targets = {0, 0x80000000, 0x100000000, 0xffffffff80000000}
+    refs = isa.iter_address_references(image, BASE + 16, BASE + 28, targets | {t + 32 for t in targets})
+    assert list(refs) == [
+        (BASE + 16, 0), (BASE + 16, high),
+        (BASE + 20, 0), (BASE + 20, high),
+        (BASE + 24, 32), (BASE + 24, high + 32),
+    ]
+
+
+@pytest.mark.parametrize("shift,undo", [(8, "srl"), (7, "sra"), (8, "rotr")])
+def test_sll_restored_base(isa, tmp_path: Path, shift: int, undo: str) -> None:
+    image = Image(assemble(tmp_path, isa.name, f"""
+        lui $8,0x80
+        sll $8,$8,{shift}
+        {undo} $8,$8,{shift}
+        addiu $8,$8,0x120
+        jr $8
+        nop
+    """))
+    assert list(isa.iter_address_references(image, BASE, BASE + 24, {0x800120})) == [
+        (BASE + 12, 0x800120)
+    ]
+
+
+@pytest.mark.parametrize("combine,undo", [("addu $8,$8,$10", "subu"), ("or $8,$10,$8", "xor")])
+def test_sll_restored_indexed_base(isa, tmp_path: Path, combine: str, undo: str) -> None:
+    if isa.bits == 64 and undo == "subu":
+        combine, undo = "d" + combine, "dsubu"
+    image = Image(assemble(tmp_path, isa.name, f"""
+        lui $8,0x80
+        addiu $9,$zero,1
+        sll $10,$9,8
+        {combine}
+        {undo} $8,$8,$10
+        addiu $8,$8,0x120
+        jr $8
+        nop
+    """))
+    assert list(isa.iter_address_references(image, BASE, BASE + 32, {0x800120})) == [
+        (BASE + 20, 0x800120)
+    ]
+
+
 def test_code_address_overflow(isa):
     for pc in (-4, 1 << isa.bits, isa.mask - 3):
         with pytest.raises(ValueError):
@@ -279,6 +334,12 @@ def test_address_combinations(isa):
     (0x0085100a, True),   # movz v0,a0,a1
     (0x88820000, True),   # lwl v0,0(a0)
     (0x00021000, True),   # sll v0,v0,0
+    (0x00021080, True),   # sll v0,v0,2 (an unmodeled shift can undo it)
+    (0x00001080, False),  # sll v0,zero,2
+    (0x00041080, False),  # sll v0,a0,2 (unknown source)
+    (0x00020080, True),   # sll zero,v0,2
+    (0x00201080, True),   # reserved rs field, not SLL
+    (0x00421021, False),  # addu v0,v0,v0 (no separate index)
     (0x8c800000, True),   # lw zero,0(a0)
 ])
 def test_address_overwrites(isa, overwrite, retained):

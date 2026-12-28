@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import shlex
 import xml.etree.ElementTree as ET
 
@@ -126,6 +127,72 @@ def test_codezip_mips(firmware, tmp_path):
     assert [(r["address"], r["length"]) for r in freed] == [
         (records["spare"]["start_address"], records["spare"]["length"])
     ]
+
+
+@pytest.mark.parametrize("name", ["mips32", "mips32le"])
+def test_sll_indirect_destination(name: str, tmp_path: Path) -> None:
+    script = tmp_path / "fixture.ld"
+    script.write_text("SECTIONS { .text 0x800000 : { *(.text) } .data 0x810000 : { *(.data) *(.got) } }")
+    elf = build(tmp_path, name, """
+        .global _start
+    _start:
+        lui $8,0x20
+        sll $8,$8,2
+        addiu $8,$8,0x120
+        jr $8
+        nop
+        .word _start
+        .org 0x120
+        li $4,42
+        li $2,4001
+        syscall
+        b .
+        nop
+        .org 0x140
+        jr $ra
+        nop
+    """, "fixture.elf", "-Wl,-e,_start", f"-Wl,-T,{script}")
+    export, output, receipt = (tmp_path / part for part in ("functions.yaml", "out", "receipt"))
+    export.write_text(f"""isa: {name}
+functions:
+  _start: {{start_address: 0x800000, file_offset: -1, length: 20}}
+  target: {{start_address: 0x800120, file_offset: -1, length: 20}}
+  spare: {{start_address: 0x800140, file_offset: -1, length: 8}}
+""")
+    assert run(name, elf) == 42
+    assert codezip.main([str(elf), str(export), "-o", str(output), "-r", str(receipt)]) == 0
+    assert run(name, output) == 42
+    assert Binary(output).read(0x800120, 20) == Binary(elf).read(0x800120, 20)
+    freed = yaml.safe_load(receipt.read_text())["freed"]
+    assert [(r["address"], r["length"]) for r in freed] == [(0x800140, 8)]
+
+
+def test_sll_candidate_limit(firmware, tmp_path: Path, capsys) -> None:
+    name, elf, xml, _, records, _ = firmware
+    image = Binary(elf)
+    isa = create_isa(name)
+    start = records["spare"]["start_address"]
+    # Eleven independently annulled ADDIU slots give $8 the range 0x2000..0x27ff.
+    words = [0x24082000]
+    for bit in range(11):
+        words.extend((0x50000001 | ((9 + bit) << 21), 0x25080000 | (1 << bit)))
+    # One in-place SLL reaches 4096 candidates. A second exceeds the bound.
+    shift = 0x00084040
+    words.append(shift)
+    image.write(start, b"".join(word.to_bytes(4, isa.byteorder) for word in words))
+    elf.write_bytes(image.image_bytes())
+    output, receipt = tmp_path / "out", tmp_path / "receipt"
+    args = [str(elf), str(xml), "-o", str(output), "-r", str(receipt)]
+    assert codezip.main(args) == 0
+    output.write_bytes(b"prior binary")
+    receipt.write_bytes(b"prior receipt")
+    pc = start + 4 * len(words)
+    image.write(pc, shift.to_bytes(4, isa.byteorder))
+    elf.write_bytes(image.image_bytes())
+    assert codezip.main(args) == 1
+    assert f"too many possible MIPS base addresses at {pc:#x}" in capsys.readouterr().err
+    assert output.read_bytes() == b"prior binary"
+    assert receipt.read_bytes() == b"prior receipt"
 
 
 @pytest.mark.parametrize("firmware", ["mips32"], indirect=True)

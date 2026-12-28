@@ -17,6 +17,9 @@ from isa.mips.state import State
 from isa.word_scan import WordScanISA
 
 
+_MAX_ADDRESS_COMBINATIONS = 4096
+
+
 class MIPS32ISA(WordScanISA, LinkRegisterISA):
     name = "mips32"
     pointer_size = 4
@@ -200,6 +203,7 @@ class MIPS32ISA(WordScanISA, LinkRegisterISA):
             shadow_copy = op == 16 and s in (10, 14) and not (word & 0x7ff)
             conditional_copy = shadow_copy or not op and word & 63 in (1, 10, 11)
             copy_source = t if shadow_copy else s
+            retain_base = False
             results = set()
             if op == 15:
                 results.add(enc.signed(low << 16, 32))
@@ -212,15 +216,25 @@ class MIPS32ISA(WordScanISA, LinkRegisterISA):
             elif conditional_copy and copy_source in values:
                 dest = d
                 results.update(values[copy_source])
+            elif not op and not s and word & 63 == 0 and d and t in values:
+                # SLL sign-extends the low word even on MIPS64.
+                dest = d
+                shift = word >> 6 & 31
+                results = {enc.signed(base << shift, 32) for base in values[t]}
+                # An unmodeled right shift or rotate can undo an in-place SLL.
+                retain_base = d == t
             elif not op and word & 63 in (56, 60) and t in values:
                 dest = d
                 shift = (word >> 6 & 31) + (32 if word & 4 else 0)
                 results = {base << shift for base in values[t]}
             elif (indexed or not op and word & 63 in (33, 37, 45)) and s in values and t in values:
                 dest = 0 if indexed else d
+                # A shifted index can be added or ORed into a base and
+                # removed again by an unmodeled SUBU, DSUBU or XOR.
+                retain_base = s != t and 0 not in (s, t) and dest in (s, t)
                 # Bound the product of alternatives on images with many
                 # overlapping address constructions. Never drop a candidate.
-                if len(values[s]) * len(values[t]) > 4096:
+                if len(values[s]) * len(values[t]) > _MAX_ADDRESS_COMBINATIONS:
                     raise ValueError(f"too many possible MIPS address pairs at {address:#x}")
                 for a in values[s]:
                     for b in values[t]:
@@ -250,7 +264,9 @@ class MIPS32ISA(WordScanISA, LinkRegisterISA):
                 if dest:
                     written = dest
                     values[dest] = (candidates | values.get(dest, frozenset())
-                                    if likely or conditional_copy else candidates)
+                                    if likely or conditional_copy or retain_base else candidates)
+                    if retain_base and len(values[dest]) > _MAX_ADDRESS_COMBINATIONS:
+                        raise ValueError(f"too many possible MIPS base addresses at {address:#x}")
                 for value in sorted(candidates):
                     yield address, value
             # A local GOT entry can supply just the rounded high part.

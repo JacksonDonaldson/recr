@@ -141,14 +141,19 @@ through a non-linking jump.
 
 The CPU and Vulkan scan both byte orders for pointers and aligned
 control transfers. The CPU also tracks LUI, ADDIU, DADDIU, ORI,
-DSLL, DSLL32, integer copies, indexed COP1X accesses and common memory
-offsets in linear instruction order. LUXC1 and SUXC1 round the address
-down to a doubleword boundary. The scan retains alternate values at
-conditional moves, shadow-set copies, forward branches and annulled slots. Full register
-overwrites discard stale definitions.
-A return ends the linear path after its slot. Pending forward branches
-can still reach the slot or bypass the return. Excessive combinations
-stop the scan.
+SLL, DSLL, DSLL32, integer copies, indexed COP1X accesses and common memory
+offsets in linear instruction order. SLL keeps the low 32 bits of the
+shifted value and sign-extends them on MIPS64. LUXC1 and SUXC1 round the
+address down to a doubleword boundary.
+
+The scan retains alternate values at conditional moves, shadow-set copies,
+forward branches and annulled slots. It also keeps the original base after
+an in-place SLL or an in-place ADDU, DADDU or OR with a separate nonzero
+register. An unmodeled operation can reverse the shift or remove the index.
+The scan stops if these updates leave more than 4,096 possible bases or an
+operation needs more than 4,096 address pairs. Full register overwrites
+discard stale definitions. A return ends the linear path after its slot.
+Pending forward branches can still reach the slot or bypass the return.
 
 ELF instruction construction scans use executable mappings. Pointer scans
 cover mapped memory outside validated plain ELF unwind records. For
@@ -187,6 +192,8 @@ the two scan paths and the resulting builds.
 | `test_link_proof`, `test_narrow_skip_rejected` | Reads of ra, potential slot annulment, reservation context, interior calls and room for a skip |
 | `test_outline_operands` | Trapping operations, reserved inputs and outputs, stack base, stack operand and frame restore direction |
 | `test_forward_references`, `test_annulled_slot_address`, `test_address_combinations` | Forward joins, skipped slot writes and bounds on combinations |
+| `test_sll_indirect_destination`, `test_sll_address_references`, `test_address_overwrites` | Missing SLL propagation, word truncation and sign extension, shift counts, destination selection, branch alternatives, unknown inputs and reserved fields |
+| `test_sll_restored_base`, `test_sll_restored_indexed_base`, `test_sll_candidate_limit` | Losing the original base through a shift or a temporary index and exceeding the bound on alternative values |
 | `test_address_overwrites`, `test_return_address_scan`, `test_return_slot_reads_link` | Stale constants, partial writes, annulled slots and forward branches across returns |
 | `test_address_scan_data_segment`, `test_musl_address_recovery` | Executable mappings, startup literals, O32 and N64 GP records and GOT page loads |
 | `test_slot_reference_protects_function`, `test_mips_jalx_scan` | Slot entries and conservative JALX destination calculation in unlifted bytes |
