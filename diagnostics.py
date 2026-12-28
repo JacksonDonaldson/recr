@@ -10,11 +10,13 @@ from typing import NamedTuple
 GHIDRA_ENTRY_POINT_MISMATCH = "ghidra-entry-point-mismatch"
 INVALID_FUNCTION_EXTENT = "invalid-function-extent"
 OVERLAPPING_FUNCTIONS = "overlapping-functions"
+OVERLAPPING_SEGMENTS = "overlapping-segments"
 OUTLINING_UNSUPPORTED = "outlining-unsupported"
-CODEZIP_DEFAULTS = {OVERLAPPING_FUNCTIONS: True, GHIDRA_ENTRY_POINT_MISMATCH: True}
+CODEZIP_DEFAULTS = {OVERLAPPING_FUNCTIONS: True, OVERLAPPING_SEGMENTS: True, GHIDRA_ENTRY_POINT_MISMATCH: True}
 CODEZIP_WARNINGS = {
     INVALID_FUNCTION_EXTENT: "a function extent cannot be safely compacted",
     OVERLAPPING_FUNCTIONS: "overlapping functions are excluded from compaction (enabled by default)",
+    OVERLAPPING_SEGMENTS: "ELF loads sharing file bytes are excluded from rewriting (enabled by default)",
     OUTLINING_UNSUPPORTED: "the ISA does not support outlining",
     "ghidra-thumb-duplicate": "a duplicate Thumb-tagged function is skipped",
     "ghidra-invalid-entry-point": "a function entry point is missing or invalid",

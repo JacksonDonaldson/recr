@@ -101,13 +101,16 @@ class Growth:
         if isinstance(self.image, PE):
             _extend_pe(data, self.image, sections)
         else:
-            _extend_elf(data, sections, self._layout[1])
+            protected = tuple((s.file_offset, s.file_offset + s.file_size) for s in self.image.overlapping_loads)
+            _extend_elf(data, sections, self._layout[1], protected=protected)
         path.write_bytes(data)
         shutil.copymode(self.image.path, path)
         return type(self.image)(path)
 
 
-def _extend_elf(data: bytearray, sections: list[Addition], alignment: int) -> None:
+def _extend_elf(
+    data: bytearray, sections: list[Addition], alignment: int, *, protected: tuple[tuple[int, int], ...] = (),
+) -> None:
     """Keep existing indices and mappings. Map the larger program table read-only."""
     elf = ELFFile(BytesIO(data))
     hdr = elf.header
@@ -182,8 +185,14 @@ def _extend_elf(data: bytearray, sections: list[Addition], alignment: int) -> No
     hdr.e_shnum = len(headers)
     hdr.e_shentsize = sh.sizeof()
     data.extend(b"".join(headers))
-    # Keep the original ELF identification bytes, including ABI padding.
-    data[16:elf.structs.Elf_Ehdr.sizeof()] = elf.structs.Elf_Ehdr.build(hdr)[16:]
+    # The header is the only in-place change. Keep the original identification
+    # bytes, including ABI padding, and check any loads that map the header.
+    header = elf.structs.Elf_Ehdr.build(hdr)
+    for start, end in protected:
+        lo, hi = max(16, start), min(len(header), end)
+        if lo < hi and data[lo:hi] != header[lo:hi]:
+            raise ValueError("cannot grow ELF because header changes would modify overlapping PT_LOAD file ranges")
+    data[16:len(header)] = header[16:]
 
 
 def _extend_pe(data: bytearray, image: PE, sections: list[Addition]) -> None:

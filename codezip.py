@@ -30,7 +30,7 @@ from binary.pe import PE
 from binary.permissions import PermissionRange, format_permissions
 from diagnostics import (
     CODEZIP_DEFAULTS, CODEZIP_WARNINGS, INVALID_FUNCTION_EXTENT, OUTLINING_UNSUPPORTED, OVERLAPPING_FUNCTIONS,
-    Diagnostics, WarningError, warning_help,
+    OVERLAPPING_SEGMENTS, Diagnostics, WarningError, warning_help,
 )
 from gpu import BackendError, fail_on_fallback, prepare as prepare_cuda
 from input_parser import ParseError, parse_re_file
@@ -421,6 +421,17 @@ def run_pipeline(
         for base, size in binary.mapped_ranges()
         if start < base + size and base < end
     ]
+    if isinstance(binary, ELF) and binary.overlapping_loads:
+        loads = ", ".join(
+            f"{s.virtual_address:#x} (file [{s.file_offset:#x}, {s.file_offset + s.file_size:#x}))"
+            for s in binary.overlapping_loads
+        )
+        warn(f"overlapping PT_LOAD file ranges in {binary.path}. Skipping segments at {loads}", OVERLAPPING_SEGMENTS)
+        # Keep lifting and scanning both views. Either can reference live code
+        # in a different segment, including through a resolved indirect call.
+        ranges_to_preserve.extend(
+            (s.virtual_address, s.virtual_address + s.memory_size) for s in binary.overlapping_loads
+        )
     # A skipped ordinary extent has no verified terminator. The hook caller
     # already protects any continuation of a split function it lifted.
     fallthrough_targets = set()

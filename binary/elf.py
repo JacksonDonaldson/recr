@@ -117,6 +117,23 @@ class ELF(Binary):
 
         return segments, relro
 
+    @cached_property
+    def overlapping_loads(self) -> tuple[_LoadSegment, ...]:
+        """Return every load sharing file bytes with another, in program header order."""
+        shared = set()
+        widest = None
+        end = 0
+        for segment in sorted(self._segments, key=lambda s: s.file_offset):
+            if not segment.file_size:
+                continue
+            # A nested load can end before the next overlap with its parent.
+            if widest is not None and segment.file_offset < end:
+                shared.update((widest, segment))
+            if segment.file_offset + segment.file_size > end:
+                widest = segment
+                end = segment.file_offset + segment.file_size
+        return tuple(segment for segment in self._segments if segment in shared)
+
     def export_bias(self, image_base: int | None) -> int:
         """Return the amount Ghidra added to the ELF's linked addresses."""
         if not self.position_independent or image_base is None:
@@ -412,6 +429,8 @@ class ELF(Binary):
         segment = self._segment_containing(address)
         if segment is None:
             raise ValueError(f"write at virtual address {address:#x} is not mapped in {self.path}")
+        if segment in self.overlapping_loads:
+            raise ELFError(f"cannot write at {address:#x} in {self.path} due to overlapping PT_LOAD file ranges")
 
         offset = address - segment.virtual_address
         if offset + len(data) > segment.file_size:

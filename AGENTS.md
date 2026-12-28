@@ -99,7 +99,10 @@ Run the listed end-to-end targets with `make -C test <target>`.
   compaction and check availability on cache hits. MIPS and PowerPC accept
   `--vulkan` and reject `--cuda`. `--codezipless` excludes both options.
 - Codezip and recr reject overlapping ELF `PT_LOAD` virtual memory ranges,
-  including zero fill. Adjacent loads are allowed.
+  including zero fill. When disjoint loads share file bytes, both tools
+  enable `-Woverlapping-segments` by default and preserve every affected
+  segment during compaction. Recr rejects hooks and ELF header changes
+  that would modify those segments. Adjacent ranges are allowed.
 - Codezip supports in-place binary output. The receipt must use a separate
   file from the output binary, including when the output path defaults to
   `<binary>.codezip`.

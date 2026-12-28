@@ -34,7 +34,7 @@ import codezip
 import gpu
 from diagnostics import (
     CODEZIP_DEFAULTS, CODEZIP_WARNINGS, GHIDRA_ENTRY_POINT_MISMATCH, INVALID_FUNCTION_EXTENT,
-    Diagnostics, Warning, WarningError, warning_help,
+    OVERLAPPING_SEGMENTS, Diagnostics, Warning, WarningError, warning_help,
 )
 from input_parser import ParseError, ParseResult, parse_re_file
 from ir import Address, AddressKind, FreeSpace, Function, Instruction, InstructionType
@@ -338,6 +338,8 @@ def _hook(
         target = replace(target, isa=function.arm_state)
     entry = function.start_address
     label = f"hook {function.name!r} at {entry:#x}"
+    if isinstance(binary, ELF) and any(segment.contains(entry) for segment in binary.overlapping_loads):
+        raise HookError(OVERLAPPING_SEGMENTS, f"{label} cannot patch a segment with overlapping PT_LOAD file ranges")
     limit = body_ranges[-1][1] if body_ranges else entry + function.length
     entry_limit = limit
     if body_ranges:
