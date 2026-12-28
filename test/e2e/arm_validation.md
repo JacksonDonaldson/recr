@@ -71,6 +71,29 @@ bytes. In this fixture the encodings alone also separate the groups.
 The saved program test supplies register rows in the database format.
 It does not use a captured mixed-state project.
 
+## Explicit A32 BLX calls
+
+Five cases reproduced the `R_ARM_CALL` validation failure in
+[finding #140](../../BUGS2.md#140--11e8167--an-explicit-arm-blx-to-a-thumb-import-is-rejected).
+They cover a raw hook, an ARM target, both Thumb alignments and an odd
+Thumb address. The interworking test compares recr with GNU ld for both
+values of the input H bit at each Thumb alignment.
+The raw hook runs under QEMU. At both limits of BLX reach, the CLI test
+compares the call with GNU assembler output and verifies that going one
+halfword farther preserves the previous binary and receipt.
+
+| Regression test | Individual mutations detected |
+| --- | --- |
+| `test_raw_arm_blx_to_thumb_import` | Omit BLX normalization during validation, skip branch range checks |
+| `test_arm_fixups_against_gnu_ld` | Omit BLX normalization during placement for an ARM destination |
+| `test_interworking_call_fixup` | Omit normalization during placement for Thumb, accept only H=0 or only H=1, include H in the REL addend, omit H in the output |
+| `test_invalid_arm_blx_relocation` | Treat every call opcode as BLX, allow BLX under `R_ARM_JUMP24`, skip word alignment |
+| `test_reject_unsafe_exchange` | Skip Thumb destination alignment, changing the diagnostic when the ARM encoder rejects the odd address |
+
+Removing only the `R_ARM_CALL` restriction in the normalization helper
+had no observable effect. The separate opcode check still rejects the
+resulting BL under `R_ARM_JUMP24`.
+
 ## Execution and coverage limits
 
 GNU ld supplies the expected bytes for the A32 and BLX relocation comparisons.

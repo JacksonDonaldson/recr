@@ -17,11 +17,13 @@ from binary.permissions import PermissionRange
 import codezip
 from isa import create_isa
 from recr import main
+from recompiler.arm import CALL, JUMP24, validate_relocation
 from recompiler.docs import documentation
-from recompiler.placement import Object, Space, place, validate_relocations
+from recompiler.placement import Object, Relocation, Section, Space, Symbol, place, validate_relocations
 from recompiler.raw import read_raw_input
 from recompiler.target import arm_target, executable_target
 from test.e2e.run_e2e import verify_retained_tail
+from test.isa.test_arm_profiles import _assemble
 from test.test_recr import _apply_patchstream
 from test.test_recr_cortex_m3 import _FIRMWARE, _run, _wrap, arm_firmware
 
@@ -222,6 +224,52 @@ def _states(records, thumb_hook):
         record["state"] = "arm" if name == arm else "thumb"
 
 
+def test_raw_arm_blx_to_thumb_import(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    elf, _, raw, manifest, records, _ = _mixed_firmware(tmp_path, thumb_hook=False)
+    _states(records, thumb_hook=False)
+    spare = records.pop("spare")
+    document = yaml.safe_load(manifest.read_text())
+    document["functions"] = records
+    document["freed"] = [{"address": spare["start_address"], "length": spare["length"], "permissions": "rx"}]
+    manifest.write_text(yaml.safe_dump(document))
+    hook, output, receipt = (tmp_path / name for name in ("hook.re.c", "patched", "receipt"))
+    args = ["--codezipless", str(manifest), str(hook), "-o", str(output), "-r", str(receipt)]
+    hook.write_text(r"""
+        __attribute__((naked)) int @transform(int x) {
+            __asm__("push {r4, lr}\nblx helper\npop {r4, pc}");
+        }
+    """)
+    assert main(args) == 0
+    assert output.stat().st_size == raw.stat().st_size
+    assert _run(_wrap(elf, output, tmp_path / "patched.elf")) == 7  # helper(3)
+
+    # Map the Thumb import separately to exercise both ends of BLX's reach.
+    base = document["regions"][0]["start_address"]
+    call = ((spare["start_address"] + 3) & ~3) + 4  # after push
+    offset = call - base
+    helper = records["helper"]
+    image = raw.read_bytes()
+    start = helper["start_address"] - base
+    raw.write_bytes(image + image[start:start + helper["length"]])
+    remote = {"file_offset": len(image), "length": helper["length"]}
+    document["regions"].append(remote)
+
+    def build_at(destination: int) -> int:
+        remote["start_address"] = helper["start_address"] = destination
+        manifest.write_text(yaml.safe_dump(document))
+        return main(args)
+
+    for displacement, step in ((-(1 << 25), -2), ((1 << 25) - 2, 2)):
+        delta = displacement + 8
+        assert build_at(call + delta) == 0
+        before = output.read_bytes(), receipt.read_bytes()
+        assert before[0][offset:offset + 4] == _assemble(tmp_path, "armv7a", f"blx .{delta:+d}")
+        assert build_at(call + delta + step) == 1
+        error = capsys.readouterr().err
+        assert "R_ARM_CALL" in error and "out of range" in error
+        assert (output.read_bytes(), receipt.read_bytes()) == before
+
+
 def _tmode(xml, records):
     tree = ET.parse(xml)
     values = ET.SubElement(tree.getroot(), "REGISTER_VALUES")
@@ -390,6 +438,7 @@ def test_arm_fixups_against_gnu_ld(tmp_path):
 .global fixture
 fixture:
     bl remote
+    blx remote
     b remote
     movw r0,#:lower16:remote+4
     movt r0,#:upper16:remote+4
@@ -500,6 +549,7 @@ def test_interworking_call_fixup(tmp_path, thumb, offset):
     mode, other = ("thumb", "arm") if thumb else ("arm", "thumb")
     source = tmp_path / "exchange.s"
     prefix = "nop" if thumb and offset else ""
+    explicit = "" if thumb else "blx remote\n    blx remote+2"
     source.write_text(f"""
 .syntax unified
 .{mode}
@@ -509,6 +559,7 @@ def test_interworking_call_fixup(tmp_path, thumb, offset):
 fixture:
     {prefix}
     bl remote
+    {explicit}
     bx lr
 """)
     remote = tmp_path / "remote.s"
@@ -529,11 +580,31 @@ remote: bx lr
         expected = ELFFile(stream).get_section_by_name(".text").data()
     target = replace(arm_target("armv7a_thumb" if thumb else "armv7a"), arm_mixed=True)
     extension = Object.read(obj, target)
+    if not thumb:
+        section, = extension.sections.values()
+        # Both values of H occur in the object. Only imm24 contributes to a REL addend.
+        assert section.data[:12] == bytes.fromhex("feffffeb fefffffa fefffffb")
+        assert [(r.kind, r.addend) for r in section.relocations] == [(CALL, -8)] * 3
     assert not validate_relocations(extension, {"remote": destination}, target)
     space = Space([PermissionRange(base, base + len(expected), 5)])
     fragment, = place(extension, space, {"remote": destination}, create_isa(target.isa), target,
                       thumb_imports=frozenset() if thumb else frozenset({"remote"}))
     assert fragment.data == expected
+
+
+@pytest.mark.parametrize("word,kind,offset", [
+    (0xFAFFFFFE, JUMP24, 0),
+    (0xFBFFFFFE, JUMP24, 0),
+    (0xEAFFFFFE, CALL, 0),  # B
+    (0xFCFFFFFE, CALL, 0),
+    (0xE12FFF30, CALL, 0),  # BLX r0
+    (0xFAFFFFFE, CALL, 2),
+])
+def test_invalid_arm_blx_relocation(word: int, kind: int, offset: int) -> None:
+    section = Section(".text", bytes(offset) + word.to_bytes(4, "little"), 6, 4)
+    relocation = Relocation(offset, kind, Symbol("remote", "SHN_UNDEF", 0), -8)
+    with pytest.raises(ValueError, match="unexpected ARM instruction encoding"):
+        validate_relocation(section, relocation, thumb=False)
 
 
 def test_mixed_outline_groups_and_references(tmp_path, monkeypatch, capsys):
@@ -605,7 +676,6 @@ def test_mixed_alternate_halfword(tmp_path, transfer):
 @pytest.mark.parametrize("transfer", [".inst 0xfafffffc", ".inst 0xfbfffffb", "movw r1,#5", "nop"])
 def test_mixed_movt_bypass(tmp_path, transfer):
     from binary.raw import RawBinary, Region
-    from test.isa.test_arm_profiles import _assemble
     from ir import Function
     from uplifter import Uplifter
 
@@ -645,7 +715,7 @@ def test_mixed_literal_in_another_hook(tmp_path, capsys):
 
 
 @pytest.mark.parametrize("thumb,opcode,delta", [
-    (True, "bl", 2), (False, "bl", 1), (False, "b", 0), (True, "b.w", 0),
+    (True, "bl", 2), (False, "bl", 1), (False, "blx", 1), (False, "b", 0), (True, "b.w", 0),
 ])
 def test_reject_unsafe_exchange(tmp_path, thumb, opcode, delta):
     from dataclasses import replace

@@ -33,6 +33,14 @@ def relocation_name(kind: int) -> str:
     return _NAMES.get(kind, f"ARM relocation type {kind}")
 
 
+def _normalize_arm_call(word: int, kind: int) -> int:
+    # A32 BLX immediate and unconditional BL share R_ARM_CALL and the same
+    # imm24 addend. Placement selects BL or BLX and sets H from the target.
+    if kind == CALL and word >> 25 == 0x7D:
+        return 0xEB000000 | (word & 0xFFFFFF)
+    return word
+
+
 def implicit_addend(data: bytes, offset: int, kind: int) -> int:
     # Unsupported types are reported together during validation.
     if kind not in (ABS32, REL32, MOVW, MOVT, *_ARM) and kind not in _BRANCHES:
@@ -67,6 +75,7 @@ def validate_relocation(section: Section, relocation: Relocation, *, thumb: bool
     if thumb == (kind in _ARM):
         raise ValueError("relocation disagrees with the instruction state")
     if kind in _ARM:
+        word = _normalize_arm_call(word, kind)
         opcode = {CALL: 0xB0, JUMP24: 0xA0, ARM_MOVW: 0x30, ARM_MOVT: 0x34}[kind]
         mask = 0xF0 if kind in (CALL, JUMP24) else 0xFF
         if offset % 4 or word >> 28 == 15 or (word >> 20) & mask != opcode:
@@ -103,7 +112,7 @@ def apply(
     value += relocation.addend
 
     if kind in (CALL, JUMP24):
-        word = section.read_word(address, 4)
+        word = _normalize_arm_call(section.read_word(address, 4), kind)
         if thumb:
             if not interwork or kind != CALL or word >> 28 != 14 or value & 1:
                 raise ValueError("ARM branch requires an ARM-state destination")
