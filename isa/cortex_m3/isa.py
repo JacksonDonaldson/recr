@@ -16,8 +16,8 @@ import gpu
 from binary.elf import reference_ranges
 from ir import Address, AddressKind, Instruction, InstructionType, JumpRange, StateSpace, StateSpaceKind
 from isa.cortex_m3.encoding import (
-    B16, B32, BC16, BC32, BL, BLX_REGISTER, CB, JUMP_RANGE, adr_offset, branch_encoding, check_address,
-    encode_pc_data, it_mask, jump, pc_data_offset, wide_move,
+    B16, B32, BC16, BC32, BL, BLX_REGISTER, CB, JUMP_RANGE, MOVT, MOVW, address_move, adr_offset,
+    branch_encoding, check_address, encode_pc_data, it_mask, jump, pc_data_offset,
 )
 from isa.isa import DecodedFlow, ISA
 from isa.link_liveness import LinkRegisterISA, TailOperation, arm_needs_outline_skip
@@ -171,7 +171,7 @@ def _valid_operands(insn) -> bool:
     if kind in (arm.ARM_INS_MOV, arm.ARM_INS_ADD) and insn.size == 2:
         return not all(op.type == arm.ARM_OP_REG and op.reg == arm.ARM_REG_PC for op in operands[:2])
     if kind == arm.ARM_INS_MOVT or (
-        insn.size == 4 and int.from_bytes(insn.bytes[:2], "little") & 0xFBF0 == 0xF240
+        insn.size == 4 and int.from_bytes(insn.bytes[:2], "little") & 0xFBF0 == MOVW
     ):
         return operands[0].reg not in _SP_OR_PC
     if kind in _EXCLUSIVE_STORES:
@@ -620,7 +620,7 @@ class ArmISA(LinkRegisterISA):
         return (
             first & 0xFE00 == 0xEA00  # Shifted-register data processing.
             or first & 0xFA00 == 0xF000 and not word & (1 << 31)  # Modified immediate.
-            or first & 0xFBF0 in (0xF200, 0xF240, 0xF2A0, 0xF2C0) and not word & (1 << 31)
+            or first & 0xFBF0 in (0xF200, MOVW, 0xF2A0, MOVT) and not word & (1 << 31)
         )
 
     def add_extra_stack_space(self, instruction: Instruction, pointer_size: int) -> Instruction:
@@ -628,7 +628,7 @@ class ArmISA(LinkRegisterISA):
 
     def _valid_outline_context(self, function: Function, by_address: dict[int, Instruction]) -> bool:
         low_halves: set[int] = set()
-        high_halves = {0}
+        high_halves: set[int] = set()
         limit = function.start_address + function.length
         for item in by_address.values():
             if (item.context_dependent
@@ -647,14 +647,17 @@ class ArmISA(LinkRegisterISA):
                 target = (((item.address + 4) & ~3) + offset) & _ADDRESS_MASK
                 if function.start_address <= target < limit:
                     return False
-            move = wide_move(word, item.length)
+            move = address_move(word, item.length)
             if move is not None:
                 opcode, value = move
-                if opcode == 0xF240:
-                    low_halves.add(value & 0xFFFE)
-                else:
+                if opcode == MOVT:
                     high_halves.add(value)
-        if low_halves and any(
+                else:
+                    target = value & ~1
+                    if target != function.start_address and target in by_address:
+                        return False
+                    low_halves.add(value & 0xFFFE)
+        if high_halves and low_halves and any(
             address != function.start_address and address >> 16 in high_halves and address & 0xFFFE in low_halves
             for address in by_address
         ):
@@ -828,8 +831,8 @@ class ArmISA(LinkRegisterISA):
                     continue
                 first = int.from_bytes(low.original_data, "little")
                 second = int.from_bytes(high.original_data, "little")
-                movw, movt = wide_move(first, 4), wide_move(second, 4)
-                if (movw is None or movw[0] != 0xF240 or movt is None or movt[0] != 0xF2C0
+                movw, movt = address_move(first, 4), address_move(second, 4)
+                if (movw is None or movw[0] != MOVW or movt is None or movt[0] != MOVT
                         or low.modifies != high.modifies):
                     continue
                 if (high.address != low.address + 4 or high.flows_from != [Address.absolute(low.address)]
@@ -883,8 +886,8 @@ class ArmISA(LinkRegisterISA):
             return
         lows = defaultdict(list)
         highs: dict[int, int] = {}
-        # A consecutive MOVT can start just after the mapped range holding
-        # MOVW, including when the MOVW itself spans a mapping boundary.
+        # A consecutive MOVT can start just beyond the mapping holding
+        # the low write, even when that instruction straddles the boundary.
         for address, word, length in chain(
             _scan_halfwords(binary, start, end), _scan_halfwords(binary, end, end + 4),
         ):
@@ -894,12 +897,17 @@ class ArmISA(LinkRegisterISA):
                     target = (((address + 4) & ~3) + offset) & 0xFFFFFFFE
                     if target in targets:
                         yield address, target
-            move = wide_move(word, length)
+            move = address_move(word, length)
             if move is not None:
                 opcode, immediate = move
-                if opcode == 0xF240 and address < end and immediate & 0xFFFE in halves:
-                    lows[immediate & 0xFFFE].append(address)
-                elif opcode == 0xF2C0 and movt_inputs is not None and address in movt_inputs:
+                if opcode != MOVT:
+                    # A wide MOV can already contain a full 32-bit pointer.
+                    value = immediate & ~1
+                    if address < end and value & 0xFFFF in halves:
+                        if value in targets:
+                            yield address, value
+                        lows[value & 0xFFFF].append((address, value))
+                elif movt_inputs is not None and address in movt_inputs:
                     # Only this MOVT has a proven input. Its MOVW can still
                     # reach a later MOVT, even in another function.
                     target = immediate << 16 | movt_inputs[address]
@@ -908,16 +916,18 @@ class ArmISA(LinkRegisterISA):
                             yield address - 4, target
                         if address < end:
                             yield address, target
-                elif opcode == 0xF2C0:
+                else:
                     highs.setdefault(immediate, address)
         for low, sources in lows.items():
             for target in halves[low]:
                 high = target >> 16
-                if high == 0 or high in highs:
-                    for source in sources:
+                if high not in highs:
+                    continue
+                for source, value in sources:
+                    if value != target:
                         yield source, target
-                    if high in highs and highs[high] < end:
-                        yield highs[high], target
+                if highs[high] < end:
+                    yield highs[high], target
 
 
 class CortexM3ISA(ArmISA):

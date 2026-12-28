@@ -29,9 +29,12 @@ IT sequences. IT predicates are applied when lifting a contiguous function.
 References use even code addresses. Pointer reads consider every mapped byte
 offset for a little-endian 32-bit value and clear its Thumb bit. Direct flow
 scans consider halfword-aligned starts. Address construction recovery covers
-narrow and wide ADR, PC-relative literal and prefetch operands, and MOVW/MOVT.
-The wide-move scan normally matches both halves independently and can read
-a consecutive MOVT across a mapping boundary. This covers register copies,
+narrow and wide ADR, PC-relative literal and prefetch operands, and immediate
+moves. Narrow MOVS, wide MOV or MOVS, and MOVW supply both a complete value
+and a possible low half for MOVT. For example, `movs r0,#129` followed by
+`movt r0,#2048` builds the Thumb pointer to `0x08000080`. The scanner
+normally matches both halves independently within a mapping and can read a
+consecutive MOVT across a mapping boundary. This covers register copies,
 instruction scheduling and addresses formed across function boundaries.
 
 During whole-image reference recovery, an unconditional MOVW immediately

@@ -55,6 +55,8 @@ BC32 = Branch(21, ((16, 1, 11), (0, 12, 6), (29, 18, 1), (27, 19, 1), (10, 20, 1
 B32 = Branch(25, ((16, 1, 11), (0, 12, 10), (27, 22, 1), (29, 23, 1), (10, 24, 1)), complemented_j=True)
 BL = 0xF800F000  # BL with displacement zero from PC + 4.
 BLX_REGISTER = 0x4780
+MOVW = 0xF240
+MOVT = 0xF2C0
 JUMP_RANGE = JumpRange(4 - (1 << 24), 2 + (1 << 24))
 
 
@@ -94,13 +96,26 @@ def mov_immediate(word: int) -> int:
     return ((word & 15) << 12) | ((word & 0x400) << 1) | ((word >> 20) & 0x700) | ((word >> 16) & 255)
 
 
-def wide_move(word: int, length: int) -> tuple[int, int] | None:
-    """Return the MOVW/MOVT opcode and immediate if the destination is legal."""
+def address_move(word: int, length: int) -> tuple[int, int] | None:
+    """Return the opcode and expanded immediate of MOV(S), MOVW or MOVT."""
+    if length == 2 and word & 0xF800 == 0x2000:
+        return 0x2000, word & 0xFF
+    if length != 4 or word & (1 << 31) or (word >> 24) & 15 in (13, 15):
+        return None
     opcode = word & 0xFBF0
-    if (length == 4 and opcode in (0xF240, 0xF2C0) and not word & (1 << 31)
-            and (word >> 24) & 15 not in (13, 15)):
+    if opcode in (MOVW, MOVT):
         return opcode, mov_immediate(word)
-    return None
+    opcode = word & 0xFBFF
+    if opcode not in (0xF04F, 0xF05F):
+        return None
+    # ThumbExpandImm either replicates imm8 or rotates a byte with bit 7 set.
+    imm12 = mov_immediate(word) & 0xFFF
+    if imm12 < 0x400:
+        pattern, byte = divmod(imm12, 256)
+        if pattern and not byte:
+            return None
+        return opcode, byte * (1, 0x00010001, 0x01000100, 0x01010101)[pattern]
+    return opcode, (0x80 | (imm12 & 0x7F)) << (32 - (imm12 >> 7))
 
 
 def set_mov_immediate(word: int, value: int) -> int:

@@ -87,11 +87,11 @@ vector:
 """
 
 
-def build(directory: Path, source: str, cpu: str = "cortex-m3", *, state="thumb", abi="soft") -> Path:
+def build(directory: Path, source: str, cpu: str = "cortex-m3", *, state="thumb", abi="soft", base: int = _BASE) -> Path:
     assembly, elf = directory / "firmware.S", directory / "firmware.elf"
     assembly.write_text((".eabi_attribute 28, 1\n" if abi == "hard" else "") + source)
     subprocess.run([
-        "arm-none-eabi-gcc", f"-mcpu={cpu}", f"-m{state}", f"-mfloat-abi={abi}", "-nostdlib", f"-Wl,-Ttext={_BASE:#x}",
+        "arm-none-eabi-gcc", f"-mcpu={cpu}", f"-m{state}", f"-mfloat-abi={abi}", "-nostdlib", f"-Wl,-Ttext={base:#x}",
         assembly, "-o", elf,
     ], check=True, capture_output=True)
     return elf
@@ -230,6 +230,50 @@ def test_codezip_preserves_entry_and_vector_targets(firmware, tmp_path):
     assert not list(isa.iter_pointer_references(original, _BASE, _BASE + raw.stat().st_size, {target}))
     assert (entry, target) in set(isa.iter_address_references(original, entry, entry + 8, {target}))
     assert compacted.read(target, 2) == original.read(target, 2)
+
+
+@pytest.mark.parametrize("move", ["movs r0,#129", "movs.w r0,#0x00810081"])
+def test_codezip_preserves_thumb_movs_movt_target(tmp_path, move):
+    import unicorn
+    from unicorn import arm_const as arm
+
+    base = 0x08000000
+    elf = build(tmp_path, f"""
+        .syntax unified
+        .thumb
+        .text
+        .global _start
+        .thumb_func
+    _start:
+        {move}
+        movt r0,#2048
+        bx r0
+        .org 0x80
+        movs r0,#42
+        bx lr
+        movs r0,#43
+        bx lr
+    """, base=base)
+    # The caller is absent from the export. Neither a branch nor a literal points at live.
+    export, output, receipt = (tmp_path / name for name in ("functions.yaml", "compacted", "receipt.yaml"))
+    export.write_text(yaml.safe_dump({"isa": "cortex_m3", "functions": {
+        "live": dict(start_address=base + 0x80, length=4, file_offset=-1),
+        "spare": dict(start_address=base + 0x84, length=4, file_offset=-1),
+    }}))
+    assert codezip.main([str(elf), str(export), "-o", str(output), "-r", str(receipt)]) == 0
+    for path in (elf, output):
+        cpu = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_THUMB | unicorn.UC_MODE_MCLASS)
+        cpu.ctl_set_cpu_model(arm.UC_CPU_ARM_CORTEX_M3)
+        cpu.mem_map(base, 4096)
+        cpu.mem_write(base, Binary(path).read(base, 0x88))
+        stop = base + 0x100
+        cpu.reg_write(arm.UC_ARM_REG_LR, stop | 1)
+        cpu.emu_start(base | 1, stop, count=10)
+        assert cpu.reg_read(arm.UC_ARM_REG_PC) == stop
+        assert cpu.reg_read(arm.UC_ARM_REG_R0) == 42
+    assert Binary(output).read(base, 0x88) == Binary(elf).read(base, 0x84) + b"\xff" * 4
+    freed, = yaml.safe_load(receipt.read_text())["freed"]
+    assert (freed["address"], freed["length"]) == (base + 0x84, 4)
 
 
 @pytest.mark.parametrize("entry", [None, "symbol", "reference", "elf"])

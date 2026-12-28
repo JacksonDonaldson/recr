@@ -26,9 +26,10 @@ The numbers prefixed with `#` identify commits in this review. The order weighs
 what a successful run can change, how specific the trigger is and how far the
 reproduction went. Frequency in real builds is unknown.
 
-**Addressed since the review** · #23 and #30. Codezip and recr now warn about
+**Addressed since the review** · #23, #30 and #67. Codezip and recr now warn about
 overlapping ELF file ranges and preserve both segments. The grep corpus
 runner rejects a timed-out baseline and reports a timeout during comparison.
+Thumb reference recovery now recognizes MOVS followed by MOVT.
 
 **WONTFIX** · #20 (direct branch), #43 (skipped raw extent) and #115 (joined Ghidra ranges).
 The separate #20 signed-immediate finding remains open.

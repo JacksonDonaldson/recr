@@ -313,6 +313,55 @@ def test_thumb_address_references_survive_split_reads_and_repeated_immediates(tm
     assert list(isa.iter_address_references(binary, base + 5, base + 12, {base + 64})) == [(base + 8, base + 64)]
 
 
+@pytest.mark.parametrize("name", ["cortex_m3", "cortex_m4", "cortex_m7", "cortex_m33", "armv7a_thumb"])
+def test_thumb_movs_movt_references_across_mappings(tmp_path, name):
+    isa = create_isa(name)
+    base, target = 0x1000, 0x080000fe
+    data = assemble(tmp_path, "movs.n r7,#255; movt r7,#0x0800; bx r7")
+    path = tmp_path / "thumb.bin"
+    path.write_bytes(data)
+    image = RawBinary(path, [Region(base, 0, 2, 5), Region(base + 2, 2, len(data) - 2, 5)])
+    targets = {target, target - 2, target + 0x10000}
+    assert set(isa.iter_address_references(image, base, base + len(data), targets)) == {
+        (base, target), (base + 2, target),
+    }
+    assert list(isa.iter_address_references(image, base, base + 2, targets)) == [(base, target)]
+    assert not list(isa.iter_address_references(image, base - 2, base, {0xfe}))
+    assert not list(isa.iter_address_references(Image(data[:5]), base, base + 5, targets))
+
+
+@pytest.mark.parametrize(("source", "value"), [
+    ("movs.n r0,#0", 0),
+    ("movs.n r0,#128; mov r7,r0", 128),
+    ("movs.n r7,#129; nop", 129),
+    ("movs.w r7,#129", 129),
+    ("mov.w r8,#0x8000; mov r7,r8", 0x8000),
+    ("movs.w r7,#0x00810081", 0x00810081),
+    ("movs.w r7,#0x08000800", 0x08000800),  # MOVT leaves the value unchanged.
+    ("movs.w r7,#0x81008100", 0x81008100),
+    ("movs.w r7,#0x81818181", 0x81818181),
+])
+def test_thumb_movs_low_half(tmp_path, source, value):
+    image = Image(assemble(tmp_path, f"{source}; movt r7,#0x0800"))
+    end = image.base + len(image.data)
+    low = value & 0xFFFE
+    target = 0x08000000 | low
+    refs = create_isa("cortex_m3").iter_address_references(image, image.base, end, {value & ~1, low, target})
+    assert sorted(refs) == sorted({(image.base, value & ~1), (image.base, target), (end - 4, target)})
+
+
+@pytest.mark.parametrize("source", [
+    "cmp.n r7,#129", "orrs.w r7,r0,#129", ".hword 0xf05f,0x8781",  # Branch encoding.
+    ".hword 0xf05f,0x0f81", ".hword 0xf05f,0x0d81",  # PC and SP.
+    ".hword 0xf05f,0x1700",  # Invalid repeated zero.
+])
+def test_thumb_non_movs_does_not_supply_a_low_half(tmp_path, source):
+    image = Image(assemble(tmp_path, f"{source}; movt r7,#0x0800"))
+    end = image.base + len(image.data)
+    refs = create_isa("cortex_m3").iter_address_references(image, image.base, end, {0x08000000, 0x08000080})
+    assert not list(refs)
+
+
 @pytest.mark.parametrize(("pair", "extra", "keep"), [
     ("movw r3,#0x6d00; movt r3,#0x217b", "", False),
     ("movw r3,#0x6d01; movt r3,#0x217b", "", False),
@@ -328,6 +377,7 @@ def test_thumb_address_references_survive_split_reads_and_repeated_immediates(tm
     ("movw r3,#0x6d00; movt r3,#0x217b", ".word 0x08000005", True),
     ("movw r3,#0x6d00; movt r3,#0x217b", "adr.w r0,pair+4", True),
     ("movw r3,#0x6d00; movt r3,#0x217b", "movw r0,#5; movt r0,#0x800", True),
+    ("movw r3,#0x6d00; movt r3,#0x217b", "movs r0,#5; movt r0,#0x800", True),
 ])
 def test_thumb_movt_requires_a_unique_low_half(tmp_path, pair, extra, keep):
     # Mixing the heap limit and a table pointer keeps an unrelated spare.

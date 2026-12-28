@@ -60,6 +60,30 @@ def test_thumb_shared_outline_has_fixed_calls_and_returns(tmp_path, reachable):
     assert all(uplifter.function_map[Address.absolute(start)].length == len(site) for start in starts)
 
 
+@pytest.mark.parametrize(("source", "base", "accepted"), [
+    ("movs r2,#0x81; movt r2,#0x0800", 0x08000080, True),  # Entry stays fixed.
+    ("movs r2,#0x83; movt r2,#0x0800", 0x08000080, False),
+    ("movs r2,#0x83; movt r2,#0x0801", 0x08000080, True),
+    ("movs.w r2,#0x00830083; movt r2,#0x0800", 0x08000080, False),
+    ("movs.w r2,#0x00830083", 0x00830080, False),
+    ("movs.w r2,#0x00830083", 0x08000080, True),
+])
+def test_thumb_movs_interior_blocks_outlining(tmp_path, source, base, accepted):
+    site = assemble(tmp_path, f"""
+        push {{r4,lr}}
+        {BODY}
+        {source}
+        pop {{r4,pc}}
+    """)
+    image = Image(site, base)
+    up = Uplifter("cortex_m3", image)
+    function = Function("site", 0, image.base, len(site))
+    up.uplift_function(function, require_terminator=True)
+    block, = function.basic_blocks
+    assert up.isa.can_outline_region(function, block, block.instructions, 1, 8) is accepted
+    assert up.isa.tail_context(function) is accepted
+
+
 @pytest.mark.parametrize(("suffix", "accepted"), [
     ("bx lr", False),
     ("pop {r4,pc}", True),
