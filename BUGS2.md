@@ -56,8 +56,8 @@ known header macros and warns with `-Wghidra-label-name`.
 **WONTFIX** · #20 (direct branch), #43 (skipped raw extent), #69 (x86-64 PIE
 mapping boundary), #76 (AArch64 call movement), #92 (forced x86 hook),
 #102 (x86-32 call/pop), #115 (joined Ghidra ranges),
-#121 (external helper thunk), #159 (GCC response files) and #175 (old-style C
-definition).
+#121 (external helper thunk), #159 (GCC response files), #175 (old-style C
+definition) and #183 (CR-only event streams).
 
 Next, fix **#13** (Intel prefixed transfers).
 
@@ -116,7 +116,7 @@ first, then weighs the evidence for each affected target.
 | --- | --- | --- |
 | 31 | #175 old-style C definition · WONTFIX | GCC rejects the leftover marker. A prototype-style definition avoids the discovery failure. |
 | 32 | #33 RIP-relative matching | The high-base example loses 24 bytes of savings. The missed match leaves the code intact. |
-| 33 | #183 CR-only event streams | The trial gateway loses usage and cost for bare CR delimiters. It forwards the response unchanged. |
+| 33 | #183 CR-only event streams · WONTFIX | The trial gateway loses usage and cost for bare CR delimiters. It forwards the response unchanged. |
 
 ### Additional evidence from prioritization
 
@@ -331,7 +331,7 @@ The C parser skips a function definition containing an old-style parameter decla
 
 Using GCC and the existing declaration `extern int work(int);`, the parent discovered and compiled `int @work(x) int x; { return x + 1; }`. On #175 and main, discovery returned no hooks and GCC rejected the unrewritten marker as a stray `@`. The probe used the compiler API.
 
-### #183 · `b1b570e` · The gateway drops usage in CR-delimited event streams
+### #183 · WONTFIX · `b1b570e` · The gateway drops usage in CR-delimited event streams
 
 The gateway accumulates `data:` lines and records an event only on a blank LF or CRLF line. It misses streams whose line endings are bare CR (`usability_testing/gateway.py:85–93`).
 
