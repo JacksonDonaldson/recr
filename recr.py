@@ -72,7 +72,7 @@ from recompiler.target import PPC_MACHINES, Target, X86_MACHINES
 from uplifter import FunctionExtentError, FunctionFallthroughError, Uplifter
 
 
-__version__ = "12"
+__version__ = "13"
 
 IGNORING_THUNK_FUNCTION = "ignoring-thunk-function"
 GHIDRA_LABEL_NAME = "ghidra-label-name"
