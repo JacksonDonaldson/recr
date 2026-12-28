@@ -1,16 +1,20 @@
 """Exercise PE mapping and loader metadata without requiring a cross compiler."""
 
+from __future__ import annotations
+
 import json
 from pathlib import Path
 from struct import pack_into, unpack_from
 
 import pytest
+import unicorn
+from unicorn.x86_const import UC_X86_REG_EAX, UC_X86_REG_RIP, UC_X86_REG_RSP
 import yaml
 
 import codezip
 from binary.binary import Binary
 from binary.pe import PE
-from ir import Function
+from ir import Address, Function, Reference
 from parsers.base import ParseResult
 from recr import HookError, _hook, _trampoline_at, main
 from recompiler.exports import read_exports
@@ -134,6 +138,40 @@ def test_inspect_preferred_addresses(tmp_path: Path, pe_bytes: bytearray, capsys
     assert binary.read_bytes() == pe_bytes
 
 
+def test_recr_pe_rva_into_hook_window(tmp_path: Path, pe_bytes: bytearray, capsys) -> None:
+    binary = write_image(tmp_path, pe_bytes)
+    xml = tmp_path / "program.xml"
+    xml.write_text("""<PROGRAM IMAGE_BASE="100000">
+      <PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default:windows" />
+      <FUNCTIONS>
+        <FUNCTION NAME="target" ENTRY_POINT="101050">
+          <ADDRESS_RANGE START="101050" END="101055" />
+          <TYPEINFO_CMT>int target(void)</TYPEINFO_CMT>
+        </FUNCTION>
+      </FUNCTIONS>
+    </PROGRAM>""")
+    for rva in (0x1050, 0x1051):
+        pack_into("<I", pe_bytes, 0x513, rva)
+        binary.write_bytes(pe_bytes)
+        assert main(["--inspect", str(binary), str(xml), "target", "--json"]) == 0
+        entry, = json.loads(capsys.readouterr().out)["entries"]
+        if rva == 0x1050:
+            assert entry["hook"] == "@"
+        else:
+            assert entry["hook"] == "@@"
+            assert entry["normal_error"]["reason"] == "possible-entry-pointer"
+
+    source = tmp_path / "hook.re.c"
+    source.write_text("int @target(void) { return 7; }")
+    output, receipt = tmp_path / "out.exe", tmp_path / "receipt.yaml"
+    output.write_bytes(b"old binary")
+    receipt.write_bytes(b"old receipt")
+    # Only preprocessing runs before the entry check.
+    assert main([str(binary), str(xml), str(source), "--cc", "gcc", "-o", str(output), "-r", str(receipt)]) == 1
+    assert "possible pointer from 0x140002113 into its entry window at 0x140001051" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == (b"old binary", b"old receipt")
+
+
 def test_pe_rebase_noreturn(tmp_path: Path, pe_bytes: bytearray) -> None:
     image = PE(write_image(tmp_path, pe_bytes))
     parsed = ParseResult("x86_64", image_base=0x100000, noreturn_entries=frozenset({0x101020}))
@@ -170,6 +208,32 @@ def test_pe_mapping_read_write_and_overlay(tmp_path: Path, pe_bytes: bytearray) 
     image.write_to_disk(output)
     assert output.read_bytes()[0x9fe:] == b"BCoverlay!!"
     assert original.read_bytes() == pe_bytes
+
+
+def test_pe_rva_readings(tmp_path: Path, pe_bytes: bytearray, x86_64_isa) -> None:
+    # Fixed-base image with an unsigned RVA and no loader directories.
+    base, rva = 0x400000, 0x80001050
+    pack_into("<I", pe_bytes, OPTIONAL + 16, 0x80001000)
+    pack_into("<Q", pe_bytes, OPTIONAL + 24, base)
+    pack_into("<I", pe_bytes, OPTIONAL + 56, 0x80002000)
+    pack_into("<H", pe_bytes, OPTIONAL + 70, 0)
+    pack_into("<I", pe_bytes, OPTIONAL + 108, 0)
+    pack_into("<I", pe_bytes, SECTIONS + 12, 0x80001000)
+    pack_into("<II", pe_bytes, 0x5f8, rva, rva)
+    image = PE(write_image(tmp_path, pe_bytes))
+    assert not image.position_independent
+    readings = {Address.absolute(rva), Address.absolute(base + rva)}
+    assert x86_64_isa.try_interpret_as_pointer(image, base + 0x21f8) == readings | {
+        Address.absolute((rva << 32) | rva),
+    }
+    assert x86_64_isa.try_interpret_as_pointer(image, base + 0x21fc) == readings
+    assert not x86_64_isa.try_interpret_as_pointer(image, base + 0x21fd)
+    for value in (0, image.image_size - 1, image.image_size):
+        image.write(base + 0x21fc, value.to_bytes(4, "little"))
+        expected = {Address.absolute(value)}
+        if value == image.image_size - 1:
+            expected.add(Address.absolute(base + value))
+        assert x86_64_isa.try_interpret_as_pointer(image, base + 0x21fc) == expected
 
 
 @pytest.mark.parametrize(("offset", "fmt", "value", "message"), [
@@ -213,6 +277,61 @@ def test_codezip_protects_windows_loader_entries(tmp_path: Path, pe_bytes: bytea
     assert output.read_bytes() == expected
 
 
+def _run_pe_entry(path: Path) -> int:
+    image = PE(path)
+    cpu = unicorn.Uc(unicorn.UC_ARCH_X86, unicorn.UC_MODE_64)
+    cpu.mem_map(BASE, image.image_size)
+    for address, size in image.mapped_ranges():
+        cpu.mem_write(address, image.read(address, size))
+    stack = BASE + image.image_size - 8
+    cpu.mem_write(stack, BASE.to_bytes(8, "little"))
+    cpu.reg_write(UC_X86_REG_RSP, stack)
+    cpu.emu_start(BASE + image.entry_rva, BASE, count=10)
+    assert cpu.reg_read(UC_X86_REG_RIP) == BASE
+    return cpu.reg_read(UC_X86_REG_EAX)
+
+
+@pytest.mark.parametrize("delta", [0, 1], ids=["entry", "interior"])
+@pytest.mark.parametrize("slot,offset", [(0x3011, 0x811), (0x21fc, 0x5fc)], ids=["unaligned", "last-word"])
+def test_codezip_preserves_pe_rva_target(
+    tmp_path: Path, pe_bytes: bytearray, delta: int, slot: int, offset: int,
+) -> None:
+    # The caller is absent from the export. Load the DWORD, add __ImageBase and jump.
+    pack_into("<I", pe_bytes, OPTIONAL + 16, 0x1100)
+    pe_bytes[0x300:0x312] = (
+        b"\x48\x8d\x0d" + (-0x1107).to_bytes(4, "little", signed=True)
+        + b"\x8b\x05" + (slot - 0x110d).to_bytes(4, "little")
+        + b"\x48\x01\xc8\xff\xe0"
+    )
+    target = 0x1050 + delta
+    pack_into("<I", pe_bytes, offset, target)
+    pe_bytes[0x250 + delta:0x256 + delta] = bytes.fromhex("b8 2a 00 00 00 c3")
+    original = write_image(tmp_path, pe_bytes)
+    export = tmp_path / "input.yaml"
+    export.write_text(yaml.safe_dump({"isa": "x86_64", "functions": {
+        "live": dict(start_address=BASE + 0x1050, length=6 + delta, file_offset=-1),
+        "dead": dict(start_address=BASE + 0x1070, length=6, file_offset=-1),
+    }}))
+    output, receipt = tmp_path / "output.exe", tmp_path / "receipt.yaml"
+    assert _run_pe_entry(original) == 42
+    assert codezip.main([str(original), str(export), "-o", str(output), "-r", str(receipt)]) == 0
+    assert _run_pe_entry(output) == 42
+    expected = bytearray(pe_bytes)
+    expected[0x270:0x276] = b"\xff" * 6
+    assert output.read_bytes() == expected
+    assert yaml.safe_load(receipt.read_text()) == {
+        "freed": [{"address": BASE + 0x1070, "length": 6, "permissions": "rx"}],
+    }
+
+    image = PE(original)
+    assert not image.loader_metadata.protects(BASE + 0x1050, BASE + 0x1057)
+    lifter = Uplifter("x86_64", image)
+    live = Function("live", -1, BASE + 0x1050, 6 + delta)
+    lifter.uplift_function(live)
+    lifter.build_xrefs(include_interior=True, include_interior_pointers=True)
+    assert live.incoming_references == [Reference(Address.absolute(BASE + slot), Address.absolute(BASE + target))]
+
+
 def test_codezip_outline_report_pe(tmp_path: Path, pe_bytes: bytearray, capsys) -> None:
     original = write_image(tmp_path, pe_bytes)
     export = tmp_path / "input.yaml"
@@ -231,13 +350,15 @@ def test_codezip_runtime_range_boundary(tmp_path: Path, pe_bytes: bytearray, cap
         "candidate": dict(start_address=address, length=6, file_offset=-1),
     }}))
     args = [str(original), str(export), "-o", str(output), "-r", str(receipt)]
-    for end in (0x1070, 0x1071):
+    # A separate slot can name the very same address as the exclusive end.
+    for end, slot in ((0x1070, 0), (0x1070, 0x1070), (0x1071, 0)):
         pack_into("<II", pe_bytes, 0x440, 0x106f, end)
+        pack_into("<I", pe_bytes, 0x510, slot)
         original.write_bytes(pe_bytes)
         assert codezip.main(args) == 0
         expected = bytearray(pe_bytes)
         freed = []
-        if end == 0x1070:
+        if end == 0x1070 and not slot:
             expected[0x270:0x276] = b"\xff" * 6
             freed.append({"address": address, "length": 6, "permissions": "rx"})
         assert output.read_bytes() == expected

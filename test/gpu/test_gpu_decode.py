@@ -10,6 +10,7 @@ from itertools import chain
 from pathlib import Path
 from random import Random
 import shlex
+from struct import pack_into
 import subprocess
 from threading import Event
 
@@ -20,6 +21,7 @@ import cache
 import gpu
 import recr
 from binary.binary import Binary
+from binary.pe import PE
 from binary.raw import RawBinary, Region
 from ir import Address, AddressKind, BasicBlock, Function, Instruction, InstructionType, StateSpace, StateSpaceKind
 from isa import create_isa
@@ -27,6 +29,7 @@ from isa.isa import ISA
 from isa.x86_64 import X86_64ISA
 from optimizers import outliner
 from test.aarch64_toolchain import build as build_a64, section as section_a64
+from test.binary.test_pe import OPTIONAL, pe_bytes, write_image
 from test.isa.test_aarch64 import STATE_CASES as A64_STATE_CASES
 from test.isa.test_cortex_m3 import assemble as assemble_thumb
 from test.optimizers.test_aarch64_outliner import BODY as A64_OUTLINE_BODY
@@ -148,6 +151,35 @@ def test_high_virtual_address_uses_cpu_pointer_scan(gpu_backend: str) -> None:
     binary = _ImageBinary(target.to_bytes(8, "little") + b"\xc3", base)
     isa = X86_64ISA()
     assert list(isa.iter_pointer_references(binary, base, base + 9, {target})) == [(base, target)]
+
+
+def test_pe_rva_pointer_scan(
+    gpu_backend: str, tmp_path: Path, pe_bytes: bytearray, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The first slot repeats a runtime function's exclusive end. The full
+    # pointer in the next slot also encodes its own RVA in the low word.
+    base = 1 << 32
+    pack_into("<Q", pe_bytes, OPTIONAL + 24, base)
+    pack_into("<IQII", pe_bytes, 0x5ec, 0x1016, base + 0x1060, 0x1050, 0x1051)
+    image = PE(write_image(tmp_path, pe_bytes))
+    isa = X86_64ISA()
+    start, end = base + 0x2040, base + 0x2200
+    targets = {base + rva for rva in (0x1016, 0x1050, 0x1051, 0x1060)}
+    expected = [
+        (base + 0x21ec, base + 0x1016), (base + 0x21f0, base + 0x1060),
+        (base + 0x21f8, base + 0x1050), (base + 0x21fc, base + 0x1051),
+    ]
+    with gpu.require_backend(gpu_backend):
+        assert list(isa.iter_pointer_references(image, start, end, targets)) == expected
+        assert list(isa.iter_pointer_references(image, end - 4, end, targets | {0x1051})) == [
+            (end - 4, 0x1051), (end - 4, base + 0x1051),
+        ]
+
+    def fail(*args, **kwargs):
+        raise gpu.BackendError("simulated pointer scan failure")
+
+    monkeypatch.setattr(gpu.Device, "scan_pointers", fail)
+    assert list(isa.iter_pointer_references(image, start, end, targets)) == expected
 
 
 @pytest.mark.parametrize("mode", ["x86_64", "riscv64", "cortex_m3", "aarch64"])

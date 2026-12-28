@@ -339,6 +339,10 @@ ISA contract:
         target byte order at offset, and returns every Address that could be read.  A
         width whose read would cross unmapped memory is omitted, so an offset
         near the end of a mapped range can still yield a 32-bit address.
+        On AMD64 PE, a nonzero unsigned 32-bit value below SizeOfImage
+        also yields the preferred image base plus that RVA. The exclusive
+        EndAddress field of a validated RUNTIME_FUNCTION records a bound
+        and does not add an RVA reading.
 
         decode_flows returns the address, length, type, and flows_to of the
         instruction at address without computing modifies or depends_on.  Those

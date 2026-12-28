@@ -478,7 +478,10 @@ IAT slot can serve as hooks.
 
 Recr installs unwind records and adds base relocations for linked
 absolute pointers in relocatable images. Compaction protects loader and
-unwind ranges. PE outlining is disabled. Each COFF section and rebuilt
+unwind ranges. Pointer scans also check 32-bit offsets from the image base
+(RVAs). An unrelated value that matches a code RVA can keep a function
+live or block an ordinary `@` hook if it points inside the entry window.
+PE outlining is disabled. Each COFF section and rebuilt
 table needs contiguous space with appropriate permissions.
 
 For CFG images, use Windows-targeted Clang and the MinGW-w64 linker.

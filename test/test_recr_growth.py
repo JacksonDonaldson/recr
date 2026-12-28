@@ -34,8 +34,10 @@ def small_image(request, tmp_path: Path):
         int main(void) { return transform(5); }
     """)
     cc = "x86_64-w64-mingw32-gcc" if pe else "gcc"
-    subprocess.run([cc, *([] if pe else ["-pie" if kind == "pie" else "-no-pie"]),
-                    str(code), "-o", str(binary)], check=True)
+    # MinGW's CRT debug records can contain offsets that match RVAs
+    # inside transform's entry window. Keep the COFF symbols for nm.
+    flags = ["-Wl,--strip-debug"] if pe else ["-pie" if kind == "pie" else "-no-pie"]
+    subprocess.run([cc, *flags, str(code), "-o", str(binary)], check=True)
     if pe:
         symbols = subprocess.check_output(["x86_64-w64-mingw32-nm", binary], text=True)
         entry, = [int(row.split()[0], 16) for row in symbols.splitlines() if row.endswith(" T transform")]

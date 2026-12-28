@@ -289,6 +289,20 @@ class PE(Binary):
         return entries
 
     @cached_property
+    def _runtime_end_fields(self) -> range:
+        # The second DWORD of each validated RUNTIME_FUNCTION is an
+        # exclusive bound. It can coincide with the next function's entry.
+        start = self.image_base + self.directory(EXCEPTION)[0] + 4
+        stride = RUNTIME_FUNCTION.size
+        return range(start, start + len(self.runtime_functions) * stride, stride)
+
+    def rva_pointer(self, source: int, value: int) -> int | None:
+        """Resolve a possible image-relative pointer at its preferred address."""
+        if 0 < value < self.image_size and source not in self._runtime_end_fields:
+            return self.image_base + value
+        return None
+
+    @cached_property
     def base_relocations(self) -> dict[int, int]:
         data = self._directory_data(RELOC)
         relocations = {}

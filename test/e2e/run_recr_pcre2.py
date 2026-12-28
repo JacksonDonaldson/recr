@@ -183,9 +183,13 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
         else:
             link = (["-Wl,--disable-dynamicbase,--disable-reloc-section"] if arch == "pe-x86_64"
                     else ["-Wl,--dynamicbase"])
-        # Put spare code beyond the CRT's densely referenced address range.
+        # Keep both sets of spare functions away from common immediates
+        # and displacements that also look like RVAs into their bodies.
         image_base = 0x185000000 if arch in PE_DLLS else 0x140000000
-        link += [f"-Wl,--section-start,.recrx={image_base + 0x9350000:#x}"]
+        link += [
+            f"-Wl,--section-start,.recrx={image_base + 0x5555000:#x}",
+            f"-Wl,--section-start,.recrw={image_base + 0x555a000:#x}",
+        ]
         if arch == PE_CFG:
             link.append(str(HERE / "recr_pcre2_pe_cfg.S"))
     elif arm:

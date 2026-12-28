@@ -408,6 +408,13 @@ class X86ISA(ISA):
             return
 
         entries = frozenset(targets)
+        if isinstance(binary, PE):
+            # The device compares raw words. Include both encodings, then
+            # resolve hits with the same rules as the scalar scan.
+            entries = entries.union(
+                target - binary.image_base for target in targets
+                if 0 < target - binary.image_base < binary.image_size
+            )
         position = start
         while position < end:
             count = min(self._RANGE_CHUNK, end - position)
@@ -415,9 +422,17 @@ class X86ISA(ISA):
                 references = device.scan_pointers(position, count, entries, pointer_size=self.pointer_size)
             except gpu.BackendError as exc:
                 gpu.fail_on_fallback(exc)
-                yield from super().iter_pointer_references(binary, position, position + count, entries)
+                yield from super().iter_pointer_references(binary, position, position + count, targets)
             else:
-                yield from sorted(references)
+                if isinstance(binary, PE):
+                    yield from sorted({
+                        (source, target)
+                        for source, value in references
+                        for target in (value, binary.rva_pointer(source, value))
+                        if target is not None and target in targets
+                    })
+                else:
+                    yield from sorted(references)
             position += count
 
     def iter_address_references(
@@ -1502,7 +1517,7 @@ class X86ISA(ISA):
     def try_interpret_as_pointer(
         self, binary: "Binary", offset: int
     ) -> set[Address]:
-        """Return 64-bit and 32-bit little-endian readings at ``offset``.
+        """Return little-endian pointer readings, including possible PE RVAs.
 
         Each width is read independently so a 32-bit value near the end of a
         mapped range is still recovered when a full pointer-sized read would
@@ -1517,27 +1532,20 @@ class X86ISA(ISA):
         except ValueError:
             data = None
         if data is not None and len(data) == self.pointer_size:
-            pointers.add(
-                Address.absolute(int.from_bytes(data, "little", signed=False))
-            )
-            # The 32-bit reading is the low half of the same bytes.
-            pointers.add(
-                Address.absolute(
-                    int.from_bytes(data[:4], "little", signed=False)
-                )
-            )
-            return pointers
-
-        # A pointer-sized read that crosses unmapped memory is unreadable, but
-        # the 32-bit value may still fit.
-        try:
-            data = binary.read(offset, 4)
-        except ValueError:
-            return pointers
-        if len(data) == 4:
-            pointers.add(
-                Address.absolute(int.from_bytes(data, "little", signed=False))
-            )
+            pointers.add(Address.absolute(int.from_bytes(data, "little")))
+        else:
+            try:
+                data = binary.read(offset, 4)
+            except ValueError:
+                return pointers
+            if len(data) != 4:
+                return pointers
+        word = int.from_bytes(data[:4], "little")
+        pointers.add(Address.absolute(word))
+        if isinstance(binary, PE):
+            target = binary.rva_pointer(offset, word)
+            if target is not None:
+                pointers.add(Address.absolute(target))
         return pointers
 
     def call_instruction_length(self) -> int:
