@@ -156,7 +156,11 @@ class Exports:
                     reason = f"cannot decode the first instruction. {exc}"
                 else:
                     if entry + length > end:
-                        reason = f"first instruction extends past the entry range ending at {end:#x}"
+                        reason = (
+                            f"The first instruction extends past the entry range ({entry:#x} through {end - 1:#x}). "
+                            f"It needs {length} bytes, but the range contains only {end - entry}. "
+                            "Check the function boundaries in Ghidra against the input binary."
+                        )
             if reason:
                 self.split_import_errors[entry] = (
                     f"cannot import split function {split.function.name!r} at {entry:#x}. {reason}"
@@ -209,7 +213,7 @@ class Exports:
         if not self.split_import_errors:
             return
         for name, values in self.addresses.items():
-            if len(values) == 1 and self._split_import_error(next(iter(values))):
+            if len(values) == 1 and self.split_import_error(next(iter(values))):
                 self.declarations.pop(name, None)
 
     def import_path(self, entry: int) -> Iterator[int]:
@@ -222,7 +226,7 @@ class Exports:
             seen.add(entry)
             entry = self.thunk_edges[entry]
 
-    def _split_import_error(self, entry: int) -> str | None:
+    def split_import_error(self, entry: int) -> str | None:
         for address in self.import_path(entry):
             if address in self.split_import_errors:
                 return self.split_import_errors[address]
@@ -237,7 +241,7 @@ class Exports:
         if len(values) != 1:
             raise ValueError(self._address_error(name, values))
         entry, = values
-        if error := self._split_import_error(entry):
+        if error := self.split_import_error(entry):
             raise ValueError(error)
         return entry
 
@@ -255,7 +259,7 @@ class Exports:
         if len(values) != 1:
             return self._address_error(name, values)
         address, = values
-        if error := self._split_import_error(address):
+        if error := self.split_import_error(address):
             return error
         if name in self.skipped_data_labels:
             return self.skipped_data_labels[name]

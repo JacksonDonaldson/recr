@@ -1092,6 +1092,12 @@ Unsupported signatures still fail. A raw manifest used alone still needs
 its own hook declarations. Recr does not copy ordinary `extern`
 declarations from the source into the template.
 
+For a split function, the entry range must contain the entire first
+instruction. Recr checks this even when you supply an `@` or `@@` hook,
+including for each function in a saved thunk chain. If the instruction
+crosses the range boundary, check the function body in Ghidra against
+the binary, save any corrections and refresh your XML or snapshot.
+
 Template generation reads the source without running the C preprocessor.
 Write each marked prototype separately and use `(void)` for no parameters.
 Recr uses the first usable declaration of each inferred hook, even if a

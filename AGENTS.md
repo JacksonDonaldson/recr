@@ -274,8 +274,10 @@ Run the listed end-to-end targets with `make -C test <target>`.
   only when the export file or Ghidra project exists.
 - `recr --template` preserves import declaration order with or without name
   or glob filters. A `.re.c` file before the filters supplies missing Ghidra hook
-  prototypes. Unmatched filters are reported together. Templates, plans and
-  builds explain invalid split entries and list ambiguous addresses.
+  prototypes. Unmatched filters are reported together. Templates check split
+  entries even when a hook file supplies the prototype, including entries
+  along saved thunk chains. Templates, plans and builds explain invalid
+  split entries and list ambiguous addresses.
   `--requirements` measures compiled sections and trampolines before
   placement. `--plan` checks actual placement. Both report resolved hooks
   as JSON without writing build outputs. See `recr --docs raw-arm` for

@@ -1252,7 +1252,11 @@ def _write_template(args: argparse.Namespace, exports: Exports, diagnostics: Dia
         if name not in selected:
             continue
         if name in hooks:
-            function, _ = _select_hook_function(name, exports, diagnostics, template=True)
+            function, ignored = _select_hook_function(name, exports, diagnostics, template=True)
+            # Several saved thunks can resolve to one hook body. Check each path to it.
+            for candidate in exports.functions[name]:
+                if candidate is not ignored and (error := exports.split_import_error(candidate.start_address)):
+                    raise ValueError(f"cannot generate a declaration for hook {name!r}.\n  {error}")
             declaration = _hook_declaration(
                 name, function, exports, diagnostics,
                 manifest=manifest, saved=args.saved is not None,

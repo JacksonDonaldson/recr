@@ -28,8 +28,8 @@ reproduction went. Frequency in real builds is unknown.
 
 **Addressed since the review** · #15, #20 (signed immediate), #23, #30, #36,
 both #37 findings, #67, #71, #74, #78, #91, #99, #112, #121 (saved data label),
-#139 and #140. The x86-64 outliner now keeps x87 instructions at their original
-addresses when executable code
+#131, #139 and #140. The x86-64 outliner now keeps x87 instructions at their
+original addresses when executable code
 contains FXSAVE, FXSAVE64, FNSAVE or FSAVE. The x86-64 pointer scan now
 checks both zero-extended and sign-extended 32-bit values.
 Codezip and recr now warn about overlapping ELF file
@@ -54,6 +54,7 @@ Recr skips declarations for saved data labels that match C keywords or
 known header macros and warns with `-Wghidra-label-name`.
 Recr accepts explicit A32 `BLX` calls with `R_ARM_CALL` and selects `BL` or
 `BLX` according to the destination's instruction state.
+Recr checks split imports in templates even when a hook source file is supplied.
 
 **WONTFIX** · #20 (direct branch), #43 (skipped raw extent), #69 (x86-64 PIE
 mapping boundary), #76 (AArch64 call movement), #92 (forced x86 hook),

@@ -650,17 +650,28 @@ def test_saved_split_import(program, tmp_path: Path, capsys, committed: bool) ->
     assert subprocess.run([tmp_path / "out"], timeout=5).returncode == 27
 
 
-@pytest.mark.parametrize("key", [2, 3])
-def test_saved_split_thunk_import(program, tmp_path: Path, capsys, key: int) -> None:
+@pytest.mark.parametrize(("key", "name"), [(2, "alias"), (3, "alias"), (2, "body")])
+def test_saved_split_thunk_import(program, tmp_path: Path, capsys, key: int, name: str) -> None:
+    if name == "body":
+        # The valid body and a same-named split thunk both select the same hook target.
+        program.symbols[2]["Name"] = "body"
     cold = program.alias - 5
     program.ranges[(1 << 60) + cold] = {"To": (1 << 60) + cold + 4, "Value": key}
     source = "extern int alias(void); int @other(void) { return alias(); }"
     assert _build(tmp_path, source, "-Werror=ghidra-noncontiguous-function") == 0
+    hook, header = tmp_path / "template.re.c", tmp_path / "api.h"
+    hook.write_text(f"int @@{name}(void) {{ return 2; }}")
+    template = ["--template", str(tmp_path / "input"), "input@saved.gpr", str(hook), f"{name}*", "-o", str(header)]
+    assert recr.main(template) == 0
+    assert f"extern int {name}(void);" in header.read_text()
     # Truncate the intermediate JMP or terminal MOV by one byte.
     start, size = (program.middle, 2) if key == 2 else (program.body, 5)
     program.ranges[(1 << 60) + start]["To"] = (1 << 60) + start + size - 2
     assert _build(tmp_path, source) == 1
     assert "first instruction extends past" in capsys.readouterr().err
+    assert recr.main(template) == 1
+    message = capsys.readouterr().err
+    assert f"hook {name!r}" in message and f"at {start:#x}" in message and "first instruction extends past" in message
 
 
 @pytest.mark.parametrize(("target", "message"), [(1, "circular"), (6, "missing Ghidra thunk target")])

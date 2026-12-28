@@ -237,6 +237,51 @@ def test_invalid_split_import(tmp_path: Path, capsys, options: dict, detail: str
         assert all(p.read_bytes() == b"previous" for p in (output, receipt, header))
 
 
+@pytest.mark.parametrize("marker", ["@", "@@"])
+@pytest.mark.parametrize("committed", [True, False])
+def test_template_split_hook_entry(tmp_path: Path, capsys, marker: str, committed: bool) -> None:
+    manifest, xml, source = _raw(tmp_path, end=0x1044)
+    tree = ET.parse(xml)
+    helper = tree.find("FUNCTIONS/FUNCTION[@NAME='app::helper']")
+    if not committed:
+        helper.remove(helper.find("TYPEINFO_CMT"))
+        tree.write(xml)
+    source.write_text(f"int {marker}helper(void) {{ return 2; }}")
+    header = tmp_path / "api.h"
+    args = ["--template", str(manifest), str(xml), str(source), "-o", str(header)]
+    # The five-byte MOV fits exactly, even though the return is outside this range.
+    assert main([*args, "helper"]) == 0
+    assert "extern int helper(void);" in header.read_text()
+    assert ("-Wmissing-prototype" in capsys.readouterr().err) == (not committed)
+
+    helper.findall("ADDRESS_RANGE")[1].set("END", "1043")
+    tree.write(xml)
+    assert main([*args, "caller"]) == 0
+    previous = header.read_bytes()
+    assert b"helper" not in previous
+    for filters in (["helper"], []):
+        assert main([*args, *filters]) == 1
+        message = capsys.readouterr().err
+        assert "cannot import split function 'app::helper' at 0x1040" in message
+        assert "first instruction extends past" in message and "0x1043" in message
+        assert "5 bytes" in message and "only 4" in message
+        assert "Ghidra" in message and "-Wmissing-prototype" not in message
+        assert header.read_bytes() == previous
+
+
+def test_template_ignores_rejected_shorter_duplicate(tmp_path: Path) -> None:
+    manifest, xml, source = _raw(tmp_path, first_end=0x1010, end=0x1043)
+    tree = ET.parse(xml)
+    longer = tree.find("FUNCTIONS/FUNCTION[@NAME='caller']")
+    longer.set("NAME", "lib::helper")
+    longer.find("TYPEINFO_CMT").text = "void helper(void)"
+    tree.write(xml)
+    source.write_text("void @helper(void) {}")
+    header = tmp_path / "api.h"
+    assert main(["--template", str(manifest), str(xml), str(source), "helper", "-o", str(header)]) == 0
+    assert "extern void helper(void);" in header.read_text()
+
+
 def test_inspect_invalid_split_without_prototype(tmp_path: Path, capsys) -> None:
     manifest, xml, _ = _raw(tmp_path, entry=0x1041)
     xml.write_text(xml.read_text().replace("<TYPEINFO_CMT>int helper(void)</TYPEINFO_CMT>", ""))
