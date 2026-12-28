@@ -10,6 +10,7 @@ enum { MAX_VALUES = 128, REGISTERS = 32 };
 
 typedef enum {
     NONE, KILL, PC, CALL, STOP, JUMP, ADDRESS, LOAD, ADD, SUB, SHIFT, SRLI, XOR, OR, AND,
+    SHADD, SHADD_UW,
 } Kind;
 
 typedef struct {
@@ -79,6 +80,8 @@ static Operation decode_standard(uint32_t word, unsigned xlen)
                            signed_field(word & UINT32_C(0xfffff000), 32), false};
     case 0x13: case 0x1b: {
         bool word_result = opcode == 0x1b;
+        if (xlen == 64 && word_result && funct3 == 1 && word >> 26 == 2)
+            return (Operation){SHADD_UW, rd, rs1, 0, (word >> 20) & 63, false};
         if (funct3 == 0)
             return (Operation){ADD, rd, rs1, 0, low, word_result};
         if ((funct3 == 1 || funct3 == 5) && word >> (word_result || xlen == 32 ? 25 : 26) == 0) {
@@ -95,6 +98,11 @@ static Operation decode_standard(uint32_t word, unsigned xlen)
         return (Operation){.kind = KILL, .rd = rd};
     }
     case 0x33: case 0x3b:
+        if (word >> 25 == 16 && (funct3 == 2 || funct3 == 4 || funct3 == 6)
+            && (opcode == 0x33 || xlen == 64))
+            return (Operation){opcode == 0x33 ? SHADD : SHADD_UW, rd, rs1, rs2, funct3 / 2, false};
+        if (xlen == 64 && opcode == 0x3b && word >> 25 == 4 && funct3 == 0)
+            return (Operation){SHADD_UW, rd, rs1, rs2, 0, false};
         if (funct3 == 0 && (word >> 25 == 0 || word >> 25 == 0x20))
             return (Operation){word >> 25 ? SUB : ADD, rd, rs1, rs2, 0, opcode == 0x3b};
         return (Operation){.kind = KILL, .rd = rd};
@@ -352,6 +360,8 @@ static bool apply(Operation op, const Registers *state, const Values *gp,
             case ADD: value = lhs + rhs + op.immediate; break;
             case SUB: value = lhs - rhs; break;
             case SHIFT: value = lhs << op.immediate; break;
+            case SHADD: value = (lhs << op.immediate) + rhs; break;
+            case SHADD_UW: value = ((lhs & UINT32_MAX) << op.immediate) + rhs; break;
             case SRLI: value = (op.word_result ? (uint32_t)lhs : lhs) >> op.immediate; break;
             case XOR: value = lhs ^ op.immediate; break;
             case OR: value = lhs | op.immediate; break;

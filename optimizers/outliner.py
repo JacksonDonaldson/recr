@@ -517,6 +517,10 @@ def relink_in_instructions(
             return result
 
         selected = [plan for plan in selected if plan is not failed]
+        if isinstance(isa, (RISCV32ISA, RISCV64ISA)) and failed.retained is not None:
+            retry = _retry_retained_tail(failed, layouts)
+            if retry is not None:
+                selected.append(retry)
         LOGGER.debug(
             "dropping outline match at %#x. Could not place its %d-byte shared block and return within reach of all %d call sites",
             failed.match.blocks[0].start_location.value,
@@ -540,6 +544,40 @@ def relink_in_instructions(
     result.basic_blocks_to_regenerate = []
     result.free_space = list(free_space)
     return result
+
+
+def _retry_retained_tail(
+    plan: _ReplacementPlan, layouts: dict[int, _FunctionLayout],
+) -> _ReplacementPlan | None:
+    """Retry a RISC-V ending whose retained copy moved during layout."""
+    tail = plan.match.tail
+    assert tail is not None and tail.retained is not None
+    if len(plan.replacements) < 2:
+        return None
+    # Drop the previous anchor. Each retry removes a site and goes
+    # through normal layout, branch reach and shared instruction checks.
+    sites = list(plan.replacements)
+    branches = list(tail.branches)
+    del branches[tail.retained]
+    blocks = tuple(site.original for site in sites)
+    for index, site in enumerate(sites):
+        layout = layouts[id(site.original.containing_function)]
+        start = site.replaced_first_address
+        moved = layout.old_to_new.get(start)
+        if moved is None or moved.address != start:
+            continue
+        del sites[index]
+        branches[index] = None
+        size = plan.match.common_length + tail.exit.length
+        savings = sum(size - branch.length for branch in branches if branch is not None)
+        source = blocks[0].instructions
+        body = source[-1 - len(plan.extracted_instructions):-1]
+        replacement = tail_merger.Tail(source[-1], index, tuple(branches))
+        match = replace(plan.match, blocks=blocks, common_instructions=tuple(body),
+                        estimated_savings=savings, tail=replacement)
+        return replace(plan, match=match, replacements=sites, retained=site.original,
+                       extracted_instructions=body)
+    return None
 
 
 def _potential_call_targets(plan: _ReplacementPlan, isa: ISA) -> tuple[tuple[int, int], ...] | None:

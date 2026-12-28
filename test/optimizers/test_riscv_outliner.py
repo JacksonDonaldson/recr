@@ -1078,3 +1078,47 @@ def test_relink_can_place_a_shared_target_across_address_wrap(tmp_path, xlen):
     assert result is not None and len(result.selected_matches) == 1
     for address in (low, high):
         assert uplifter.isa.decode_flows(image, address).flows_to[0] == Address.absolute(spare)
+
+
+@pytest.mark.parametrize("xlen,op", [(32, "sh1add"), (64, "sh1add"), (64, "sh1add.uw")])
+def test_zba_indirect_call_retains_callee_without_liveness_assumptions(tmp_path, xlen, op):
+    obj = assemble(tmp_path, xlen, f"""
+        .option norvc
+        lui t0,0x30
+        li t1,128
+        {op} t0,t1,t0
+        jalr ra,32(t0)
+        ret
+    """, "_zba")
+    path = tmp_path / "call.bin"
+    binutils("objcopy", "-O", "binary", "-j", ".text", str(obj), str(path))
+    image = RawBinary(path, [Region(0x2000, 0, 20, 5)])
+    image.riscv_march = f"rv{xlen}i_zba"
+    up = Uplifter(f"riscv{xlen}", image)
+    fn = Function("subject", 0, 0x2000, 20)
+    up.uplift_function(fn)
+    call = fn.basic_blocks[0].instructions[3]
+    assert list(call_targets.indirect_targets([fn], xlen)) == [(call, 0x30120)]
+    assert not list(call_targets.indirect_targets([fn], xlen, for_liveness=True))
+
+
+def test_zicfilp_outline_link_selection(fixture_builder):
+    image, up, functions = fixture_builder("""
+        subject: add a0,a0,a1
+        li t1,2
+        li t2,3
+        ret
+        subject_end:
+    """, ("subject",))
+    fn = functions["subject"]
+    block = fn.basic_blocks[0]
+    image.riscv_march = f"rv{up.isa.xlen}ic_zicfilp"
+    protected = Uplifter(up.isa.name, image).isa
+    for isa, mask in [(up.isa, (1 << 6) | (1 << 7)), (protected, 1 << 7)]:
+        assert isa.outline_link_mask(fn, block, block.instructions, 0, 1) == mask
+        assert isa.contiguous_outline_links(fn, block)(0, 1) == [mask]
+        assert isa.make_return_instruction(7)
+    with pytest.raises(ValueError):
+        protected.make_return_instruction(6)
+    with pytest.raises(ValueError):
+        protected.make_call_instruction(6)

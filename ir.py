@@ -74,7 +74,10 @@ class StateSpace:
     condition fields share CR. MIPS floating
     conditions share FCSR. MIPS FPR state covers the full 64-bit register.
     O32 scalar doubles cover an aligned pair. FR=1-only operations name
-    individual registers. CP0 and CP2 each use one shared state. On 32-bit ARM,
+    individual registers. CP0 and CP2 each use one shared state. RISC-V Q
+    uses 128-bit FP state, Zfinx uses integer state and RV32 pairs name both
+    registers unless the pair starts at zero. Dynamic RISC-V vector groups
+    conservatively alias the vector file. On 32-bit ARM,
     each pair of S registers aliases a D register and GE and Q share xPSR.
     """
 

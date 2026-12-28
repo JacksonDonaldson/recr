@@ -11,7 +11,7 @@ from isa.riscv.references import address_operation, arithmetic_value
 from isa.riscv.sleigher import _GPRS
 
 _LIVENESS_ARITHMETIC = frozenset({"add", "addw", "sub", "subw", "shift", "shiftw", "and", "or", "xor"})
-_REFERENCE_ARITHMETIC = _LIVENESS_ARITHMETIC | {"srli", "srliw"}
+_REFERENCE_ARITHMETIC = _LIVENESS_ARITHMETIC | {"srli", "srliw", "shadd", "shadd_uw"}
 
 
 def _after(item: Instruction, before: dict[str, int], xlen: int, arithmetic: Set[str]) -> dict[str, int]:
@@ -118,7 +118,7 @@ def indirect_targets(
             if ref.to.kind is AddressKind.ABSOLUTE:
                 entries.add(ref.to.value)
 
-    # Do not extend return assumptions to calls resolved by a right shift
+    # Do not extend return assumptions to calls resolved by shifts or Zba
     # without proving that the callee preserves ra.
     for fn, _ in candidates:
         yield from _function_targets(fn, entries, xlen, _LIVENESS_ARITHMETIC)

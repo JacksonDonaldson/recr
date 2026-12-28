@@ -92,9 +92,8 @@ and [privileged listings](https://docs.riscv.org/reference/isa/v20260120/priv/pr
 The scalar scope is I, M, A, F, D, Zicsr, Zifencei, C, Zba, Zbb, Zbc and
 Zbs. Include S/M returns, WFI, SFENCE.VMA, debug DRET and H loads, stores
 and fences. The ILP32D and LP64D specifications have 64-bit FP registers.
-Quad precision, embedded ABIs, optional privileged extensions, draft and
-vendor instructions and the partial opaque vector support are outside the
-scalar totals.
+The scalar totals exclude the supplemental inventory, embedded ABIs,
+draft and vendor instructions.
 
 Each mnemonic counts once per XLEN. `both` means the same source is
 assembled separately on each target. `ORDER` selects all four aq/rl
@@ -105,6 +104,29 @@ call and return uses of JAL and JALR. The tests disable compression on
 ordinary rows, enable it explicitly on C rows, and link with relaxation
 disabled. C.JAL and compressed single-precision transfers are RV32-only.
 RV64 adds C.ADDIW, C.ADDW, C.SUBW and compressed doubleword transfers.
+
+The [supplemental inventory](riscv_extensions.txt) records GNU assembly,
+independently assembled bytes, expected state and relocation policy. Its
+[tests](../test_riscv_extensions.py) exercise 553 RV32 and 562 RV64 cases,
+including 371 and 375 base [V 1.0](https://docs.riscv.org/reference/isa/v20260120/unpriv/v-st-ext.html)
+forms respectively. RV32 excludes four indexed transfers with 64-bit indices.
+Masked, segment and ordering fields can represent additional variants.
+The totals count representative encodings and do not enumerate every
+operand combination. The tests reassemble V with GNU binutils and the
+whole supplement with binutils 2.47 or newer.
+
+The supplement covers [Zc](https://docs.riscv.org/reference/isa/v20260120/unpriv/zc.html),
+Zilsd/Zclsd, Zicond, Zabha/Zacas, Zawrs, cache operations, Q, Zfh, Zfa,
+scalar and vector BF16, Zihintntl, PAUSE, MOPs, Zicfilp, Zicfiss, Svinval
+and Smrnmi. Separate tests exercise Zfinx register mappings and widening
+rounding modes. The supplemental decoder uses the
+[RISC-V International opcode files](https://github.com/riscv/riscv-opcodes/tree/a97ddb2afb310d34f681ef0e41845a4130b5decb/extensions)
+under [BSD-3-Clause](../../../LICENSE-riscv-opcodes). Regenerate from that
+checkout with the following command from the repository root.
+
+```sh
+python test/isa/manual/generate_riscv.py /path/to/riscv-opcodes > isa/riscv/opcodes.py
+```
 
 ## ARM and Thumb
 

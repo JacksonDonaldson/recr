@@ -41,11 +41,13 @@ __all__ = [
 ]
 
 
-def create_isa(name: str) -> ISA:
+def create_isa(name: str, *, march: str | None = None) -> ISA:
     """Instantiate the ISA implementation registered for ``name``."""
     try:
         isa_class = ISA_REGISTRY[name]
     except KeyError as exc:
         supported = ", ".join(sorted(ISA_REGISTRY))
         raise ValueError(f"unsupported ISA {name!r}; supported: {supported}") from exc
+    if isa_class in (RISCV32ISA, RISCV64ISA):
+        return isa_class(march=march)
     return isa_class()

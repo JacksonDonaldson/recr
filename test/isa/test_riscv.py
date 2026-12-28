@@ -479,11 +479,11 @@ def test_pinned_ghidra_fclass_models_destination(backend):
     assert {state.name for state in writes} == {"a0"}
 
 
-def test_unimplemented_vector_effects_are_conservative(backend, tmp_path):
+def test_vector_register_groups_are_conservative(backend, tmp_path):
     obj = assemble(tmp_path, backend.xlen, "vadd.vv v10,v12,v11", "v")
     image = Image(text_bytes(obj))
     instruction = backend.disassemble(image, image.base)
-    assert {s.name for s in instruction.modifies} >= {"v0", "v31", "ram", "csreg"}
+    assert {s.name for s in instruction.modifies} == {"csreg", *(f"v{i}" for i in range(32))}
     assert instruction.modifies == instruction.depends_on
     assert not backend.can_encode(instruction, image.base + 2)
 

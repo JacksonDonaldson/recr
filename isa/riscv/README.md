@@ -15,14 +15,53 @@ with [three additional fence constructors](../../other_peoples_bugs.md#fence-enc
 See the [manual coverage tables](../../test/isa/manual/README.md#risc-v)
 for the instruction sets tested at each word size.
 
+## Architecture selection
+
+The uplifter uses the ELF `Tag_RISCV_arch` attribute or the raw manifest's
+`riscv.march`. Direct callers can use
+`create_isa("riscv64", march="rv64im_zca_zcmp")`. A version suffix such as
+`zcmp1p0` selects that extension. The decoder does not emulate historical
+versions of an extension. Embedded E profiles are unsupported. The ELF
+RVC flag also permits compressed code when a local `.option rvc` left the
+file attribute unchanged. Without an architecture declaration the decoder
+uses G, C, H, V, B and Zbc.
+The raw compaction cache includes the architecture declaration.
+
+[Profile selection](profile.py) expands extension dependencies. The
+[supplemental decoder](extensions.py) checks the enabled
+[opcode table](opcodes.py) before falling back to SLEIGH. Full decoding,
+flow scans, GPU candidates and re-encoding use the same selection. For
+example, `42 be` is CM.POPRET with Zcmp and C.FSDSP with Zcd. Zcmp and
+Zcmt conflict with Zcd. On RV32, Zclsd conflicts with Zcf. Incompatible
+declarations fail at profile selection. Base encodings used as hints can
+retain their base meaning when the hint extension is absent.
+
 ## Decoding and relocation
 
 The decoder reads one 16-bit or 32-bit instruction at a time. It rejects
 unaligned addresses, truncated parcels, unsupported longer instruction
 lengths, and unresolved constructors. Integer and floating-point register
 state uses ABI names. RAM, CSR accesses, and atomic reservations are tracked
-separately. Instructions with absent P-code, including most vector forms in
-the pinned spec, have opaque state effects.
+separately. B and Zicond name their scalar operands. Q promotes all FP
+registers to 128 bits. Zfinx, Zdinx and Zhinx use integer registers and
+RV32 doubles use even register pairs. The compiler still requires a
+supported ABI. The decoder checks rounding modes, including on exact
+widening conversions. FMIN and FMAX can set floating-point status flags.
+
+V instructions conservatively account for the whole vector register file
+when register groups depend on runtime state. They track scalar operands,
+CSR state and memory direction separately. Decoding checks static field
+constraints including register pairs, whole-register alignment and the
+RV32 index width. Runtime SEW, LMUL, vector length, privilege and CSR
+availability remain execution-time conditions.
+
+Zcmp, Zcmt, register-pair memory operations, vector operations, new atomics,
+cache operations, synchronization, hints, MOPs and control-flow integrity
+instructions stay fixed. CM.POPRET and CM.POPRETZ end the function. CM.JT
+has an unresolved jump target and CM.JALT has an indirect call target and a
+continuation. A Zicfilp hook preserves a leading LPAD and aligns its
+trampoline to four bytes. Replacing an entry can still succeed when a
+trampoline importing the original would require moving a fixed instruction.
 
 For large function sets, CUDA batches SLEIGH resolution and state recovery
 for common scalar arithmetic and integer memory operations, including
@@ -42,7 +81,8 @@ Both encodings are four bytes, and stack-relative operands keep their offsets.
 The same register must work at every participating site. The outliner can
 choose any integer register except `zero`, `sp`, `gp` and `tp`. It prefers
 `t0` and then `ra` when savings tie. A function that saved `ra` can borrow it
-if the original code restores or overwrites it before any read.
+if the original code restores or overwrites it before any read. Under
+Zicfilp only x1, x5 and x7 can return to a continuation without an LPAD.
 
 A backward analysis tracks all candidates together. The shared instructions
 must neither read nor write the chosen register. The reordered continuation
@@ -67,6 +107,10 @@ the original return PC. The planner charges that jump to the site. The
 patched call supplies the register for the shared return. Input JALs
 outside the conventional `ra` and `t0` pair retain their branch classification.
 
+If the retained ending moves during layout, the outliner can retry with
+another copy. Each retry drops the previous target, preserves the shared
+suffix and remaining branch widths, and rechecks layout and placement.
+
 The optional CUDA solver still handles the `t0` bit for batched graphs.
 The CPU solves the remaining bits and handles the entire graph on fallback.
 
@@ -81,7 +125,10 @@ unsupported mappings and resumes at the first unfinished batch if CUDA fails.
 
 The CPU tracks address constants through LUI, AUIPC, immediate and register
 arithmetic, compressed forms, loads and indirect jumps. Logical right shifts
-include SRLI, C.SRLI and RV64 SRLIW. The scan combines `__global_pointer$`
+include SRLI, C.SRLI and RV64 SRLIW. Both scanners follow SH1ADD, SH2ADD
+and SH3ADD plus RV64 ADD.UW, SH1ADD.UW, SH2ADD.UW, SH3ADD.UW and SLLI.UW.
+The .UW operations zero-extend the first input before shifting and adding.
+The scan combines `__global_pointer$`
 with every GP value formed by adjacent AUIPC/ADDI or LUI/ADDI instructions
 in the mapped scan ranges. A pair can span adjacent mappings. The Python
 and native scanners use these candidates anywhere in the image, even before the
@@ -102,11 +149,16 @@ where a branch places the low half of a calculation earlier in the file.
 The outliner checks the targets again with unknown registers at every
 possible entry before using the callee's register effects. Only calls
 to exact function entries participate. Targets that depend on a logical
-right shift are used for reference recovery only. The outliner keeps the
-conservative register effects of an unresolved call in those cases.
+right shift or Zba arithmetic are used for reference recovery only. The
+outliner keeps the conservative register effects of an unresolved call in those cases.
 The underlying instructions retain their indirect control-flow classification.
 
 ## Tests
+
+`test/isa/test_riscv_extensions.py` checks the supplemental instruction
+inventory, profile collisions, register and alignment restrictions, and
+agreement among decoding and relocation paths. See the
+[coverage notes](../../test/isa/manual/README.md#risc-v) for sources and regeneration.
 
 `test/isa/test_riscv.py` uses GNU RISC-V binutils to assemble both RV32 and RV64
 fixtures. Tests check instruction boundaries against GNU objdump, register and

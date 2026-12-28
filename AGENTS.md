@@ -180,11 +180,17 @@ Run the listed end-to-end targets with `make -C test <target>`.
   VREDUCESD, VREDUCESS and VRNDSCALESS in CPU and GPU decoding.
 - On x86-32, the reference scan tracks consecutive ADD and LEA uses of
   the same base register after a call/pop sequence or PC thunk.
+- RV32 and RV64 select extensions from ELF attributes and flags or raw
+  `riscv.march`. [RISC-V profiles](isa/riscv/README.md#architecture-selection)
+  distinguish compressed integer and FP encodings, including Zcmp returns,
+  Zcmt transfers and RV32 Zclsd. Vector instructions stay fixed. Zicfilp
+  hooks preserve an entry LPAD.
 - On RV32 and RV64, the reference scan combines `__global_pointer$` with
   GP values from adjacent AUIPC/ADDI and LUI/ADDI pairs across all mapped
   scan ranges. It tracks logical right shifts by immediate counts with
-  SRLI, C.SRLI and, on RV64, SRLIW. The outliner treats calls resolved
-  through those shifts as unknown. Only calls that write `ra` can use a
+  SRLI, C.SRLI and, on RV64, SRLIW. Both scanners follow Zba shifted
+  additions and RV64 unsigned-word forms. Calls resolved through those
+  shifts or Zba keep unknown effects for outlining. Only calls that write `ra` can use a
   callee's return summary for outlining.
 - For intact x86-64 ELF and raw hook sections, recr intersects entry jump
   reach with PC-relative relocation ranges for imports, absolute symbols
@@ -229,7 +235,9 @@ Run the listed end-to-end targets with `make -C test <target>`.
   competing calls. It can keep an existing copy or allocate a shared body.
   Supported exits include exact returns and direct jumps outside the function.
   x86 and RISC-V check for references into candidate endings. RISC-V
-  emits C.J only when the matched ending contains compressed code.
+  emits C.J only when the matched ending contains compressed code. If a
+  retained RISC-V ending moves during layout, placement can retry with
+  another checked copy.
 - `e2e-outline-audit` measures CPU outlining by function family on all
   registered ISAs, including ARM and RISC-V float ABIs and PPC64 ELFv1.
   It needs Zig, QEMU user mode and GNU PPC64 binutils. Use `ARCH=ppc32`

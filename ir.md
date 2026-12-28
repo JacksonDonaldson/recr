@@ -456,7 +456,13 @@ ISA contract:
         csreg space and alias floating-point status and rounding state. Calls
         conservatively depend on integer and floating-point argument registers,
         SP, GP, TP, and memory. Unknown transfers preserve the integer
-        callee-saved registers, SP, GP, and TP.
+        callee-saved registers, SP, GP, and TP. Q aliases every FP view to the
+        128-bit register. Zfinx-family operands use integer state. RV32
+        double-width pairs name both registers, except that a pair beginning
+        at zero contributes no state. Vector groups of unknown runtime size
+        conservatively alias the vector file. CM.JT has an unknown local
+        target. CM.JALT has an unknown nonlocal target and a continuation.
+        CM.POPRET and CM.POPRETZ are returns.
 
         On 32-bit ARM, registers use r0-r12, sp, lr, and pc. Flags alias xPSR,
         including GE and Q. Each pair of S registers aliases one D register.

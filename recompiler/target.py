@@ -7,12 +7,14 @@ import re
 
 from elftools.elf.elffile import ELFFile
 
+from binary.elf import riscv_arch
 from isa.aarch64 import encoding as a64
 from isa.armv7a import arm_jump
 from isa.cortex_m3 import encoding as thumb
 from isa.mips import encoding as mips
 from isa.powerpc import encoding as ppc
 from isa.riscv.encoding import JUMP
+from isa.riscv.profile import extensions
 from recompiler.arm_target import ARM_ISAS, ArmABI, elf_arm_abi, matches_arm_object, raw_arm_abi
 
 
@@ -202,15 +204,6 @@ def arm_target(isa: str, abi: ArmABI = ArmABI()) -> Target:
     return Target(isa, "EM_ARM", 32, 0x05000400 if abi.float_abi == "hard" else 0x05000200, arm=abi)
 
 
-def _riscv_compressed(march: str) -> bool:
-    # Single-letter extensions can be grouped. Z, S and X start names that
-    # consume the rest of their group, even when joined to the base ISA.
-    for extension in re.findall(r"[zsx][a-z0-9]*|[a-z]", march[4:]):
-        if re.fullmatch(r"(?:c|zca|zcb|zcd|zce|zcf|zclsd|zcmop|zcmp|zcmt)(?:[0-9]+(?:p[0-9]+)?)?", extension):
-            return True
-    return False
-
-
 def raw_target(isa: str, riscv: object, arm: object = None) -> Target:
     """Select an extension ABI for an image with no executable header."""
     if isa in MIPS_TARGETS:
@@ -238,7 +231,7 @@ def raw_target(isa: str, riscv: object, arm: object = None) -> Target:
     abi = riscv.get("abi")
     if abi not in abis:
         raise ValueError(f"'riscv.abi' must be one of {', '.join(abis)}. Received {abi!r}")
-    flags = (abis.index(abi) << 1) | _riscv_compressed(march)
+    flags = (abis.index(abi) << 1) | ("zca" in extensions(bits, march))
     return Target(isa, "EM_RISCV", bits, flags, march)
 
 
@@ -312,13 +305,12 @@ def executable_target(elf: ELFFile, *, arm_ranges: tuple[tuple[int, int, str], .
     if flags & 8 or flags & 6 == 6:
         raise ValueError(f"unsupported RISC-V embedded or quad-float ABI (ELF flags {flags:#x})")
     bits = elf.elfclass
-    attributes = elf.get_section_by_name(".riscv.attributes")
-    if hasattr(attributes, "iter_subsections"):
-        for subsection in attributes.iter_subsections():
-            for scope in subsection.iter_subsubsections():
-                for attribute in scope.iter_attributes():
-                    if attribute.tag == "TAG_ARCH":
-                        return Target(f"riscv{bits}", "EM_RISCV", bits, flags, attribute.value, pie)
+    march = riscv_arch(elf)
+    if march is not None:
+        names = extensions(bits, march)
+        if "zca" in names:
+            flags |= 1
+        return Target(f"riscv{bits}", "EM_RISCV", bits, flags, march, pie)
 
     letters = ("", "f", "fd")[(flags & 6) >> 1]
     march = f"rv{bits}i{letters}{'c' if flags & 1 else ''}_zicsr"

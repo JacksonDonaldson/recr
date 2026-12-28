@@ -69,7 +69,8 @@ class Uplifter:
 
     def __init__(self, isa: str, binary: "Binary", *, noreturn_entries: frozenset[int] = frozenset()) -> None:
         self.noreturn_entries = noreturn_entries
-        self.isa: ISA = create_isa(isa)
+        march = getattr(binary, "riscv_march", None)
+        self.isa: ISA = create_isa(isa) if march is None else create_isa(isa, march=march)
         self.binary = binary
         self.function_map: dict[Address, Function] = {}
         self.accessed_code: set[int] = set()

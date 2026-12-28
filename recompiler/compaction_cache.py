@@ -49,7 +49,7 @@ def entry_path(
     binary = raw.binary
     digest = sha256(binary.image_bytes())
     metadata = (
-        sys.implementation.cache_tag, raw.parsed.isa, sorted(protected), sorted(preserved), raw.parsed.warnings,
+        sys.implementation.cache_tag, raw.parsed.isa, binary.riscv_march, sorted(protected), sorted(preserved), raw.parsed.warnings,
         raw.parsed.arm_ranges, raw.parsed.arm_mixed, raw.parsed.skipped_ranges,
         [(f.name, f.start_address, f.file_offset, f.length, f.alignment_gaps, f.arm_state) for f in raw.parsed.functions],
         [(split.function.name, split.hook_ranges) for split in raw.parsed.split_functions],

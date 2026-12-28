@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import json
 import os
 from pathlib import Path
 import shlex
@@ -19,7 +20,9 @@ from binary.permissions import PermissionRange
 from ir import Address
 from isa import create_isa
 from recr import Hook, _trampoline, main
+from recompiler import compaction_cache
 from recompiler.placement import Object, Section, Space, Symbol, _Image, place
+from recompiler.raw import read_raw_input
 from recompiler.target import raw_target
 from test.test_recr import _apply_patchstream, _assert_ghidra_matches_elf
 
@@ -506,3 +509,70 @@ def test_recr_hooks_a_riscv32_elf_without_compressed_instructions(tmp_path: Path
     assert _apply_patchstream(Binary(binary), patch.read_bytes(), "I") == output.read_bytes()
     assert subprocess.run(_qemu_command(binary, 32)).returncode == 10
     assert subprocess.run(_qemu_command(output, 32)).returncode == 15
+
+
+@pytest.mark.parametrize("bits,abi", [(32, "ilp32"), (64, "lp64")])
+def test_riscv_profile_reaches_raw_hooks(tmp_path, capsys, monkeypatch, bits, abi):
+    image = tmp_path / "img.bin"
+    image.write_bytes(bytes.fromhex("42b842be") + bytes(60))
+    manifest = tmp_path / "image.yaml"
+    monkeypatch.setattr(compaction_cache, "_directory", lambda uid: tmp_path / "cache")
+
+    def inspect(arch: str, length: int = 4):
+        manifest.write_text(yaml.safe_dump({
+            "binary": image.name, "isa": f"riscv{bits}", "riscv": {"march": f"rv{bits}{arch}", "abi": abi},
+            "regions": [{"file_offset": 0, "length": 64, "permissions": "rx", "start_address": 4096}],
+            "functions": {"worker": {"start_address": 4096, "length": length, "declaration": "int worker(void);"}},
+        }))
+        assert main(["--inspect", str(manifest), "worker", "--json"]) == 0
+        raw = read_raw_input(manifest)
+        assert raw.binary.riscv_march == raw.exports.target.march == f"rv{bits}{arch}"
+        key = compaction_cache.entry_path(raw, frozenset(), frozenset())
+        assert key is not None
+        return json.loads(capsys.readouterr().out)["entries"][0], key
+
+    push_pop, compressed = inspect("im_zca_zcmp")
+    assert push_pop["hook"] == "@" and push_pop["normal_error"] is None
+    stores, double = inspect("gc")
+    assert stores["normal_error"]["reason"] == "extent-fallthrough"
+    assert compressed != double
+
+    # Zcmp and the double stores enabled by GC occupy the same space.
+    config = yaml.safe_load(manifest.read_text())
+    config["riscv"]["march"] += "_zcmp"
+    manifest.write_text(yaml.safe_dump(config))
+    source, output, receipt = (tmp_path / name for name in ("hook.re.c", "output", "receipt"))
+    source.write_text("int @worker(void) { return 5; }\n")
+    output.write_bytes(b"existing binary")
+    receipt.write_bytes(b"existing receipt")
+    assert main([str(manifest), str(source), "-o", str(output), "-r", str(receipt)]) == 1
+    assert "incompatible RISC-V extensions" in capsys.readouterr().err
+    assert output.read_bytes() == b"existing binary"
+    assert receipt.read_bytes() == b"existing receipt"
+
+    image.write_bytes(bytes.fromhex("1730120067800000") + bytes(56))
+    pad, _ = inspect("i_zicfilp", 8)
+    assert pad["window"] == [4100, 4104]
+    auipc, _ = inspect("i", 8)
+    assert auipc["window"] == [4096, 4100]
+    assert image.read_bytes()[:8].hex() == "1730120067800000"
+
+
+@pytest.mark.parametrize("length", [12, 14, 16])
+def test_zicfilp_trampoline_alignment(length: int) -> None:
+    target = raw_target("riscv64", {"march": "rv64ic_zicfilp", "abi": "lp64"})
+    isa = create_isa("riscv64", march=target.march)
+    item = isa.disassemble(_Image(bytes.fromhex("13000000")), 0)
+    item.address = 0x1004
+    pad = bytes.fromhex("17301200")
+    hook = Hook("subject", item.address, (item,), pad)
+    space = Space([PermissionRange(0x2002, 0x2002 + length, 5)])
+    if length == 12:
+        previous = space.ranges.copy()
+        with pytest.raises(ValueError, match="LPAD"):
+            _trampoline(hook, space, isa, target)
+        assert space.ranges == previous
+    else:
+        result = _trampoline(hook, space, isa, target)
+        assert result.address == 0x2004
+        assert result.data[:4] == pad

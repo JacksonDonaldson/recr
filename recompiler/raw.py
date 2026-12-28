@@ -322,6 +322,8 @@ def read_raw_input(
     symbol_records = document.get("symbols", {})
     symbols = _symbols(symbol_records, address_limit)
     binary = RawBinary(manifest.binary, file_regions, symbols)
+    if target.machine == "EM_RISCV":
+        binary.riscv_march = target.march
     if not mapping:
         parsed = join_alignment_gaps(parsed, binary)
     points = document.get("entry_points", [])

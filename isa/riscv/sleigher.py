@@ -212,7 +212,7 @@ class RISCVSlaSpec(SlaSpec):
         # flags and use the dynamic rounding mode in the CSR bank.
         if flow.length == 4 and (
             opcode in (0x43, 0x47, 0x4B, 0x4F)
-            or (opcode == 0x53 and word >> 27 not in (4, 5, 28, 30))
+            or (opcode == 0x53 and word >> 27 not in (4, 28, 30))
         ):
             writes = tuple(dict.fromkeys((*writes, _CSR)))
             reads = tuple(dict.fromkeys((*reads, _CSR)))

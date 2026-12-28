@@ -26,6 +26,8 @@ def address_operation(word: int, length: int, xlen: int) -> tuple[str, int, int,
             return ("pc" if opcode == 0x17 else "add", rd, 0, 0, UPPER.decode(word))
         if opcode in (0x13, 0x1B):
             word_result = opcode == 0x1B
+            if xlen == 64 and word_result and funct3 == 1 and word >> 26 == 2:
+                return ("shadd_uw", rd, rs1, 0, (word >> 20) & 63)
             if funct3 == 0:
                 return ("addw" if word_result else "add", rd, rs1, 0, low)
             if funct3 in (1, 5) and word >> (25 if word_result or xlen == 32 else 26) == 0:
@@ -38,6 +40,10 @@ def address_operation(word: int, length: int, xlen: int) -> tuple[str, int, int,
             return ("kill", rd, 0, 0, 0)
         if opcode in (0x33, 0x3B):
             funct7 = word >> 25
+            if funct7 == 16 and funct3 in (2, 4, 6) and (opcode == 0x33 or xlen == 64):
+                return ("shadd" if opcode == 0x33 else "shadd_uw", rd, rs1, rs2, funct3 // 2)
+            if xlen == 64 and opcode == 0x3B and funct7 == 4 and funct3 == 0:
+                return ("shadd_uw", rd, rs1, rs2, 0)
             if funct3 == 0 and funct7 in (0, 0x20):
                 name = "sub" if funct7 else "add"
                 return (name + ("w" if opcode == 0x3B else ""), rd, rs1, rs2, 0)
@@ -111,6 +117,10 @@ def address_operation(word: int, length: int, xlen: int) -> tuple[str, int, int,
 
 def arithmetic_value(operation: str, lhs: int, rhs: int, immediate: int, mask: int) -> int:
     """Evaluate a register-only address calculation at the target width."""
+    if operation in ("shadd", "shadd_uw"):
+        # .uw zero-extends only rs1, before shifting. The sum is full XLEN.
+        index = lhs & 0xFFFFFFFF if operation == "shadd_uw" else lhs
+        return ((index << immediate) + rhs) & mask
     name = operation.removesuffix("w")
     if name == "add":
         result = lhs + rhs + immediate

@@ -1597,6 +1597,30 @@ def test_vulkan_range_flows(name: str, vulkan_kernels: list[str]) -> None:
 
 
 @pytest.mark.parametrize("name", ["riscv32", "riscv64"])
+@pytest.mark.parametrize("arch", ["i", "gc", "im_zce_zicfilp_zba", "gcv_zicond"])
+def test_vulkan_riscv_extensions(name: str, arch: str, vulkan_kernels: list[str]) -> None:
+    isa = create_isa(name, march="rv" + name[-2:] + arch)
+    # The same parcels can be FP stores, returns, jump-table transfers or
+    # unavailable. Include a direct jump that starts on a halfword boundary.
+    data = bytes.fromhex(
+        "42b8 42be 0ea0 02a1 17000000 33a5c520 33d5c50e 577488c1 0100 6f004000 8280"
+    )
+    image = _ImageBinary(data, 0x1000)
+    start, end = image.base, image.base + len(data)
+    expected = list(ISA.decode_range(isa, image, start, end))
+    targets = set(range(start, end + 1, 2))
+    references = [
+        ref for flow in expected
+        if flow and flow.type not in (InstructionType.ARITHMETIC, InstructionType.NOP)
+        for ref in flow.references(targets)
+    ]
+    with gpu.require_backend("vulkan"):
+        assert list(isa.decode_range(image, start, end)) == expected
+        assert list(isa.iter_control_flow_references(image, start, end, targets)) == references
+    assert vulkan_kernels == ["decodeRiscv", "scanRiscv"]
+
+
+@pytest.mark.parametrize("name", ["riscv32", "riscv64"])
 def test_vulkan_riscv_last_parcel(name: str, vulkan_kernels: list[str]) -> None:
     # All bytes are mapped. Only RV64 can read the second JAL parcel and
     # start new instructions beyond the 32-bit address space.

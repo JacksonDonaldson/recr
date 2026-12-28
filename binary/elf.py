@@ -26,6 +26,23 @@ class ELFError(ValueError):
     """Raised when a file cannot be parsed as an ELF binary."""
 
 
+def riscv_arch(elf: ELFFile) -> str | None:
+    """Return the file's RISC-V architecture attribute, if present."""
+    attributes = elf.get_section_by_name(".riscv.attributes")
+    if not hasattr(attributes, "iter_subsections"):
+        return None
+    architectures = {
+        attribute.value
+        for subsection in attributes.iter_subsections()
+        for scope in subsection.iter_subsubsections()
+        for attribute in scope.iter_attributes()
+        if attribute.tag == "TAG_ARCH"
+    }
+    if len(architectures) > 1:
+        raise ELFError("conflicting RISC-V architecture attributes")
+    return next(iter(architectures), None)
+
+
 @dataclass(frozen=True)
 class _LoadSegment:
     virtual_address: int
@@ -61,6 +78,14 @@ class ELF(Binary):
                 elf = ELFFile(stream)
                 self.position_independent = elf.header.e_type == "ET_DYN"
                 self.machine = elf.header.e_machine
+                if self.machine == "EM_RISCV":
+                    self.riscv_march = riscv_arch(elf)
+                    if self.riscv_march and elf.header.e_flags & 1:
+                        # Assemblers can set EF_RISCV_RVC via .option rvc
+                        # without updating the file-wide ISA attribute.
+                        from isa.riscv.profile import extensions
+                        if "zca" not in extensions(elf.elfclass, self.riscv_march):
+                            self.riscv_march += "_c"
                 segments: list[_LoadSegment] = []
 
                 for segment in elf.iter_segments():

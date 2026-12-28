@@ -468,3 +468,105 @@ def test_frame_restore_forms(name, good, bad):
         raw = bytes.fromhex(encoded)
         item = replace(isa.make_return_instruction(), original_data=raw, length=len(raw))
         assert (isa._tail_operation(item) is not None) is expected
+
+
+@pytest.mark.parametrize("name", ["riscv32", "riscv64"])
+@pytest.mark.parametrize("count", [2, 3, 4])
+@pytest.mark.parametrize("compressed", [False, True])
+def test_riscv_tail_retry_excludes_moved_copy(tmp_path, name, count, compressed):
+    site = bytes.fromhex("13051500 13052500 " + ("8280" if compressed else "67800000"))
+    image, up = _lift(tmp_path, name, [site] * count)
+    result = outliner.extract_instruction_regions(image, up, up.isa)
+    plan, = result.plans
+    owner = plan.retained.containing_function
+    blocked = owner.start_address
+    # Simulate another extraction moving the chosen ending. No branch
+    # may use it. The remaining copies can only save space with >=2 sites.
+    layout = outliner._layout_function(owner, {}, up.isa)
+    layout.old_to_new[blocked] = replace(layout.old_to_new[blocked], address=blocked - 4)
+    result.layouts[id(owner)] = layout
+    result = outliner.relink_in_instructions(image, up, up.isa, result, [])
+    assert image.read(blocked, len(site)) == site
+    if count == 2:
+        assert not result.selected_matches and not result.free_space
+        assert image.image_bytes() == site * count
+        return
+    match, = result.selected_matches
+    assert match.is_tail and len(match.blocks) == count - 1
+    assert sum(r.size for r in result.free_space) == match.estimated_savings == 8 * (count - 2)
+    target = match.blocks[match.tail.retained].start_location.value
+    assert target != blocked and image.read(target, len(site)) == site
+    for i in range(count):
+        pc = BASE + i * len(site)
+        if pc not in (blocked, target):
+            instruction = up.isa.disassemble(image, pc)
+            assert instruction.length == (2 if compressed else 4)
+            assert instruction.flows_to == [Address.absolute(target)]
+
+
+@pytest.mark.parametrize("name", ["riscv32", "riscv64"])
+def test_riscv_tail_retry_rechecks_reach_and_sources(tmp_path, name):
+    site = bytes.fromhex("13051500 13052500 8280")
+    offsets = (0, 1400, 2100, 2800)
+    path = tmp_path / "tails"
+    path.write_bytes(site * len(offsets))
+    image = RawBinary(path, [
+        Region(BASE + offset, i * len(site), len(site), 5)
+        for i, offset in enumerate(offsets)
+    ])
+    up = Uplifter(name, image)
+    for offset in offsets:
+        up.uplift_function(Function(str(offset), -1, BASE + offset, len(site)),
+                           require_terminator=True)
+    result = outliner.extract_instruction_regions(image, up, up.isa)
+    plan, = result.plans
+    owner = plan.retained.containing_function
+    blocked = owner.start_address
+    assert blocked == BASE + 1400
+    layout = outliner._layout_function(owner, {}, up.isa)
+    layout.old_to_new[blocked] = replace(layout.old_to_new[blocked], address=blocked - 4)
+    result.layouts[id(owner)] = layout
+
+    # The next candidate at offset 0 is out of C.J range of the last site.
+    result = outliner.relink_in_instructions(image, up, up.isa, result, [])
+    retry, = result.plans
+    target = BASE + 2100
+    assert retry.retained.start_location.value == target
+    assert [block.start_location.value for block in retry.match.blocks] == [target, BASE + 2800]
+    assert retry.match.common_instructions[0].address == target
+    assert retry.extracted_instructions[0].address == target
+    assert retry.match.tail.exit.address == target + 8
+    for offset in offsets[:-1]:
+        assert image.read(BASE + offset, len(site)) == site
+    jump = up.isa.disassemble(image, BASE + 2800)
+    assert jump.length == 2 and jump.flows_to == [Address.absolute(target)]
+    assert sum(r.size for r in result.free_space) == 8
+
+
+@pytest.mark.parametrize("failure", ["moved", "unencodable"])
+def test_riscv_tail_retry_requires_valid_target(tmp_path, monkeypatch, failure):
+    site = bytes.fromhex("13051500 13052500 67800000")
+    image, up = _lift(tmp_path, "riscv64", [site] * 3)
+    result = outliner.extract_instruction_regions(image, up, up.isa)
+    plan, = result.plans
+    owner = plan.retained.containing_function
+    result.layouts[id(owner)] = outliner._layout_function(owner, {}, up.isa)
+    for block in plan.match.blocks:
+        if block is plan.retained or failure == "moved":
+            moved = result.layouts[id(block.containing_function)].old_to_new
+            pc = block.start_location.value
+            moved[pc] = replace(moved[pc], address=pc - 4)
+    checked = []
+    can_encode = up.isa.can_encode
+
+    def check(item, address):
+        if item.type is InstructionType.BRANCH and item.flows_to:
+            checked.append(address)
+            return False
+        return can_encode(item, address)
+
+    monkeypatch.setattr(up.isa, "can_encode", check)
+    result = outliner.relink_in_instructions(image, up, up.isa, result, [])
+    assert bool(checked) == (failure == "unencodable")
+    assert not result.selected_matches and not result.free_space
+    assert image.image_bytes() == site * 3

@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from isa.isa import DecodedFlow, ISA
 from isa.riscv.cuda_states import StateBatch, state_spaces, state_tables, transfer_effects
 from isa.riscv.encoding import COMPRESSED_JUMP, JUMP, UPPER, RelativeImmediate, relative_immediate, sign_extend
+from isa.riscv.extensions import ExtensionDecoder
 from isa.riscv.liveness import (
     ALL, LINKS, T0, CallLinks, LinkRow, analyze_calls, link_transfer, live_block_exits, register_mask,
     solve_link_graph, summarize_link_graph,
@@ -66,10 +67,17 @@ class _RISCVISA(ISA):
     _sla_filename: str
     _mxl: int
 
-    def __init__(self) -> None:
+    def __init__(self, *, march: str | None = None) -> None:
         self.spec = _load_spec(self._sla_filename)
         self.context = self.spec.build_context({"MXL": self._mxl})
         self.xlen = self.pointer_size * 8
+        self.extensions = ExtensionDecoder(self.spec, march)
+        self.alignment = 2 if "zca" in self.extensions.names else 4
+        # The return from a shared body lands on an ordinary instruction.
+        # Only these JALR bases avoid requiring a landing pad under Zicfilp.
+        if "zicfilp" in self.extensions.names:
+            self.outline_registers = (5, 1, 7)
+        self._link_mask = sum(1 << reg for reg in self.outline_registers)
         self.address_mask = (1 << self.xlen) - 1
         self._gpu_image: tuple[Binary, int, str, gpu.Device | None] | None = None
         self._decode_image: tuple[Binary, int] | None = None
@@ -89,10 +97,10 @@ class _RISCVISA(ISA):
         ] = {}
 
     def _check_address(self, address: int) -> None:
-        if not 0 <= address <= self.address_mask or address % 2:
+        if not 0 <= address <= self.address_mask or address % self.alignment:
             raise ValueError(
                 f"invalid RV{self.xlen} instruction address {address:#x}. "
-                f"Expected an even address in [0x0, {self.address_mask:#x}]"
+                f"Expected a {self.alignment}-byte aligned address in [0x0, {self.address_mask:#x}]"
             )
 
     def _read_instruction(self, binary: Binary, address: int) -> bytes:
@@ -104,7 +112,8 @@ class _RISCVISA(ISA):
             return first
         if first[0] & 0x1F == 0x1F:
             raise ValueError(f"unsupported instruction length at {address:#x}. First parcel {first.hex(' ')} indicates more than 4 bytes")
-        self._check_address(address + 2)
+        if address + 2 > self.address_mask:
+            raise ValueError(f"RISC-V instruction crosses the address limit at {address:#x}")
         return first + binary.read(address + 2, 2)
 
     def _resolve(self, data: bytes, address: int) -> ResolvedConstructor:
@@ -129,15 +138,24 @@ class _RISCVISA(ISA):
     def disassemble(self, binary: Binary, address: int) -> Instruction:
         image = self._decode_image
         if image is not None and image[0] is binary and image[1] == binary.image_revision():
+            self._check_address(address)
             if self._decode_regions:
                 self._prepare_gpu_states(binary, address)
             index = bisect_right(self._state_starts, address) - 1
             if index >= 0:
                 instruction = self._state_batches[index].instruction(address, self.address_mask, self._state_spaces)
                 if instruction is not None:
-                    return instruction
+                    effect = self.extensions.decode(instruction.original_data)
+                    if effect is not None:
+                        return effect.instruction(instruction.original_data, address, self.address_mask)
+                    return self.extensions.normalize(instruction)
         data = self._read_instruction(binary, address)
-        return self.spec.make_instruction(data, address, self._resolve(data, address), self.context)
+        effect = self.extensions.decode(data)
+        if effect is not None:
+            return effect.instruction(data, address, self.address_mask)
+        return self.extensions.normalize(
+            self.spec.make_instruction(data, address, self._resolve(data, address), self.context)
+        )
 
     def prepare_disassembly(self, binary: Binary, functions: Sequence[Function]) -> None:
         self._decode_image = None
@@ -199,6 +217,13 @@ class _RISCVISA(ISA):
 
     def decode_flows(self, binary: Binary, address: int) -> DecodedFlow:
         data = self._read_instruction(binary, address)
+        return self._flow(data, address)
+
+    def _flow(self, data: bytes, address: int) -> DecodedFlow:
+        self._check_address(address)
+        effect = self.extensions.decode(data)
+        if effect is not None:
+            return effect.flow(address, len(data), self.address_mask)
         return self.spec.decode_flow(data, address, self._resolve(data, address))
 
     def fallthrough_target(self, instruction: Instruction) -> int | None:
@@ -216,14 +241,17 @@ class _RISCVISA(ISA):
 
     def _gpu_flow(self, address: int, word: int, info: int, target: int) -> DecodedFlow | None:
         length, kind = info & 255, info >> 8
-        if not length:
+        if not length or address % self.alignment:
             return None
-        if not kind:
-            raw = word.to_bytes(length, "little")
-            try:
-                return self.spec.decode_flow(raw, address, self._resolve(raw, address))
-            except ValueError:
-                return None
+        raw = word.to_bytes(length, "little")
+        try:
+            if not kind:
+                return self._flow(raw, address)
+            effect = self.extensions.decode(raw)
+            if effect is not None:
+                return effect.flow(address, length, self.address_mask)
+        except ValueError:
+            return None
         following = (address + length) & self.address_mask
         if kind < _GPU_JUMP:
             flows = (Address.absolute(following),)
@@ -279,7 +307,7 @@ class _RISCVISA(ISA):
             length = 4 if first & 3 == 3 else 2
             raw = data[offset:offset + length]
             try:
-                yield self.spec.decode_flow(raw, address, self._resolve(raw, address))
+                yield self._flow(raw, address)
             except ValueError:
                 yield None
 
@@ -342,7 +370,7 @@ class _RISCVISA(ISA):
         self, raw: bytes, address: int, targets: Set[int],
     ) -> Iterator[tuple[int, int]]:
         try:
-            flow = self.spec.decode_flow(raw, address, self._resolve(raw, address))
+            flow = self._flow(raw, address)
         except ValueError:
             return
         if flow.type not in (InstructionType.ARITHMETIC, InstructionType.NOP):
@@ -408,9 +436,12 @@ class _RISCVISA(ISA):
 
     def _ordinary_instruction(self, instruction: Instruction) -> bool:
         """Recognize scalar forms whose GPR destinations are definite writes."""
-        if instruction.type is not InstructionType.ARITHMETIC:
+        if instruction.type is not InstructionType.ARITHMETIC or instruction.context_dependent:
             return False
         if instruction.length == 2:
+            effect = self.extensions.decode(instruction.original_data)
+            if effect is not None:
+                return not effect.fixed
             resolved = self._resolve(instruction.original_data, instruction.address)
             return self.spec.mnemonic(resolved).lower() in _ORDINARY_COMPRESSED
         opcode = instruction.original_data[0] & 0x7F
@@ -439,9 +470,12 @@ class _RISCVISA(ISA):
             instruction.type is InstructionType.NOP or self._ordinary_instruction(instruction)
         )
 
-    @staticmethod
-    def _has_reservation(lists: tuple[list[Instruction], ...]) -> bool:
-        # An inserted jump can break a constrained LR/SC loop's forward progress.
+    def _fixed_context(self, lists: tuple[list[Instruction], ...]) -> bool:
+        # Added transfers can disturb shadow stacks, landing pads, hint
+        # adjacency and constrained LR/SC forward progress.
+        if self.extensions.names & {"zicfilp", "zicfiss", "zihintntl"}:
+            if any(i.context_dependent for items in lists for i in items):
+                return True
         return any(
             item.length == 4 and item.original_data[0] & 0x7F == 0x2F
             and item.original_data[3] >> 3 in (2, 3)
@@ -492,7 +526,7 @@ class _RISCVISA(ISA):
         offsets = array("i", [0])
         for function in candidates.values():
             lists = tuple(block.instructions for block in function.basic_blocks)
-            if self._has_reservation(lists):
+            if self._fixed_context(lists):
                 self._outline_liveness[id(function)] = lists, None
                 continue
             graph = summarize_link_graph(function, self._definitely_writes_link, self._call_links)
@@ -569,13 +603,13 @@ class _RISCVISA(ISA):
             live = reads | (passes & live)
         for item in instructions[window_start:end]:
             live |= register_mask(item.depends_on) | register_mask(item.modifies)
-        return ALL & ~live
+        return self._link_mask & ~live
 
     def _outline_exits(self, function: Function) -> dict[int, int] | None:
         key = id(function)
         if key not in self._outline_liveness:
             lists = tuple(block.instructions for block in function.basic_blocks)
-            if self._has_reservation(lists):
+            if self._fixed_context(lists):
                 exits = None
             else:
                 graph = summarize_link_graph(function, self._definitely_writes_link, self._call_links)
@@ -600,7 +634,7 @@ class _RISCVISA(ISA):
         touched = [0] * len(items)
         for index in reversed(range(len(items))):
             item = items[index]
-            available[index] = ALL & ~live
+            available[index] = self._link_mask & ~live
             touched[index] = register_mask(item.depends_on) | register_mask(item.modifies)
             reads, passes = link_transfer(item, self._definitely_writes_link, self._call_links)
             live = reads | (passes & live)
@@ -620,7 +654,7 @@ class _RISCVISA(ISA):
         return instruction
 
     def make_call_instruction(self, link: int = 5) -> Instruction:
-        if link not in LINKS:
+        if link not in self.outline_registers:
             raise ValueError("invalid RISC-V outline link register")
         data = (0x6F | link << 7).to_bytes(4, "little")
         return Instruction(data, InstructionType.OUTLINE_RESULT_CALL, 4, modifies=[self._state_spaces[link]])
@@ -635,7 +669,7 @@ class _RISCVISA(ISA):
         )
 
     def tail_context(self, function: Function) -> bool:
-        return not self._has_reservation(tuple(b.instructions for b in function.basic_blocks))
+        return not self._fixed_context(tuple(b.instructions for b in function.basic_blocks))
 
     def is_tail_return(self, item: Instruction) -> bool:
         return item.original_data in (b"\x67\x80\0\0", b"\x82\x80")
@@ -660,7 +694,7 @@ class _RISCVISA(ISA):
         return self.set_instruction_target(jump, Address.absolute(resume))
 
     def make_return_instruction(self, link: int = 5) -> Instruction:
-        if link not in LINKS:
+        if link not in self.outline_registers:
             raise ValueError("invalid RISC-V outline link register")
         data = (0x67 | link << 15).to_bytes(4, "little")
         return Instruction(data, InstructionType.RET, 4, depends_on=[self._state_spaces[link]])
@@ -725,9 +759,18 @@ class _RISCVISA(ISA):
 
     def _encode_fields(
         self, data: bytes, length: int, instruction_type: InstructionType,
-        origin: int, address: int, target: int | None,
+        origin: int, address: int, target: int | None, context_dependent: bool,
     ) -> tuple[bytes, DecodedFlow]:
         self._check_address(address)
+        effect = self.extensions.decode(data)
+        if context_dependent and (effect is None or not effect.fixed):
+            raise ValueError(f"cannot reinterpret a fixed RISC-V instruction at {origin:#x}")
+        if effect is not None:
+            if target is not None or len(data) != length or effect.kind is not instruction_type:
+                raise ValueError(f"invalid re-encoding of {effect.name} at {origin:#x}")
+            if effect.fixed and address != origin:
+                raise ValueError(f"cannot relocate context-dependent {effect.name} at {origin:#x}")
+            return data, effect.flow(address, length, self.address_mask)
         if (target is None and instruction_type in (InstructionType.ARITHMETIC, InstructionType.NOP)
                 and self._independent_encoding(data, length, instruction_type)):
             fallthrough = Address.absolute((address + length) & self.address_mask)
@@ -736,7 +779,7 @@ class _RISCVISA(ISA):
         # Only synthesized calls carry proof of a matching return.
         if instruction_type is InstructionType.OUTLINE_RESULT_CALL:
             word = int.from_bytes(data, "little")
-            if length != 4 or len(data) != 4 or word & 0x7F != 0x6F or ((word >> 7) & 31) not in LINKS:
+            if length != 4 or len(data) != 4 or word & 0x7F != 0x6F or ((word >> 7) & 31) not in self.outline_registers:
                 raise ValueError("invalid RISC-V outline call")
             if target is None:
                 target = (origin + JUMP.decode(word)) & self.address_mask
@@ -745,7 +788,7 @@ class _RISCVISA(ISA):
             return word.to_bytes(length, "little"), DecodedFlow(address, length, InstructionType.CALL, flows)
         if instruction_type is InstructionType.RET and length == len(data) == 4:
             word = int.from_bytes(data, "little")
-            if word & ~(31 << 15) == 0x67 and ((word >> 15) & 31) in LINKS and target is None:
+            if word & ~(31 << 15) == 0x67 and ((word >> 15) & 31) in self.outline_registers and target is None:
                 return data, DecodedFlow(address, length, InstructionType.RET, ())
         original = self._resolve(data, origin)
         if original.length != length:
@@ -782,14 +825,14 @@ class _RISCVISA(ISA):
     def _encode(self, instruction: Instruction, address: int, target: int | None) -> Instruction:
         data, flow = self._checked_encoding(
             instruction.original_data, instruction.length, instruction.type,
-            instruction.address, address, target,
+            instruction.address, address, target, instruction.context_dependent,
         )
         if type(instruction) is Instruction:
             return Instruction(
                 data, instruction.type, instruction.length, address,
                 outline_target=instruction.outline_target, modifies=instruction.modifies,
                 depends_on=instruction.depends_on, flows_from=instruction.flows_from,
-                flows_to=list(flow.flows_to),
+                flows_to=list(flow.flows_to), context_dependent=instruction.context_dependent,
             )
         return replace(instruction, address=address, original_data=data, flows_to=list(flow.flows_to))
 
@@ -809,7 +852,7 @@ class _RISCVISA(ISA):
         try:
             self._checked_encoding(
                 instruction.original_data, instruction.length, instruction.type,
-                instruction.address, address, None,
+                instruction.address, address, None, instruction.context_dependent,
             )
         except ValueError:
             return False

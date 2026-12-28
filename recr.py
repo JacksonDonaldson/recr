@@ -375,6 +375,10 @@ def _hook(
     pad = target.landing_pad
     if pad and binary.read(entry, min(entry_limit - entry, len(pad))) != pad:
         pad = b""
+    if target.machine == "EM_RISCV" and "zicfilp" in uplifter.isa.extensions.names and entry_limit - entry >= 4:
+        first = binary.read(entry, 4)
+        if int.from_bytes(first, "little") & 0xfff == 0x17:
+            pad = first
     start = entry + len(pad)
     if target.machine == "EM_PPC64":
         # Global callers establish r2 from r12. Local callers already have
@@ -802,6 +806,8 @@ def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow
         lower = max(lower, base - ((1 << 31) - 1))
         upper = min(upper, base + (1 << 31))
     elif target.machine == "EM_RISCV":
+        if hook.landing_pad:
+            alignment = 4
         for instruction in hook.instructions:
             word = int.from_bytes(instruction.original_data, "little")
             immediate = relative_immediate(word, instruction.length, target.bits)
@@ -1160,6 +1166,10 @@ def _trampoline_space_error(hook: Hook, possible: Space, isa: ISA, target: Targe
 
 
 def _trampoline_at(hook: Hook, address: int, isa: ISA, target: Target) -> Fragment:
+    # The fallback search may try addresses with only the target's
+    # instruction alignment. LPAD always requires four-byte alignment.
+    if target.machine == "EM_RISCV" and hook.landing_pad and address % 4:
+        raise ValueError(f"LPAD trampoline at {address:#x} requires four-byte alignment")
     data = bytearray(hook.landing_pad)
     for instruction in hook.instructions:
         destination = address + len(data)

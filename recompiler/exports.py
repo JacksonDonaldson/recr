@@ -136,7 +136,7 @@ class Exports:
             return
         for split in self.split_functions:
             target = replace(self.target, isa=split.function.arm_state) if split.function.arm_state else self.target
-            isa = create_isa(target.isa) if image is not None else None
+            isa = create_isa(target.isa, march=image.riscv_march) if image is not None else None
             entry = split.function.start_address
             ranges = split.hook_ranges
             reason = ""
