@@ -1,7 +1,7 @@
 # RISC-V ISA
 
 The RV32 and RV64 little-endian backends use the shared packed SLEIGH parser.
-The compiled specifications in `ghidra/` are from Ghidra 12.2,
+The two stock specifications in `ghidra/` come from Ghidra 12.2,
 `Ghidra/Processors/RISCV/data/languages/`. The corresponding processor specs
 set `MXL` to 1 for ILP32D and 2 for LP64D.
 
@@ -9,6 +9,11 @@ set `MXL` to 1 for ILP32D and 2 for LP64D.
 | --- | --- |
 | `riscv.ilp32d.sla` | `1344c5d0875db3602a9d2a2752bf4d58d1fc6b495386465bb6a8bde29e5b4d6a` |
 | `riscv.lp64d.sla` | `f9b79778dac6ed67836795cdc783b19be624fd78bbe51b937f54ce3b9f7af207` |
+
+The decoder uses `rv32.sla` and `rv64.sla`, compiled from those sources
+with [three additional fence constructors](../../other_peoples_bugs.md#fence-encodings).
+See the [manual coverage tables](../../test/isa/manual/README.md#risc-v)
+for the instruction sets tested at each word size.
 
 ## Decoding and relocation
 

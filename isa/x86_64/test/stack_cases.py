@@ -46,6 +46,13 @@ VSIB_EXCLUDED_VARIANTS = frozenset({"sib_disp8", "sib_zero", "sib_rsp_zero"})
 # them explicitly rather than relying on InstructionType alone. The x87
 # environment stores also pin their own addresses.
 NON_OUTLINABLE_MNEMONICS = {
+    "BNDCL",
+    "BNDCN",
+    "BNDCU",
+    "BNDLDX",
+    "BNDMK",
+    "BNDMOV",
+    "BNDSTX",
     "CALL",
     "ENTER",
     "FNSAVE",
@@ -294,6 +301,9 @@ def _generate_case(
             outlinable=outlinable,
             reason="" if outlinable else "not_outlinable",
         )
+
+    if assembly.upper().startswith("BNDMK "):
+        return case(adjustable=False, outlinable=False, reason="stack_lower_bound")
 
     if len(original_instruction) != len(expected_instruction):
         return case(

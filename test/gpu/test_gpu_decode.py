@@ -32,7 +32,7 @@ from test.aarch64_toolchain import build as build_a64, section as section_a64
 from test.binary.test_pe import OPTIONAL, pe_bytes, write_image
 from test.isa.test_aarch64 import STATE_CASES as A64_STATE_CASES
 from test.isa.test_cortex_m3 import assemble as assemble_thumb
-from test.isa.test_x86_evex import EVEX
+from test.isa.test_x86_evex import EVEX, SAE
 from test.optimizers.test_aarch64_outliner import BODY as A64_OUTLINE_BODY
 from test.optimizers.test_cortex_m3_outliner import BODY as THUMB_OUTLINE_BODY
 from test.optimizers.test_riscv_outliner import fixture_builder
@@ -310,7 +310,7 @@ def test_x86_64_live_callee(tmp_path: Path, pie: bool, indirect: bool, gpu_backe
 @pytest.mark.parametrize("mode", ["x86", "x86_64"])
 def test_evex_immediate_on_device(mode: str, gpu_backend: str) -> None:
     isa = create_isa(mode)
-    instructions = [bytes.fromhex(raw) for raw in EVEX.values()]
+    instructions = [bytes.fromhex(raw) for raw in (*EVEX.values(), *SAE.values())]
     # A SIB, disp32 and imm8 follow the opcode. End with a missing immediate.
     instructions.append(bytes.fromhex("62f3ed09278c8834120000c3"))
     data = b"".join(instructions) + instructions[0][:-1]
@@ -1279,9 +1279,11 @@ def test_riscv_gpu_outline_link_liveness(
 
 def test_x86_32_gpu_range_references_and_fallback(gpu_backend: str, monkeypatch: pytest.MonkeyPatch) -> None:
     from test.isa.test_x86_32_isa import MALFORMED, STATE_CASES
+    from test.isa.test_x86_manual import ADDITIONS, EXAMPLES
 
     isa = create_isa("x86")
     corpus = [bytes.fromhex(raw) for _, raw, *_ in STATE_CASES]
+    corpus.extend(EXAMPLES[row.key].data for row in ADDITIONS)
     corpus.extend(bytes.fromhex(raw) for raw in MALFORMED)
     corpus.extend(bytes.fromhex(raw) for raw in (
         "e801000000", "66e90100", "660f850300", "67e2fd", "66c7f80100", "ffd0", "c3",

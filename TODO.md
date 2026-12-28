@@ -51,6 +51,8 @@
 
 ## 5. Complete manual instruction coverage audits
 
+See the [inventory tables and tests](test/isa/manual/README.md).
+
 Follow the [manual coverage requirements](isa/README.md#manual-coverage-audit)
 using the [MIPS inventory](test/isa/mips_manual.txt) and
 [inventory tests](test/isa/test_mips_manual.py) as the model. Cite manual
@@ -58,16 +60,16 @@ editions, map entries to concrete forms and applicable targets, and check
 entry and form totals independently of the decoder. Fail by name on missing
 or rejected in-scope forms.
 
-- [ ] **x86-32 and x86-64** — Build an IA-32 inventory and reconcile the
+- [x] **x86-32 and x86-64** — Build an IA-32 inventory and reconcile the
   existing Intel 64-bit corpus with the manual totals.
-- [ ] **RV32 and RV64** — Inventory supported extensions and distinguish
+- [x] **RV32 and RV64** — Inventory supported extensions and distinguish
   shared forms from word-size-specific and compressed encodings.
-- [ ] **Cortex-M3** — Check the existing Thumb corpus against the manual
+- [x] **Cortex-M3** — Check the existing Thumb corpus against the manual
   entry and form totals.
-- [ ] **Cortex-M4/M4F, M7 and M33** — Check shared Thumb forms on each
+- [x] **Cortex-M4/M4F, M7 and M33** — Check shared Thumb forms on each
   profile and inventory its DSP, floating-point and system extensions.
-- [ ] **ARMv7-A** — Audit A32 and Thumb separately, including interworking.
-- [ ] **AArch64** — Reconcile the assembled A64 families and individual
+- [x] **ARMv7-A** — Audit A32 and Thumb separately, including interworking.
+- [x] **AArch64** — Reconcile the assembled A64 families and individual
   cases with the complete in-scope manual index.
-- [ ] **PowerPC** — Map the assembler corpus to the supported manual entries
+- [x] **PowerPC** — Map the assembler corpus to the supported manual entries
   and check each applicable word size and byte order.

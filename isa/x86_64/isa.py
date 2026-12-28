@@ -145,6 +145,7 @@ class X86ISA(ISA):
     #
     # ENDBR is kept at function entry points: moving it into a shared block
     # would leave indirect branch targets without the mark required by CET.
+    _MPX = frozenset({"BNDCL", "BNDCU", "BNDCN", "BNDLDX", "BNDSTX", "BNDMK", "BNDMOV"})
     _NON_OUTLINABLE_MNEMONICS = frozenset(
         {
             "ENDBR32",
@@ -493,7 +494,7 @@ class X86ISA(ISA):
         for block in function.basic_blocks:
             for item in block.instructions:
                 data = item.original_data
-                if self._loads_ss(item):
+                if self._blocks_outlining(item):
                     return False
                 if b"\xfb" in data or b"\x0f\xb2" in data:
                     info = self._opcode_info(data)
@@ -549,7 +550,7 @@ class X86ISA(ISA):
         try:
             resolved = self._resolve(instruction)
             mnemonic = self._sleigher.spec.mnemonic(resolved).upper()
-            if mnemonic in self._NON_OUTLINABLE_MNEMONICS:
+            if mnemonic in self._NON_OUTLINABLE_MNEMONICS or mnemonic in self._MPX:
                 return False
             if self._uses_rsp_as_value(resolved, instruction.original_data):
                 return False
@@ -708,6 +709,14 @@ class X86ISA(ISA):
             return self.pointer_size == 4
         return byte == 0x8E and offset + 1 < len(data) and (data[offset + 1] & 0x38) == 0x10
 
+    def _blocks_outlining(self, item: Instruction) -> bool:
+        # MOV/POP SS inhibit interrupts across an instruction boundary.
+        # An inserted transfer without a BND prefix can clear bounds registers.
+        data = item.original_data
+        return self._loads_ss(item) or (
+            (b"\x0f\x1a" in data or b"\x0f\x1b" in data) and self._mnemonic(item) in self._MPX
+        )
+
     def _needs_outline_stack_walk(self, function: "Function") -> bool:
         return self.uses_red_zone(function)
 
@@ -728,9 +737,7 @@ class X86ISA(ISA):
             aliases = self._stack_alias_blocks(function)
             # None skips the walk. An empty map rejects every site.
             states = None
-            # MOV SS and POP SS inhibit interrupts through the next instruction,
-            # even if it starts a new block. Keep the entire function intact.
-            if any(self._loads_ss(item) for b in function.basic_blocks for item in b.instructions):
+            if any(self._blocks_outlining(item) for b in function.basic_blocks for item in b.instructions):
                 states = {}
             elif aliases or self._needs_outline_stack_walk(function):
                 states = self._block_entry_states(function) or {}
@@ -1673,6 +1680,8 @@ class X86ISA(ISA):
             # with a call.  RBP is callee-saved and must keep its displacement.
             if base != self.stack_register:
                 continue
+            if self._sleigher.spec.mnemonic(resolved).upper() == "BNDMK":
+                raise _NotAdjustable("BNDMK uses the stack pointer as its lower bound")
 
             field = self._modrm_displacement(data, operand.offset)
             if field is None:

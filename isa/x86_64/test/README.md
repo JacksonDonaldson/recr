@@ -1,7 +1,7 @@
 # x86-64 test fixtures
 
 - `opcodes.s` — 50+ instruction matrix used by the SLEIGH decoder tests.
-- `intel_64bit_forms.txt` — every unique valid 64-bit instruction form from
+- `intel_64bit_forms.txt` — the 3,377 distinct operand labels marked valid in 64-bit mode in
   the Intel instruction tables, as published in
   [x86-csv](https://github.com/GregoryComer/x86-csv), a machine-readable copy
   of the Intel 64 and IA-32 Architectures Software Developer's Manual

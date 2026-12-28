@@ -1,0 +1,58 @@
+# Local additions to Ghidra 12.2. See other_peoples_bugs.md for the rebuild.
+@include "x86.slaspec"
+
+# Keep VEX register selectors within the eight IA-32 vector registers.
+with : lockprefx=0 & vexMode=1 & vexVVVV<8 {
+@include "fma.sinc"
+}
+
+# A resultless userop makes these memory effects opaque to codezip.
+define pcodeop opaque_memory;
+with : lockprefx=0 {
+:CLFLUSHOPT m8 is vexMode=0 & $(PRE_66) & byte=0x0f; byte=0xae; m8 & reg_opcode=7 ... { opaque_memory(m8); }
+}
+
+# VEX gather requires distinct destination, mask and index registers.
+gatherRegs: is reg_opcode=0 & vexVVVV!=0; index!=0 & index!=vexVVVV {}
+gatherRegs: is reg_opcode=1 & vexVVVV!=1; index!=1 & index!=vexVVVV {}
+gatherRegs: is reg_opcode=2 & vexVVVV!=2; index!=2 & index!=vexVVVV {}
+gatherRegs: is reg_opcode=3 & vexVVVV!=3; index!=3 & index!=vexVVVV {}
+gatherRegs: is reg_opcode=4 & vexVVVV!=4; index!=4 & index!=vexVVVV {}
+gatherRegs: is reg_opcode=5 & vexVVVV!=5; index!=5 & index!=vexVVVV {}
+gatherRegs: is reg_opcode=6 & vexVVVV!=6; index!=6 & index!=vexVVVV {}
+gatherRegs: is reg_opcode=7 & vexVVVV!=7; index!=7 & index!=vexVVVV {}
+
+# VSIB element width and effective address size are independent. In IA-32
+# use the 32-bit base and displacement tables even for 64-bit indices.
+with : lockprefx=0 & vexMode=1 & vexVVVV<8 & $(VEX_PRE_66) & $(VEX_0F38) {
+:VGATHERQPS XmmReg1, vMem32x, vexVVVV_XmmReg is vexL=0 & $(VEX_W0) & vexVVVV_XmmReg; byte=0x93; XmmReg1 ... & gatherRegs ... & vMem32x { opaque_memory(vMem32x); }
+:VGATHERQPS XmmReg1, vMem32y, vexVVVV_XmmReg is vexL=1 & $(VEX_W0) & vexVVVV_XmmReg; byte=0x93; XmmReg1 ... & gatherRegs ... & vMem32y { opaque_memory(vMem32y); }
+:VGATHERQPD XmmReg1, vMem32x, vexVVVV_XmmReg is vexL=0 & $(VEX_W1) & vexVVVV_XmmReg; byte=0x93; XmmReg1 ... & gatherRegs ... & vMem32x { opaque_memory(vMem32x); }
+:VGATHERQPD YmmReg1, vMem32y, vexVVVV_YmmReg is vexL=1 & $(VEX_W1) & vexVVVV_YmmReg; byte=0x93; YmmReg1 ... & gatherRegs ... & vMem32y { opaque_memory(vMem32y); }
+:VPGATHERQD XmmReg1, vMem32x, vexVVVV_XmmReg is vexL=0 & $(VEX_W0) & vexVVVV_XmmReg; byte=0x91; XmmReg1 ... & gatherRegs ... & vMem32x { opaque_memory(vMem32x); }
+:VPGATHERQD XmmReg1, vMem32y, vexVVVV_XmmReg is vexL=1 & $(VEX_W0) & vexVVVV_XmmReg; byte=0x91; XmmReg1 ... & gatherRegs ... & vMem32y { opaque_memory(vMem32y); }
+:VPGATHERQQ XmmReg1, vMem32x, vexVVVV_XmmReg is vexL=0 & $(VEX_W1) & vexVVVV_XmmReg; byte=0x91; XmmReg1 ... & gatherRegs ... & vMem32x { opaque_memory(vMem32x); }
+:VPGATHERQQ YmmReg1, vMem32y, vexVVVV_YmmReg is vexL=1 & $(VEX_W1) & vexVVVV_YmmReg; byte=0x91; YmmReg1 ... & gatherRegs ... & vMem32y { opaque_memory(vMem32y); }
+}
+
+with : lockprefx=0 & vexMode=2 & $(VEX_PRE_66) & $(VEX_0F38) & evexZ=0 & evexB=0 & evexAAA!=0 & evexV5=0 {
+:VSCATTERQPS vMem32x^XmmOpMask, XmmReg1 is evexL=0 & $(VEX_W0) & XmmOpMask; byte=0xa3; XmmReg1 ... & vMem32x { opaque_memory(vMem32x); }
+:VSCATTERQPS vMem32y^XmmOpMask, XmmReg1 is evexL=1 & $(VEX_W0) & XmmOpMask; byte=0xa3; XmmReg1 ... & vMem32y { opaque_memory(vMem32y); }
+:VSCATTERQPS vMem32z^YmmOpMask, YmmReg1 is evexL=2 & $(VEX_W0) & YmmOpMask; byte=0xa3; YmmReg1 ... & vMem32z { opaque_memory(vMem32z); }
+:VSCATTERQPD vMem32x^XmmOpMask, XmmReg1 is evexL=0 & $(VEX_W1) & XmmOpMask; byte=0xa3; XmmReg1 ... & vMem32x { opaque_memory(vMem32x); }
+:VSCATTERQPD vMem32y^YmmOpMask, YmmReg1 is evexL=1 & $(VEX_W1) & YmmOpMask; byte=0xa3; YmmReg1 ... & vMem32y { opaque_memory(vMem32y); }
+:VSCATTERQPD vMem32z^ZmmOpMask, ZmmReg1 is evexL=2 & $(VEX_W1) & ZmmOpMask; byte=0xa3; ZmmReg1 ... & vMem32z { opaque_memory(vMem32z); }
+:VPSCATTERQD vMem32x^XmmOpMask, XmmReg1 is evexL=0 & $(VEX_W0) & XmmOpMask; byte=0xa1; XmmReg1 ... & vMem32x { opaque_memory(vMem32x); }
+:VPSCATTERQD vMem32y^XmmOpMask, XmmReg1 is evexL=1 & $(VEX_W0) & XmmOpMask; byte=0xa1; XmmReg1 ... & vMem32y { opaque_memory(vMem32y); }
+:VPSCATTERQD vMem32z^YmmOpMask, YmmReg1 is evexL=2 & $(VEX_W0) & YmmOpMask; byte=0xa1; YmmReg1 ... & vMem32z { opaque_memory(vMem32z); }
+:VPSCATTERQQ vMem32x^XmmOpMask, XmmReg1 is evexL=0 & $(VEX_W1) & XmmOpMask; byte=0xa1; XmmReg1 ... & vMem32x { opaque_memory(vMem32x); }
+:VPSCATTERQQ vMem32y^YmmOpMask, YmmReg1 is evexL=1 & $(VEX_W1) & YmmOpMask; byte=0xa1; YmmReg1 ... & vMem32y { opaque_memory(vMem32y); }
+:VPSCATTERQQ vMem32z^ZmmOpMask, ZmmReg1 is evexL=2 & $(VEX_W1) & ZmmOpMask; byte=0xa1; ZmmReg1 ... & vMem32z { opaque_memory(vMem32z); }
+:VSCATTERPF0QPS vMem32z^ZmmOpMask is evexL=2 & $(VEX_W0) & ZmmOpMask; byte=0xc7; reg_opcode=5 ... & vMem32z { opaque_memory(vMem32z); }
+:VSCATTERPF0QPD vMem32z^ZmmOpMask is evexL=2 & $(VEX_W1) & ZmmOpMask; byte=0xc7; reg_opcode=5 ... & vMem32z { opaque_memory(vMem32z); }
+:VSCATTERPF1QPS vMem32z^ZmmOpMask is evexL=2 & $(VEX_W0) & ZmmOpMask; byte=0xc7; reg_opcode=6 ... & vMem32z { opaque_memory(vMem32z); }
+:VSCATTERPF1QPD vMem32z^ZmmOpMask is evexL=2 & $(VEX_W1) & ZmmOpMask; byte=0xc7; reg_opcode=6 ... & vMem32z { opaque_memory(vMem32z); }
+}
+
+@include "hints.sinc"
+@include "sae.sinc"

@@ -1,0 +1,5 @@
+# Additional fences in the RISC-V instruction listings. A missing semantic
+# template gives these barriers opaque state and prevents relocation.
+:fence.tso is op0006=0x0f & op0711=0 & funct3=0 & op1531=0x10660 unimpl
+:hfence.vvma rs1,rs2 is op0006=0x73 & op0711=0 & funct3=0 & rs1 & rs2 & op2531=0x11 unimpl
+:hfence.gvma rs1,rs2 is op0006=0x73 & op0711=0 & funct3=0 & rs1 & rs2 & op2531=0x31 unimpl

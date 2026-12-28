@@ -1,4 +1,4 @@
-"""Scalar EVEX instructions whose pinned SLEIGH constructors omit imm8."""
+"""EVEX instructions requiring local corrections to stock Ghidra."""
 
 from __future__ import annotations
 
@@ -29,7 +29,8 @@ def isa(request: pytest.FixtureRequest) -> X86ISA:
 
 @pytest.fixture(scope="module")
 def upstream(isa: X86ISA) -> SlaSpec:
-    return SlaSpec(isa._sleigher.spec.path)
+    path = isa._sleigher.spec.path
+    return SlaSpec(path.with_name("x86.sla" if isa.name == "x86" else "x86-64.sla"))
 
 
 @pytest.mark.parametrize("mnemonic", EVEX)
@@ -106,3 +107,37 @@ def test_evex_rip_relative_imm8(x86_64_isa: X86ISA, mnemonic: str, tmp_path: Pat
     assert not x86_64_isa.can_encode(instruction, limit + 1)
     with pytest.raises(ValueError, match="cannot relocate"):
         x86_64_isa.relocate_instruction(instruction, limit + 1)
+
+
+SAE = {
+    "vexp2pd": "62f2fd18c8ca", "vexp2ps": "62f27d18c8ca",
+    "vrcp28pd": "62f2fd18caca", "vrcp28ps": "62f27d18caca",
+    "vrsqrt28pd": "62f2fd18ccca", "vrsqrt28ps": "62f27d18ccca",
+}
+
+
+@pytest.mark.parametrize("mnemonic", SAE)
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Ghidra 12.2 requires LL=2 even for SAE")
+def test_stock_sae(isa: X86ISA, upstream: SlaSpec, mnemonic: str) -> None:
+    assert upstream.resolve(bytes.fromhex(SAE[mnemonic]), isa._sleigher.context) is not None
+
+
+@pytest.mark.parametrize("mnemonic", SAE)
+def test_evex_sae(isa: X86ISA, mnemonic: str, tmp_path: Path) -> None:
+    bits = 32 if isa.name == "x86" else 64
+    data = assemble(tmp_path, bits, 0x1000, f"{mnemonic} zmm1, zmm2, {{sae}}")
+    assert data.hex() == SAE[mnemonic]
+    item = isa.disassemble(Image(data, 0x1000), 0x1000)
+    assert isa._mnemonic(item).lower() == mnemonic
+    assert {s.name for s in item.depends_on} == {"ZMM1", "ZMM2"}
+    assert {s.name for s in item.modifies} == {"ZMM1"}
+    # Without SAE this length is reserved. A memory operand at LL=0
+    # cannot select a broadcast for these 512-bit-only instructions.
+    invalid = [
+        data[:3] + bytes([p2]) + data[4:] for p2 in (0x08, 0x10, 0x38, 0x98)
+    ]
+    invalid.extend((b"\xf0" + data, data[:-1] + b"\x0a", data[:2] + bytes([data[2] ^ 8]) + data[3:]))
+    for raw in [*invalid, *(data[:n] for n in range(len(data)))]:
+        for decode in (isa.disassemble, isa.decode_flows):
+            with pytest.raises(ValueError):
+                decode(Image(raw, 0x1000), 0x1000)

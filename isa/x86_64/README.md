@@ -1,7 +1,7 @@
 # x86-64 ISA
 
-The x86-64 backend will be driven by Ghidra's SLEIGH processor specification
-instead of a hand-written instruction model. SLEIGH already defines the
+The x86-64 backend uses Ghidra's SLEIGH processor specification.
+SLEIGH defines the
 address spaces, registers, context variables, disassembly semantics, and
 P-code semantics we need for the IR.
 
@@ -17,9 +17,11 @@ isa/x86_64/
 
 ## Ghidra specification
 
-The files in `ghidra/` come from the latest Ghidra release, 12.2:
+The production decoder uses `ghidra/intel64.sla`, built with
+[local corrections](../../other_peoples_bugs.md#ghidra-122-x86-changes-shared-by-both-modes).
+The directory also contains these stock Ghidra 12.2 files.
 
-- `x86-64.sla` — compiled SLEIGH specification consumed by the SLEIGH runtime.
+- `x86-64.sla` — original compiled SLEIGH specification for regression tests.
 - `x86-64.slaspec` — top-level SLEIGH source. Rebuilding it requires the rest
   of Ghidra's `Processors/x86/data/languages` tree.
 - `x86-64.pspec` — processor spec for `x86:LE:64:default`.
@@ -96,6 +98,11 @@ address base.  It also rejects trap and control-transfer mnemonics such as
 `ARITHMETIC`, and stack-relative memory operands that cannot be biased in
 place.  `ENDBR32`/`ENDBR64` stay at their function entries for CET.
 
+Functions that use MPX are excluded from outlining. A new transfer
+without a BND prefix can clear bounds registers. BNDMK reads its base
+register directly for the lower bound, so adjusting the displacement
+cannot preserve both bounds when RSP changes.
+
 `uses_red_zone` walks the function's control-flow graph with symbolic RSP and
 RBP offsets.  A frame-pointer function that never subtracts from RSP keeps its
 locals below RSP, so both RSP- and RBP-relative accesses are checked against the
@@ -138,9 +145,11 @@ conservatively treated as RSP value uses.
 ## Test fixtures
 
 `test/opcodes.s` holds the multi-opcode decoder matrix.
-`test/intel_64bit_forms.txt` is the full
-Intel 64-bit instruction-form corpus, assembled through NASM by
-`test/intel_cases.py`. Build all fixtures with:
+`test/intel_64bit_forms.txt` is the original
+Intel 64-bit corpus of unique operand labels, assembled through NASM by
+`test/intel_cases.py`. The [mode inventory](../../test/isa/manual/README.md#intel)
+also covers repeated opcode rows, register and memory alternatives and
+the long-mode LAHF and SAHF forms. Build the original fixtures with
 
 ```sh
 make -C isa/x86_64/test

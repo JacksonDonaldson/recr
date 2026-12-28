@@ -1,0 +1,65 @@
+# Width format suffixes mnemonics | operand template. See README.md for aliases.
+both D - addi addis mulli subfic addic addic. | 3,4,-17
+both D - li lis | 3,17
+both D - nop | -
+both D - cmpwi cmplwi | 4,23
+both X - cmpw cmplw | 4,5
+64 D - cmpdi cmpldi | 4,23
+64 X - cmpd cmpld | 4,5
+both D - ori oris xori xoris andi. andis. | 3,4,17
+both XO oe add addc adde subf subfc subfe mullw divw divwu | 3,4,5
+both XO oe addme addze subfme subfze neg | 3,4
+both XO rc mulhw mulhwu | 3,4,5
+64 XO oe mulld divd divdu | 3,4,5
+64 XO rc mulhd mulhdu | 3,4,5
+both X rc and andc or orc xor nand nor eqv slw srw sraw | 3,4,5
+both X rc cntlzw cnttzw extsh extsb | 3,4
+both X rc srawi | 3,4,9
+64 X rc sld srd srad | 3,4,5
+64 X rc cntlzd cnttzd extsw | 3,4
+64 XS rc sradi | 3,4,40
+both M rc rlwinm rlwnm rlwimi | 3,4,5,6,7
+64 MD rc rldicl rldicr rldic rldimi | 3,4,39,40
+64 MDS rc rldcl rldcr | 3,4,5,40
+both A - isel | 3,4,5,6
+both XL - crand crandc cror crorc crxor crnand crnor creqv | 3,4,5
+both XL - mcrf | 1,2
+both XFX - mfcr | 3
+both XFX - mfocrf | 3,128
+both XFX - mtocrf | 128,3
+both XFX - mtcrf | 255,3
+both XFX - mflr mfctr mfxer mtlr mtctr mtxer | 3
+both D - lbz lbzu lha lhau lhz lhzu lwz lwzu stb stbu sth sthu stw stwu | 3,4(4)
+both D - lmw stmw | 29,0(4)
+both X - lbzx lbzux lhax lhaux lhzx lhzux lwzx lwzux lhbrx lwbrx | 3,4,5
+both X - stbx stbux sthx sthux stwx stwux sthbrx stwbrx | 3,4,5
+64 DS - ld ldu lwa std stdu | 3,8(4)
+64 X - ldx ldux lwax lwaux ldbrx stdx stdux stdbrx | 3,4,5
+both D - lfs lfsu lfd lfdu stfs stfsu stfd stfdu | 3,4(4)
+both X - lfsx lfsux lfdx lfdux stfsx stfsux stfdx stfdux stfiwx | 3,4,5
+both A rc fadd fsub fmul fdiv fadds fsubs fmuls fdivs | 3,4,5
+both A rc fmadd fmsub fnmadd fnmsub fmadds fmsubs fnmadds fnmsubs fsel | 3,4,5,6
+both A rc fsqrt fsqrts fre fres frsqrte frsqrtes | 3,4
+both X rc fneg fmr fabs fnabs frsp fctiw fctiwz | 3,4
+both X - fcmpu fcmpo | 1,4,5
+64 X rc fcfid fctid fctidz | 3,4
+64 XX3 - xxland xxlandc xxlor xxlxor xxlnor | 35,4,37
+64 X - lxvw4x lxvd2x stxvw4x stxvd2x | 35,4,5
+both X - lwarx | 3,4,5,0
+both X - lwarx | 3,4,5,1
+both X - stwcx. | 3,4,5
+64 X - ldarx | 3,4,5,0
+64 X - ldarx | 3,4,5,1
+64 X - stdcx. | 3,4,5
+both X - sync lwsync ptesync eieio | -
+both XL - isync | -
+both SC - sc | -
+both D - twi | 4,3,7
+both X - tw | 4,3,4
+64 D - tdi | 4,3,7
+64 X - td | 4,3,4
+both I lk b | .+64
+both I lk ba | 256
+both B lk bc | BO,2,.+64
+both B lk bca | BO,2,256
+both XL lk bclr bcctr | BO,2

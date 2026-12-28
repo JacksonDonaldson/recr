@@ -283,6 +283,44 @@ def test_x86_64_shadow_stack_and_ss_barriers(encoding):
     assert not isa.can_reorder_across(instruction)
 
 
+@pytest.mark.parametrize("name", ["x86", "x86_64"])
+def test_mpx_stack_lower_bound(name: str) -> None:
+    isa = create_isa(name)
+    binary = _MemoryBinary()
+    for raw in ("f30f1b4c2408", "f30f1b4d08", "660f1b0b"):
+        data = bytes.fromhex(raw)
+        binary.write(0x1000, data)
+        item = isa.disassemble(binary, 0x1000)
+        assert not isa.is_call_outlinable(item)
+        assert not isa.is_outlinable(item)
+        if raw == "f30f1b4c2408":
+            with pytest.raises(ValueError, match="lower bound"):
+                isa.add_extra_stack_space(item, isa.pointer_size)
+        else:
+            assert isa.add_extra_stack_space(item, isa.pointer_size).original_data == data
+
+
+@pytest.mark.parametrize("name", ["x86", "x86_64"])
+@pytest.mark.parametrize(("suffix", "safe"), [("660f1b0b", False), ("0f180b", True)])
+def test_mpx_blocks_whole_function(name: str, suffix: str, safe: bool) -> None:
+    binary = _MemoryBinary()
+    up = Uplifter(name, binary)
+    move = bytes.fromhex(suffix)
+    code = bytes.fromhex("890f 894f08 894f10 894f18 894f20 75") + bytes([len(move)]) + move + b"\x90\xc3"
+    for index in range(3):
+        start = 0x1000 + index * 0x100
+        binary.write(start, code)
+        fn = Function(f"f{index}", -1, start, len(code))
+        up.uplift_function(fn)
+    block = fn.basic_blocks[0]
+    assert up.isa.tail_context(fn) is safe
+    assert up.isa.can_outline_region(fn, block, block.instructions, 0, 5) is safe
+    assert up.isa.contiguous_outline_limit(fn, block, 0, 5) == (5 if safe else 0)
+    assert up.isa._check_outline_regions({}, [(block, block.instructions, 0, 5)]) == [safe]
+    result = outliner.run_optimizer(binary, up, up.isa, [FreeSpace(Address.absolute(0x3000), 256, "test")])
+    assert bool(result.selected_matches) is safe
+
+
 @pytest.mark.parametrize(("load", "safe"), [("8ed0", False), ("488e17", False), ("8ed8", True)])
 def test_x86_64_mov_ss_blocks_whole_function(load, safe):
     binary = _MemoryBinary()

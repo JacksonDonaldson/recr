@@ -1,0 +1,46 @@
+# Ghidra 12.2 requires LL=2 on these AVX-512ER instructions. Register
+# sources with SAE set use LL=0. Keep the stock userops and mask effects.
+with : lockprefx=0 & vexMode=2 & $(VEX_PRE_66) & $(VEX_0F38) & evexL=0 & evexB=1 & evexV5=0 & (evexZ=0 | evexAAA!=0) {
+:VEXP2PD ZmmReg1^ZmmOpMask64, ZmmReg2 is $(VEX_W1) & ZmmOpMask64; byte=0xc8; mod=3 & ZmmReg1 & ZmmReg2
+{
+    ZmmResult = vexp2pd_avx512er(ZmmReg1, ZmmReg2);
+    ZmmMask = ZmmReg1;
+    build ZmmOpMask64;
+    ZmmReg1 = ZmmResult;
+}
+:VEXP2PS ZmmReg1^ZmmOpMask32, ZmmReg2 is $(VEX_W0) & ZmmOpMask32; byte=0xc8; mod=3 & ZmmReg1 & ZmmReg2
+{
+    ZmmResult = vexp2ps_avx512er(ZmmReg1, ZmmReg2);
+    ZmmMask = ZmmReg1;
+    build ZmmOpMask32;
+    ZmmReg1 = ZmmResult;
+}
+:VRCP28PD ZmmReg1^ZmmOpMask64, ZmmReg2 is $(VEX_W1) & ZmmOpMask64; byte=0xca; mod=3 & ZmmReg1 & ZmmReg2
+{
+    ZmmResult = vrcp28pd_avx512er(ZmmReg2);
+    ZmmMask = ZmmReg1;
+    build ZmmOpMask64;
+    ZmmReg1 = ZmmResult;
+}
+:VRCP28PS ZmmReg1^ZmmOpMask32, ZmmReg2 is $(VEX_W0) & ZmmOpMask32; byte=0xca; mod=3 & ZmmReg1 & ZmmReg2
+{
+    ZmmResult = vrcp28ps_avx512er(ZmmReg2);
+    ZmmMask = ZmmReg1;
+    build ZmmOpMask32;
+    ZmmReg1 = ZmmResult;
+}
+:VRSQRT28PD ZmmReg1^ZmmOpMask64, ZmmReg2 is $(VEX_W1) & ZmmOpMask64; byte=0xcc; mod=3 & ZmmReg1 & ZmmReg2
+{
+    ZmmResult = vrsqrt28pd_avx512er(ZmmReg2);
+    ZmmMask = ZmmReg1;
+    build ZmmOpMask64;
+    ZmmReg1 = ZmmResult;
+}
+:VRSQRT28PS ZmmReg1^ZmmOpMask32, ZmmReg2 is $(VEX_W0) & ZmmOpMask32; byte=0xcc; mod=3 & ZmmReg1 & ZmmReg2
+{
+    ZmmResult = vrsqrt28ps_avx512er(ZmmReg2);
+    ZmmMask = ZmmReg1;
+    build ZmmOpMask32;
+    ZmmReg1 = ZmmResult;
+}
+}

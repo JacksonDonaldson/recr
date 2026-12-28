@@ -1,0 +1,9 @@
+# Keep the register NOP encodings formerly covered by the generic 0F 18-1F
+# rule where the more specific prefetch and MPX operations require memory.
+with : vexMode=0 & (opsize=0 | opsize=1) {
+:NOP is byte=0x0f; byte=0x18; mod=3 & reg_opcode_hb=0 {}
+@ifdef IA64
+:NOP is lockprefx=0 & $(LONGMODE_ON) & $(PRE_NO) & byte=0x0f; byte=0x1a; mod=3 {}
+:NOP is lockprefx=0 & $(LONGMODE_ON) & ($(PRE_NO) | $(PRE_F3)) & byte=0x0f; byte=0x1b; mod=3 {}
+@endif
+}

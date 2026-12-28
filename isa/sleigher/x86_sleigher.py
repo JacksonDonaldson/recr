@@ -10,7 +10,7 @@ from isa.sleigher.sleigher import Sleigher
 from isa.sleigher.sla import ResolvedConstructor, SlaSpec, _canonical_register_parent
 
 DEFAULT_SPEC_PATH = (
-    Path(__file__).resolve().parent.parent / "x86_64" / "ghidra" / "x86-64.sla"
+    Path(__file__).resolve().parent.parent / "x86_64" / "ghidra" / "intel64.sla"
 )
 
 
@@ -131,4 +131,4 @@ class X86_32Sleigher(Sleigher):
     spec_type = X86_32Spec
 
     def __init__(self) -> None:
-        super().__init__(DEFAULT_SPEC_PATH.with_name("x86.sla"))
+        super().__init__(DEFAULT_SPEC_PATH.with_name("ia32.sla"))

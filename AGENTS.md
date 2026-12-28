@@ -160,6 +160,14 @@ Run the listed end-to-end targets with `make -C test <target>`.
   XML imports and hooks use the entry's formal signature and prefer exact
   non-root typedefs over Ghidra scalar names while preserving compiler and
   Windows ABI types. A function datatype can supply a missing import signature.
+- The [manual instruction inventories](test/isa/manual/README.md) cover both
+  x86 modes, RV32 and RV64, Cortex-M, ARMv7-A, A64 and classic PowerPC.
+  [Local Ghidra additions](other_peoples_bugs.md) cover IA-32 VEX FMA,
+  CLFLUSHOPT and 64-bit-index gathers and scatters, plus RISC-V FENCE.TSO
+  and HFENCE. The x86 specifications also correct MPX, prefetch, VERR,
+  VERW and six AVX-512ER SAE forms. Both x86 modes exclude functions
+  using MPX from outlining and reject stack-relative BNDMK adjustments.
+  Thumb FP profiles recognize VCVTB and VCVTT conversions.
 - Both x86 modes account for the trailing immediate on VGETMANTSD, VGETMANTSS,
   VREDUCESD, VREDUCESS and VRNDSCALESS in CPU and GPU decoding.
 - On x86-32, the reference scan tracks consecutive ADD and LEA uses of

@@ -41,8 +41,12 @@ modifies/depends-on sets for every decodable Intel form. Malformed and
 truncated byte sequences are required to return `None`, and every proper prefix
 of a valid corpus form is rejected (except the standalone `FWAIT` instruction).
 
-The Intel 64-bit instruction corpus under `isa/x86_64/test/` covers all 3,377
-unique valid forms from the Intel instruction tables. Every form is decoded and
+IA-32 uses [a compiled extension of the stock specification](../../other_peoples_bugs.md#ghidra-122-ia-32-constructors).
+The [mode inventory](../../test/isa/manual/README.md) tests both x86 modes
+and keeps separate opcode rows even when their operand labels coincide.
+
+The original Intel 64-bit instruction corpus under `isa/x86_64/test/` covers 3,377
+unique labels from the Intel instruction tables. Every form is decoded and
 reassembled, with bytes checked against NASM assembled at a relocated origin.
 Both x86 modes restore the trailing immediate on
 [five scalar EVEX forms](../../other_peoples_bugs.md#ghidra-122-sleigh-missing-evex-immediate)

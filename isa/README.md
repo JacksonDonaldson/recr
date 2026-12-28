@@ -72,6 +72,8 @@ See the backend instruction inventories and rewriting limits.
 
 See the [MIPS inventory](../test/isa/mips_manual.txt) and its
 [decoder tests](../test/isa/test_mips_manual.py) for an example.
+The [remaining manual inventories](../test/isa/manual/README.md) list
+editions, scope, entry totals, concrete forms and the tests for each target.
 
 ### x86-64
 

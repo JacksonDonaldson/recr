@@ -827,12 +827,12 @@ class _RISCVISA(ISA):
 class RISCV32ISA(_RISCVISA):
     name = "riscv32"
     pointer_size = 4
-    _sla_filename = "riscv.ilp32d.sla"
+    _sla_filename = "rv32.sla"
     _mxl = 1
 
 
 class RISCV64ISA(_RISCVISA):
     name = "riscv64"
     pointer_size = 8
-    _sla_filename = "riscv.lp64d.sla"
+    _sla_filename = "rv64.sla"
     _mxl = 2
