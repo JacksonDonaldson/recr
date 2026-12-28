@@ -26,13 +26,15 @@ The numbers prefixed with `#` identify commits in this review. The order weighs
 what a successful run can change, how specific the trigger is and how far the
 reproduction went. Frequency in real builds is unknown.
 
-**Addressed since the review** · #23, #30, #67 and #71. Codezip and recr now warn about
+**Addressed since the review** · #23, #30, #67, #71 and #74. Codezip and recr now warn about
 overlapping ELF file ranges and preserve both segments. The grep corpus
 runner rejects a timed-out baseline and reports a timeout during comparison.
 Thumb reference recovery now recognizes MOVS followed by MOVT.
 PE pointer scans now resolve ordinary 32-bit RVAs against the preferred image base.
+The AArch64 scan now recognizes ADRP with 32-bit immediate ADD and SUB.
 
-**WONTFIX** · #20 (direct branch), #43 (skipped raw extent) and #115 (joined Ghidra ranges).
+**WONTFIX** · #20 (direct branch), #43 (skipped raw extent), #112 (RISC-V alternate link),
+#115 (joined Ghidra ranges) and #159 (GCC response files).
 The separate #20 signed-immediate finding remains open.
 
 Next, fix **#36** (Ghidra XML overlays).
@@ -52,10 +54,10 @@ first, then weighs the evidence for each affected target.
 | 5 | #36 Ghidra XML overlays | An ordinary `@` hook for an overlay can patch RAM. The overlap warning excludes both functions from compaction but still allows the hook. |
 | 6 | #67 Thumb MOVS/MOVT | Clang emitted this sequence. The rewritten firmware faults at a destination that previously returned 42. |
 | 7 | #71 PE RVA tables | An ordinary image-relative table entry can be the only reference to live code. The rewritten indirect jump faults. |
-| 8 | #112 RISC-V alternate link | A return through `ra` bypasses the assumed overwrite after `jal t0`. Outlining corrupts `s0` on both RV32 and RV64. |
+| 8 | #112 RISC-V alternate link · WONTFIX | A return through `ra` bypasses the assumed overwrite after `jal t0`. Outlining corrupts `s0` on both RV32 and RV64. |
 | 9 | #76 AArch64 call movement | Moving a nonrecursive `BL` changes the link value a callee observes even when the previous X30 value is dead. |
 | 10 | #102 x86-32 call/pop | The scanner finds the address, but outlining moves the target and leaves a local data pointer reading cleared bytes. |
-| 11 | #159 GCC response files | Omitting an object at link time can bind the hook to an image function with the same name. Both builds can succeed and return different values. |
+| 11 | #159 GCC response files · WONTFIX | Omitting an object at link time can bind the hook to an image function with the same name. Both builds can succeed and return different values. |
 | 12 | #37 stripped RISC-V GP | Initialization and use in separate mappings lose the destination when the symbol is absent. Codezip clears the target. |
 | 13 | #74 AArch64 narrow ADD | The scan misses the zero-extended W-register result after `ADRP`. The rewritten program faults. |
 | 14 | #69 x86-64 PIE mapping boundary | Splitting one RIP-relative instruction across adjacent executable mappings is enough to lose the target and cause a fault. |
@@ -253,7 +255,7 @@ After `Uplifter.build_xrefs`, the function remover with `0x1000` protected marke
 
 Use three identical functions beginning with `call next; next: pop edx; add edx,tail-next`, followed by repeated arithmetic on ECX and `test edx,edx; jz tail; movzx eax,byte [edx]; ret; tail: nop; ret`. On main the scanner found the first tail at `0x804904e`. Codezip moved it to `0x804902a` and retargeted the conditional jump, leaving EDX pointing at the old location. QEMU i386 exited with 144 (`90`) before rewriting and 255 (`ff`) afterwards. The execution probe ran on main only.
 
-### #112 · `87971ce` · RISC-V liveness assumes a return through the wrong link register
+### #112 · WONTFIX · `87971ce` · RISC-V liveness assumes a return through the wrong link register
 
 The outliner applies the callee's ordinary `ret` summary to a call that writes its link to `t0` (`isa/riscv/liveness.py:83–86,114–118`). Set `s0` to 37 in `_start`, call three functions with `jal ra` and exit with `s0`. Each function runs the same eight arithmetic instructions using `a0` and `t0`, then `jal t0,helper`, a load of 0, 1 or 2 into `s0`, and `ret`. The helper contains only `ret`, which jumps through `ra` straight to `_start` and bypasses the load.
 
@@ -295,7 +297,7 @@ For an ARM-state `R_ARM_CALL`, relocation validation accepts an encoded `BL` but
 
 In a mixed raw ARMv7-A image, export the ARM function `adjust` at `0x08000000` and the Thumb function `scale` at `0x08000010`. Using GNU ARM tools and `--codezipless`, build an ARM hook for `adjust` whose inline assembly calls `scale`. On #140 and main, `bl scale` built successfully. Changing only the mnemonic to `blx scale` failed with `R_ARM_CALL ... has an unexpected ARM instruction encoding`. Both failures preserved the existing output and receipt.
 
-### #159 · `decfbd0` · GCC response files lose linker inputs
+### #159 · WONTFIX · `decfbd0` · GCC response files lose linker inputs
 
 The separate compile and link invocations send a GCC `@response-file` argument to preprocessing and compilation alone. Only flags explicitly classified as linker or shared driver arguments reach the link step (`recompiler/compiler.py:161–195,294–309`).
 

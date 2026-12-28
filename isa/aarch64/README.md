@@ -14,8 +14,10 @@ Scalable vector and matrix instruction sets are excluded.
 Pointer scans check every mapped byte for both 32-bit and 64-bit little-endian
 values. The direct-flow scanner considers 4-byte aligned instruction starts.
 The address scan recovers ADR and literal references, page addresses from ADRP
-with ADD/SUB or unsigned-offset loads and stores, and constants from
-MOVZ/MOVN with optional MOVK. It associates page and wide-move parts
+with immediate ADD/SUB or unsigned-offset loads and stores, and constants from
+MOVZ/MOVN with optional MOVK. A W-register ADD/SUB wraps at 32 bits and
+zero-extends the result. X-register arithmetic and load/store addresses use
+all 64 bits. The scan associates page and wide-move parts
 conservatively across the scanned range and can recognize a consecutive
 consumer across a mapping boundary.
 

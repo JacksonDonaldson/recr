@@ -501,6 +501,37 @@ def test_indirect_edges_and_range_api(isa):
     assert not isa.can_encode(isa.disassemble(image, BASE + 12), BASE + 4)
 
 
+@pytest.mark.parametrize(("base", "consumer", "target", "wrong_width"), [
+    (0x180000000, "add w1, w0, #0xffc", 0x80000FFC, 0x180000FFC),
+    (0x180000000, "add x1, x0, #0xffc", 0x180000FFC, 0x80000FFC),
+    (0x180000000, "ldr w1, [x0, #0xffc]", 0x180000FFC, 0x80000FFC),
+    (0xFFFFF000, "add w1, w0, #2, lsl #12", 0x1000, 0x100001000),
+    (0, "sub w1, w0, #4", 0xFFFFFFFC, 0xFFFFFFFFFFFFFFFC),
+    (0, "sub x1, x0, #4", 0xFFFFFFFFFFFFFFFC, 0xFFFFFFFC),
+])
+def test_adrp_consumer_width_across_adjacent_ranges(isa, tmp_path, base, consumer, target, wrong_width):
+    from binary.raw import RawBinary, Region
+
+    data = section(build(tmp_path, f"adrp x0, #0\n{consumer}", "page.o", "-c"))
+    path = tmp_path / "page.bin"
+    path.write_bytes(data)
+    image = RawBinary(path, [Region(base, 0, 4, 5), Region(base + 4, 4, 4, 5)])
+    targets = {target, target - 4, wrong_width}
+    assert list(isa.iter_address_references(image, base, base + 4, targets)) == [(base, target)]
+    assert not list(isa.iter_address_references(Image(data[:-1], base), base, base + 4, targets))
+
+
+def test_adrp_mixed_width_offsets(isa, tmp_path):
+    code = "adrp x0, #0\nadd w1, w0, #4\nadd x2, x0, #4"
+    data = section(build(tmp_path, code, "page.o", "-c"))
+    high = BASE + (1 << 32)
+    targets = {BASE + 4, high + 4}
+    assert list(isa.iter_address_references(Image(data), BASE, BASE + len(data), targets)) == [(BASE, BASE + 4)]
+    assert sorted(isa.iter_address_references(Image(data, high), high, high + len(data), targets)) == [
+        (high, BASE + 4), (high, high + 4),
+    ]
+
+
 def test_a64_wide_move_address_can_span_adjacent_ranges(isa, tmp_path):
     from binary.raw import RawBinary, Region
 

@@ -711,7 +711,7 @@ class AArch64ISA(LinkRegisterISA):
         # allocation and instruction order. A base can feed multiple consumers
         # or be copied across basic blocks.
         page_sources: dict[int, tuple[int, int]] = {}
-        offsets = {0}
+        offsets = {(0, ADDRESS_MASK)}
         moves = _WideMoves()
         for address, word in chain(_words(binary, start, end), _words(binary, end, end + 4)):
             immediate = data_immediate(word)
@@ -723,23 +723,30 @@ class AArch64ISA(LinkRegisterISA):
                 target = immediate.target(word, address) & ~3
                 if target in targets:
                     yield address, target
-            elif word & 0xFF800000 in (0x91000000, 0xD1000000):
+            elif word & 0x3F800000 == 0x11000000:  # ADD/SUB (immediate), W or X
                 offset = (word >> 10) & 0xFFF
                 if word & 0x400000:
                     offset <<= 12
-                offsets.add(-offset if word & 0x40000000 else offset)
+                if word & 0x40000000:
+                    offset = -offset
+                offsets.add((offset, ADDRESS_MASK if word & 0x80000000 else 0xFFFFFFFF))
             elif (scale := load_store_scale(word)) is not None:
-                offsets.add(((word >> 10) & 0xFFF) << scale)
+                offset = ((word >> 10) & 0xFFF) << scale
+                offsets.add((offset, ADDRESS_MASK))
             else:
                 moves.record(address, word, include_seed=address < end)
         # A scaled load/store or a shifted ADD/SUB can extend beyond one page.
         offsets_by_page = defaultdict(set)
-        for offset in offsets:
-            offsets_by_page[offset & PAGE_MASK].add(offset & ~PAGE_MASK)
+        for offset, mask in offsets:
+            offsets_by_page[offset & PAGE_MASK, mask].add(offset & ~PAGE_MASK)
         for page, (first, last) in page_sources.items():
-            for page_offset, lows in offsets_by_page.items():
-                for target in pages.get((page + page_offset) & ADDRESS_MASK, ()):
-                    if target & ~PAGE_MASK in lows:
+            # A W write zero-extends the 32-bit result, even on a page carry.
+            # Both widths can produce the same address below 4 GiB.
+            matched = set()
+            for (page_offset, mask), lows in offsets_by_page.items():
+                for target in pages.get((page + page_offset) & mask, ()):
+                    if target & ~PAGE_MASK in lows and target not in matched:
+                        matched.add(target)
                         yield first, target
                         if first != last:
                             yield last, target

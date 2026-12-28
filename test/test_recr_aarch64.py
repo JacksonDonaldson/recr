@@ -126,14 +126,22 @@ def firmware(tmp_path):
     return _firmware(tmp_path)
 
 
-def test_codezip_preserves_direct_and_page_address_targets(firmware, tmp_path):
-    elf, xml, _, _, records, _, _ = firmware
+@pytest.mark.parametrize("register", ("x9", "w9"))
+def test_codezip_preserves_direct_and_page_address_targets(tmp_path, register):
+    program = _PROGRAM.replace("add x9, x9,", f"add {register}, {register},")
+    elf, xml, _, _, records, _, _ = _firmware(tmp_path, program=program)
     parsed = parse_re_file(str(xml))
     assert parsed.isa == "aarch64"
     assert {f.name: (f.start_address, f.length) for f in parsed.functions} == {
         name: (record["start_address"], record["length"]) for name, record in records.items()
     }
     assert read_exports(elf, xml, parsed.functions).target == AARCH64
+    original = Binary(elf)
+    entry = records["_start"]["start_address"]
+    target = records["address_target"]["start_address"]
+    # Verify the linked ADD still uses the intended width and page offset.
+    add = 0x91000129 if register == "x9" else 0x11000129
+    assert int.from_bytes(original.read(entry + 20, 4), "little") == add | ((target & 0xFFF) << 10)
     output, receipt = tmp_path / "compacted", tmp_path / "receipt.yaml"
     assert codezip.main([str(elf), str(xml), "-o", str(output), "-r", str(receipt)]) == 0
     assert run(elf) == run(output) == 18
@@ -143,10 +151,8 @@ def test_codezip_preserves_direct_and_page_address_targets(firmware, tmp_path):
     ranges = {(item["address"], item["length"]) for item in report["freed"]}
     assert ranges == {(records[name]["start_address"], records[name]["length"]) for name in ("helper", "spare")}
     assert output.stat().st_size == elf.stat().st_size
-    original = Binary(elf)
+    assert Binary(output).read(target, 8) == original.read(target, 8)
     isa = create_isa("aarch64")
-    entry = records["_start"]["start_address"]
-    target = records["address_target"]["start_address"]
     assert not list(isa.iter_control_flow_references(original, entry, entry + 28, {target}))
     # ADRP and its consumer are separated by two instructions. The consumer
     # is mapped just past the end of the scanned range.

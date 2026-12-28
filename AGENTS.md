@@ -176,6 +176,8 @@ Run the listed end-to-end targets with `make -C test <target>`.
   intervals using indexed stack or link checks, including successor paths,
   and actual skip costs. The winning subset passes the same ISA safety,
   layout and placement checks as full matches.
+- AArch64 reference scans pair ADRP with immediate ADD/SUB in W or X
+  registers and zero-extend 32-bit results.
 - 32-bit ARM and AArch64 can outline around recursive BLs to the entry
   and ADRs targeting addresses outside the function. Both stay at their
   original PCs. Calls into the function interior exclude it from outlining.
