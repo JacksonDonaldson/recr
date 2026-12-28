@@ -113,27 +113,30 @@ Every new ISA backend must recover references through the regular
   address construction remains live and that the optimizer still reclaims an
   unreferenced function.
 
-## CUDA coverage
+## Vulkan coverage
 
-Every new ISA backend must support CUDA-accelerated pointer and direct
-control-flow scans and exercise the shared CUDA outline matcher with its
-instruction encodings.
+Every new ISA backend must support Vulkan-accelerated pointer and direct
+control-flow scans and exercise the shared Vulkan outline matcher with its
+instruction encodings. CUDA support is optional.
 
-- Batch flow-only decoding on CUDA through `decode_range` and
+- Batch flow-only decoding on Vulkan through `decode_range` and
   `decode_control_flow_range`. Match scalar results for instruction addresses,
   lengths, types, flow targets, and undecodable bytes where applicable.
 - On ISAs where an outline call pushes a return address, batch the safety
-  checks for the overwritten stack slot across candidate sites on CUDA. Match
+  checks for the overwritten stack slot across candidate sites on Vulkan. Match
   the scalar `can_outline_region` verdicts for both accepted and rejected sites.
-- Use the scalar implementation as the reference. CUDA may identify candidates
+- Use the scalar implementation as the reference. Vulkan may identify candidates
   for CPU validation. Address-construction analysis may run on the CPU.
-  Preserve CPU fallback for ordinary runs when CUDA is unavailable or work
+  Preserve CPU fallback for ordinary runs when Vulkan is unavailable or work
   cannot be completed on the device.
-- Run tests on a CUDA device that verify the GPU path executes and compare
-  flow-only decode results, recovered references, outline matches, and all
-  GPU site-safety verdicts with their CPU equivalents. Include malformed
-  encodings, mapping boundaries, and CPU fallback. Use the
-  [CUDA test suite](../test/gpu/test_gpu_decode.py) as the baseline.
+- Follow the [Vulkan build guide](../gpu/vulkan/README.md#rebuild-and-test)
+  to regenerate and commit affected SPIR-V modules when shaders change.
+- Run `python -m pytest -q test/gpu --gpu-backend=vulkan`. Verify that the
+  Vulkan shaders execute and compare flow-only decode results, recovered
+  references, outline matches, and all device site-safety verdicts with
+  their CPU equivalents. Include malformed encodings, mapping boundaries,
+  and CPU fallback. Use the [GPU parity tests](../test/gpu/test_gpu_decode.py)
+  as the baseline.
 
 ## Function outlining
 

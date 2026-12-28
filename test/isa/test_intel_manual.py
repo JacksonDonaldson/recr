@@ -8,7 +8,6 @@ import pytest
 
 from ir import Address
 from isa.sleigher import X86Sleigher
-from test.isa.known_gaps import KNOWN_CORPUS_GAPS
 
 FORMS_PATH = (
     Path(__file__).parents[2]
@@ -23,18 +22,6 @@ FORMS = [
     line.strip()
     for line in FORMS_PATH.read_text(encoding="utf-8").splitlines()
     if line.strip()
-]
-
-_PARAMS = [
-    pytest.param(
-        form,
-        marks=pytest.mark.xfail(
-            reason=KNOWN_CORPUS_GAPS[form], strict=True
-        ),
-    )
-    if form in KNOWN_CORPUS_GAPS
-    else form
-    for form in FORMS
 ]
 
 
@@ -76,7 +63,7 @@ def _expected_flows(
     return [fallthrough]
 
 
-@pytest.mark.parametrize("form", _PARAMS)
+@pytest.mark.parametrize("form", FORMS)
 def test_intel_form(
     form: str,
     intel_cases: dict[str, dict[str, str]],
@@ -92,10 +79,9 @@ def test_intel_form(
     assert instruction.length == len(original)
     assert instruction.original_data == original
 
-    golden = intel_state_effects.get(form)
-    if golden is not None:
-        assert _state_keys(instruction.modifies) == golden["modifies"]
-        assert _state_keys(instruction.depends_on) == golden["depends_on"]
+    golden = intel_state_effects[form]
+    assert _state_keys(instruction.modifies) == golden["modifies"]
+    assert _state_keys(instruction.depends_on) == golden["depends_on"]
 
     assert instruction.flows_from == [], form
     assert instruction.flows_to == _expected_flows(
@@ -130,7 +116,7 @@ def test_intel_corpus_covers_every_form(
     assert set(intel_cases) == set(FORMS)
 
 
-def test_intel_state_corpus_covers_every_decodable_form(
+def test_intel_state_corpus_covers_every_form(
     intel_state_effects: dict[str, dict[str, list[str]]],
 ) -> None:
-    assert set(intel_state_effects) == set(FORMS) - set(KNOWN_CORPUS_GAPS)
+    assert set(intel_state_effects) == set(FORMS)

@@ -9,7 +9,6 @@ import pytest
 
 from ir import Address, StateSpaceKind
 from isa.sleigher import X86Sleigher
-from test.isa.known_gaps import KNOWN_CORPUS_GAPS
 
 FLAGS = (StateSpaceKind.FLAG, "flags")
 RAM = (StateSpaceKind.MEMORY, "ram")
@@ -211,8 +210,6 @@ def test_corpus_has_no_sleigh_temporaries(
     sleigher: X86Sleigher,
 ) -> None:
     for form, case in intel_cases.items():
-        if form in KNOWN_CORPUS_GAPS:
-            continue
         decoded = sleigher.parse(bytes.fromhex(case["old"]), address=0)
         assert decoded is not None, form
         for state in (*decoded.modifies, *decoded.depends_on):

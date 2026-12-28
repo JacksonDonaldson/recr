@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 from ir import Instruction
@@ -14,9 +15,35 @@ DEFAULT_SPEC_PATH = (
 
 
 class X86Spec(SlaSpec):
-    """Control transfers common to both x86 modes."""
+    """SLEIGH adjustments common to both x86 modes."""
 
     conditional_transfer_mnemonics = frozenset({"XBEGIN"})
+    _missing_imm8 = frozenset({"VGETMANTSD", "VGETMANTSS", "VREDUCESD", "VREDUCESS", "VRNDSCALESS"})
+
+    def __init__(self, path: str | Path) -> None:
+        super().__init__(path)
+        # Ghidra 12.2 omits imm8 on five scalar EVEX forms. VRNDSCALESD
+        # already places it after operand 5, including any SIB and displacement.
+        root = self.root_subtable
+        constructors = root.constructors.copy()
+        affected = [
+            c for c in constructors
+            if c.printed_mnemonic in self._missing_imm8 and len(c.operands) == 6
+            and self.operands[c.operands[-1]].name in ("XmmReg2_m32", "XmmReg2_m64")
+        ]
+        if not affected:
+            return
+        reference = next(c for c in constructors if c.printed_mnemonic == "VRNDSCALESD")
+        imm8 = reference.operands[-1]
+        for c in affected:
+            constructors[c.index] = replace(
+                c, operands=[*c.operands, imm8],
+                print_pieces=[*c.print_pieces, ("text", ","), ("text", " "), ("operand", 6)],
+            )
+        # Prefixes recurse through subtables. Keep both lookups consistent
+        # without changing the shared parse cache or the upstream spec.
+        self.root_subtable = replace(root, constructors=constructors)
+        self.subtables = {**self.subtables, root.symbol_id: self.root_subtable}
 
 
 class X86Sleigher(Sleigher):

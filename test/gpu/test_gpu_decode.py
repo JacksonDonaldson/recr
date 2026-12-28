@@ -32,9 +32,11 @@ from test.aarch64_toolchain import build as build_a64, section as section_a64
 from test.binary.test_pe import OPTIONAL, pe_bytes, write_image
 from test.isa.test_aarch64 import STATE_CASES as A64_STATE_CASES
 from test.isa.test_cortex_m3 import assemble as assemble_thumb
+from test.isa.test_x86_evex import EVEX
 from test.optimizers.test_aarch64_outliner import BODY as A64_OUTLINE_BODY
 from test.optimizers.test_cortex_m3_outliner import BODY as THUMB_OUTLINE_BODY
 from test.optimizers.test_riscv_outliner import fixture_builder
+from test.test_codezip import check_x86_64_live_callee
 from test.test_recr import FIXTURES, check_load_overlap, input_image
 from test.test_recr_raw import HOOK, Firmware, firmware
 from uplifter import Uplifter
@@ -296,6 +298,36 @@ def test_decode_range_matches_cpu_on_opcode_corpus(
     checked = _compare_cpu(x86_64_isa, binary, [(0x1000, len(data))])
 
     assert checked == len(data) > 0
+
+
+@pytest.mark.parametrize("pie", [False, True], ids=["fixed", "pie"])
+@pytest.mark.parametrize("indirect", [False, True], ids=["direct", "lea"])
+def test_x86_64_live_callee(tmp_path: Path, pie: bool, indirect: bool, gpu_backend: str) -> None:
+    with gpu.require_backend(gpu_backend):
+        check_x86_64_live_callee(tmp_path, pie, indirect, export_caller=True)
+
+
+@pytest.mark.parametrize("mode", ["x86", "x86_64"])
+def test_evex_immediate_on_device(mode: str, gpu_backend: str) -> None:
+    isa = create_isa(mode)
+    instructions = [bytes.fromhex(raw) for raw in EVEX.values()]
+    # A SIB, disp32 and imm8 follow the opcode. End with a missing immediate.
+    instructions.append(bytes.fromhex("62f3ed09278c8834120000c3"))
+    data = b"".join(instructions) + instructions[0][:-1]
+    image = _ImageBinary(data)
+    device = isa.device(image)
+    assert device is not None
+    with gpu.require_backend(gpu_backend):
+        status, _, lengths, _, _ = device.decode_range(
+            0, len(data), device.check_addresses(0, len(data)), isa.tables().root,
+            isa._sleigher.context, pointer_size=isa.pointer_size,
+        )
+    start = 0
+    for instruction in instructions:
+        assert status[start] == gpu.STATUS_STRAIGHT
+        assert int.from_bytes(lengths[2 * start:2 * start + 2], "little") == len(instruction)
+        start += len(instruction)
+    assert status[start] == gpu.STATUS_UNDECODED
 
 
 def test_decode_range_matches_cpu_at_every_intel_corpus_byte(

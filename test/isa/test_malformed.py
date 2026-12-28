@@ -8,7 +8,6 @@ import pytest
 
 from ir import InstructionType
 from isa.sleigher import X86Sleigher
-from test.isa.known_gaps import GHIDRA_GAPS
 from test.isa.test_intel_manual import FORMS
 
 INVALID = {
@@ -77,8 +76,6 @@ def test_proper_prefixes_are_rejected(
 ) -> None:
     prefixes: dict[bytes, list[str]] = {}
     for form in FORMS:
-        if form in GHIDRA_GAPS:
-            continue
         data = bytes.fromhex(intel_cases[form]["old"])
         for length in range(1, len(data)):
             prefixes.setdefault(data[:length], []).append(form)

@@ -12,7 +12,6 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from isa.sleigher import X86Sleigher  # noqa: E402
-from test.isa.known_gaps import KNOWN_CORPUS_GAPS  # noqa: E402
 
 
 def _state_keys(states) -> list[str]:
@@ -28,10 +27,9 @@ def generate(cases_path: Path, output_path: Path) -> None:
     cases: dict[str, dict[str, list[str]]] = {}
     for case in payload["cases"]:
         form = case["form"]
-        if form in KNOWN_CORPUS_GAPS:
-            continue
-        instruction = sleigher.parse(bytes.fromhex(case["old"]), address=0)
-        if instruction is None:
+        data = bytes.fromhex(case["old"])
+        instruction = sleigher.parse(data, address=0)
+        if instruction is None or instruction.length != len(data):
             raise RuntimeError(f"could not decode {form!r}")
         cases[form] = {
             "modifies": _state_keys(instruction.modifies),

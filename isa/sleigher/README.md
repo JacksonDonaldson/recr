@@ -7,7 +7,7 @@ Direct reader and interpreter for Ghidra's compiled SLEIGH `.sla` files.
 - `sla.py` decodes the packed format, address spaces, symbol table,
   constructors, decision trees, pattern expressions, and P-code templates.
 - `sleigher.py` is the base decoder interface (`parse`, `reassemble`).
-- `x86_sleigher.py` binds the pinned x86-64 specification and context defaults.
+- `x86_sleigher.py` binds the pinned x86-32 and x86-64 specifications and context defaults.
 
 ## Current coverage
 
@@ -44,9 +44,10 @@ of a valid corpus form is rejected (except the standalone `FWAIT` instruction).
 The Intel 64-bit instruction corpus under `isa/x86_64/test/` covers all 3,377
 unique valid forms from the Intel instruction tables. Every form is decoded and
 reassembled, with bytes checked against NASM assembled at a relocated origin.
-Five forms are marked xfail for one external-tool bug documented in
-`other_peoples_bugs.md`: EVEX forms that Ghidra 12.2 SLEIGH decodes without
-their trailing immediate.
+Both x86 modes restore the trailing immediate on
+[five scalar EVEX forms](../../other_peoples_bugs.md#ghidra-122-sleigh-missing-evex-immediate)
+in the tables used by the CPU and GPU. Only direct tests of the unmodified
+Ghidra specifications mark those forms as expected failures.
 
 `reassemble()` preserves position-independent encodings and repatches direct
 relative branch/call and RIP-relative displacement fields so the absolute

@@ -9,7 +9,7 @@ from functools import partial
 from itertools import chain
 from typing import TYPE_CHECKING, AbstractSet
 
-from binary.elf import ELF, reference_ranges
+from binary.elf import reference_ranges
 from binary.raw import RawBinary
 from ir import (
     Address,
@@ -287,9 +287,7 @@ class Uplifter:
                         endings[pc] = block
         scan_targets = targets.union(endings) if endings else targets
         scan_pointers = scan_targets if pointer_targets is targets else pointer_targets.union(endings)
-        fixed_rip = isinstance(self.isa, X86_64ISA) and (
-            isinstance(self.binary, RawBinary) or isinstance(self.binary, ELF) and not self.binary.position_independent
-        )
+        raw_rip = isinstance(self.isa, X86_64ISA) and isinstance(self.binary, RawBinary)
         seen: dict[int, set[Reference]] = {}
         for start, end in sorted(reference_ranges(self.binary)):
             scans = [
@@ -297,7 +295,7 @@ class Uplifter:
                 (address_references, targets, scan_targets, False),
                 (self.isa.iter_control_flow_references, targets, scan_targets, True),
             ]
-            if fixed_rip and endings:
+            if raw_rip and endings:
                 scans.append((self.isa.iter_rip_references, frozenset(), endings.keys(), False))
             for scan, regular, search, control in scans:
                 for address, target in scan(self.binary, start, end, search):

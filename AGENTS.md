@@ -160,6 +160,8 @@ Run the listed end-to-end targets with `make -C test <target>`.
   XML imports and hooks use the entry's formal signature and prefer exact
   non-root typedefs over Ghidra scalar names while preserving compiler and
   Windows ABI types. A function datatype can supply a missing import signature.
+- Both x86 modes account for the trailing immediate on VGETMANTSD, VGETMANTSS,
+  VREDUCESD, VREDUCESS and VRNDSCALESS in CPU and GPU decoding.
 - On x86-32, the reference scan tracks consecutive ADD and LEA uses of
   the same base register after a call/pop sequence or PC thunk.
 - On RV32 and RV64, the reference scan combines `__global_pointer$` with
@@ -171,8 +173,10 @@ Run the listed end-to-end targets with `make -C test <target>`.
 - For intact x86-64 ELF and raw hook sections, recr intersects entry jump
   reach with PC-relative relocation ranges for imports, absolute symbols
   and previously placed contiguous sections.
-- On x86-64, pointer scans check full 64-bit addresses and both zero-extended
-  and sign-extended 32-bit values. Escaped or indexed stack addresses block
+- On x86-64, RIP-relative references to function entries keep those functions
+  live in fixed-address ELF, position-independent ELF and PE images.
+  Pointer scans check full 64-bit addresses and both zero-extended and
+  sign-extended 32-bit values. Escaped or indexed stack addresses block
   outlining in their blocks and downstream blocks. Local or unresolved calls
   in such functions exclude the entire function. Call-based matches still
   need a dead return slot.

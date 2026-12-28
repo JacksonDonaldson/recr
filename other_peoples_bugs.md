@@ -1,9 +1,5 @@
 # External tool bugs affecting the test corpora
 
-The x86-64 coverage suite keeps five Intel-corpus entries as strict `xfail`
-because the pinned Ghidra 12.2 SLEIGH specification disagrees with the
-assembler. The cause is external to codezip.
-
 ## Ghidra 12.2 SLEIGH: missing EVEX immediate
 
 Affected forms:
@@ -14,8 +10,8 @@ Affected forms:
 - `VREDUCESS xmm1 {k1}{z}, xmm2, xmm3/m32{sae}, imm8`
 - `VRNDSCALESS xmm1 {k1}{z}, xmm2, xmm3/m32{sae}, imm8`
 
-The pinned `x86-64.sla` constructor for each form ends after the ModRM byte and
-does not consume the trailing `imm8`. For example, NASM encodes
+In both `x86.sla` and `x86-64.sla`, the pinned constructors end after the
+register or memory operand and omit the trailing `imm8`. NASM encodes
 `VGETMANTSD xmm1, xmm2, xmm3, 1` as seven bytes:
 
 ```text
@@ -28,10 +24,17 @@ The SLEIGH decoder resolves only six bytes:
 62 f3 ed 08 27 cb
 ```
 
-That leaves the final byte to be misread as a separate instruction, so these
-forms cannot be safely decoded until the specification is updated or a targeted
-workaround is added. The tests remain strict `xfail` so they start passing as
-soon as the pinned specification is replaced.
+That leaves the final byte to be misread as a separate instruction.
+[X86Spec](isa/sleigher/x86_sleigher.py) restores the missing operand using
+the `imm8` definition from `VRNDSCALESD`. It starts after the register or
+memory operand, including any SIB byte and displacement. Both CPU and GPU
+decoders use the corrected tables. The pinned files and cached parse stay
+unchanged.
+
+The [EVEX tests](test/isa/test_x86_evex.py) check the corrected instructions
+against NASM in both modes. Separate strict `xfail` checks read the original
+specifications so an upstream fix flags the corresponding workaround for
+removal.
 
 ## Resolved: NASM 2.16.01 PTWRITE prefix
 
@@ -50,15 +53,7 @@ The cause was `x86/insns.dat` using the `np` ("no prefix") marker instead of
 This was fixed upstream in commit `24275695ff2d952f754570391a2e141aa8a7305e`
 (`x86/insns.dat: PTWRITE requires the F3 prefix`) and first released in NASM
 2.16.02. The corpus is now generated with NASM 3.02, which emits
-`f3 48 0f ae e0` and `f3 0f ae e0`; both decode and reassemble correctly, so no
-PTWRITE entries remain in `test/isa/known_gaps.py`.
-
-## Why keep the Ghidra entries failing
-
-The corpus test compares the decoder against NASM's original and relocated
-encodings. Keeping the five entries as strict `xfail` preserves the evidence
-and makes the recovery condition explicit: remove the corresponding entry from
-`test/isa/known_gaps.py` when the specification is fixed.
+`f3 48 0f ae e0` and `f3 0f ae e0`. Both decode and reassemble correctly.
 
 ## Ghidra 12.2 RISC-V SLEIGH
 

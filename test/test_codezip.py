@@ -10,11 +10,13 @@ import subprocess
 import pytest
 import yaml
 
+import gpu
 from binary.binary import Binary
 from binary.permissions import PermissionRange
 from codezip import _render_receipt, build_arg_parser, main, run_pipeline
 from input_parser import parse_re_file
 from ir import Address, FreeSpace, Reference
+from isa import create_isa
 from uplifter import Uplifter
 
 SHARED_BLOCK = bytes.fromhex("897dfc8b45fc01c083c00389c7c3")
@@ -555,6 +557,65 @@ def test_elf_decoder_matches_header(tmp_path: Path, capsys, machine, isa, wrong,
         assert f"ELF{bits}" in message and wrong in message
         assert output.read_bytes() == b"prior binary"
         assert receipt.read_bytes() == b"prior receipt"
+
+
+def check_x86_64_live_callee(tmp_path: Path, pie: bool, indirect: bool, export_caller: bool) -> None:
+    source, binary, export, output, receipt = (
+        tmp_path / name for name in ("input.s", "input", "input.yaml", "output", "receipt.yaml")
+    )
+    source.write_text(f"""
+        .global _start
+        _start:
+            {"lea live(%rip), %rax; call *%rax" if indirect else "call live"}
+            mov %eax, %edi
+            mov $60, %eax
+            syscall
+            ret
+        entry_end:
+        .p2align 5
+        live: mov $42, %eax
+            ret
+        .p2align 5
+        spare: mov $43, %eax
+            ret
+    """)
+    subprocess.run(["gcc", "-nostdlib", "-pie" if pie else "-no-pie", source, "-o", binary], check=True)
+    original = Binary(binary)
+    assert original.position_independent == pie
+    assert subprocess.run([binary]).returncode == 42
+    entry, end, live, spare = (original.symbol_address(name) for name in ("_start", "entry_end", "live", "spare"))
+    functions = {
+        "live": dict(start_address=live, file_offset=-1, length=6),
+        "spare": dict(start_address=spare, file_offset=-1, length=6),
+    }
+    if export_caller:
+        functions["_start"] = dict(start_address=entry, file_offset=-1, length=end - entry)
+    export.write_text(yaml.safe_dump({"isa": "x86_64", "functions": functions}))
+    assert main([str(binary), str(export), "-o", str(output), "-r", str(receipt)]) == 0
+    assert yaml.safe_load(receipt.read_text()) == {
+        "freed": [dict(address=spare, length=6, permissions="rx")],
+    }
+    compacted = Binary(output)
+    assert compacted.read(entry, end - entry) == original.read(entry, end - entry)
+    assert compacted.read(live, 6) == original.read(live, 6)
+    assert compacted.read(spare, 6) == b"\xff" * 6
+    output.chmod(binary.stat().st_mode)
+    assert subprocess.run([output]).returncode == 42
+    # Restrict the candidate start to the first byte. The complete LEA
+    # still fits in the executable mapping beyond that scan boundary.
+    isa = create_isa("x86_64")
+    references = list(isa.iter_address_references(original, entry, entry + 1, {live, spare}))
+    assert references == ([(entry, live)] if indirect else [])
+
+
+@pytest.mark.parametrize("pie", [False, True], ids=["fixed", "pie"])
+@pytest.mark.parametrize("indirect", [False, True], ids=["direct", "lea"])
+@pytest.mark.parametrize("export_caller", [False, True])
+def test_x86_64_live_callee(
+    tmp_path: Path, pie: bool, indirect: bool, export_caller: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(gpu, "available", lambda: False)
+    check_x86_64_live_callee(tmp_path, pie, indirect, export_caller)
 
 
 @pytest.mark.parametrize("export_caller", [False, True])

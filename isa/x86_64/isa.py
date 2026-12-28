@@ -449,7 +449,7 @@ class X86ISA(ISA):
     def iter_address_references(
         self, binary: "Binary", start: int, end: int, targets: AbstractSet[int],
     ) -> Iterator[tuple[int, int]]:
-        if not targets or not (isinstance(binary, PE) or isinstance(binary, ELF) and binary.position_independent):
+        if not targets or not isinstance(binary, (ELF, PE)):
             return
         yield from self.iter_rip_references(binary, start, end, targets)
 

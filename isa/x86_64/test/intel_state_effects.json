@@ -44533,6 +44533,26 @@
         "register:ZMM2"
       ]
     },
+    "VGETMANTSD xmm1 {k1}{z}, xmm2, xmm3/m64{sae}, imm8": {
+      "modifies": [
+        "register:ZMM1"
+      ],
+      "depends_on": [
+        "register:ZMM1",
+        "register:ZMM2",
+        "register:ZMM3"
+      ]
+    },
+    "VGETMANTSS xmm1 {k1}{z}, xmm2, xmm3/m32{sae}, imm8": {
+      "modifies": [
+        "register:ZMM1"
+      ],
+      "depends_on": [
+        "register:ZMM1",
+        "register:ZMM2",
+        "register:ZMM3"
+      ]
+    },
     "VINSERTF128 ymm1, ymm2, xmm3/m128, imm8": {
       "modifies": [
         "register:ZMM1"
@@ -52227,6 +52247,26 @@
         "register:ZMM2"
       ]
     },
+    "VREDUCESD xmm1 {k1}{z}, xmm2, xmm3/m64{sae}, imm8/r": {
+      "modifies": [
+        "register:ZMM1"
+      ],
+      "depends_on": [
+        "register:ZMM1",
+        "register:ZMM2",
+        "register:ZMM3"
+      ]
+    },
+    "VREDUCESS xmm1 {k1}{z}, xmm2, xmm3/m32{sae}, imm8": {
+      "modifies": [
+        "register:ZMM1"
+      ],
+      "depends_on": [
+        "register:ZMM1",
+        "register:ZMM2",
+        "register:ZMM3"
+      ]
+    },
     "VRNDSCALEPD xmm1 {k1}{z}, xmm2/m128/m64bcst, imm8": {
       "modifies": [
         "register:ZMM1"
@@ -52282,6 +52322,16 @@
       ]
     },
     "VRNDSCALESD xmm1 {k1}{z}, xmm2, xmm3/m64{sae}, imm8": {
+      "modifies": [
+        "register:ZMM1"
+      ],
+      "depends_on": [
+        "register:ZMM1",
+        "register:ZMM2",
+        "register:ZMM3"
+      ]
+    },
+    "VRNDSCALESS xmm1 {k1}{z}, xmm2, xmm3/m32{sae}, imm8": {
       "modifies": [
         "register:ZMM1"
       ],

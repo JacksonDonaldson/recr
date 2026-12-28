@@ -73,6 +73,20 @@ Full state-space access is available through the Ghidra `Language` API:
 - `Language.getRegisters()` / `Language.getContextRegisters()`
 - `Language.parse(...)` for the matched `InstructionPrototype`
 
+## RIP-relative references
+
+For fixed-address and position-independent ELF images and for PE, the
+reference scan checks executable mappings for RIP-relative operands. It
+includes code outside the exported functions. A `LEA` that materializes a
+function entry keeps that function live even if the subsequent call is
+indirect. The decoder checks the displacement against the end of the
+whole instruction, including any trailing immediate.
+
+The instruction must fit in one file-backed executable mapping. In fixed-address
+ELF images, function removal checks entry addresses. Outlining also checks
+references into candidate endings. In raw images the RIP-relative scan
+protects shared endings only.
+
 ## Outlining and stack-relative operands
 
 `X86_64ISA.is_outlinable` rejects control-flow instructions, anything that
