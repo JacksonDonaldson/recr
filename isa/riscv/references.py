@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Set
 from itertools import product
+import re
 from typing import TYPE_CHECKING
 
+from binary.elf import reference_ranges
 from isa.riscv.encoding import UPPER, sign_extend
 from isa.riscv import native_references
 
@@ -26,8 +28,11 @@ def address_operation(word: int, length: int, xlen: int) -> tuple[str, int, int,
             word_result = opcode == 0x1B
             if funct3 == 0:
                 return ("addw" if word_result else "add", rd, rs1, 0, low)
-            if funct3 == 1 and word >> (25 if word_result or xlen == 32 else 26) == 0:
-                return ("shiftw" if word_result else "shift", rd, rs1, 0, (word >> 20) & (31 if word_result else xlen - 1))
+            if funct3 in (1, 5) and word >> (25 if word_result or xlen == 32 else 26) == 0:
+                if funct3 == 1:
+                    return ("shiftw" if word_result else "shift", rd, rs1, 0, word >> 20)
+                if not word_result or xlen == 64:
+                    return ("srliw" if word_result else "srli", rd, rs1, 0, word >> 20)
             if funct3 in (4, 6, 7) and not word_result:
                 return ({4: "xor", 6: "or", 7: "and"}[funct3], rd, rs1, 0, low)
             return ("kill", rd, 0, 0, 0)
@@ -64,6 +69,8 @@ def address_operation(word: int, length: int, xlen: int) -> tuple[str, int, int,
         if funct3 == 4:
             rs1, rs2 = 8 + ((word >> 7) & 7), 8 + ((word >> 2) & 7)
             selector = (word >> 10) & 3
+            if selector == 0 and (xlen == 64 or not word & 0x1000):
+                return ("srli", rs1, rs1, 0, low & 63)
             if selector == 2:
                 return ("and", rs1, rs1, 0, low)
             if selector == 3 and (word >> 5) & 3 == 0:
@@ -111,6 +118,8 @@ def arithmetic_value(operation: str, lhs: int, rhs: int, immediate: int, mask: i
         result = lhs - rhs
     elif name == "shift":
         result = lhs << immediate
+    elif name == "srli":
+        result = (lhs & 0xFFFFFFFF if operation == "srliw" else lhs) >> immediate
     elif name == "or":
         result = lhs | immediate
     elif name == "xor":
@@ -164,26 +173,35 @@ _PRESERVED = frozenset({2, 3, 4, 8, 9, *range(18, 28)})
 _NATIVE_MIN_BYTES = 1 << 14
 
 
-def _global_pointer_values(
-    data: memoryview, start: int, mask: int, symbol: int | None,
-) -> frozenset[int]:
-    if symbol is not None:
-        return frozenset({symbol})
-    values = set()
-    for offset in range(start & 1, len(data) - 7, 2):
-        if data[offset] not in (0x97, 0xB7):
-            continue
-        upper = int.from_bytes(data[offset:offset + 4], "little")
-        lower = int.from_bytes(data[offset + 4:offset + 8], "little")
-        if upper & 0xFFF in (0x197, 0x1B7) and lower & 0xFFFFF == 0x18193:
-            base = start + offset if upper & 0x7F == 0x17 else 0
-            values.add((base + UPPER.decode(upper) + sign_extend(lower >> 20, 12)) & mask)
+def global_pointer_values(binary: Binary, mask: int) -> frozenset[int]:
+    """Combine the GP symbol and all adjacent AUIPC/LUI + ADDI initializers."""
+    symbol = binary.symbol_address("__global_pointer$")
+    values = {symbol & mask} if symbol is not None else set()
+    tail = b""
+    previous_end = None
+    for start, end in sorted(reference_ranges(binary)):
+        data = binary.read(start, end - start)
+        if start == previous_end:
+            # An eight-byte initializer can straddle adjacent mappings.
+            data = tail + data
+            start -= len(tail)
+        previous_end, tail = end, data[-7:]
+        # ADDI gp,gp,imm always begins with these two little-endian bytes.
+        for match in re.finditer(b"\x93\x81", data):
+            offset = match.start() - 4
+            if offset < 0 or offset + 8 > len(data) or (start + offset) & 1:
+                continue
+            upper = int.from_bytes(data[offset:offset + 4], "little")
+            lower = int.from_bytes(data[offset + 4:offset + 8], "little")
+            if upper & 0xFFF in (0x197, 0x1B7) and lower & 0xFFFFF == 0x18193:
+                base = start + offset if upper & 0x7F == 0x17 else 0
+                values.add((base + UPPER.decode(upper) + sign_extend(lower >> 20, 12)) & mask)
     return frozenset(values)
 
 
 def scan(
     binary: Binary, start: int, end: int, targets: Set[int], xlen: int,
-    gp: int | None, image_cache: native_references.ImageCache | None = None,
+    gp_values: frozenset[int], image_cache: native_references.ImageCache | None = None,
 ) -> Iterator[tuple[int, int]]:
     """Scan both possible instruction starts in each four-byte interval.
 
@@ -193,20 +211,22 @@ def scan(
     """
     data = binary.read(start, end - start)
     if len(data) == end - start and len(data) >= _NATIVE_MIN_BYTES:
-        references = native_references.scan(binary, data, start, targets, xlen, gp, image_cache)
+        references = native_references.scan(binary, data, start, targets, xlen, gp_values, image_cache)
         if references is not None:
             yield from references
             return
-    yield from _scan(binary, memoryview(data), start, end, targets, xlen, gp)
+    yield from _scan(binary, memoryview(data), start, end, targets, xlen, gp_values)
 
 
 def _scan(
     binary: Binary, data: memoryview, start: int, end: int, targets: Set[int], xlen: int,
-    gp: int | None,
+    gp_values: frozenset[int],
 ) -> Iterator[tuple[int, int]]:
     mask = (1 << xlen) - 1
     pending: dict[int, dict[int, frozenset[int]]] = {}
-    gp_values = _global_pointer_values(data, start, mask, gp)
+    # A single GP-derived register can already have more alternatives than
+    # the native capacity. Reserve the usual merge budget beyond those.
+    alternative_limit = len(gp_values) + _MAX_ALTERNATIVES
     for offset in range(start & 1, min(end - start, len(data)) - 1, 2):
         address = start + offset
         values = pending.pop(offset, {})
@@ -245,7 +265,7 @@ def _scan(
         merged = pending[next_offset]
         for register, candidates in values.items():
             combined = merged.get(register, _EMPTY) | candidates
-            if len(combined) > _MAX_ALTERNATIVES:
+            if len(combined) > alternative_limit:
                 # Ambiguous bytes may feed indefinitely many constants into
                 # a register. Keep all possible functions live in that case.
                 for target in targets:

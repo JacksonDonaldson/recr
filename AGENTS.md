@@ -161,6 +161,12 @@ Run the listed end-to-end targets with `make -C test <target>`.
   Windows ABI types. A function datatype can supply a missing import signature.
 - On x86-32, the reference scan tracks consecutive ADD and LEA uses of
   the same base register after a call/pop sequence or PC thunk.
+- On RV32 and RV64, the reference scan combines `__global_pointer$` with
+  GP values from adjacent AUIPC/ADDI and LUI/ADDI pairs across all mapped
+  scan ranges. It tracks logical right shifts by immediate counts with
+  SRLI, C.SRLI and, on RV64, SRLIW. The outliner treats calls resolved
+  through those shifts as unknown. Only calls that write `ra` can use a
+  callee's return summary for outlining.
 - On x86-64, escaped or indexed stack addresses block outlining in their
   blocks and downstream blocks. Local or unresolved calls in such functions
   exclude the entire function. Call-based matches still need a dead return slot.

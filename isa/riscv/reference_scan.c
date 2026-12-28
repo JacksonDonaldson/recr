@@ -9,7 +9,7 @@
 enum { MAX_VALUES = 128, REGISTERS = 32 };
 
 typedef enum {
-    NONE, KILL, PC, CALL, STOP, JUMP, ADDRESS, LOAD, ADD, SUB, SHIFT, XOR, OR, AND,
+    NONE, KILL, PC, CALL, STOP, JUMP, ADDRESS, LOAD, ADD, SUB, SHIFT, SRLI, XOR, OR, AND,
 } Kind;
 
 typedef struct {
@@ -65,11 +65,6 @@ static uint32_t parcel(const uint8_t *data)
     return data[0] | (uint32_t)data[1] << 8;
 }
 
-static uint32_t word_at(const uint8_t *data)
-{
-    return parcel(data) | parcel(data + 2) << 16;
-}
-
 static Operation decode_standard(uint32_t word, unsigned xlen)
 {
     unsigned opcode = word & 0x7f;
@@ -86,8 +81,12 @@ static Operation decode_standard(uint32_t word, unsigned xlen)
         bool word_result = opcode == 0x1b;
         if (funct3 == 0)
             return (Operation){ADD, rd, rs1, 0, low, word_result};
-        if (funct3 == 1 && word >> (word_result || xlen == 32 ? 25 : 26) == 0)
-            return (Operation){SHIFT, rd, rs1, 0, (word >> 20) & (word_result ? 31 : xlen - 1), word_result};
+        if ((funct3 == 1 || funct3 == 5) && word >> (word_result || xlen == 32 ? 25 : 26) == 0) {
+            if (funct3 == 1)
+                return (Operation){SHIFT, rd, rs1, 0, word >> 20, word_result};
+            if (!word_result || xlen == 64)
+                return (Operation){SRLI, rd, rs1, 0, word >> 20, word_result};
+        }
         if (!word_result) {
             static const Kind bits[8] = {[4] = XOR, [6] = OR, [7] = AND};
             if (bits[funct3])
@@ -147,6 +146,8 @@ static Operation decode_compressed(uint32_t word, unsigned xlen)
         case 4: {
             unsigned selector = (word >> 10) & 3;
             unsigned arithmetic = (word >> 5) & 3;
+            if (selector == 0 && (xlen == 64 || !high))
+                return (Operation){SRLI, first, first, 0, low & 63, false};
             if (selector == 2)
                 return (Operation){AND, first, first, 0, low, false};
             if (selector == 3 && arithmetic == 0)
@@ -351,6 +352,7 @@ static bool apply(Operation op, const Registers *state, const Values *gp,
             case ADD: value = lhs + rhs + op.immediate; break;
             case SUB: value = lhs - rhs; break;
             case SHIFT: value = lhs << op.immediate; break;
+            case SRLI: value = (op.word_result ? (uint32_t)lhs : lhs) >> op.immediate; break;
             case XOR: value = lhs ^ op.immediate; break;
             case OR: value = lhs | op.immediate; break;
             case AND: value = lhs & op.immediate; break;
@@ -359,23 +361,6 @@ static bool apply(Operation op, const Registers *state, const Values *gp,
             if (op.word_result)
                 value = signed_field((uint32_t)value, 32);
             if (!insert(result, value & mask))
-                return false;
-        }
-    }
-    return true;
-}
-
-static bool infer_gp(const uint8_t *data, size_t size, uint64_t start, uint64_t mask, Values *gp)
-{
-    for (size_t offset = start & 1; offset + 8 <= size; offset += 2) {
-        if (data[offset] != 0x97 && data[offset] != 0xb7)
-            continue;
-        uint32_t upper = word_at(data + offset);
-        uint32_t lower = word_at(data + offset + 4);
-        if (((upper & 0xfff) == 0x197 || (upper & 0xfff) == 0x1b7) && (lower & 0xfffff) == 0x18193) {
-            uint64_t base = (upper & 0x7f) == 0x17 ? start + offset : 0;
-            uint64_t value = base + signed_field(upper & UINT32_C(0xfffff000), 32) + signed_field(lower >> 20, 12);
-            if (!insert(gp, value & mask))
                 return false;
         }
     }
@@ -456,16 +441,14 @@ static bool scan(const uint8_t *data, size_t size, uint64_t start, unsigned xlen
 }
 
 int recr_riscv_references(const uint8_t *data, size_t size, uint64_t start, unsigned xlen,
-                          const uint64_t *targets, size_t target_count, bool has_gp, uint64_t gp_value,
+                          const uint64_t *targets, size_t target_count, const uint64_t *gp_values, size_t gp_count,
                           const uint8_t *image, const Segment *segments, size_t segment_count,
                           ReadMemory read_memory, Reference **hits, size_t *hit_count)
 {
-    const uint64_t mask = xlen == 32 ? UINT32_MAX : UINT64_MAX;
-    Values gp = {.size = 0};
-    if (has_gp)
-        insert(&gp, gp_value);
-    else if (!infer_gp(data, size, start, mask, &gp))
+    if (gp_count > MAX_VALUES)
         return 0;
+    Values gp = {.size = gp_count};
+    memcpy(gp.values, gp_values, gp_count * sizeof(*gp_values));
     Results out = {.targets = targets, .target_count = target_count};
     out.last_seen = calloc(target_count, sizeof(*out.last_seen));
     if (!out.last_seen)

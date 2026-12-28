@@ -20,7 +20,7 @@ from isa.riscv.liveness import (
     solve_link_graph, summarize_link_graph,
 )
 from isa.riscv.native_references import ImageCache
-from isa.riscv.references import scan
+from isa.riscv.references import global_pointer_values, scan
 from isa.riscv.sleigher import RISCVSlaSpec
 from isa.sleigher.sla import ResolvedConstructor
 from ir import Address, AddressKind, BasicBlock, Function, Instruction, InstructionType, JumpRange
@@ -71,6 +71,7 @@ class _RISCVISA(ISA):
         self._state_spaces = state_spaces(self.pointer_size)
         self._state_tables: tuple[gpu.GpuTables, int] | None = None
         self._reference_image = ImageCache()
+        self._gp_cache: tuple[Binary, int, frozenset[int]] | None = None
         # Relocation normally follows a can_encode check with the same fields.
         self._checked_encoding = lru_cache(maxsize=1)(self._encode_fields)
         self._independent_encoding = lru_cache(maxsize=32768)(self._check_independent_encoding)
@@ -815,10 +816,12 @@ class _RISCVISA(ISA):
     def iter_address_references(
         self, binary: Binary, start: int, end: int, targets: Set[int],
     ) -> Iterator[tuple[int, int]]:
-        return scan(
-            binary, start, end, targets, self.xlen, binary.symbol_address("__global_pointer$"),
-            self._reference_image,
-        )
+        revision = binary.image_revision()
+        cached = self._gp_cache
+        if cached is None or cached[0] is not binary or cached[1] != revision:
+            cached = binary, revision, global_pointer_values(binary, self.address_mask)
+            self._gp_cache = cached
+        return scan(binary, start, end, targets, self.xlen, cached[2], self._reference_image)
 
 
 class RISCV32ISA(_RISCVISA):

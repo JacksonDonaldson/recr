@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from bisect import bisect_right
 from collections import deque
 from collections.abc import Collection, Iterator, Set
 from itertools import chain
@@ -11,10 +10,11 @@ from ir import AddressKind, Function, Instruction, InstructionType
 from isa.riscv.references import address_operation, arithmetic_value
 from isa.riscv.sleigher import _GPRS
 
-_ARITHMETIC = frozenset({"add", "addw", "sub", "subw", "shift", "shiftw", "and", "or", "xor"})
+_LIVENESS_ARITHMETIC = frozenset({"add", "addw", "sub", "subw", "shift", "shiftw", "and", "or", "xor"})
+_REFERENCE_ARITHMETIC = _LIVENESS_ARITHMETIC | {"srli", "srliw"}
 
 
-def _after(item: Instruction, before: dict[str, int], xlen: int) -> dict[str, int]:
+def _after(item: Instruction, before: dict[str, int], xlen: int, arithmetic: Set[str]) -> dict[str, int]:
     """Keep only definite constants. A call can invalidate even an ABI-preserved input."""
     if item.context_dependent or item.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT):
         return {}
@@ -32,7 +32,7 @@ def _after(item: Instruction, before: dict[str, int], xlen: int) -> dict[str, in
     mask = (1 << xlen) - 1
     if name == "pc":
         after[_GPRS[rd]] = (item.address + immediate) & mask
-    elif name in _ARITHMETIC:
+    elif name in arithmetic:
         left = before.get(_GPRS[rs1]) if rs1 else 0
         right = before.get(_GPRS[rs2]) if rs2 else 0
         if left is not None and right is not None:
@@ -41,7 +41,7 @@ def _after(item: Instruction, before: dict[str, int], xlen: int) -> dict[str, in
 
 
 def _inputs(
-    function: Function, items: dict[int, Instruction], entries: Set[int], xlen: int,
+    function: Function, items: dict[int, Instruction], entries: Set[int], xlen: int, arithmetic: Set[str],
 ) -> dict[int, dict[str, int]]:
     # An alternate entry can bypass a definition anywhere in the sequence.
     # An unresolved local branch can enter at any instruction.
@@ -55,7 +55,7 @@ def _inputs(
     while pending:
         pc = pending.popleft()
         item = items[pc]
-        values = _after(item, before[pc], xlen)
+        values = _after(item, before[pc], xlen, arithmetic)
         for dest in item.flows_to:
             if dest.kind is not AddressKind.ABSOLUTE or dest.value not in items:
                 continue
@@ -73,14 +73,16 @@ def _inputs(
     return before
 
 
-def _function_targets(fn: Function, entries: Set[int], xlen: int) -> Iterator[tuple[Instruction, int]]:
+def _function_targets(
+    fn: Function, entries: Set[int], xlen: int, arithmetic: Set[str],
+) -> Iterator[tuple[Instruction, int]]:
     items = {i.address: i for b in fn.basic_blocks for i in b.instructions}
     calls = [i for i in items.values() if i.type is InstructionType.CALL_INDIRECT and not i.context_dependent]
     if not calls:
         return
     # Read the base before the link write, once all predecessors
     # (including loop backedges) have contributed to the result.
-    before = _inputs(fn, items, entries, xlen)
+    before = _inputs(fn, items, entries, xlen, arithmetic)
     for item in calls:
         operation = address_operation(int.from_bytes(item.original_data, "little"), item.length, xlen)
         if operation is None or operation[0] != "jump":
@@ -91,25 +93,32 @@ def _function_targets(fn: Function, entries: Set[int], xlen: int) -> Iterator[tu
             yield item, (base + immediate) & ((1 << xlen) - 2)
 
 
-def indirect_targets(functions: Collection[Function], xlen: int) -> Iterator[tuple[Instruction, int]]:
-    """Yield JALR and C.JALR destinations proven on every path to each call."""
+def indirect_targets(
+    functions: Collection[Function], xlen: int, *, for_liveness: bool = False,
+) -> Iterator[tuple[Instruction, int]]:
+    """Find possible callees for removal or require a unique target for outlining."""
     entries = {fn.start_address for fn in functions}
+    # An alternate entry can bypass a definition without invalidating the
+    # reference from the normal entry. Keep that reference for removal.
+    candidates = []
+    for fn in functions:
+        sites = list(_function_targets(fn, entries, xlen, _REFERENCE_ARITHMETIC))
+        if not for_liveness:
+            yield from sites
+        elif sites:
+            candidates.append((fn, sites))
+    if not for_liveness:
+        return
+
+    # Every possible entry constrains a proof, even when we cannot use
+    # the call itself to establish register liveness.
+    entries.update(target for _, sites in candidates for _, target in sites)
     for fn in functions:
         for ref in chain(fn.incoming_references, fn.outgoing_references):
             if ref.to.kind is AddressKind.ABSOLUTE:
                 entries.add(ref.to.value)
 
-    proofs = [(fn, list(_function_targets(fn, entries, xlen))) for fn in functions]
-    # A proven call can itself enter another address calculation halfway
-    # through. Adding entry points only removes constants, so one recheck
-    # covers all such bypasses, independent of function order.
-    extra = sorted({target for _, sites in proofs for _, target in sites} - entries)
-    entries.update(extra)
-    for fn, sites in proofs:
-        if not sites:
-            continue
-        index = bisect_right(extra, fn.start_address)
-        if index < len(extra) and extra[index] < fn.start_address + fn.length:
-            yield from _function_targets(fn, entries, xlen)
-        else:
-            yield from sites
+    # Do not extend return assumptions to calls resolved by a right shift
+    # without proving that the callee preserves ra.
+    for fn, _ in candidates:
+        yield from _function_targets(fn, entries, xlen, _LIVENESS_ARITHMETIC)

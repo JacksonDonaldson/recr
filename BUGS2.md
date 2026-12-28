@@ -26,8 +26,9 @@ The numbers prefixed with `#` identify commits in this review. The order weighs
 what a successful run can change, how specific the trigger is and how far the
 reproduction went. Frequency in real builds is unknown.
 
-**Addressed since the review** · #23, #30, #36, #67, #71, #74 and #139. Codezip and recr now warn about
-overlapping ELF file ranges and preserve both segments. The grep corpus
+**Addressed since the review** · #23, #30, #36, both #37 findings, #67, #71,
+#74, #112 and #139. Codezip and recr now warn about overlapping ELF file
+ranges and preserve both segments. The grep corpus
 runner rejects a timed-out baseline and reports a timeout during comparison.
 Recr rejects hooks and imports for Ghidra overlay functions and functions
 intersecting RAM overlays. Compaction preserves their fragments.
@@ -35,12 +36,16 @@ Thumb reference recovery now recognizes MOVS followed by MOVT.
 PE pointer scans now resolve ordinary 32-bit RVAs against the preferred image base.
 The AArch64 scan now recognizes ADRP with 32-bit immediate ADD and SUB.
 The MIPS scanner tracks addresses formed with `SLL` in both byte orders.
+The RISC-V reference scan combines GP candidates across mappings and tracks
+logical right shifts by immediate counts. The outliner only uses callee
+return summaries for RISC-V calls that write `ra`, resolving #112
+(previously marked WONTFIX).
 
-**WONTFIX** · #20 (direct branch), #43 (skipped raw extent), #102 (x86-32 call/pop),
-#112 (RISC-V alternate link), #115 (joined Ghidra ranges) and #159 (GCC response files).
+**WONTFIX** · #20 (direct branch), #43 (skipped raw extent), #76 (AArch64 call movement),
+#102 (x86-32 call/pop), #115 (joined Ghidra ranges) and #159 (GCC response files).
 The separate #20 signed-immediate finding remains open.
 
-Next, fix **#76** (AArch64 call movement).
+Next, fix **#69** (x86-64 PIE mapping boundary).
 
 ### P0 · Block release (20)
 
@@ -57,8 +62,8 @@ first, then weighs the evidence for each affected target.
 | 5 | #36 Ghidra XML overlays | An ordinary `@` hook for an overlay can patch RAM. The overlap warning excludes both functions from compaction but still allows the hook. |
 | 6 | #67 Thumb MOVS/MOVT | Clang emitted this sequence. The rewritten firmware faults at a destination that previously returned 42. |
 | 7 | #71 PE RVA tables | An ordinary image-relative table entry can be the only reference to live code. The rewritten indirect jump faults. |
-| 8 | #112 RISC-V alternate link · WONTFIX | A return through `ra` bypasses the assumed overwrite after `jal t0`. Outlining corrupts `s0` on both RV32 and RV64. |
-| 9 | #76 AArch64 call movement | Moving a nonrecursive `BL` changes the link value a callee observes even when the previous X30 value is dead. |
+| 8 | #112 RISC-V alternate link | A return through `ra` bypasses the assumed overwrite after `jal t0`. Outlining corrupts `s0` on both RV32 and RV64. |
+| 9 | #76 AArch64 call movement · WONTFIX | Moving a nonrecursive `BL` changes the link value a callee observes even when the previous X30 value is dead. |
 | 10 | #102 x86-32 call/pop · WONTFIX | The scanner finds the address, but outlining moves the target and leaves a local data pointer reading cleared bytes. |
 | 11 | #159 GCC response files · WONTFIX | Omitting an object at link time can bind the hook to an image function with the same name. Both builds can succeed and return different values. |
 | 12 | #37 stripped RISC-V GP | Initialization and use in separate mappings lose the destination when the symbol is absent. Codezip clears the target. |
@@ -220,7 +225,7 @@ The AArch64 reference scan pairs `ADRP` with 64-bit immediate `ADD` and `SUB` on
 
 After `0x100` bytes of padding, `target` contained `mov x0,#42`, `mov x8,#93`, `svc #0` and `ret`. With just this 16-byte function in the YAML export, Codezip reclaimed all 16 bytes on #74 and main. Under QEMU the original exited with status 42 and both outputs stopped with `SIGILL`.
 
-### #76 · `1af6129` · AArch64 outlining changes the return address observed by a callee
+### #76 · WONTFIX · `1af6129` · AArch64 outlining changes the return address observed by a callee
 
 The outliner treats a later call as killing the incoming X30 value. It keeps a recursive BL at its original address but can move a BL to another function (`isa/aarch64/isa.py:486–491`, `isa/link_liveness.py:98–108`). The callee can read the new link address.
 
@@ -258,7 +263,7 @@ After `Uplifter.build_xrefs`, the function remover with `0x1000` protected marke
 
 Use three identical functions beginning with `call next; next: pop edx; add edx,tail-next`, followed by repeated arithmetic on ECX and `test edx,edx; jz tail; movzx eax,byte [edx]; ret; tail: nop; ret`. On main the scanner found the first tail at `0x804904e`. Codezip moved it to `0x804902a` and retargeted the conditional jump, leaving EDX pointing at the old location. QEMU i386 exited with 144 (`90`) before rewriting and 255 (`ff`) afterwards. The execution probe ran on main only.
 
-### #112 · WONTFIX · `87971ce` · RISC-V liveness assumes a return through the wrong link register
+### #112 · `87971ce` · RISC-V liveness assumes a return through the wrong link register
 
 The outliner applies the callee's ordinary `ret` summary to a call that writes its link to `t0` (`isa/riscv/liveness.py:83–86,114–118`). Set `s0` to 37 in `_start`, call three functions with `jal ra` and exit with `s0`. Each function runs the same eight arithmetic instructions using `a0` and `t0`, then `jal t0,helper`, a load of 0, 1 or 2 into `s0`, and `ret`. The helper contains only `ret`, which jumps through `ra` straight to `_start` and bypasses the load.
 

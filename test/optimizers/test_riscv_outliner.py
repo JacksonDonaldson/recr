@@ -269,6 +269,7 @@ def test_precall_full_match_charges_skips_and_requires_known_entry(fixture_build
     pytest.param("lla t3,helper\naddi t3,t3,1", "helper", id="clear-low-bit"),
     pytest.param("lla t3,helper\naddi t3,t3,2", None, id="interior-target"),
     pytest.param("lla t1,helper\n.option rvc\nc.mv t3,t1\n.option norvc", "helper", id="compressed-copy"),
+    pytest.param("lla t3,helper\nslli t3,t3,4\nbeqz a0,site\nsrli t3,t3,4", None, id="bypass-shift"),
     pytest.param("beqz a0,site\nlla t3,helper", None, id="bypass"),
     pytest.param("beqz a0,1f\nlla t3,helper\nj site\n1: lla t3,helper", "helper", id="agree"),
     pytest.param("beqz a0,1f\nlla t3,other\nj site\n1: lla t3,helper", None, id="disagree"),
@@ -307,7 +308,8 @@ def test_indirect_call_paths(fixture_builder, setup: str, expected: str | None):
     assert site.type is InstructionType.CALL_INDIRECT and site.flows_to == original
 
 
-def test_indirect_targets_at_function_ends_avoid_quadratic_scan(fixture_builder) -> None:
+@pytest.mark.parametrize("for_liveness", [False, True])
+def test_indirect_targets_at_function_ends_avoid_quadratic_scan(fixture_builder, for_liveness: bool) -> None:
     comparisons = 0
 
     class Start(int):
@@ -325,10 +327,40 @@ def test_indirect_targets_at_function_ends_avoid_quadratic_scan(fixture_builder)
         fn.start_address = Start(fn.start_address)
 
     with patch.object(call_targets, "_function_targets", wraps=call_targets._function_targets) as analyze:
-        targets = [target for _, target in call_targets.indirect_targets(functions.values(), up.isa.xlen)]
+        targets = [target for _, target in call_targets.indirect_targets(
+            functions.values(), up.isa.xlen, for_liveness=for_liveness,
+        )]
     assert targets == [fn.start_address + fn.length for fn in functions.values()]
-    assert analyze.call_count == count
+    assert analyze.call_count == count * (2 if for_liveness else 1)
     assert comparisons < 4 * count * count.bit_length()
+
+
+def test_shifted_alternate_entry_keeps_possible_callee(fixture_builder):
+    image, up, functions = fixture_builder("""
+        subject: j hi
+        site: jalr ra,%pcrel_lo(hi)(t3)
+            ret
+        hi: auipc t3,%pcrel_hi(helper)
+            j site
+        subject_end:
+        helper: ret
+        helper_end:
+        other: lla t1,site
+            slli t1,t1,4
+            srli t1,t1,4
+            jalr ra,0(t1)
+            ret
+        other_end:
+    """, ("subject", "helper", "other"))
+    up.build_xrefs()
+    site = image.symbol_address("site")
+    helper = functions["helper"]
+    assert any(ref.from_ == Address.absolute(site) for ref in helper.incoming_references)
+    # The other entry bypasses AUIPC. The outliner cannot assume that the
+    # call always reaches helper, even though the normal path reaches it.
+    with up.isa.outline_context(list(functions.values())):
+        call = next(i for b in functions["subject"].basic_blocks for i in b.instructions if i.address == site)
+        assert id(call) not in up.isa._call_links.targets
 
 
 @pytest.mark.parametrize("bypass", ["none", "branch", "pair", "pointer", "opaque-setup", "opaque-call"])
@@ -426,18 +458,26 @@ def test_indirect_address_width(tmp_path: Path, xlen: int, setup: str, low: int,
         assert up.isa._call_links.targets[id(site)] == destination
 
 
-@pytest.mark.parametrize("xlen", [32, 64])
-def test_cli_keeps_indirect_callee_across_backward_branch(tmp_path: Path, xlen: int):
-    obj = assemble(tmp_path, xlen, """
+@pytest.mark.parametrize("xlen,shift", [
+    (32, ""), (64, ""), (32, "srli s0,s0,4"), (64, "srli s0,s0,4"),
+    (32, ".option rvc; c.srli s0,4; .option norvc"),
+    (64, ".option rvc; c.srli s0,4; .option norvc"),
+    (64, "srliw s0,s0,4"),
+])
+def test_cli_keeps_indirect_callee_across_backward_branch(tmp_path: Path, xlen: int, shift: str):
+    # The linked PC fits in 28 bits, so the two shifts preserve the base.
+    adjust = f"slli s0,s0,4; {shift}" if shift else ""
+    obj = assemble(tmp_path, xlen, f"""
         .option norvc
         .global _start
     _start:
         j hi
-    lo: jalr ra,%pcrel_lo(hi)(t3)
+    lo: jalr ra,%pcrel_lo(hi)(s0)
         li a7,93
         ecall
         j .
-    hi: auipc t3,%pcrel_hi(helper)
+    hi: auipc s0,%pcrel_hi(helper)
+        {adjust}
         j lo
     _start_end:
     helper:
@@ -471,6 +511,10 @@ _CALLS = {
     "relaxed": (".option push\n.option rvc\n.option relax\ncall {target}\n.option pop", ("jal",)),
     "pair": ("call {target}", ("auipc", "jalr")),
     "register": ("lla t3,{target}\njalr ra,0(t3)", ("auipc", "addi", "jalr")),
+    "shifted": (
+        "lla t3,{target}\nslli t3,t3,4\nsrli t3,t3,4\njalr ra,0(t3)",
+        ("auipc", "addi", "slli", "srli", "jalr"),
+    ),
     "compressed": (
         "lui t3,%hi({target})\naddi t3,t3,%lo({target})\n.option rvc\nc.jalr t3\n.option norvc",
         ("lui", "addi", "c.jalr"),
@@ -488,6 +532,60 @@ def _linked_call(disassembly: dict[int, str], pc: int, form: str, xlen: int) -> 
     for offset, mnemonic in enumerate(expected):
         assert disassembly[pc + 4 * offset] == mnemonic.format(load="lw" if xlen == 32 else "ld")
     return pc + 4 * (len(expected) - 1)
+
+
+@pytest.mark.parametrize("xlen", [32, 64])
+@pytest.mark.parametrize("incoming", _CALLS)
+@pytest.mark.parametrize("form", ["direct", "shifted", "redirected"])
+@pytest.mark.parametrize("read_link", [False, True])
+def test_cli_alternate_link_bypasses_overwrite(
+    tmp_path: Path, xlen: int, incoming: str, form: str, read_link: bool,
+):
+    # helper returns through ra straight to _start. It either receives the
+    # original ra directly or restores it from t1 before returning.
+    names = ("first", "second", "third")
+    load = "lw" if xlen == 32 else "ld"
+    source = ".option norvc\n.global _start\n_start:\nli s0,37\n"
+    for name in names:
+        source += _CALLS[incoming][0].format(target=name, load=load) + "\n"
+    source += "mv a0,s0\nli a7,93\necall\nj .\n_start_end:\n"
+    link = "ra" if form == "redirected" else "t0"
+    call = "jal t0,helper" if form == "direct" else f"jalr {link},0(t3)"
+    for i, name in enumerate(names):
+        setup = "" if form == "direct" else f"lla t3,helper\nslli t3,t3,{i+1}\nsrli t3,t3,{i+1}"
+        if form == "redirected":
+            setup += "\nmv t1,ra"
+        source += f"{name}:\n{setup}\nbody_{name}:\n{_BODY}\n"
+        if read_link:
+            source += f"add a0,a0,{link}\n"
+        source += f"site_{name}: {call}\nli s0,{i}\nret\n{name}_end:\n"
+    source += "helper:\n" + ("mv ra,t1\n" if form == "redirected" else "")
+    source += "ret\nhelper_end:\nspare: .rept 32\nnop\n.endr\nret\nspare_end:\n"
+    if incoming == "loaded":
+        width = ".word" if xlen == 32 else ".dword"
+        source += ".data\n" + "".join(f"ptr_{name}: {width} {name}\n" for name in names)
+    obj = assemble(tmp_path, xlen, source)
+    original, output, manifest = (tmp_path / name for name in ("original", "rewritten", "input.yaml"))
+    binutils("ld", "-m", f"elf{xlen}lriscv", "--relax", "-o", str(original), str(obj))
+    before = Binary(original)
+    records = {}
+    for name in ("_start", *names, "helper", "spare"):
+        start = before.symbol_address(name)
+        records[name] = dict(start_address=start, length=before.symbol_address(name + "_end") - start, file_offset=-1)
+    manifest.write_text(yaml.safe_dump(dict(isa=f"riscv{xlen}", functions=records)))
+    assert codezip.main([str(original), str(manifest), "-o", str(output)]) == 0
+    for path in (original, output):
+        assert subprocess.run(_qemu_command(path, xlen), timeout=10).returncode == 37
+    rewritten = Binary(output)
+    for name in names:
+        site = before.symbol_address(f"site_{name}")
+        body = before.symbol_address(f"body_{name}")
+        assert rewritten.read(site, 4) == before.read(site, 4)
+        if read_link:
+            assert rewritten.read(body, site - body) == before.read(body, site - body)
+        else:
+            rd = 1 if link == "ra" else 5
+            assert int.from_bytes(rewritten.read(body, 4), "little") & 0xfff == (rd << 7 | 0x6f)
 
 
 @pytest.mark.parametrize("xlen", [32, 64])
@@ -588,7 +686,8 @@ def test_cli_precall_keeps_observable_links(
     isa = Uplifter(f"riscv{xlen}", rewritten).isa
     # A local overwrite before the call works even with an unknown callee.
     # A later overwrite also needs proof that the callee cannot read the link.
-    safe = mode == "before_call" or (mode in ("overwrite", "after_call") and outgoing != "loaded")
+    unresolved = {"loaded", "shifted"}
+    safe = mode == "before_call" or (mode in ("overwrite", "after_call") and outgoing not in unresolved)
     for name in names:
         start, size = records[name]["start_address"], records[name]["length"]
         for pc, form, target in (
@@ -597,7 +696,7 @@ def test_cli_precall_keeps_observable_links(
         ):
             site = _linked_call(disassembly, pc, form, xlen)
             kind = InstructionType.CALL if form in ("direct", "relaxed") else InstructionType.CALL_INDIRECT
-            assert observed[site] == (kind, None if form == "loaded" else target)
+            assert observed[site] == (kind, None if form in unresolved else target)
             length = 2 if disassembly[site].startswith("c.") else 4
             assert rewritten.read(site, length) == before.read(site, length)
         if safe:

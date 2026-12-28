@@ -80,7 +80,9 @@ def link_transfer(
             rd = 1  # C.JAL or C.JALR
         else:
             return UNKNOWN
-        target = calls.targets.get(id(instruction)) if calls else None
+        # A callee's RET uses ra. With an alternate link it can bypass the
+        # continuation, including any overwrite that would kill a live value.
+        target = calls.targets.get(id(instruction)) if calls and rd == 1 else None
         used, kept = calls.transfers.get(target, UNKNOWN) if calls and target is not None else UNKNOWN
         remaining = ALL & ~(reads | (1 << rd))
         return reads | (remaining & used), remaining & kept
@@ -135,7 +137,7 @@ def analyze_calls(
     eligible = set(entries)
     if callers is not None:
         entries.update((fn.start_address, fn) for fn in callers)
-    indirect = {id(item): target for item, target in indirect_targets(entries.values(), xlen)}
+    indirect = {id(item): target for item, target in indirect_targets(entries.values(), xlen, for_liveness=True)}
     parents: dict[int, set[int]] = defaultdict(set)
     for entry, fn in entries.items():
         for block in fn.basic_blocks:

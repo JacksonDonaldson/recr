@@ -34,6 +34,12 @@ class Image:
         assert name == "__global_pointer$"
         return self.gp
 
+    def mapped_ranges(self) -> list[tuple[int, int]]:
+        return [(self.base, len(self.data))]
+
+    def image_revision(self) -> int:
+        return 0
+
 
 def binutils(command: str, *args: str) -> str:
     return subprocess.run(
@@ -747,6 +753,17 @@ def test_reference_scan_recovers_stripped_gp_and_an_odd_indirect_target(tmp_path
     assert (0x1014, 0x8012) in refs
 
 
+def test_gp_initializer_requires_complete_aligned_pair(tmp_path, backend):
+    from isa.riscv.references import global_pointer_values
+
+    pair = text_bytes(assemble(tmp_path, backend.xlen, ".option norvc\nlui gp,0x80000\naddi gp,gp,32"))
+    mask = (1 << backend.xlen) - 1
+    assert global_pointer_values(Image(pair), mask) == {(-0x80000000 + 32) & mask}
+    assert not global_pointer_values(Image(pair, base=0x1001), mask)
+    assert not global_pointer_values(Image(pair[:-1]), mask)
+    assert not global_pointer_values(Image(pair[4:]), mask)
+
+
 def test_cached_jalr_flow_uses_a_fixed_target_and_moving_fallthrough(tmp_path, backend):
     obj = assemble(tmp_path, backend.xlen, ".option norvc\njalr ra,260(zero)")
     data = text_bytes(obj)
@@ -777,30 +794,44 @@ def test_native_reference_scan_preserves_memory_and_gp_results(tmp_path, backend
     image = Image(b"\xff" + text_bytes(obj), 0x0FFF)
     mask = (1 << backend.xlen) - 1
     targets = frozenset({0x1040, 0x1044, 0x8012, 0x8013, mask, mask - 1, mask - 3})
+    gp = references.global_pointer_values(image, mask)
+    assert gp == {0x1040}
     expected = set(references._scan(
         image, memoryview(image.data), image.base, image.base + len(image.data),
-        targets, backend.xlen, None,
+        targets, backend.xlen, gp,
     ))
-    native = native_references.scan(image, image.data, image.base, targets, backend.xlen, None)
+    native = native_references.scan(image, image.data, image.base, targets, backend.xlen, gp)
     assert native is not None
     assert len(native) == len(set(native))
     assert set(native) == expected
     assert {(0x1008, 0x1040), (0x1008, mask - 3), (0x1010, 0x1044), (0x1014, mask - 1)} <= expected
 
 
-def test_native_reference_scan_defers_excess_gp_candidates(monkeypatch):
+@pytest.mark.parametrize("count", [128, 129])
+def test_native_reference_scan_defers_excess_gp_candidates(monkeypatch, count):
     from isa.riscv import native_references, references
 
-    # Each AUIPC + ADDI pair yields a different candidate value for gp.
-    image = Image(bytes.fromhex("97010000 93810100") * 129)
-    targets = frozenset({image.base, image.base + 8})
+    # JALR zero,0(gp) can reach every base from the later AUIPC + ADDI pairs.
+    jump = bytes.fromhex("67800100")
+    image = Image(jump + bytes.fromhex("97010000 93810100") * count)
+    targets = frozenset(range(image.base + 4, image.base + len(image.data), 8))
     assert native_references.library() is not None
-    assert native_references.scan(image, image.data, image.base, targets, 64, None) is None
+    gp = references.global_pointer_values(image, (1 << 64) - 1)
+    assert gp == targets
+    expected = {(image.base, target) for target in targets}
+    native = native_references.scan(image, jump, image.base, targets, 64, gp)
+    if count == 128:
+        assert native is not None and set(native) == expected
+    else:
+        assert native is None
     monkeypatch.setattr(references, "_NATIVE_MIN_BYTES", 0)
-    end = image.base + len(image.data)
-    assert list(references.scan(image, image.base, end, targets, 64, None)) == list(
-        references._scan(image, memoryview(image.data), image.base, end, targets, 64, None),
-    )
+    assert set(references.scan(image, image.base, image.base + 4, targets, 64, gp)) == expected
+
+    # The upper parcel of ADDI is also C.MV a0,gp. Joining both streams
+    # must keep the later JALR zero,0(a0) as a reference source.
+    code = Image(bytes.fromhex("13050e85 67000500"))
+    hits = references.scan(code, code.base, code.base + 8, targets, 64, gp)
+    assert {target for source, target in hits if source == code.base + 4} == targets
 
 
 @pytest.mark.parametrize("gap", [0, 2])
@@ -817,13 +848,14 @@ def test_native_reference_load_spans_adjacent_regions(tmp_path, gap):
     updated = 0xffffffffff345678
     targets = {0x2000, target, updated}
     cache = native_references.ImageCache()
-    result = native_references.scan(binary, code, 0x1000, targets, 64, 0x2000, cache)
+    gp = frozenset({0x2000})
+    result = native_references.scan(binary, code, 0x1000, targets, 64, gp, cache)
     assert result is not None
     expected = {(0x1000, 0x2000)}
     assert set(result) == (expected if gap else expected | {(0x1000, target)})
 
     binary.write(0x2002 + gap, b"\x34\xff")
-    result = native_references.scan(binary, code, 0x1000, targets, 64, 0x2000, cache)
+    result = native_references.scan(binary, code, 0x1000, targets, 64, gp, cache)
     assert result is not None
     assert set(result) == (expected if gap else expected | {(0x1000, updated)})
 

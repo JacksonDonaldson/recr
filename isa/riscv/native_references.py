@@ -79,7 +79,7 @@ def library() -> ctypes.CDLL | None:
         return None
     native.recr_riscv_references.argtypes = [
         ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint64, ctypes.c_uint,
-        ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t, ctypes.c_bool, ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t,
         ctypes.c_char_p, ctypes.POINTER(_Segment), ctypes.c_size_t,
         _ReadMemory, ctypes.POINTER(ctypes.POINTER(_Reference)), ctypes.POINTER(ctypes.c_size_t),
     ]
@@ -96,13 +96,11 @@ def _target_table(targets: frozenset[int], mask: int) -> ctypes.Array:
 
 
 def scan(
-    binary: Binary, data: bytes, start: int, targets: Set[int], xlen: int, gp: int | None,
+    binary: Binary, data: bytes, start: int, targets: Set[int], xlen: int, gp_values: frozenset[int],
     image_cache: ImageCache | None = None,
 ) -> list[tuple[int, int]] | None:
     mask = (1 << xlen) - 1
     if not 0 <= start <= mask or start + len(data) > mask + 1:
-        return None
-    if gp is not None and not 0 <= gp <= mask:
         return None
     if not targets:
         return []
@@ -138,8 +136,9 @@ def scan(
 
     output = ctypes.POINTER(_Reference)()
     count = ctypes.c_size_t()
+    gp = (ctypes.c_uint64 * len(gp_values))(*gp_values)
     complete = native.recr_riscv_references(
-        data, len(data), start, xlen, table, len(table), gp is not None, gp or 0,
+        data, len(data), start, xlen, table, len(table), gp, len(gp),
         image, segments, len(segments) if segments is not None else 0,
         read_memory, ctypes.byref(output), ctypes.byref(count),
     )
