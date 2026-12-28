@@ -26,7 +26,7 @@ The numbers prefixed with `#` identify commits in this review. The order weighs
 what a successful run can change, how specific the trigger is and how far the
 reproduction went. Frequency in real builds is unknown.
 
-**Addressed since the review** · #15, #17, #20 (signed immediate), #23, #30, #36,
+**Addressed since the review** · #15, #17, #20 (signed immediate), #23, #30, #33, #36,
 both #37 findings, #51, #67, #71, #74, #78, #91, #99, #112, #121 (saved data label),
 #131, #139 and #140. The x86-64 outliner now keeps x87 instructions at their
 original addresses when executable code
@@ -37,6 +37,8 @@ predecessor order without repeatedly scanning the incoming edges.
 Codezip and recr now warn about overlapping ELF file
 ranges and preserve both segments. The grep corpus
 runner rejects a timed-out baseline and reports a timeout during comparison.
+The x86-64 outliner compares RIP-relative operands by their full absolute
+targets and checks displacement reach at placement.
 Recr rejects hooks and imports for Ghidra overlay functions and functions
 intersecting RAM overlays. Compaction preserves their fragments.
 Recr preserves nested array bounds when a Ghidra XML typedef points to an array.
@@ -67,8 +69,6 @@ mapping boundary), #76 (AArch64 call movement), #92 (forced x86 hook),
 definition) and #183 (CR-only event streams).
 
 **Deferred** · #13 (Intel prefixed transfers).
-
-Next, fix **#33** (RIP-relative matching).
 
 ### P0 · Block release (20)
 

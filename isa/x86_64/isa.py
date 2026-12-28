@@ -2200,6 +2200,17 @@ class X86_64ISA(X86ISA):
                 and not self._sleigher.is_eip_relative_lea(instruction.original_data)
                 and super().is_call_outlinable(instruction))
 
+    def outline_key(self, instruction: Instruction) -> bytes:
+        data = instruction.original_data
+        relative = self._sleigher.spec.relative_target(self._resolve(instruction), data, instruction.address)
+        if relative is None:
+            return data
+        target, offset, size = relative
+        # A signed 16-byte field holds even unwrapped targets near zero or 2**64
+        # and makes the key longer than any ordinary x86 instruction (15 bytes).
+        absolute = target.to_bytes(16, "little", signed=True)
+        return bytes((offset, size)) + data[:offset] + absolute + data[offset + size:]
+
     def can_encode(self, instruction: Instruction, address: int) -> bool:
         # Shrinking a preceding block can move x87 even outside the match.
         if address != instruction.address and self._fixed_x87(instruction):

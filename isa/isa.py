@@ -170,6 +170,15 @@ class ISA(ABC):
         """Return whether the instruction may participate in a call-based match."""
         return self.is_outlinable(instruction)
 
+    def outline_key(self, instruction: Instruction) -> bytes | None:
+        """Compare call-outlinable instructions by operands and absolute targets."""
+        try:
+            if not self.can_encode(instruction, 0):
+                return None
+            return self.relocate_instruction(instruction, 0).original_data
+        except ValueError:
+            return None
+
     def tail_context(self, function: "Function") -> bool:
         """Check function-wide constraints once before considering any endings."""
         return False

@@ -177,9 +177,11 @@ Run the listed end-to-end targets with `make -C test <target>`.
   in such functions exclude the entire function. Call-based matches still
   need a dead return slot.
   A leading PUSH RBP, optionally after ENDBR64, can save the caller's
-  frame pointer when the prologue has no back edge. EIP-relative LEA
-  must stay at its original address. If one function cannot be relocated,
-  other checked x86-64 sites can still share the body when profitable.
+  frame pointer when the prologue has no back edge. Call-based outlining
+  matches RIP-relative operands by absolute target, even above 2 GiB.
+  EIP-relative LEA must stay at its original address. If one function
+  cannot be relocated, other checked x86-64 sites can still share the
+  body when profitable.
   Functions loading SS with MOV are excluded from outlining. Shadow stack
   instructions cannot enter shared bodies. FNSTENV, FSTENV, FNSAVE, FSAVE,
   FXSAVE or FXSAVE64 in executable code pins x87 instructions at their

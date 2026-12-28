@@ -565,6 +565,79 @@ def test_generates_shared_block_and_calls(synthetic_case) -> None:
     }
 
 
+def test_default_outline_key_checks_relocation(monkeypatch) -> None:
+    isa = create_isa("x86")
+    item = isa._sleigher.parse(bytes.fromhex("b801000000"), 0x1000)
+    assert item is not None and isa.is_call_outlinable(item)
+    assert isa.outline_key(item) == item.original_data
+    monkeypatch.setattr(isa, "can_encode", lambda instruction, address: address != 0)
+    monkeypatch.setattr(isa, "relocate_instruction", lambda *args: pytest.fail("unchecked relocation"))
+    assert isa.outline_key(item) is None
+
+
+def test_rip_relative_match_key_preserves_operands(x86_64_isa) -> None:
+    def key(pc: int, raw: str) -> bytes:
+        item = x86_64_isa._sleigher.parse(bytes.fromhex(raw), pc)
+        assert item is not None
+        encoding = outliner._outlinable_encoding(x86_64_isa, item, None)
+        assert encoding is not None
+        return encoding
+
+    # CMP byte [RIP + disp32], 1 has an immediate after its displacement.
+    pc = 0x140000000
+    cmp = key(pc, "803d 10000000 01")
+    assert cmp == key(pc + 0x20, "803d f0ffffff 01")
+    assert cmp != key(pc + 1, "803d 10000000 01")
+    assert cmp != key(pc + (1 << 32), "803d 10000000 01")
+    assert cmp != key(pc, "803d 10000000 02")
+    assert cmp != key(pc, "8005 10000000 01")  # ADD
+    # The decoder computes targets before 64-bit address wrapping.
+    assert key(0, "803d e0ffffff 01") == key(1, "803d dfffffff 01")
+    top = (1 << 64) - 16
+    assert key(top, "803d 10000000 01") == key(top + 1, "803d 0f000000 01")
+
+
+@pytest.mark.parametrize("extra", [0, 1], ids=["min-disp32", "out-of-range"])
+def test_rip_relative_shared_body_reach(tmp_path, monkeypatch, extra: int) -> None:
+    base = 0x140000000
+    target = base + 0x40
+    # The CALLs reach either placement. The first MOV is at the disp32 limit.
+    shared = target + (1 << 31) - 7 + extra
+    path = tmp_path / "image"
+    path.write_bytes(bytes(0x300))
+    binary = RawBinary(path, [Region(base, 0, 0x280, 5), Region(shared, 0x280, 15, 5)])
+    up = Uplifter("x86_64", binary)
+    sites = (base + 0x100, base + 0x200)
+    for site in sites:
+        code = (b"\x48\x8b\x05" + (target - site - 7).to_bytes(4, "little", signed=True)
+                + b"\x48\x8b\x0d" + (target + 8 - site - 14).to_bytes(4, "little", signed=True) + b"\xc3")
+        binary.write(site, code)
+        up.uplift_function(Function(str(site), -1, site, len(code)))
+    original = binary.image_bytes()
+    space = [FreeSpace(Address.absolute(shared), 15)]
+    checks = []
+    can_encode = up.isa.can_encode
+
+    def checked(item, address):
+        checks.append(address)
+        return can_encode(item, address)
+
+    monkeypatch.setattr(up.isa, "can_encode", checked)
+    result = outliner.run_optimizer(binary, up, up.isa, space)
+    assert len(result.matches) == 1
+    assert shared in checks
+    if extra:
+        assert not result.selected_matches and not result.modified_ranges
+        assert binary.image_bytes() == original
+        assert space == [FreeSpace(Address.absolute(shared), 15)]
+    else:
+        assert shared + 7 in checks
+        assert binary.read(shared, 15) == bytes.fromhex("488b05 00000080 488b0d 01000080 c3")
+        for site in sites:
+            assert up.isa.decode_flows(binary, site).flows_to == (Address.absolute(shared), Address.absolute(site + 5))
+            assert binary.read(site + 5, 1) == b"\xc3"
+
+
 @pytest.mark.usefixtures("call_outlining")
 def test_extract_does_not_write_until_relink(x86_64_isa) -> None:
     binary, functions, uplifter, free_space = _make_synthetic(x86_64_isa)

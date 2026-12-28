@@ -40,10 +40,6 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 
-# Every matched instruction is re-linked to this fixed address before its bytes
-# become a match key.  A relative operand therefore compares by its absolute
-# target instead of by the address it happened to be decoded at.
-_CANONICAL_ADDRESS = 0
 _MAX_MATCHES_PER_BLOCK = 10
 _MATCH_SCORE_CACHE_SIZE = 4096
 _MATCH_SCORE_CACHE_MAX_GROUPS = 128
@@ -2227,21 +2223,10 @@ def _outlinable_encoding(
     if cache is not None and id(instruction) in cache:
         return cache[id(instruction)]
 
-    encoding = None
-    if isa.is_call_outlinable(instruction):
-        encoding = _canonical_encoding(isa, instruction)
+    encoding = isa.outline_key(instruction) if isa.is_call_outlinable(instruction) else None
     if cache is not None:
         cache[id(instruction)] = encoding
     return encoding
-
-
-def _canonical_encoding(isa: "ISA", instruction: Instruction) -> bytes | None:
-    """Return position-invariant bytes for ``instruction``, or ``None``."""
-    try:
-        relocated = _relocate(isa, instruction, _CANONICAL_ADDRESS)
-    except ValueError:
-        return None
-    return relocated.original_data
 
 
 def _relocate(isa: "ISA", instruction: Instruction, address: int) -> Instruction:

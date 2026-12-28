@@ -206,6 +206,82 @@ def test_outline_report_sectionless_aarch64(tmp_path: Path, capsys, segment_type
     assert receipt.read_bytes() == b"prior receipt"
 
 
+def _check_rip_loads(data: bytes, base: int, start: int, values: tuple[int, ...]) -> None:
+    import unicorn
+    from unicorn import x86_const as x86
+
+    cpu = unicorn.Uc(unicorn.UC_ARCH_X86, unicorn.UC_MODE_64)
+    cpu.mem_map(base, 4096)
+    cpu.mem_write(base, data)
+    cpu.mem_write(base + 4088, struct.pack("<Q", base))
+    cpu.reg_write(x86.UC_X86_REG_RSP, base + 4088)
+    cpu.emu_start(base + start, base, count=10)
+    assert cpu.reg_read(x86.UC_X86_REG_RIP) == base
+    assert cpu.reg_read(x86.UC_X86_REG_RSP) == base + 4096
+    registers = (x86.UC_X86_REG_RAX, x86.UC_X86_REG_RCX, x86.UC_X86_REG_RDX,
+                 x86.UC_X86_REG_RSI, x86.UC_X86_REG_RDI)
+    assert tuple(map(cpu.reg_read, registers)) == values
+
+
+@pytest.mark.parametrize("base,same_target", [
+    (0x400000, True), (0x90000000, True), (0x140000000, True), (0x90000000, False),
+])
+def test_outline_rip_relative_loads(tmp_path: Path, capsys, base: int, same_target: bool) -> None:
+    binary, export, output, receipt = (tmp_path / name for name in ("in", "in.yaml", "out", "receipt"))
+    image = bytearray(4096)
+    image[:7] = b"\x7fELF\x02\x01\x01"
+    struct.pack_into("<HHIQQQIHHHHHH", image, 16, 2, 62, 1, base + 0x100, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+    struct.pack_into("<IIQQQQQQ", image, 64, 1, 5, 0, base, base, 4096, 4096, 4096)
+    values = (11, 22, 33, 44, 55)
+    struct.pack_into("<5Q", image, 0x800, *values)
+
+    def loads(start: int) -> bytes:
+        return b"".join(
+            struct.pack("<BBBi", 0x48, 0x8b, modrm, 0x800 + 8 * i - (start + 7 * (i + 1)))
+            for i, modrm in enumerate((0x05, 0x0d, 0x15, 0x35, 0x3d))
+        ) + b"\xc3"
+
+    # The ELF entry stays fixed. The pointer table keeps both other copies live.
+    sites = (0x200, 0x300)
+    struct.pack_into("<QQ", image, 0x700, *(base + start for start in sites))
+    bodies = {start: loads(start) for start in (0x100, *sites)}
+    if not same_target:
+        # Identical machine code now reads a different array at base + 0x900.
+        bodies[0x300] = bodies[0x200]
+        struct.pack_into("<5Q", image, 0x900, *reversed(values))
+    bodies[0x500] = b"\x90" * 127 + b"\xc3"
+    for start, body in bodies.items():
+        image[start:start + len(body)] = body
+    binary.write_bytes(image)
+    export.write_text(yaml.safe_dump({"isa": "x86_64", "functions": {
+        f"f{start:x}": dict(start_address=base + start, file_offset=start, length=len(body))
+        for start, body in bodies.items()
+    }}))
+    args = [str(binary), str(export), "-o", str(output), "-r", str(receipt)]
+    assert main([*args, "--report-outline-matches"]) == 1
+    report = capsys.readouterr().out
+    assert f"{int(same_target)} profitable basic-block match(es)" in report
+    if same_target:
+        assert "0x23 shared bytes, estimated 0x18 bytes saved" in report
+    assert main(args) == 0
+    rewritten = output.read_bytes()
+    assert len(rewritten) == len(image)
+    freed = sum(item["length"] for item in yaml.safe_load(receipt.read_text())["freed"])
+    if same_target:
+        assert freed == 152
+        assert rewritten[0x100:0x124] == loads(0x100)
+        assert rewritten[0x500:0x524] == loads(0x500)
+        for start in sites:
+            assert rewritten[start:start + 6] == struct.pack("<BiB", 0xe8, 0x500 - start - 5, 0xc3)
+    else:
+        assert freed == 128
+        assert rewritten == image[:0x500] + b"\xff" * 128 + image[0x580:]
+    for start in sites:
+        expected = values if same_target or start == 0x200 else values[::-1]
+        _check_rip_loads(bytes(image), base, start, expected)
+        _check_rip_loads(rewritten, base, start, expected)
+
+
 def test_receipt_records_freed_and_modified_ranges(
     sample_elf: Path, sample_xml: Path, expected_receipt, tmp_path: Path
 ) -> None:

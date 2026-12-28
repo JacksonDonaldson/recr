@@ -111,10 +111,9 @@ Types:
 
 Canonical encoding:
 
-    position_invariant_instruction_encoding is the instruction's bytes after
-    relinking it to a standard address.  It is the matching key: two instructions
-    with the same canonical bytes have the same operands and the same absolute
-    targets.
+    The call outliner compares position-invariant byte keys. Equal keys
+    must imply equal instruction lengths, operands and absolute targets.
+    Use Instruction.length to size the code. The key can be longer.
 
 ISA contract:
 
@@ -131,6 +130,7 @@ ISA contract:
         pointer_size: int
         function is_outlinable(instruction) -> bool
         function is_call_outlinable(instruction) -> bool
+        function outline_key(instruction) -> bytes | None
         function tail_context(function) -> bool
         function is_tail_return(instruction) -> bool
         function is_tail_jump(instruction) -> bool
@@ -176,6 +176,12 @@ ISA contract:
         is_call_outlinable restricts the call matcher to the subset safe
         to consider under a new link. It defaults to is_outlinable.
         The call also needs the region proof below.
+
+        outline_key returns the matching key for a call-outlinable instruction
+        or None to exclude it. The default uses the bytes after checked
+        relocation to address zero. On x86-64 a RIP-relative key records the
+        full absolute target and preserves all bytes outside the displacement
+        field. Placement still requires can_encode at each actual destination.
 
         tail_context admits a function for non-linking transfers. It defaults
         to false. For each terminal block, outline_tail returns the inclusive

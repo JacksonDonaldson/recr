@@ -270,7 +270,8 @@ optimizers/outliner.py:
 
     instruction_map map[position_invariant_instruction_encoding -> set[BasicBlock]]
 
-            where position_invariant_instruction_encoding is just the bytes of the function re-linked to a standard address
+            where isa.outline_key compares operands and absolute targets.
+            Score matches using the original instruction lengths.
 
     function run_optimizer(Binary, Uplifter, isa, free_space):
         extract_instruction_regions(Binary, Uplifter, isa)

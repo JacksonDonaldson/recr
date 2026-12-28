@@ -104,6 +104,10 @@ class Instruction:
     A delayed MIPS transfer owns its delay slot in the same instruction.
     Length and state effects include both words, with a continuation at PC + 8.
 
+    The ISA's outline key can include an absolute target that is wider than
+    its encoded displacement. The instruction's length and original_data
+    describe its actual machine code.
+
     An ISA can allow outlining around a context-dependent instruction when
     its context is preserved, as with a PowerPC call kept at its original PC.
     The outliner can also pin an otherwise relocatable instruction, as with
