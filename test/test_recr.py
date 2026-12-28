@@ -12,6 +12,7 @@ import xml.etree.ElementTree as ET
 from zlib import crc32
 
 from elftools.elf.elffile import ELFFile
+from elftools.elf.enums import ENUM_RELOC_TYPE_x64
 import pytest
 import yaml
 
@@ -27,7 +28,7 @@ from recr import __version__, _verified_instruction_interiors, main
 from recompiler.compiler import compile_rec, rewrite_hooks
 from recompiler.exports import read_exports
 from recompiler.patchstream import build_patch_output, select_patch_ranges
-from recompiler.placement import Object, Section, Space, _Image, place
+from recompiler.placement import Object, Relocation, Section, Space, Symbol, _Image, place
 from recompiler.target import X86_64
 from recompiler.x86 import plt_addresses, plt_hooks
 
@@ -782,6 +783,84 @@ def test_recr_missing_compiler_names_the_executable_and_option(sample_elf, sampl
     assert f"compiler executable {str(compiler)!r} was not found for x86_64" in diagnostic
     assert "Check PATH or --cc" in diagnostic
     assert not output.exists()
+
+
+@pytest.mark.parametrize("entry", [0x8ffff000, 0x90001000], ids=["below", "above"])
+def test_hook_intersects_signed_relocation_limits(entry: int) -> None:
+    # CALL and LEA require opposite ends of the signed range at the only valid start.
+    base = 0x90000000
+    low = Symbol("low", "SHN_ABS", 0x10000005)
+    high = Symbol("high", 2, 4)
+    code = Section(".text", bytes.fromhex("e800000000 488d0500000000 c3"), 6, 1, [
+        Relocation(1, ENUM_RELOC_TYPE_x64["R_X86_64_PLT32"], low, -4),
+        Relocation(8, ENUM_RELOC_TYPE_x64["R_X86_64_PC32"], high, 3),
+    ])
+    data = Section(".data", bytes(16), 3, 1)
+    space = Space([PermissionRange(base - 32, base + 32, 5), PermissionRange(0x110000000, 0x110000010, 6)])
+    place(Object({1: code, 2: data}, {}), space, {}, X86_64ISA(), hook_entries={Symbol("hook", 1, 0): entry})
+    fragment, = code.fragments
+    assert fragment.address == base
+    assert fragment.data == bytes.fromhex("e800000080 488d05ffffff7f c3")
+
+
+@pytest.mark.parametrize("extra", [0, 1], ids=["last-start", "one-too-far"])
+def test_hook_intersects_import_and_entry_reach(extra: int) -> None:
+    entry = 0x10000000
+    hook = Symbol("hook", 1, 3)
+    remote = Symbol("remote", "SHN_UNDEF", 0)
+    code = Section(".text", bytes.fromhex("909090 e800000000 c3"), 6, 1, [
+        Relocation(4, ENUM_RELOC_TYPE_x64["R_X86_64_PLT32"], remote, -4),
+    ])
+    # The smaller slot is in range of remote but out of reach of the entry jump.
+    last = 0x90000001
+    ranges = [PermissionRange(last - 16, last + 16, 5), PermissionRange(last + 32, last + 41, 5)]
+    space = Space(ranges)
+    imports = {"remote": 0x110000008 + extra}
+    extension = Object({1: code}, {})
+    if extra:
+        with pytest.raises(ValueError, match="R_X86_64_PLT32.*remote"):
+            place(extension, space, imports, X86_64ISA(), hook_entries={hook: entry})
+        assert space.ranges == ranges and not code.fragments
+    else:
+        fragment, = place(extension, space, imports, X86_64ISA(), hook_entries={hook: entry})
+        assert fragment.address == last
+        assert X86_64.jump(entry, code.address(hook.offset)) == bytes.fromhex("e9ffffff7f")
+        assert fragment.data == bytes.fromhex("909090 e8ffffff7f c3")
+
+
+def test_hook_keeps_preferred_start_with_absolute_and_forward_references() -> None:
+    base = 0x100000000
+    low = Symbol("low", "SHN_ABS", 0x1234)
+    later = Symbol("later", 2, 0)
+    code = Section(".text", bytes.fromhex("b800000000 e800000000 c3") + bytes(8), 6, 16, [
+        Relocation(1, ENUM_RELOC_TYPE_x64["R_X86_64_32"], low, 0),
+        Relocation(6, ENUM_RELOC_TYPE_x64["R_X86_64_PLT32"], later, -4),
+        Relocation(11, ENUM_RELOC_TYPE_x64["R_X86_64_PC64"], low, 0),
+    ])
+    extension = Object({1: code, 2: Section(".text.later", b"\xc3", 6, 1)}, {})
+    space = Space([PermissionRange(base, base + 64, 5)])
+    hook, callee = place(extension, space, {}, X86_64ISA(), hook_entries={Symbol("hook", 1, 0): base + 0x1000})
+    assert hook.address == base + 32 and callee.address == base + 51
+    assert hook.data[:11] == bytes.fromhex("b834120000 e809000000 c3")
+    assert int.from_bytes(hook.data[11:], "little", signed=True) == 0x1234 - (hook.address + 11)
+
+
+def test_hook_call_to_split_section_uses_final_instruction_addresses() -> None:
+    target = Symbol("target", 1, 0)
+    callee = Section(".text.target", b"\x90" * 13 + b"\xc3", 6, 1)
+    caller = Section(".text.caller", bytes.fromhex("e800000000 c3"), 6, 1, [
+        Relocation(1, ENUM_RELOC_TYPE_x64["R_X86_64_PLT32"], target, -4),
+    ])
+    # Account for the call's PC bias before looking up the split target.
+    ranges = [
+        PermissionRange(0x1000, 0x100a, 5), PermissionRange(0x2000, 0x200a, 5), PermissionRange(0x3000, 0x3006, 5),
+    ]
+    hooks = {target: 0x4000, Symbol("caller", 2, 0): 0x5000}
+    place(Object({1: callee, 2: caller}, {}), Space(ranges), {}, X86_64ISA(), hook_entries=hooks)
+    assert len(callee.fragments) == 2
+    fragment, = caller.fragments
+    assert fragment.address == 0x3000
+    assert fragment.address + 5 + int.from_bytes(fragment.data[1:5], "little", signed=True) == callee.address(0)
 
 
 def test_split_section_promotes_a_short_branch_to_a_distant_fragment():

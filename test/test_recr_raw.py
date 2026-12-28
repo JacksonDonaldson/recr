@@ -262,6 +262,72 @@ def test_recr_forces_riscv_hook_with_unresolved_local_flow(
     assert output.read_bytes()[offset + 4:offset + len(code)] == code[4:]
 
 
+def test_recr_places_hook_within_import_range(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import unicorn
+    from unicorn.x86_const import UC_X86_REG_EAX, UC_X86_REG_RIP, UC_X86_REG_RSP
+
+    image, manifest, source, output, receipt = (
+        tmp_path / name for name in ("image.bin", "image.yaml", "hook.re.c", "out", "receipt")
+    )
+    helper, spare, entry = 0x10000000, 0x8fffff00, 0x90100000
+    image.write_bytes(bytes.fromhex("b807000000 c3 b82a000000 c3") + b"\x90" * 511 + b"\xc3")
+    layout = {
+        "binary": image.name, "isa": "x86_64",
+        "regions": [
+            dict(start_address=entry, file_offset=0, length=6, permissions="rx"),
+            dict(start_address=helper, file_offset=6, length=6, permissions="rx"),
+            dict(start_address=spare, file_offset=12, length=512, permissions="rx"),
+        ],
+        "functions": {
+            "helper": dict(start_address=helper, length=6, declaration="int helper(void);"),
+            "spare": dict(start_address=spare, length=512),
+            "transform": dict(start_address=entry, length=6, declaration="int transform(void);"),
+        },
+    }
+    manifest.write_text(yaml.safe_dump(layout))
+    source.write_text("int @transform(void) { return helper() + 1; }")
+    args = [
+        str(manifest), str(source), "-o", str(output), "-r", str(receipt),
+        "--", "-O2", "-falign-functions=16", "-fcf-protection=none",
+    ]
+    # Only the lower part of spare can reach helper. Keep the closest aligned start.
+    expected = 0x8ffffff0
+    assert main(["--plan", *args]) == 0
+    section, = [s for s in json.loads(capsys.readouterr().out)["sections"] if s["permissions"] == "rx"]
+    placement, = section["placements"]
+    assert placement["address"] == expected
+    assert main(args) == 0
+    patched = output.read_bytes()
+    assert len(patched) == image.stat().st_size and patched[6:12] == image.read_bytes()[6:12]
+    assert patched[0] == 0xe9 and entry + 5 + int.from_bytes(patched[1:5], "little", signed=True) == expected
+    start = 12 + expected - spare
+    code = patched[start:start + placement["size"]]
+    call = code.index(b"\xe8")
+    assert expected + call + 5 + int.from_bytes(code[call + 1:call + 5], "little", signed=True) == helper
+
+    cpu = unicorn.Uc(unicorn.UC_ARCH_X86, unicorn.UC_MODE_64)
+    for region in layout["regions"]:
+        address, offset = region["start_address"], region["file_offset"]
+        cpu.mem_map(address & ~0xfff, 0x2000)
+        cpu.mem_write(address, patched[offset:offset + region["length"]])
+    cpu.mem_map(0x1000, 0x1000)
+    cpu.reg_write(UC_X86_REG_RSP, 0x1ff8)
+    cpu.mem_write(0x1ff8, (0x1000).to_bytes(8, "little"))
+    cpu.emu_start(entry, 0x1000, count=32)
+    assert cpu.reg_read(UC_X86_REG_RIP) == 0x1000
+    assert cpu.reg_read(UC_X86_REG_EAX) == 43
+    previous = patched, receipt.read_bytes()
+    capsys.readouterr()
+
+    # Moving the first available byte past that start rules out every aligned placement.
+    layout["regions"][2]["start_address"] = layout["functions"]["spare"]["start_address"] = expected + 1
+    manifest.write_text(yaml.safe_dump(layout))
+    assert main(args) == 1
+    diagnostic = capsys.readouterr().err
+    assert "R_X86_64_PLT32" in diagnostic and "helper" in diagnostic and "signed 32-bit" in diagnostic
+    assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+
 @pytest.mark.parametrize("firmware", ["riscv64"], indirect=True)
 def test_recr_places_riscv_hook_and_trampoline_in_reach(firmware: Firmware, tmp_path: Path) -> None:
     far = 0x900000

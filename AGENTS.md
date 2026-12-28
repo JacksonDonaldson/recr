@@ -168,6 +168,9 @@ Run the listed end-to-end targets with `make -C test <target>`.
   SRLI, C.SRLI and, on RV64, SRLIW. The outliner treats calls resolved
   through those shifts as unknown. Only calls that write `ra` can use a
   callee's return summary for outlining.
+- For intact x86-64 ELF and raw hook sections, recr intersects entry jump
+  reach with PC-relative relocation ranges for imports, absolute symbols
+  and previously placed contiguous sections.
 - On x86-64, pointer scans check full 64-bit addresses and both zero-extended
   and sign-extended 32-bit values. Escaped or indexed stack addresses block
   outlining in their blocks and downstream blocks. Local or unresolved calls

@@ -49,6 +49,13 @@ class Relocation:
     symbol: Symbol
     addend: int
 
+    def fixed_value(self, imports: dict[str, int]) -> int | None:
+        if self.symbol.section == "SHN_ABS":
+            return self.symbol.offset + self.addend
+        if self.symbol.section == "SHN_UNDEF" and self.symbol.name in imports:
+            return imports[self.symbol.name] + self.addend
+        return None
+
     def describe(self, section: Section, kind: str, sections: dict[int, Section] | None = None) -> str:
         symbol = self.symbol
         if symbol.name:
@@ -264,13 +271,7 @@ def validate_relocations(object_: Object, imports: dict[str, int], target: Targe
                     load_bias[relocation.offset, (kind - 33) % 4] += 1 if kind <= 36 else -1
         for relocation in section.relocations:
             symbol = relocation.symbol
-            value = (
-                symbol.offset if symbol.section == "SHN_ABS"
-                else imports.get(symbol.name) if symbol.section == "SHN_UNDEF"
-                else None
-            )
-            if value is not None:
-                value += relocation.addend
+            value = relocation.fixed_value(imports)
             try:
                 if target.pe_image_base is not None:
                     kind = relocation.kind
@@ -613,6 +614,45 @@ def _split(
                 raise ValueError(f"cannot join split fragments of {section.name}. {exc}") from exc
 
 
+def _x86_64_relocation_bounds(
+    object_: Object, section: Section, imports: dict[str, int],
+) -> Iterator[tuple[Relocation, int, int]]:
+    """Yield the inclusive section start range for each known ELF PC-relative target."""
+    for relocation in section.relocations:
+        encoding = _X86_RELOCATION_FORMATS.get(relocation.kind)
+        if encoding is None:
+            continue
+        width, _, relative = encoding
+        if not relative:
+            continue
+        value = relocation.fixed_value(imports)
+        if value is None:
+            destination = object_.sections.get(relocation.symbol.section)
+            # Split destinations need the instruction's PC bias during final relocation.
+            if destination is None or not destination.fragments or destination.instruction_addresses:
+                continue
+            value = destination.address(relocation.symbol.offset + relocation.addend)
+        # The signed field holds S + A - (section start + field offset).
+        limit = 1 << (8 * width - 1)
+        base = value - relocation.offset
+        yield relocation, base - (limit - 1), base + limit
+
+
+def _x86_64_placement_error(
+    object_: Object, section: Section, imports: dict[str, int], address: int,
+) -> ValueError:
+    errors = []
+    for relocation, lo, hi in _x86_64_relocation_bounds(object_, section, imports):
+        if not lo <= address <= hi:
+            site = relocation.describe(section, _X86_RELOCATION_NAMES[relocation.kind], object_.sections)
+            width = _X86_RELOCATION_FORMATS[relocation.kind][0]
+            errors.append(
+                f"{site} requires a section start in [{lo:#x}, {hi:#x}] for a signed {8 * width}-bit field. "
+                f"Preferred start is {address:#x}"
+            )
+    return ValueError("\n  ".join(errors))
+
+
 def place(
     object_: Object, space: Space, imports: dict[str, int], isa: ISA, target: Target = X86_64,
     *, hook_entries: dict[Symbol, int] | None = None, thumb_imports: frozenset[str] = frozenset(),
@@ -675,11 +715,29 @@ def place(
             upper = min(end - offset for offset, (_, end) in sites.items())
             bounds = lower, upper
             near = (lower + upper) // 2
+        # Keep the entry preference. Only an intact section has fixed field
+        # offsets, and growth has a single start checked by final relocation.
+        intact_bounds = bounds
+        if intact_bounds is not None and target.machine == "EM_X86_64" and target.pe_image_base is None:
+            for _, lo, hi in _x86_64_relocation_bounds(object_, section, imports):
+                intact_bounds = max(intact_bounds[0], lo), min(intact_bounds[1], hi)
         alignment = section.placement_alignment(target)
-        region = space.allocate(len(section.data), alignment, section.permissions, bounds=bounds, near=near)
+        region = space.allocate(len(section.data), alignment, section.permissions, bounds=intact_bounds, near=near)
         if region is not None:
             section.fragments.append(Fragment(region.start, bytearray(section.data), permissions=region.flags))
-        elif section.flags & 4 and target.pe_image_base is None and target.machine in ("EM_X86_64", "EM_RISCV"):
+            continue
+        if intact_bounds != bounds:
+            # If the section fits under entry reach alone, the splitter could
+            # reuse the same unreachable slot as a single fragment.
+            candidate = next(space.candidates(
+                len(section.data), alignment, section.permissions, bounds=bounds, near=near,
+            ), None)
+            if candidate is not None:
+                if space.growth is None:
+                    raise _x86_64_placement_error(object_, section, imports, candidate[1])
+                overflow.append((section, alignment, bounds))
+                continue
+        if section.flags & 4 and target.pe_image_base is None and target.machine in ("EM_X86_64", "EM_RISCV"):
             if sites:
                 split_or_grow(section, alignment, sites, bounds)
             else:

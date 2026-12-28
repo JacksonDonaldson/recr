@@ -27,7 +27,7 @@ what a successful run can change, how specific the trigger is and how far the
 reproduction went. Frequency in real builds is unknown.
 
 **Addressed since the review** · #15, #17, #20 (signed immediate), #23, #30, #36,
-both #37 findings, #67, #71, #74, #78, #91, #99, #112, #121 (saved data label),
+both #37 findings, #51, #67, #71, #74, #78, #91, #99, #112, #121 (saved data label),
 #131, #139 and #140. The x86-64 outliner now keeps x87 instructions at their
 original addresses when executable code
 contains FXSAVE, FXSAVE64, FNSAVE or FSAVE. The x86-64 pointer scan now
@@ -57,6 +57,8 @@ known header macros and warns with `-Wghidra-label-name`.
 Recr accepts explicit A32 `BLX` calls with `R_ARM_CALL` and selects `BL` or
 `BLX` according to the destination's instruction state.
 Recr checks split imports in templates even when a hook source file is supplied.
+For intact x86-64 ELF and raw hook sections, recr now chooses a start
+within reach of both the entry jumps and known PC-relative targets.
 
 **WONTFIX** · #20 (direct branch), #43 (skipped raw extent), #69 (x86-64 PIE
 mapping boundary), #76 (AArch64 call movement), #92 (forced x86 hook),
@@ -64,7 +66,9 @@ mapping boundary), #76 (AArch64 call movement), #92 (forced x86 hook),
 #121 (external helper thunk), #159 (GCC response files), #175 (old-style C
 definition) and #183 (CR-only event streams).
 
-Next, fix **#13** (Intel prefixed transfers).
+**Deferred** · #13 (Intel prefixed transfers).
+
+Next, fix **#33** (RIP-relative matching).
 
 ### P0 · Block release (20)
 
@@ -100,7 +104,7 @@ first, then weighs the evidence for each affected target.
 | Rank | Finding | Reason |
 | --- | --- | --- |
 | 21 | #30 matching corpus timeouts | A false pass can hide differences and skip later cases in the group. Reject incomplete baselines before comparing outputs. |
-| 22 | #13 Intel prefixed transfers | The tested Intel processor and the decoder disagree on instruction boundaries, targets and the call continuation. The probe covered decoding only. |
+| 22 | #13 Intel prefixed transfers · Deferred | The tested Intel processor and the decoder disagree on instruction boundaries, targets and the call continuation. The probe covered decoding only. |
 | 23 | #78 x86-32 POP SS | The trampoline puts its jump in the protected slot. The emitted bytes confirm the change, while the runtime effect depends on interrupt timing. |
 | 24 | #91 nested array bounds | The generated C compiles with the wrong pointer stride. GCC measured 8 bytes where the declared type requires 32. |
 | 25 | #121 external helper thunk · WONTFIX | A named stub bypasses the target's return-type check for both hooks and imports. The probe establishes incorrect declarations. |
@@ -140,7 +144,7 @@ Three checks went beyond the original probes at the same revision.
 
 ## Findings
 
-### #13 · `3a68d90` · Operand-size-prefixed relative transfers decode incorrectly on Intel
+### #13 · Deferred · `3a68d90` · Operand-size-prefixed relative transfers decode incorrectly on Intel
 
 On the local GenuineIntel host in long mode, `66 e9 02 00 00 00` at `0x1000` jumps to `0x1008`. SLEIGH consumes four bytes on #13 and main (`isa/sleigher/sleigher.py:53–61`). The corresponding `66 e8 02 00 00 00` calls `0x1008` and pushes `0x1006` on that host. Since #16, the flow model instead reports destination `0x1006` and continuation `0x1004`.
 

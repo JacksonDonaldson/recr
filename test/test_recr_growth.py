@@ -9,6 +9,7 @@ from struct import pack_into, unpack_from
 import subprocess
 
 from elftools.elf.elffile import ELFFile
+from elftools.elf.enums import ENUM_RELOC_TYPE_x64
 import pytest
 import yaml
 
@@ -239,3 +240,30 @@ def test_split_before_growth(sample_elf, slot):
         assert fragment.address == space.growth.sections[5].start
         assert space.ranges == ranges
         assert not section.instruction_addresses
+
+
+@pytest.mark.parametrize("reachable", [True, False], ids=["grow", "out-of-range"])
+def test_hook_growth_with_distant_import(sample_elf: Path, reachable: bool) -> None:
+    from binary.permissions import PermissionRange
+    from isa.x86_64 import X86_64ISA
+    from recompiler.placement import Object, Relocation, Section, Space, Symbol, place
+
+    entry = 0x401000
+    remote = Symbol("remote", "SHN_UNDEF", 0)
+    call = Relocation(1, ENUM_RELOC_TYPE_x64["R_X86_64_PLT32"], remote, -4)
+    section = Section(".text", bytes.fromhex("e800000000 c3"), 6, 1, [call])
+    extension = Object({1: section}, {})
+    growth = Growth(ELF(sample_elf))
+    hooks = {Symbol("hook", 1, 0): entry}
+    if reachable:
+        # The entry jump reaches the slot, but only a new section can reach remote.
+        slot = PermissionRange(0x1000, 0x1010, 5)
+        space = Space([slot], growth)
+        imports = {"remote": 0x80400000}
+        fragment, = place(extension, space, imports, X86_64ISA(), hook_entries=hooks)
+        assert space.ranges == [slot] and fragment.address == growth.sections[5].start
+        assert fragment.address + 5 + int.from_bytes(fragment.data[1:5], "little", signed=True) == imports["remote"]
+    else:
+        # The new section is within entry reach, but the call is still too far.
+        with pytest.raises(ValueError, match="R_X86_64_PLT32.*remote.*signed 32-bit"):
+            place(extension, Space([], growth), {"remote": 0x100000000}, X86_64ISA(), hook_entries=hooks)

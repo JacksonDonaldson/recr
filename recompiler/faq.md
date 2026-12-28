@@ -360,6 +360,12 @@ fragments. Each data section and each PE COFF section needs a contiguous
 range. A large help string, lookup table or writable buffer can dominate
 the size even when the hook itself is tiny.
 
+For an intact x86-64 hook section in an ELF or raw image, recr checks
+which aligned starts the entry jump can reach. It narrows that range
+so PC-relative references can reach imports, absolute symbols and
+sections already placed in one piece. References to sections placed
+later can still fail during final relocation.
+
 Use `recr --requirements` with your build inputs to measure sections
 and trampolines before choosing free ranges. See `recr --docs requirements`.
 First remove unused dependencies and share behavior with existing
