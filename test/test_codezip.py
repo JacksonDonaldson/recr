@@ -647,26 +647,33 @@ def test_red_zone_alias_preserves_native_result(tmp_path: Path, alias: bool) -> 
     subprocess.run([output], check=True, timeout=5)
 
 
-@pytest.mark.parametrize("observe", [False, True])
-def test_native_x87_instruction_pointer(tmp_path: Path, observe: bool) -> None:
+@pytest.mark.parametrize(("observer", "offset", "width"), [
+    (None, 0, 0),
+    ("fnstenv", 12, 4),
+    ("fnsave", 12, 4),
+    ("fsave", 12, 4),
+    ("fxsave", 8, 4),
+    ("fxsave64", 8, 8),
+])
+def test_native_x87_instruction_pointer(tmp_path: Path, observer: str | None, offset: int, width: int) -> None:
     binary, export, output = (tmp_path / name for name in ("in", "in.yaml", "out"))
     # The observer is in the caller, outside the exported functions.
     assembly = """
         .intel_syntax noprefix
         .global _start
         _start:
-            sub rsp, 32
+            sub rsp, 512
             call f0
             call f1
             call f2
-    """ + ("""
-            fnstenv [rsp]
+    """ + (f"""
+            {observer} [rsp]
             mov eax, 1
             mov edi, 1
-            lea rsi, [rsp+12]
-            mov edx, 4
+            lea rsi, [rsp+{offset}]
+            mov edx, {width}
             syscall
-    """ if observe else "") + r"""
+    """ if observer else "") + r"""
             mov eax, 60
             xor edi, edi
             syscall
@@ -705,15 +712,43 @@ def test_native_x87_instruction_pointer(tmp_path: Path, observe: bool) -> None:
 
     starts = [image.symbol_address(f"f{i}") for i in range(3)]
     size = functions["f0"]["length"]
-    if observe:
+    expected = image.symbol_address("last2").to_bytes(width, "little") if observer else b""
+    assert subprocess.check_output([binary]) == subprocess.check_output([output]) == expected
+    if observer:
         for start in starts:
             assert rewritten.read(start, size) == image.read(start, size)
     else:
         # The reference scan protects the first site in this fixture.
         assert rewritten.read(starts[0], size) == image.read(starts[0], size)
         verify_retained_tail(create_isa("x86_64"), image, rewritten, starts[1:], size)
-    expected = struct.pack("<I", image.symbol_address("last2")) if observe else b""
-    assert subprocess.check_output([binary]) == subprocess.check_output([output]) == expected
+
+
+@pytest.mark.parametrize("zero_fill", [0, 1])
+def test_x87_fxsave_at_file_boundary(tmp_path: Path, zero_fill: int) -> None:
+    binary, export, output, receipt = (tmp_path / name for name in ("in", "in.yaml", "out", "receipt"))
+    body = bytes.fromhex("d9e8 d9eb d9e0 d9e1 d9fa d9e5 ddd8 ddd8 c3")
+    starts = [0x1000 + i * len(body) for i in range(3)]
+    # One zero-filled ModRM byte completes FXSAVE [rax] after the calls.
+    calls = b"".join(
+        b"\xe8" + struct.pack("<i", start - 0x1040 - 5 * (i + 1)) for i, start in enumerate(starts)
+    )
+    payload = (body * 3).ljust(64, b"\x90") + calls + b"\x0f\xae"
+    ident = b"\x7fELF\x02\x01\x01" + bytes(9)
+    header = struct.pack("<HHIQQQIHHHHHH", 2, 62, 1, 0x1040, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+    load = struct.pack("<IIQQQQQQ", 1, 5, 120, 0x1000, 0x1000, len(payload), len(payload) + zero_fill, 1)
+    binary.write_bytes(ident + header + load + payload)
+    functions = {
+        f"f{i}": dict(start_address=start, file_offset=-1, length=len(body)) for i, start in enumerate(starts)
+    }
+    export.write_text(yaml.safe_dump({"isa": "x86_64", "functions": functions}))
+
+    assert main([str(binary), str(export), "-o", str(output), "-r", str(receipt)]) == 0
+    if zero_fill:
+        assert output.read_bytes() == binary.read_bytes()
+        assert yaml.safe_load(receipt.read_text()) == {"freed": []}
+    else:
+        # The third copy jumps back to the second copy.
+        assert Binary(output).read(starts[2], 2) == struct.pack("Bb", 0xeb, starts[1] - starts[2] - 2)
 
 
 def test_ghidra_entry_must_start_range(tmp_path: Path, capsys) -> None:

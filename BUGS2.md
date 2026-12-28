@@ -26,8 +26,10 @@ The numbers prefixed with `#` identify commits in this review. The order weighs
 what a successful run can change, how specific the trigger is and how far the
 reproduction went. Frequency in real builds is unknown.
 
-**Addressed since the review** · #23, #30, #36, both #37 findings, #67, #71,
-#74, #99, #112 and #139. Codezip and recr now warn about overlapping ELF file
+**Addressed since the review** · #15, #23, #30, #36, both #37 findings, #67, #71,
+#74, #99, #112 and #139. The x86-64 outliner now keeps x87 instructions at their
+original addresses when executable code contains FXSAVE, FXSAVE64, FNSAVE
+or FSAVE. Codezip and recr now warn about overlapping ELF file
 ranges and preserve both segments. The grep corpus
 runner rejects a timed-out baseline and reports a timeout during comparison.
 Recr rejects hooks and imports for Ghidra overlay functions and functions
@@ -44,7 +46,8 @@ return summaries for RISC-V calls that write `ra`, resolving #112
 (previously marked WONTFIX).
 
 **WONTFIX** · #20 (direct branch), #43 (skipped raw extent), #76 (AArch64 call movement),
-#102 (x86-32 call/pop), #115 (joined Ghidra ranges) and #159 (GCC response files).
+#92 (forced x86 hook), #102 (x86-32 call/pop), #115 (joined Ghidra ranges)
+and #159 (GCC response files).
 The separate #20 signed-immediate finding remains open.
 
 Next, fix **#69** (x86-64 PIE mapping boundary).
@@ -76,7 +79,7 @@ first, then weighs the evidence for each affected target.
 | 17 | #37 RV64 SRLI | The right shift loses a computed destination. The left-shift control works and the rewritten right-shift case faults. |
 | 18 | #139 MIPS32 SLL | A computed destination is erased in both byte orders. Both rewritten programs fault. |
 | 19 | #15 x86-64 x87 state | Native probes read a changed instruction pointer through both `FXSAVE` and `FNSAVE`. The existing `FNSTENV` check misses both. |
-| 20 | #92 forced x86 hook | An earlier declared entry can fall through to a real jump. Only `@@` accepts the patch that overwrites its destination. |
+| 20 | #92 forced x86 hook · WONTFIX | An earlier declared entry can fall through to a real jump. Only `@@` accepts the patch that overwrites its destination. |
 
 ### P1 · Address next (5)
 
@@ -245,7 +248,7 @@ With `<TYPE_DEF NAME="P" DATATYPE="int[3] *"/>` representing `typedef int (*P)[3
 
 On x86-64, GCC measured `sizeof(*foo)` as 8 bytes versus 32 for `P (*expected)[4]`. The probe used the datatype module directly because #91 contained unresolved merge markers in `recr.py`.
 
-### #92 · `c26d574` · A forced x86 hook overlooks fallthrough from a declared alternate entry
+### #92 · WONTFIX · `c26d574` · A forced x86 hook overlooks fallthrough from a declared alternate entry
 
 The check for a scan hit inside another instruction rules out known entries at the hit itself. It can miss execution from an earlier entry inside the same instruction (`recr.py:552–575,614–615`).
 

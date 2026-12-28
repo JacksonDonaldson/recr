@@ -2060,9 +2060,10 @@ class X86_64ISA(X86ISA):
     """x86-64 long mode."""
 
     name = "x86_64"
-    # FNSTENV is D9 /6 with a memory operand. Prefixes, including FWAIT
-    # for the waiting form, do not change the opcode or ModRM.
-    _ENV_STORE = re.compile(rb"\xd9[\x30-\x37\x70-\x77\xb0-\xb7]")
+    # FNSTENV (D9 /6), FNSAVE (DD /6) and candidates for FXSAVE (0F AE /0).
+    # Match only two bytes here. The FXSAVE ModRM can be in zero-filled memory.
+    _ENV_STORE_PREFIX = re.compile(rb"[\xd9\xdd][\x30-\x37\x70-\x77\xb0-\xb7]|\x0f\xae")
+    _ENV_MNEMONICS = frozenset({"FNSTENV", "FSTENV", "FNSAVE", "FSAVE", "FXSAVE", "FXSAVE64"})
     _SHADOW_STACK = frozenset({
         "RDSSPD", "RDSSPQ", "INCSSPD", "INCSSPQ", "RSTORSSP", "SAVEPREVSSP",
         "WRSSD", "WRSSQ", "WRUSSD", "WRUSSQ", "SETSSBSY", "CLRSSBSY",
@@ -2072,33 +2073,46 @@ class X86_64ISA(X86ISA):
         super().__init__()
         self._env_image: Binary | None = None
         self._env_functions: Sequence[Function] = ()
-        self._embedded_d9: set[int] = set()
+        self._embedded_env_opcodes: set[int] = set()
         self._has_env_store: bool | None = None
 
     def prepare_disassembly(self, binary: Binary, functions: Sequence["Function"]) -> None:
         self._env_image = binary
         self._env_functions = functions
-        self._embedded_d9.clear()
+        self._embedded_env_opcodes.clear()
         self._has_env_store = None
+
+    def _stores_x87_environment(self, data: bytes) -> bool:
+        spec = self._sleigher.spec
+        resolved = spec.resolve(data, self._sleigher.context)
+        return (resolved is not None and resolved.length <= len(data)
+                and spec.mnemonic(resolved).upper() in self._ENV_MNEMONICS)
 
     def disassemble(self, binary: Binary, address: int) -> Instruction:
         if binary is not self._env_image:
             self.prepare_disassembly(binary, ())
         instruction = super().disassemble(binary, address)
-        if b"\xd9" in instruction.original_data and self._mnemonic(instruction) in ("FNSTENV", "FSTENV"):
+        if (not self._has_env_store and self._ENV_STORE_PREFIX.search(instruction.original_data)
+                and self._stores_x87_environment(instruction.original_data)):
             self._has_env_store = True
         return instruction
+
+    @staticmethod
+    def _env_opcode_addresses(instructions: Sequence[Instruction]) -> Iterator[int]:
+        # An apparent store can start in one instruction and end in the next.
+        for item in instructions:
+            for offset, byte in enumerate(item.original_data):
+                if byte in (0xD9, 0xDD, 0x0F):
+                    yield item.address + offset
 
     def apply_decode_context(self, instructions: Sequence[Instruction]) -> None:
         # Standalone lifters can omit prepare_disassembly. Retain boundaries
         # only after decoding the complete extent, never on a speculative read.
         if not self._env_functions and not self._has_env_store:
-            for item in instructions:
-                if b"\xd9" in item.original_data:
-                    self._embedded_d9.update(range(item.address, item.address + item.length))
+            self._embedded_env_opcodes.update(self._env_opcode_addresses(instructions))
 
     def _unlisted_env_store(self) -> bool:
-        """Scan executable bytes for FNSTENV outside the lifted instructions."""
+        """Find stores of the x87 instruction pointer outside lifted code."""
         binary = self._env_image
         if not isinstance(binary, Binary):
             return False
@@ -2107,25 +2121,23 @@ class X86_64ISA(X86ISA):
         for region in sorted(binary.file_backed_permissions(), key=lambda r: r.start):
             if not region.flags & 1 or not region.size:
                 continue
-            # The opcode and ModRM can straddle adjacent executable mappings.
+            # The first two bytes can straddle adjacent executable mappings.
             start = region.start - 1 if previous == region.start else region.start
             data = binary.read(start, region.end - start)
-            for match in self._ENV_STORE.finditer(data):
+            for match in self._ENV_STORE_PREFIX.finditer(data):
                 address = start + match.start()
                 raw = self._read_instruction_bytes(binary, address)
-                if self._sleigher.parse_flow(raw, address) is not None:
+                if self._stores_x87_environment(raw):
                     candidates.add(address)
             previous = region.end
-        candidates.difference_update(self._embedded_d9)
+        candidates.difference_update(self._embedded_env_opcodes)
         if not candidates:
             return False
         # Only a successful lift can rule out hits inside another instruction.
         # A speculative decode past a rejected extent proves no boundaries.
         for function in self._env_functions:
             for block in function.basic_blocks:
-                for item in block.instructions:
-                    if b"\xd9" in item.original_data:
-                        candidates.difference_update(range(item.address, item.address + item.length))
+                candidates.difference_update(self._env_opcode_addresses(block.instructions))
         return bool(candidates)
 
     def _fixed_x87(self, instruction: Instruction) -> bool:
@@ -2181,7 +2193,7 @@ class X86_64ISA(X86ISA):
 
     def _check_x87_address(self, instruction: Instruction, address: int) -> None:
         if address != instruction.address and self._fixed_x87(instruction):
-            raise ValueError(f"FNSTENV can observe the x87 instruction at {instruction.address:#x}")
+            raise ValueError(f"an FPU state save can observe the x87 instruction at {instruction.address:#x}")
 
     def required_length(self, instruction: Instruction, address: int) -> int:
         self._check_x87_address(instruction, address)

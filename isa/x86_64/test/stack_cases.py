@@ -43,11 +43,14 @@ VSIB_EXCLUDED_VARIANTS = frozenset({"sib_disp8", "sib_zero", "sib_rsp_zero"})
 # Instructions that change the stack pointer or control flow cannot be
 # outlined even when their explicit memory operand can be biased.  The SLEIGH
 # decoder classifies some traps and control transfers as ARITHMETIC, so list
-# them explicitly rather than relying on InstructionType alone.
+# them explicitly rather than relying on InstructionType alone. The x87
+# environment stores also pin their own addresses.
 NON_OUTLINABLE_MNEMONICS = {
     "CALL",
     "ENTER",
+    "FNSAVE",
     "FNSTENV",
+    "FSAVE",
     "FSTENV",
     "GETSEC",
     "HLT",

@@ -179,6 +179,18 @@ def _selected_function_names(result) -> set[str]:
     ("b8d9370000", True, True, False),  # MOV immediate
     ("d9f7", True, True, False),  # FINCSTP, register form
     ("d92f", True, True, False),  # FLDCW
+    ("dd37", True, True, True),  # FNSAVE
+    ("66dd7704", False, True, True),
+    ("9bddb700010000", True, True, True),  # FSAVE
+    ("dd37", False, False, False),
+    ("dd27", False, True, False),  # FRSTOR
+    ("0fae07", True, True, True),  # FXSAVE
+    ("0fae4704", False, True, True),
+    ("490fae8700010000", True, True, True),  # FXSAVE64
+    ("480fae0424", False, True, True),
+    ("0fae07", False, False, False),
+    ("0fae0f", False, True, False),  # FXRSTOR
+    ("f30faec0", True, True, False),  # RDFSBASE, register form
 ])
 def test_x87_outlining_depends_on_environment_store(tmp_path, observer, listed, executable, blocked):
     code = bytes.fromhex("d9e8 d9eb d9e0 d9e1 d9fa d9e5 ddd8 ddd8 c3")
@@ -225,10 +237,12 @@ def test_x87_outlining_depends_on_environment_store(tmp_path, observer, listed, 
 
 @pytest.mark.parametrize("prepare", [True, False])
 @pytest.mark.parametrize("complete", [True, False])
-def test_unlisted_fnstenv_requires_verified_boundaries(tmp_path, prepare, complete):
+@pytest.mark.parametrize("immediate", ["d937c390", "dd37c390", "0fae0790"])
+def test_unlisted_x87_store_requires_verified_boundaries(tmp_path, prepare, complete, immediate):
     path = tmp_path / "image"
-    path.write_bytes(bytes.fromhex("b8 d9 37 c3 90 c3 d9e8 c3"))
-    image = RawBinary(path, [Region(0x1000, 0, 2, 5), Region(0x1002, 2, 7, 5)])
+    # Split the apparent save inside MOV's immediate across executable mappings.
+    path.write_bytes(bytes.fromhex(f"b8 {immediate} c3 d9e8 c3"))
+    image = RawBinary(path, [Region(0x1000, 0, 2, 5), Region(0x1002, 2, 1, 5), Region(0x1003, 3, 6, 5)])
     up = Uplifter("x86_64", image)
     prefix = Function("prefix", -1, 0x1000, 6 if complete else 1)
     good = Function("valid", -1, 0x1006, 3)
