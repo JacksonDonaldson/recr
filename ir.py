@@ -69,8 +69,9 @@ class StateSpace:
 
     Registers are canonical (sub-registers map to their parent), all flags are
     one state space, and memory is conservatively aliased until an alias
-    analysis exists. On PowerPC64, scalar floating-point views alias their
-    full VSX registers and all condition fields share CR. MIPS floating
+    analysis exists. On PowerPC, floating-point and vector views alias their
+    full VSX registers, accumulators overlap four VSX registers, and all
+    condition fields share CR. MIPS floating
     conditions share FCSR. MIPS FPR state covers the full 64-bit register.
     O32 scalar doubles cover an aligned pair. FR=1-only operations name
     individual registers. CP0 and CP2 each use one shared state. On 32-bit ARM,
@@ -103,6 +104,9 @@ class Instruction:
 
     A delayed MIPS transfer owns its delay slot in the same instruction.
     Length and state effects include both words, with a continuation at PC + 8.
+    A PowerPC prefix and suffix also form a single eight-byte instruction.
+    PC_RELATIVE preserves the data address across relocation, using PC + 4
+    for ADDPCIS and the prefix PC for a prefixed displacement.
 
     The ISA's outline key can include an absolute target that is wider than
     its encoded displacement. The instruction's length and original_data

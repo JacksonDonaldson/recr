@@ -62,6 +62,26 @@ install_ghidra() {
     fi
 }
 
+install_bootlin() {
+    local release=$1 sha256=$2
+    local sdk=$HOME/opt/$release
+    if [[ ! -d $sdk ]]; then
+        download "https://toolchains.bootlin.com/downloads/releases/toolchains/${release%%--*}/tarballs/$release.tar.xz" \
+            "$sha256" "$tmp/$release.tar.xz"
+        tar -xJf "$tmp/$release.tar.xz" -C "$tmp"
+        # The PowerPC SDK lists build tools omitted from the release archive.
+        local manifest=$tmp/$release/share/buildroot/sdk-relocs file
+        if [[ $release == powerpc64-* ]]; then
+            while IFS= read -r file; do
+                if [[ -f $tmp/$release/$file ]]; then printf '%s\n' "$file"; fi
+            done < "$manifest" > "$manifest.tmp"
+            mv "$manifest.tmp" "$manifest"
+        fi
+        "$tmp/$release/relocate-sdk.sh" "$sdk"
+        mv "$tmp/$release" "$sdk"
+    fi
+}
+
 configure_riscv() {
     RISCV64_CC=riscv64-linux-gnu-gcc
     RISCV64_SYSROOT=/usr/riscv64-linux-gnu
@@ -69,16 +89,25 @@ configure_riscv() {
     if [[ $ID == fedora ]]; then
         local release=riscv64-lp64d--glibc--stable-2026.08-1
         local sdk=$HOME/opt/$release
-        if [[ ! -d $sdk ]]; then
-            download "https://toolchains.bootlin.com/downloads/releases/toolchains/riscv64-lp64d/tarballs/$release.tar.xz" \
-                5807565bd7af28d6be94d3e1a7da9f40d9a1875c741191a62c4c8024fd9467df "$tmp/sdk.tar.xz"
-            tar -xJf "$tmp/sdk.tar.xz" -C "$tmp"
-            "$tmp/$release/relocate-sdk.sh" "$sdk"
-            mv "$tmp/$release" "$sdk"
-        fi
+        install_bootlin "$release" 5807565bd7af28d6be94d3e1a7da9f40d9a1875c741191a62c4c8024fd9467df
         RISCV64_CC=$sdk/bin/riscv64-linux-gcc
         RISCV64_SYSROOT=$sdk/riscv64-buildroot-linux-gnu/sysroot
     fi
+}
+
+configure_powerpc() {
+    if [[ -n ${PPC64_ELFV1_CC:-} ]]; then
+        return
+    fi
+    if command -v powerpc64-linux-gnu-gcc >/dev/null &&
+        printf '#include <stdio.h>\nint main(void) { return puts("recr") < 0; }\n' |
+            powerpc64-linux-gnu-gcc -mabi=elfv1 -static -no-pie -x c - -o "$tmp/ppc64-probe" 2>/dev/null; then
+        PPC64_ELFV1_CC=powerpc64-linux-gnu-gcc
+        return
+    fi
+    local release=powerpc64-power8--glibc--stable-2026.08-1
+    install_bootlin "$release" 4ae8bd61815a5396ffd193a61e1770f113b7ba15fcc8b3dab83bcfe7eddb5e5e
+    PPC64_ELFV1_CC=$HOME/opt/$release/bin/powerpc64-linux-gcc
 }
 
 nasm_supported() {
@@ -107,6 +136,7 @@ install_local_tools() {
     mkdir -p "$HOME/opt"
     install_ghidra
     configure_riscv
+    configure_powerpc
     local jdk=/usr/lib/jvm/java-25-openjdk
     if [[ $ID != fedora ]]; then jdk+=-amd64; fi
     {
@@ -114,6 +144,7 @@ install_local_tools() {
         printf 'export JAVA_HOME=%q GHIDRA_HOME=%q\n' "$jdk" "$GHIDRA_HOME"
         printf 'export PATH="$JAVA_HOME/bin:$PATH"\n'
         printf 'export RISCV64_CC=%q RISCV64_SYSROOT=%q\n' "$RISCV64_CC" "$RISCV64_SYSROOT"
+        printf 'export PPC64_ELFV1_CC=%q\n' "$PPC64_ELFV1_CC"
     } > .venv/test-env
 }
 

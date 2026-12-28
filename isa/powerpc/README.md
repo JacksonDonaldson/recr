@@ -1,4 +1,4 @@
-# Classic PowerPC
+# PowerPC
 
 | YAML ISA | Ghidra language | Pointer size | Byte order |
 | --- | --- | --- | --- |
@@ -20,33 +20,42 @@ Recr requires PPC32 System V or PPC64 ELFv2. PowerPC scans default to the CPU.
 Use `recr --vulkan` for [Vulkan acceleration](../../gpu/vulkan/README.md).
 The device scans pointers in target byte order, classifies aligned words
 and finds possible branch references. The CPU validates candidates with
-Capstone and the PowerPC operand checks, tracks address constructions
+the Power ISA patterns and operand checks, tracks address constructions
 and verifies outline safety. Large outline batches use the shared Vulkan
 matcher. PowerPC does not support `--cuda`.
 
 ## Instruction inventory
 
-The [assembler corpus](../../test/isa/test_powerpc.py) lists the mnemonics,
-operand variants and expected state effects. The decoder checks four-byte
-Capstone decodes against the supported forms and the target word size.
+The [Power ISA v3.1C manual](https://openpower.foundation/specifications/isa/)
+covers the user, virtual environment and operating environment instructions
+in Books I, II and III. The [decoder table](opcodes.py) covers every entry
+in Appendix H, Table H.1. The [manual tests](../../test/isa/manual/README.md#powerpc)
+assemble examples for all 1,184 entries, including the 64 prefixed entries.
+This edition excludes removed instructions and implementation-specific
+extensions such as VLE and SPE.
 
-- Integer constants, add/subtract with carry and overflow variants, multiply,
-  divide, negate, logical operations, comparisons, count and sign extension,
-  immediate and register shifts, rotate/mask and insert, and integer select.
-- D-form and indexed byte, halfword, word and floating-point transfers,
-  update and byte-reverse variants, LMW/STMW, and on PPC64, DS-form and
-  indexed doubleword and sign-extending word transfers.
-- Scalar floating-point arithmetic, fused operations, comparisons, moves and
-  conversions. PPC64 also accepts indexed LXVW4X, LXVD2X, STXVW4X, STXVD2X
-  and XXLAND, XXLANDC, XXLOR, XXLXOR and XXLNOR.
-- CR logic and transfers, LR, CTR and XER moves, direct B and BC including
-  absolute and link variants, BCLR, BCCTR, traps and SC. LWARX and PPC64
-  LDARX accept both hint values. Reservation pairs and SYNC, ISYNC and
-  EIEIO are barriers.
+Both PPC64 byte orders use the full table. PPC32 models native 32-bit
+registers and omits the rows marked `64` in the [inventory](../../test/isa/manual/power31.txt).
+The decoder recognizes privileged and optional instructions independently
+of which facilities a particular processor or operating system enables.
+It checks opcode masks, reserved fields and operand combinations such as
+update bases, quadword register pairs and matrix accumulator overlap.
+It does not simulate privilege, facility availability or runtime exceptions.
+For example, it can identify the legacy string and multiple-word
+instructions in little-endian code even when executing them would trap.
 
-Other forms, including VLE, prefixed instructions and processor-specific
-system registers, are outside this subset. A failed decode in a declared
-function stops rewriting.
+Instructions start on four-byte boundaries. An opcode-1 prefix and its
+suffix form one eight-byte instruction within one 64-byte block. Each word
+uses target byte order. Range scans also examine the suffix as a possible
+independent entry. Truncated, unknown or invalid encodings in declared
+functions stop rewriting.
+
+VSX, vector, floating-point and accumulator operands use overlapping
+register state. Some system, cache and floating-point effects are
+conservative. The [Appendix H tests](../../test/isa/test_powerpc_manual_31.py)
+check relocation for every indexed variant, including all 64 prefixed
+entries. Integer, floating-point, vector, VSX and matrix operations without
+PC-dependent operands move by copying their bytes.
 
 ## References and relocation
 
@@ -54,22 +63,58 @@ Pointer scans read native and 32-bit values at every byte in target order.
 Control-flow scans inspect aligned words. The address scan tracks LI/LIS,
 ADDI/ADDIS, ORI/ORIS, MR, displacement loads and stores, link-address
 materialization with MFLR, and PPC64 SLDI by 32 and standard ELFv2 TOC
-setup. For PPC64 `addis r2,r12,imm`, it considers both the tracked values
+setup. It also follows ADDPCIS, PADDI and prefixed displacement loads
+and stores. These use the next instruction address for ADDPCIS and the
+prefix address for PC-relative prefixed forms. For PPC64
+`addis r2,r12,imm`, it considers both the tracked values
 of r12 and the instruction address supplied in r12 on entry to an ELFv2
-function. It follows all results of the latest constant construction in
-each register across intervening instructions within a scanned range.
-Repeatedly feeding r2 back into r12 can grow the set by one address per
-ADDIS. The scan keeps every candidate, so long chains can take quadratic
-time. A final ADDI, ORI or ORIS may be in the next adjacent mapping.
+function. It follows the latest constant construction in each register
+across unrelated instructions within a scanned range. Scalar integer
+displacement loads replace the destination register on a straight-line
+path. At a direct branch target or control transfer the scan also
+considers earlier values from paths that could have bypassed the load.
+The scan checks indexed accesses from tracked base and index values and
+follows base updates. It uses the maximum span for string and variable-length
+vector transfers with unknown counts. For PADDI, PNOP and update-form
+suffixes it retains both the prefixed and standalone results. A prefix
+merge or indexed calculation with more than 4,096 combinations stops the
+scan with an error. Repeatedly feeding r2 back into r12 can grow the set
+by one address per ADDIS without a prefix merge. Long chains of these
+can take quadratic time. A scan can complete a split prefix and read one
+adjacent consumer across a mapping boundary.
 The scan does not evaluate arbitrary data flow, jump tables, or values
 loaded from memory.
 
 Relative B reaches offsets from −33,554,432 to +33,554,428 bytes. Relative
 BC reaches −32,768 to +32,764. Both use the instruction address and require
 four-byte alignment. Absolute branches keep their sign-extended destination.
+Original relative branches can preserve targets across native address
+wraparound. Synthesized jumps and calls use linear placement bounds.
 Ordinary link instructions stay at their original PC because code may use
 the link value as data. Traps, barriers and reservation operations also
 require their original context.
+
+ADDPCIS adds a signed 16-bit value shifted left by 16 to the address of
+the next word. A destination must have the same low 16 bits as the source.
+PC-relative PADDI and prefixed loads and stores use the address of the
+prefix. Their signed 34-bit byte displacement spans the low 18 bits of
+the prefix and the low 16 bits of the suffix. Relocation preserves the
+native-width target, rejects unrepresentable displacements and checks
+that both words fit in a single 64-byte block. The second word can also
+be entered separately. Compaction and hooks protect these alternate
+entries and check the span of displacement loads and stores through
+known bases. Branches through LR, CTR or TAR ignore the low two bits.
+Moves that depend on a sequential address beyond the address space fail.
+
+The [placement column](../../test/isa/manual/power31.states) records
+which examples require their original execution context. These include
+exception returns, wait and stop, copy/paste sequences, branch history,
+changes to instruction visibility, translation or execution mode, and
+synchronization. SPR moves depend on the register and direction. Transfers
+of XER, LR, CTR, VRSAVE, SPRG0–3 and TAR and reads of TB, TBU and PVR can
+move. MFTB follows the MFSPR rules. SPR numbers 808–811 are no-ops, as
+are trap comparisons whose operands preclude every selected condition.
+Other SPR accesses stay in place.
 
 ## Outlining
 
@@ -80,8 +125,9 @@ For example, a non-leaf function can save LR on the stack, make a direct
 or indirect call, run shared arithmetic, then reload the saved value
 and restore LR with MTLR. The stack frame and original call stay intact.
 
-An outline call before an existing link branch, SYNC, ISYNC or EIEIO
-returns to a B over the reclaimed bytes. This preserves the original
+An outline call before an existing link branch, SYNC, ISYNC, EIEIO,
+ADDPCIS or a prefixed instruction returns to a B over the reclaimed
+bytes. This preserves the original
 instruction PCs and ordering. A branch through LR still reads the old
 link before replacing it. Direct calls into the function interior, traps
 and reservation instructions exclude the function. Address recovery
@@ -103,7 +149,11 @@ unwind coverage prevent outlining.
 ## Extensions
 
 Each section must fit in one range. Hook jumps and trampoline returns use
-B. The stolen word may be a direct branch or BLR. Recr rejects calls,
+B. A trampoline copies a whole instruction, including both words at a
+prefixed entry. The hook fills the second word with a NOP and resumes
+after the suffix. Placement uses the displacement range and required
+address residue of the stolen instruction. It may be a direct branch
+or BLR. Recr rejects calls,
 indirect jumps and context-dependent instructions in the entry window.
 For the standard ELFv2 `addis r2,r12,...` and `addi r2,r2,...` prologue,
 the hook is installed at the local entry after both words. The original
@@ -118,6 +168,7 @@ REL16_HA/LO fixups for the standard eight-byte global entry and preserves
 the image's r2. Other TOC fixups and direct calls to imports requiring
 global entry setup are rejected.
 
-Run `make -C test e2e-powerpc` for the QEMU workload and
+Run `make -C test e2e-powerpc-pcre2` for [PCRE2 on all four ELF targets](../../test/e2e/README.md#powerpc-pcre2).
+Use `make -C test e2e-powerpc` for the graph workload and
 `make -C test e2e-recr-powerpc` to include a Ghidra hook. Compiler and emulator
 overrides are listed in the [test guide](../../test/e2e/README.md).

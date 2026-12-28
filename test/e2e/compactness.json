@@ -9,45 +9,126 @@
     "9bd07c0d3ddd6b9be0b6af097b91fdaec6f1520b26c906ec37f10e8c25e3fc9f": 64284
   },
   "armv7a/outline": {
-    "5664e591d24e38f0cfe0f9a0a49e40d626df79cfa80e36cdbf66bbf605c5fed5": 1248
+    "5664e591d24e38f0cfe0f9a0a49e40d626df79cfa80e36cdbf66bbf605c5fed5": 1248,
+    "d94e7f23c646e13d7f78c9cf6eafd0e7836cf7826ed572d56e05a736a82de864": 1256
   },
   "armv7a/pcre2-firmware": {
     "6854265d0635addb910dcf900070b3f36aa5707d7e08220effda5269e15b2b05": 4496
   },
+  "armv7a_hard/outline": {
+    "c0cca47bff0b1b6bd75a6beaa2f6ae96e32e67d649658ddac770697ec0c2a2c3": 1256
+  },
+  "armv7a_hard/pcre2-firmware": {
+    "dcd66e158bed948645f13915db9c3e0fe9c705029f2d3a440c566ea27f2a8cee": 4460
+  },
   "armv7a_mixed/pcre2-firmware": {
     "068f53ec3045313a3c3fbcb2af616a62527d0723b9f1fd474ec77b1ebaf3876d": 1336
   },
+  "armv7a_mixed_hard/pcre2-firmware": {
+    "c6d56084876f287435280dc3ed6063663a8a17d2dd13a4eeba192dd7119deebd": 1324
+  },
+  "armv7a_mixed_softfp/pcre2-firmware": {
+    "c6d56084876f287435280dc3ed6063663a8a17d2dd13a4eeba192dd7119deebd": 1324
+  },
+  "armv7a_softfp/outline": {
+    "d94e7f23c646e13d7f78c9cf6eafd0e7836cf7826ed572d56e05a736a82de864": 1256
+  },
+  "armv7a_softfp/pcre2-firmware": {
+    "dcd66e158bed948645f13915db9c3e0fe9c705029f2d3a440c566ea27f2a8cee": 4460
+  },
   "armv7a_thumb/outline": {
+    "1bbc53580f68eed2a5ba4e096971e3f247f65cb93621bb6f562a8dc4bdc83827": 1066,
     "5cd0d1d64360280ce0d196cffbda97eb95edc75ef450aa90db692288a1507e4a": 1070
   },
   "armv7a_thumb/pcre2-firmware": {
     "04a001bc4dfbb1b3adef4bf55750840aeaa995c449589aa869016a375ec09dad": 2912
   },
+  "armv7a_thumb_hard/outline": {
+    "fc35014e20522c0a6c6c46f5a33ce083cb902a39f71d0b55cd20d9732099e824": 1060
+  },
+  "armv7a_thumb_hard/pcre2-firmware": {
+    "49cc6ee704bd63dce29e66a095a1fe9aa4e22a7128c634bdbfeb0d384729deb6": 2908
+  },
+  "armv7a_thumb_softfp/outline": {
+    "1bbc53580f68eed2a5ba4e096971e3f247f65cb93621bb6f562a8dc4bdc83827": 1066
+  },
+  "armv7a_thumb_softfp/pcre2-firmware": {
+    "49cc6ee704bd63dce29e66a095a1fe9aa4e22a7128c634bdbfeb0d384729deb6": 2908
+  },
   "cortex_m3/outline": {
+    "388f220b99457a00c234600c219200b2527c8669ad54fbf7e6169ce974e3d49f": 1070,
     "b3d0df78623c71cc832ec03c7094640f7f1886e4ebd48e359e4792103b927082": 1110
   },
   "cortex_m3/pcre2-firmware": {
     "a61ea48221100874a4cf15af160988c3d4364a1681910f19ee82c3505a0dc6e4": 2758
   },
   "cortex_m33/outline": {
-    "cac995b6b02bf7ad4c56736167201f056c0a49de21127c96efead2e2adb5c693": 1060
+    "cac995b6b02bf7ad4c56736167201f056c0a49de21127c96efead2e2adb5c693": 1060,
+    "e94902cce205f69504d2cc7d9c55c9eec66a2742416f6703e2a13cde881511c7": 1066
   },
   "cortex_m33/pcre2-firmware": {
     "af1ece3a8ef85d85cd900fa927952977421fcb1adc5eb750db71c4cc3ce0871a": 2758
   },
+  "cortex_m33_hard/outline": {
+    "666df7b17e94ca92ff2fe14b14aba94aa8c4019d7dfc40582c5231f8dfdb4617": 1060
+  },
+  "cortex_m33_soft/pcre2-firmware": {
+    "972cfeaed48066d32d95e323e10c65cec3a089a448d09c77395901876c82fba5": 2756
+  },
+  "cortex_m33_softfp/outline": {
+    "e94902cce205f69504d2cc7d9c55c9eec66a2742416f6703e2a13cde881511c7": 1066
+  },
+  "cortex_m33_softfp/pcre2-firmware": {
+    "af1ece3a8ef85d85cd900fa927952977421fcb1adc5eb750db71c4cc3ce0871a": 2758
+  },
   "cortex_m4/outline": {
+    "388f220b99457a00c234600c219200b2527c8669ad54fbf7e6169ce974e3d49f": 1070,
     "b3d0df78623c71cc832ec03c7094640f7f1886e4ebd48e359e4792103b927082": 1110
   },
   "cortex_m4/pcre2-firmware": {
     "ef1298ee092bc144e864720e85c175c421b7fd50e1ba04507cd15240ea4af82e": 2754
   },
+  "cortex_m4_hard/outline": {
+    "0476ed856a93025c44b136f8535dabbfd6fee8c3fb25505dc2f663f6d44a2f21": 1070
+  },
+  "cortex_m4_softfp/outline": {
+    "388f220b99457a00c234600c219200b2527c8669ad54fbf7e6169ce974e3d49f": 1070
+  },
   "cortex_m4f/pcre2-firmware": {
     "752e72514bf5d5a007776aab1a31ab90c2f255a7a1da80db33e25d84d0bfcb0f": 2754
   },
+  "cortex_m4f_softfp/pcre2-firmware": {
+    "752e72514bf5d5a007776aab1a31ab90c2f255a7a1da80db33e25d84d0bfcb0f": 2754
+  },
   "cortex_m7/outline": {
+    "1d66e59db257b3be0fd9af3c82adc2a7e0fc7aaa8144ee6cc23a227230230302": 1070,
     "3aca87b101eaff6d2d1dad57659b920dcd2023619e546bb7d22c2d26655349a3": 1110
   },
   "cortex_m7/pcre2-firmware": {
+    "9277a42a8f12f8fa369bd18241516426a1d41c74d1a98db6e0a0965442deb440": 2756
+  },
+  "cortex_m7_hard/outline": {
+    "1a7c04638a1c01211b18352dc0d838b8785c393dee7a94a48e6e0fd42ff87c77": 1090
+  },
+  "cortex_m7_soft/pcre2-firmware": {
+    "613c66d00c72079c36248926bf8220e5d8b340cf898bece5dac9cba1e39c7d0e": 2756
+  },
+  "cortex_m7_softfp/outline": {
+    "1d66e59db257b3be0fd9af3c82adc2a7e0fc7aaa8144ee6cc23a227230230302": 1070
+  },
+  "cortex_m7_softfp/pcre2-firmware": {
+    "9277a42a8f12f8fa369bd18241516426a1d41c74d1a98db6e0a0965442deb440": 2756
+  },
+  "cortex_m7_sp_hard/outline": {
+    "524aed28077a16c0e5d66c97c4bcf62d46ec9e9710204739d37c5de68e5238e1": 1090
+  },
+  "cortex_m7_sp_hard/pcre2-firmware": {
+    "9277a42a8f12f8fa369bd18241516426a1d41c74d1a98db6e0a0965442deb440": 2756
+  },
+  "cortex_m7_sp_softfp/outline": {
+    "1d66e59db257b3be0fd9af3c82adc2a7e0fc7aaa8144ee6cc23a227230230302": 1070
+  },
+  "cortex_m7_sp_softfp/pcre2-firmware": {
     "9277a42a8f12f8fa369bd18241516426a1d41c74d1a98db6e0a0965442deb440": 2756
   },
   "mips32/outline": {
@@ -101,23 +182,51 @@
   "ppc32/outline": {
     "d8bb148f52d822150e0036379e14d10d50336c401d3256aba15e54259183706f": 1352
   },
+  "ppc32/pcre2grep": {
+    "29c9c80a846e7f557af8acd20307fc8644db1d83a7dd626f32b20db9a8cc1591": 1304
+  },
+  "ppc32/pcre2test": {
+    "2ff4f76802ff599fbb437313a8856c8ed33916534bcfbec4b1714df339e172c5": 164
+  },
   "ppc32/routes": {
     "fe2ed1183818a47aab2b80ad017c155a21bb547300a270db2abc1546c84ded3d": 340
   },
   "ppc64/outline": {
     "fa598a2e23602782c85d5cf8e7b2baae2e94dca5eaf990957153fd43f773d227": 1428
   },
+  "ppc64/pcre2grep": {
+    "6bd3ec8432896852f859933cf4c166557ddc5df1be45672e4959aa1d5d7a1b62": 3048
+  },
+  "ppc64/pcre2test": {
+    "edb83fd73733b37494b115fdc010ce7b15b06ffaf0a0198de5e3e3ecc2d5119a": 84
+  },
   "ppc64/routes": {
     "f0791a6be8d48db54f5a040539dbd052f728d8ec0e8dba7830f3b8919d394c44": 340
   },
+  "ppc64_elfv1/outline": {
+    "b8838138ceb01b1bb7e826478d34654c2c664bf8046a0be63095be09cbaf0688": 1428
+  },
+  "ppc64_elfv1/pcre2grep": {
+    "a5dfe9dd4554e12b41b9eb2ec88eb13b695c58e65cba395dae6f529f89f24781": 1880
+  },
+  "ppc64_elfv1/pcre2test": {
+    "c32810c4b0fd347da4f161755df3790ec62fa8dc1252c72d093c1245a002bb55": 3684
+  },
   "ppc64le/outline": {
     "78916108a21cae4a0000373debeedfc45e32db81b62995b3d2a8bfc1f68d4ff8": 1428
+  },
+  "ppc64le/pcre2grep": {
+    "8685a39c8ca8dafe4daf0c21205c557609272e6b7b071443b8f503223272bb68": 3280
+  },
+  "ppc64le/pcre2test": {
+    "5fe332389ad78697d894da794c6ded647b5bb1241af9dafe3e53f0499ef36bcc": 84
   },
   "ppc64le/routes": {
     "6e36ea4366a9b506d52d28bca7fb837eaa227abffd459c64cd2ab2c6572eec95": 340
   },
   "riscv32/outline": {
-    "0b7f9b3f4638397702461f530be2a3366e63cb18fe2fe312ff0f52278231d9df": 1976
+    "0b7f9b3f4638397702461f530be2a3366e63cb18fe2fe312ff0f52278231d9df": 1976,
+    "5728755f845ace9efcf40e50d32e6880b255f4995e65a310bcf36aff4fbf5d9d": 1880
   },
   "riscv32/pcre2grep": {
     "7efe446d56e87565afa13bb795903c4bf55c38254bf3e7d4c6d59ec39d7a9974": 149110
@@ -125,7 +234,14 @@
   "riscv32/pcre2test": {
     "1a74b0d55e08f8493f647b1d62ba297647e0fb0c98ab8e2e45ba1436398ca2ca": 146188
   },
+  "riscv32_ilp32/outline": {
+    "af18b5988d2a827d9d80baa70c8ed45f496168e74bf08f92b01547ff1fa89e97": 1916
+  },
+  "riscv32_ilp32f/outline": {
+    "c1a17831dafc712146d0094bb35fb6e505f003b8bcd2c992e77da9da2bb4923c": 1880
+  },
   "riscv64/outline": {
+    "4ee2006ea3de13244ba9dffaf2f6e0792aa1b12e770cc50508bc857b0798a675": 1916,
     "7318f3fb4722a4d3843716cc256546f00be0d5fa1737f34543ebb603d10e4b0d": 1976
   },
   "riscv64/pcre2grep": {
@@ -135,6 +251,12 @@
   "riscv64/pcre2test": {
     "6ceeceb8c1d70fad61fa8b4837b26fec232d6a200a1f235af3089901ecab6a82": 21058,
     "e0804d0480515b66687bd9f7cd4479d3ca0fadbc2cc02f9f6d9a2129c40685c1": 46372
+  },
+  "riscv64_lp64/outline": {
+    "7f620cf0eb4734c53477db6a118237374ad8a6259e532758ab92dcf08935bdeb": 1880
+  },
+  "riscv64_lp64f/outline": {
+    "fc7f992270ef19a95136d7123dd038f682eca16d8fc5f75a1fe58699cf40329e": 1880
   },
   "x86/outline": {
     "69f59a53bfbf31d2a25beb7fe4c4088017e17c393015da9e8afa8f1a2f34c9f6": 1301

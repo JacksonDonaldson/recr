@@ -5,7 +5,9 @@ from __future__ import annotations
 import pytest
 
 from binary.raw import RawBinary, Region
+from codezip import _protected_interiors
 from ir import Address, FreeSpace, Function, InstructionType
+from isa import create_isa
 from optimizers import outliner
 from test.isa.test_powerpc import BASE, Image
 from test.powerpc_toolchain import TARGETS, assemble
@@ -78,6 +80,13 @@ def test_outline_or_reject_placement(name, reachable, call, tmp_path):
     ("b .+1024", False), ("bl .+1024\nmtlr 0\nblr", True),
     ("bclrl 20,0\nmtlr 0\nblr", False),
     ("sync\nmflr 8\nmtlr 0\nblr", False),
+    (".long 0x7c804154\nmtlr 0\nblr", True),  # addex
+    (".long 0x06000000,0x38800000\nmtlr 0\nblr", True),  # paddi
+    (".long 0x0613ffff,0x3880ffe8\nmtlr 0\nblr", False),  # paddi to body
+    (".long 0x06100000,0x38800004\nmtlr 0\nblr", False),  # paddi to suffix
+    (".long 0x0613ffff,0x8080ffe1\nmtlr 0\nblr", False),  # plwz from entry - 3
+    (".long 0x0613ffff,0x8080ffe0\nmtlr 0\nblr", True),  # plwz from entry - 4
+    (".long 0x4e800461\nmtlr 0\nblr", False),  # bctarl
     ("lwarx 5,0,6\nstwcx. 5,0,6\nmtlr 0\nblr", False),
     ("lis 8,0x401\nori 8,8,8\nmtlr 0\nblr", False),
 ])
@@ -233,3 +242,58 @@ def test_outline_before_fixed_powerpc_instruction(tmp_path, name, following):
         skip = up.isa.decode_flows(image, start + 20)
         assert skip.type is InstructionType.BRANCH and skip.flows_to == (Address.absolute(start + 40),)
         assert image.read(start + 40, len(site) - 40) == site[40:]
+
+
+@pytest.mark.parametrize("name", TARGETS)
+@pytest.mark.parametrize("external", [False, True])
+@pytest.mark.usefixtures("call_outlining")
+def test_prefixed_outline_and_suffix_entry(tmp_path, name, external):
+    # PADDI r3,r3,17 and PNOP are independent of the PC. ADDPCIS r5,1
+    # after the window needs its original low 16 address bits.
+    body = ".long 0x06000000,0x38630011,0x07000000,0\n" + _BODY
+    site = assemble(tmp_path, name, f"mflr 0\n{body}\n.long 0x4ca00005\nmtlr 0\nblr")
+    starts = [BASE + 192 + i * 64 for i in range(3)]
+    path = tmp_path / "image"
+    branch = (0x48000000 | (starts[0] + 8 - BASE)).to_bytes(4, create_isa(name).byteorder)
+    path.write_bytes((branch if external else bytes(4)) + bytes(188) + site.ljust(64, b"\0") * 3)
+    image = RawBinary(path, [Region(BASE, 0, path.stat().st_size, 5)])
+    up = Uplifter(name, image)
+    for start in starts:
+        up.uplift_function(Function(str(start), -1, start, len(site)))
+    up.build_xrefs()
+    first = up.function_map[Address.absolute(starts[0])]
+    assert any(ref.to.value == starts[0] + 8 for ref in first.incoming_references) == external
+    if external:
+        assert starts[0] in _protected_interiors(up, {})
+        return
+    # Both endpoints place the first prefix at byte 60. The first valid
+    # interior placement is at byte 64.
+    result = outliner.run_optimizer(image, up, up.isa, [FreeSpace(Address.absolute(BASE + 60), 108)])
+    shared, = result.extracted_instructions
+    assert shared.start_location.value == BASE + 64
+    assert image.read(shared.start_location.value, 44) == assemble(tmp_path, name, body + "\nblr")
+    for start in starts:
+        assert up.isa.decode_flows(image, start + 4).flows_to[0] == shared.start_location
+        assert up.isa.decode_flows(image, start + 8).flows_to == (Address.absolute(start + 44),)
+        assert image.read(start + 44, 12) == site[44:]
+
+
+@pytest.mark.parametrize("name", ["ppc64", "ppc64le"])
+@pytest.mark.parametrize("local", [0, 8])
+@pytest.mark.parametrize("load", [False, True])
+def test_external_entry_word_access(tmp_path, name, local, load):
+    # A materialized callable address allows an entry jump. A PLBZ observing
+    # the same address must see the original first byte of the body.
+    suffix = (0x88600000 if load else 0x38600000) | (64 + local)
+    prefix = "addis 2,12,1\naddi 2,2,-8" if local else ""
+    site = assemble(tmp_path, name, f"{prefix}\n{_BODY}\nblr")
+    caller = assemble(tmp_path, name, f".long 0x06100000,{suffix}\nblr")
+    path = tmp_path / "image"
+    path.write_bytes(caller.ljust(64, b"\0") + site)
+    image = RawBinary(path, [Region(BASE, 0, path.stat().st_size, 5)])
+    up = Uplifter(name, image)
+    up.uplift_function(Function("site", 64, BASE + 64, len(site)))
+    up.build_xrefs()
+    entries = {BASE + 64: local} if local else {}
+    assert up.accessed_code == ({BASE + 64 + local} if load else set())
+    assert _protected_interiors(up, entries) == ({BASE + 64} if load else set())

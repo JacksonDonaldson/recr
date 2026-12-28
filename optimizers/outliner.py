@@ -1851,10 +1851,8 @@ def _try_place(
             continue
         start = free.start.value
         end_start = start + free.size - needed
-        if bounds is None or bounds[0] <= start <= bounds[1]:
-            candidates.append((free.size, start, index))
-        if end_start != start and (bounds is None or bounds[0] <= end_start <= bounds[1]):
-            candidates.append((free.size, end_start, index))
+        for address in isa.outline_body_starts(plan.extracted_instructions, start, end_start, bounds):
+            candidates.append((free.size, address, index))
     candidates.sort(key=lambda item: (item[0], item[1]))
 
     for _, address, index in candidates:

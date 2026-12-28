@@ -20,7 +20,7 @@ from ir import (
     InstructionType,
     Reference,
 )
-from isa import ISA, ArmISA, MIPS32ISA, RISCV32ISA, RISCV64ISA, X86_32ISA, X86_64ISA, create_isa
+from isa import ISA, ArmISA, MIPS32ISA, PPC32ISA, RISCV32ISA, RISCV64ISA, X86_32ISA, X86_64ISA, create_isa
 from isa.riscv.call_targets import indirect_targets
 
 if TYPE_CHECKING:
@@ -72,6 +72,7 @@ class Uplifter:
         self.isa: ISA = create_isa(isa)
         self.binary = binary
         self.function_map: dict[Address, Function] = {}
+        self.accessed_code: set[int] = set()
 
     def extent_fallthrough(self, last: Instruction) -> int | None:
         """Check a final call against Ghidra without changing decoded flows."""
@@ -250,9 +251,9 @@ class Uplifter:
             for function in self.function_map.values():
                 for block in function.basic_blocks:
                     for instruction in block.instructions:
-                        # A MIPS slot can also have a separate external entry.
+                        # MIPS slots and PowerPC suffixes can have separate entries.
                         starts = (instruction.address,)
-                        if isinstance(self.isa, MIPS32ISA) and instruction.length == 8:
+                        if isinstance(self.isa, (MIPS32ISA, PPC32ISA)) and instruction.length == 8:
                             starts = (instruction.address, instruction.address + 4)
                         # A Thumb alternate entry can start in the second half of a wide instruction.
                         elif arm_decoder is not None and instruction.length == 4:
@@ -266,6 +267,9 @@ class Uplifter:
         # Searching the raw image for those small offsets finds unrelated data.
         pointer_targets = targets if include_interior_pointers or self.isa.track_interior_references else entry_targets
         address_references = self.isa.iter_address_references
+        if isinstance(self.isa, PPC32ISA):
+            # A load can observe even an entry word preserved as a branch target.
+            address_references = partial(self.isa.iter_address_references, accessed=self.accessed_code)
         if isinstance(self.isa, ArmISA) and self.isa.thumb:
             functions = tuple(f for f in self.function_map.values() if not f.arm_state or f.arm_state == self.isa.name)
             inputs = self.isa.movt_inputs(self.binary, functions, thumb_entries, arm_decoder=arm_decoder)

@@ -31,6 +31,12 @@ class Profile:
         return "ARM:LE:32:Cortex" if self.cortex else "ARM:LE:32:v7"
 
     @property
+    def raw_abi(self) -> dict[str, str | bool]:
+        if self.isa == "cortex_m7" and self.fpu == "fpv5-sp-d16":
+            return {"float_abi": self.abi, "single_only": True}
+        return {"float_abi": self.abi}
+
+    @property
     def flags(self) -> tuple[str, ...]:
         cpu = f"-mcpu={self.cpu}" if self.cortex else "-march=armv7-a"
         state = "-marm" if self.isa == "armv7a" else "-mthumb"
@@ -50,11 +56,12 @@ class Profile:
         if self.isa != "armv7a":
             return []
         # The default v7 newlib multilib is built in Thumb state, even with
-        # -marm. Select the compatible ARM-state soft-float runtime instead.
+        # -marm. Select the ARM-state multilib with the same calling convention.
+        arch = "armv4t" if self.abi == "soft" else "armv5te+fp"
         paths = []
         for library in ("libc.a", "libgcc.a"):
             path = subprocess.check_output([
-                *compiler, "-march=armv4t", "-marm", "-mfloat-abi=soft", f"-print-file-name={library}",
+                *compiler, f"-march={arch}", "-marm", f"-mfloat-abi={self.abi}", f"-print-file-name={library}",
             ], text=True).strip()
             paths.append(f"-L{Path(path).parent}")
         return paths
@@ -69,8 +76,10 @@ class Profile:
             thumb = self.isa != "armv7a"
             expected = (thumb and not self.mixed, thumb)
             mixed = not self.cortex and application_mapping(elf).mixed
-            if (target.isa != self.isa or target.arm.float_abi != self.abi
-                    or states != expected or mixed != self.mixed
+            # A soft M7 has the same ARMv7E-M attributes as an M4.
+            isa = "cortex_m4" if self.isa == "cortex_m7" and not self.fpu else self.isa
+            if (target.isa != isa or target.arm.float_abi != self.abi
+                    or bool(elf.header.e_entry & 1) != thumb or states != expected or mixed != self.mixed
                     or self.fpu and f"-mfpu={self.fpu}" not in target.arm.compiler_flags(self.isa)):
                 raise ValueError(f"{binary} has unexpected profile {target.isa}, ABI {target.arm}, "
                                  f"matcher states {states} or mixed state {mixed}")
@@ -93,12 +102,24 @@ class Profile:
 PROFILES = {
     "cortex_m3": Profile("cortex_m3", "cortex-m3"),
     "cortex_m4": Profile("cortex_m4", "cortex-m4"),
+    "cortex_m4f_softfp": Profile("cortex_m4", "cortex-m4", "softfp", "fpv4-sp-d16"),
     "cortex_m4f": Profile("cortex_m4", "cortex-m4", "hard", "fpv4-sp-d16"),
+    "cortex_m7_soft": Profile("cortex_m7", "cortex-m7"),
+    "cortex_m7_softfp": Profile("cortex_m7", "cortex-m7", "softfp", "fpv5-d16"),
     "cortex_m7": Profile("cortex_m7", "cortex-m7", "hard", "fpv5-d16"),
+    "cortex_m7_sp_softfp": Profile("cortex_m7", "cortex-m7", "softfp", "fpv5-sp-d16"),
+    "cortex_m7_sp_hard": Profile("cortex_m7", "cortex-m7", "hard", "fpv5-sp-d16"),
+    "cortex_m33_soft": Profile("cortex_m33", "cortex-m33"),
+    "cortex_m33_softfp": Profile("cortex_m33", "cortex-m33", "softfp", "fpv5-sp-d16"),
     "cortex_m33": Profile("cortex_m33", "cortex-m33", "hard", "fpv5-sp-d16"),
-    "armv7a": Profile("armv7a", "cortex-a9"),
-    "armv7a_thumb": Profile("armv7a_thumb", "cortex-a9"),
-    "armv7a_mixed": Profile("armv7a_thumb", "cortex-a9", mixed=True),
+    **{
+        state + ("" if abi == "soft" else "_" + abi): Profile(
+            "armv7a" if state == "armv7a" else "armv7a_thumb", "cortex-a9",
+            abi, "" if abi == "soft" else "vfpv3-d16", mixed=state == "armv7a_mixed",
+        )
+        for state in ("armv7a", "armv7a_thumb", "armv7a_mixed")
+        for abi in ("soft", "softfp", "hard")
+    },
 }
 
 

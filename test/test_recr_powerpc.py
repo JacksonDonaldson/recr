@@ -12,18 +12,20 @@ import pytest
 import yaml
 
 from binary.binary import Binary
+from binary.permissions import PermissionRange
 import codezip
 from input_parser import ParseError, parse_re_file
 from isa import create_isa
 from parsers import ghidra_xml
-from recr import main
+from recr import Hook, _instruction_starts, _trampoline, _trampoline_space_error, _trampoline_window, main
 from recompiler import powerpc
 from recompiler.exports import read_exports
-from recompiler.placement import Fragment, Relocation, Section, Symbol
+from recompiler.placement import Fragment, Relocation, Section, Space, Symbol
 from recompiler.raw import read_raw_input
 from recompiler.target import PPC_TARGETS
 from test.e2e.run_e2e import verify_retained_tail
-from test.powerpc_toolchain import TARGETS, assemble, build, compiler, run
+from test.isa.manual_cases import Image
+from test.powerpc_toolchain import TARGETS, assemble, build, compiler, emulator, run
 from test.test_recr import _apply_patchstream
 
 
@@ -597,3 +599,278 @@ def test_elf_growth_runs_hook(firmware, tmp_path, capsys):
         text = ELFFile(stream).get_section_by_name(".text2")
         assert text["sh_addr"] % 65536 == text["sh_offset"] % 65536 == 0
     assert run(isa, output) == 10
+
+
+@pytest.mark.parametrize("name", TARGETS)
+def test_powerpc_prefixed_entry_and_reference(name, tmp_path, capsys):
+    raw, manifest, source, output, receipt = (
+        tmp_path / part for part in ("image.bin", "image.yaml", "test.re.c", "out", "receipt.yaml")
+    )
+    # paddi r4,0,16,1 / mtctr r4 / bctr / blr / blr
+    words = (0x06100000, 0x38800010, 0x7C8903A6, 0x4E800420, 0x4E800020, 0x4E800020)
+    raw.write_bytes(b"".join(word.to_bytes(4, create_isa(name).byteorder) for word in words))
+
+    def write_manifest(start):
+        manifest.write_text(yaml.safe_dump({
+            "isa": name, "binary": raw.name, "entry_points": [start],
+            "regions": [dict(start_address=start, file_offset=0, length=24, permissions="rx")],
+            "functions": {
+                "caller": dict(start_address=start, length=16, declaration="int caller(void);"),
+                "target": dict(start_address=start + 16, length=4),
+                "spare": dict(start_address=start + 20, length=4),
+            },
+        }))
+
+    write_manifest(0x1038)
+    parsed = read_raw_input(manifest)
+    assert _instruction_starts({0x103C}, parsed.parsed, parsed.binary, create_isa(name)) == {0x103C}
+    source.write_text("")
+    args = [str(manifest), str(source), "--cc", shlex.join(compiler(name)),
+            "-o", str(output), "-r", str(receipt)]
+    assert main(args) == 0
+    assert output.read_bytes() == raw.read_bytes()[:-4] + b"\xff" * 4
+    assert yaml.safe_load(receipt.read_text())["freed"] == [
+        {"address": 0x104C, "length": 4, "permissions": "rx"}
+    ]
+    previous = output.read_bytes(), receipt.read_bytes()
+    source.write_text("int @@caller(void) { return caller(); }")
+    # An external branch to the independently executable suffix prevents
+    # replacing both words, even when unresolved local flow is allowed.
+    original = raw.read_bytes()
+    raw.write_bytes(original[:-4] + (0x4BFFFFF0).to_bytes(4, create_isa(name).byteorder))
+    assert main(args) == 1
+    assert "reference from 0x104c into its entry window at 0x103c" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == previous
+    for ops in (
+        (0x4C600004, 0x8063FFFC, 0x60000000, 0x4E800020),  # ADDPCIS / LWZ from entry
+        (0x06100000, 0x38600000, 0x88630001, 0x4E800020),  # PADDI / LBZ from entry + 1
+        (0x06100000, 0x38600000, 0x7C6018AE, 0x4E800020),  # PADDI / LBZX r3,0,r3
+        (0x06100000, 0x38600010, 0x8C83FFFC, 0x8863FFF4),  # LBZU advances RA before LBZ
+    ):
+        raw.write_bytes(b"".join(w.to_bytes(4, create_isa(name).byteorder) for w in ops) + original[16:])
+        assert main(args) == 1
+        assert "into its entry window at 0x1038 (memory access)" in capsys.readouterr().err
+        assert (output.read_bytes(), receipt.read_bytes()) == previous
+    raw.write_bytes(original)
+    source.write_text("")
+    write_manifest(0x103C)
+    assert main(args) == 1
+    assert "failed to decode instruction at 0x103c" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+
+@pytest.mark.parametrize("name", ["ppc64", "ppc64le"])
+def test_power10_prefixed_dispatch_executes(name, tmp_path):
+    # PADDI materializes its own address. PNOP's suffix would overwrite r4
+    # if executed separately. Only the prefixed path reaches the exit code.
+    script = tmp_path / "fixture.ld"
+    script.write_text("SECTIONS { .text 0x10000 : { *(.text) } }")
+    elf = build(tmp_path, name, """
+        .global _start
+    _start:
+        .long 0x06100000,0x38800000
+        .long 0x07000000,0x38803000
+        addi 4,4,32
+        mtctr 4
+        bctr
+        blr
+        li 3,-1
+        popcntd 3,3
+        li 0,1
+        sc
+        b .
+    """, "power10.elf", "-Wl,-e,_start", f"-Wl,-T,{script}")
+    manifest, output, receipt = (tmp_path / part for part in ("functions.yaml", "out", "receipt.yaml"))
+    manifest.write_text(f"""isa: {name}
+functions:
+  _start: {{start_address: 0x10000, file_offset: -1, length: 28}}
+  spare: {{start_address: 0x1001c, file_offset: -1, length: 4}}
+  target: {{start_address: 0x10020, file_offset: -1, length: 20}}
+""")
+    assert codezip.main([str(elf), str(manifest), "-o", str(output), "-r", str(receipt)]) == 0
+    assert yaml.safe_load(receipt.read_text())["freed"] == [
+        {"address": 0x1001C, "length": 4, "permissions": "rx"}
+    ]
+    for image in (elf, output):
+        result = subprocess.run([emulator(name), "-cpu", "power10", image], cwd=tmp_path, timeout=15)
+        assert result.returncode == 64
+
+
+@pytest.mark.parametrize("name", TARGETS)
+def test_prefixed_trampoline_placement(name, tmp_path):
+    isa, target = create_isa(name), PPC_TARGETS[name]
+    start = 0x1038
+    raw = assemble(tmp_path, name, ".long 0x06100000,0x38800010")  # PADDI r4,0,16,1
+    item = isa.disassemble(Image(raw, start), start)
+    hook = Hook("test", start, (item,), b"")
+
+    def space(first, last):
+        return Space([PermissionRange(first, last + 12, 5)])
+
+    # A sole slot on a four-byte but not an eight-byte boundary can work.
+    assert _trampoline(hook, space(0x2034, 0x2034), isa, target).address == 0x2034
+    assert _trampoline_space_error(hook, space(0x203C, 0x203C), isa, target) is not None
+    with pytest.raises(ValueError, match="invalid prefixed"):
+        _trampoline(hook, space(0x203C, 0x203C), isa, target)
+    # Neither endpoint is legal. The first interior candidate is.
+    avail = space(0x203C, 0x207C)
+    assert _trampoline_space_error(hook, avail, isa, target) is None
+    placed = _trampoline(hook, avail, isa, target)
+    assert placed.address == 0x2040
+    assert placed.data[:8] == assemble(tmp_path, name, ".long 0x0613ffff,0x3880f008")
+    assert placed.data[8:] == target.jump(0x2048, start + 8)
+
+
+@pytest.mark.parametrize("name", ["ppc64", "ppc64le"])
+@pytest.mark.parametrize("first,second,side", [
+    (0x06120000, 0x38800000, "upper"), (0x0611FFFF, 0x3880FFFF, "lower"),
+    (0x4C808004, None, "upper"), (0x4C9F7FC5, None, "lower"),
+])
+def test_pc_data_trampoline_window(name, first, second, side):
+    isa, target = create_isa(name), PPC_TARGETS[name]
+    # An extreme negative displacement permits only earlier placement.
+    start = 0x30001234
+    raw = first.to_bytes(4, isa.byteorder)
+    if second is not None:
+        raw += second.to_bytes(4, isa.byteorder)
+    item = isa.disassemble(Image(raw, start), start)
+    hook = Hook("test", start, (item,), b"")
+    window = _trampoline_window(hook, isa, target)
+    assert window.bounds[1 if side == "upper" else 0] == start
+    assert window.alignment == (4 if second else 65536)
+    assert window.residue == start % window.alignment
+
+
+@pytest.mark.parametrize("name", TARGETS)
+@pytest.mark.parametrize("word", [0x48000020, 0x41820020])
+def test_wrapped_branch_move(name, word):
+    isa, target = create_isa(name), PPC_TARGETS[name]
+    start = (1 << isa.bits) - 16
+    raw = word.to_bytes(4, isa.byteorder)
+    item = isa.disassemble(Image(raw, start), start)
+    assert item.flows_to[0].value == 16
+    assert isa.can_encode(item, start + 4)
+    moved = isa.relocate_instruction(item, start + 4)
+    assert moved.original_data == (word - 4).to_bytes(4, isa.byteorder)
+    assert moved.flows_to[0] == item.flows_to[0]
+    window = _trampoline_window(Hook("test", start, (item,), b""), isa, target)
+    assert window.bounds[0] <= start - 64 <= window.bounds[1]
+    # Synthesized hooks and calls retain their linear placement rule.
+    with pytest.raises(ValueError, match="range"):
+        target.jump(start, 16)
+
+
+@pytest.mark.parametrize("name", TARGETS)
+def test_addpcis_hook_residue(tmp_path, name, capsys):
+    raw, manifest, source, out, receipt = (
+        tmp_path / part for part in ("image.bin", "image.yaml", "hook.re.c", "out", "receipt.yaml")
+    )
+    order = create_isa(name).byteorder
+    entry = 0x1234
+    raw.write_bytes(assemble(tmp_path, name, ".long 0x4c600004\nblr") + bytes(512))
+    source.write_text("int @test(void) { return test() + 1; }")
+    args = [str(manifest), str(source), "--cc", shlex.join(compiler(name)), "--codezipless",
+            "-o", str(out), "-r", str(receipt)]
+    for spare in (0x11230, 0x11238):
+        manifest.write_text(yaml.safe_dump({
+            "isa": name, "binary": raw.name, "entry_points": [entry],
+            "functions": {"test": dict(start_address=entry, length=8, declaration="int test(void);")},
+            "regions": [dict(start_address=entry, file_offset=0, length=8, permissions="rx"),
+                        dict(start_address=spare, file_offset=8, length=512, permissions="rx")],
+            "freed": [dict(address=spare, length=512, permissions="rx")],
+        }))
+        if spare < 0x11234:
+            assert main(args) == 0
+            saved = out.read_bytes(), receipt.read_bytes()
+            # ADDPCIS r3,0 becomes ADDPCIS r3,-1 exactly 64 KiB away.
+            assert saved[0][12:16] == (0x4C7FFFC5).to_bytes(4, order)
+            assert saved[0][16:20] == PPC_TARGETS[name].jump(0x11238, entry + 4)
+        else:
+            assert main(args) == 1
+            assert "cannot relocate" in capsys.readouterr().err
+            assert saved == (out.read_bytes(), receipt.read_bytes())
+
+
+@pytest.mark.parametrize("name", ["ppc64", "ppc64le"])
+@pytest.mark.parametrize("first,second", [(0x06100000, 0x88600008), (0x06100000, 0x38600008)])
+def test_power10_original_call(name, first, second, tmp_path, capsys):
+    # PLBZ reads the first byte of BLR. PADDI returns its address.
+    # A stale displacement reads or returns a byte of the trampoline instead.
+    elf = build(tmp_path, name, _PROGRAM.replace("addi 3,3,5\n    slwi 3,3,1", f".long {first},{second}"), "test.elf")
+    raw, manifest, source, out, receipt = (
+        tmp_path / part for part in ("image.bin", "image.yaml", "hook.re.c", "out", "receipt.yaml")
+    )
+    with elf.open("rb") as stream:
+        binary = ELFFile(stream)
+        text = binary.get_section_by_name(".text")
+        symtab = binary.get_section_by_name(".symtab")
+        entry = symtab.get_symbol_by_name("transform")[0]["st_value"]
+        spare = symtab.get_symbol_by_name("spare")[0]["st_value"]
+        base, offset = text["sh_addr"], text["sh_offset"]
+        raw.write_bytes(text.data())
+    manifest.write_text(yaml.safe_dump({
+        "isa": name, "binary": raw.name, "entry_points": [base],
+        "functions": {"transform": dict(start_address=entry, length=12, declaration="int transform(int v);")},
+        "regions": [dict(start_address=base, file_offset=0, length=raw.stat().st_size, permissions="rx")],
+        "freed": [dict(address=spare, length=512, permissions="rx")],
+    }))
+    source.write_text("int @transform(int v) { return transform(v) + 7; }")
+    args = [str(manifest), str(source), "--cc", shlex.join(compiler(name)), "--codezipless",
+            "-o", str(out), "-r", str(receipt)]
+    assert main(args) == 0
+    saved = out.read_bytes(), receipt.read_bytes()
+    order = create_isa(name).byteorder
+    assert saved[0][entry - base + 4:entry - base + 8] == (0x60000000).to_bytes(4, order)
+    wrapper = bytearray(elf.read_bytes())
+    wrapper[offset:offset + len(saved[0])] = saved[0]
+    executable = tmp_path / "hook.elf"
+    executable.write_bytes(wrapper)
+    executable.chmod(0o755)
+    expected = raw.read_bytes()[entry - base + 8] if second >> 26 == 34 else entry + 8
+    for path, extra in [(elf, 0), (executable, 7)]:
+        result = subprocess.run([emulator(name), "-cpu", "power10", path], cwd=tmp_path, timeout=15)
+        assert result.returncode == (expected + extra + 2) & 255
+
+    # A prefixed load starting before the entry can still overlap its first byte.
+    data = bytearray(raw.read_bytes())
+    source.write_text("int @@transform(int v) { return transform(v) + 7; }")
+    for displacement, accepted in ((-4, True), (-3, False)):
+        data[entry - base:entry - base + 8] = (0x0613FFFF).to_bytes(4, order) + (
+            0x80600000 | (displacement & 0xFFFF)).to_bytes(4, order)
+        raw.write_bytes(data)
+        if accepted:
+            assert main(args) == 0
+            saved = out.read_bytes(), receipt.read_bytes()
+        else:
+            assert main(args) == 1
+            assert f"into its entry window at {entry:#x} (memory access)" in capsys.readouterr().err
+            assert saved == (out.read_bytes(), receipt.read_bytes())
+
+
+@pytest.mark.parametrize("name", TARGETS)
+def test_suffix_entry_preserved(name, tmp_path, capsys):
+    raw, manifest, source, out, receipt = (
+        tmp_path / part for part in ("image.bin", "image.yaml", "hook.re.c", "out", "receipt.yaml")
+    )
+    # ADDI r3,r3,1 is also the suffix of PADDI. The preceding prefix
+    # is outside all declared extents. At byte 60 it cannot own ADDI.
+    raw.write_bytes(assemble(tmp_path, name, ".long 0x06000000\naddi 3,3,1\nblr") + bytes(512))
+    args = [str(manifest), str(source), "--cc", shlex.join(compiler(name)), "-o", str(out), "-r", str(receipt)]
+    for prefix in (0x103C, 0x1038):
+        manifest.write_text(yaml.safe_dump({
+            "isa": name, "binary": raw.name, "entry_points": [prefix],
+            "functions": {"test": dict(start_address=prefix + 4, length=8, declaration="int test(int x);")},
+            "regions": [dict(start_address=prefix, file_offset=0, length=524, permissions="rx")],
+            "freed": [dict(address=prefix + 12, length=512, permissions="rx")],
+        }))
+        source.write_text("")
+        assert main(args) == 0
+        assert out.read_bytes()[4:12] == (raw.read_bytes()[4:12] if prefix == 0x1038 else b"\xff" * 8)
+        saved = out.read_bytes(), receipt.read_bytes()
+        source.write_text("int @@test(int x) { return test(x) + 1; }")
+        if prefix == 0x103C:
+            assert main(args) == 0
+        else:
+            assert main(args) == 1
+            assert "may start in a PowerPC instruction suffix" in capsys.readouterr().err
+            assert saved == (out.read_bytes(), receipt.read_bytes())

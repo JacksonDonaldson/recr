@@ -8,7 +8,6 @@ from pathlib import Path
 from elftools.elf.elffile import ELFFile
 import pytest
 
-from isa import ISA_REGISTRY
 from arm_pcre2 import PROFILES
 import run_e2e
 from test import mips_toolchain, powerpc_toolchain
@@ -25,7 +24,7 @@ def minima(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def test_committed_minima_cover_all_workloads() -> None:
     floors = json.loads(compactness.MINIMA.read_text())
-    expected = {f"{name}/outline" for name in ISA_REGISTRY}
+    expected = {f"{name}/outline" for name in audit_outlining.TARGETS}
     expected.update(f"{name}/routes" for name in (*powerpc_toolchain.TARGETS, *mips_toolchain.TARGETS))
     expected.update(f"{name}/{binary}" for name in run_e2e.ARCHES for binary in run_e2e.BINARIES)
     expected.update(f"{name}/pcre2-firmware" for name in PROFILES)

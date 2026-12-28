@@ -46,7 +46,7 @@ from isa.cortex_m3.encoding import (
 )
 from isa.isa import ISA
 from isa.mips import MIPS32ISA
-from isa.powerpc.encoding import displacement_range as ppc_displacement_range
+from isa.powerpc import PPC32ISA, encoding as ppc_enc
 from isa.riscv.encoding import UPPER, relative_immediate
 from isa.x86_64 import X86_64ISA
 from optimizers.outliner import FunctionRewrite
@@ -370,6 +370,8 @@ def _hook(
             raise HookError("non-executable-extent", message)
     if isinstance(uplifter.isa, MIPS32ISA) and uplifter.isa.in_delay_slot(binary, entry):
         raise HookError("entry-control-flow", f"{label} may start in a MIPS delay slot")
+    if isinstance(uplifter.isa, PPC32ISA) and uplifter.isa.in_prefixed_suffix(binary, entry):
+        raise HookError("entry-control-flow", f"{label} may start in a PowerPC instruction suffix")
     pad = target.landing_pad
     if pad and binary.read(entry, min(entry_limit - entry, len(pad))) != pad:
         pad = b""
@@ -650,7 +652,8 @@ def _hook_reference_errors(
     selected: dict[str, Function], forced: frozenset[str],
     parsed: ParseResult, exports: Exports, *, audit: bool = False,
 ) -> Iterator[tuple[str, HookError]]:
-    scan_interior = target.position_independent or isinstance(image, PE) or target.machine in ("EM_386", "EM_MIPS")
+    scan_interior = (target.position_independent or isinstance(image, PE)
+                     or target.machine in ("EM_386", "EM_MIPS", *PPC_MACHINES))
     scan_extra = any(hook.body_ranges or hook.plt_slot is not None for hooks in interior.values() for hook in hooks)
     if not interior or not (target.machine == "EM_ARM" or scan_interior or scan_extra):
         return
@@ -658,7 +661,7 @@ def _hook_reference_errors(
         address for address, hooks in interior.items()
         if any(hook.name not in forced and hook.start < address for hook in hooks)
     )
-    if (isinstance(image, PE) or target.machine in ("EM_386", "EM_ARM", "EM_MIPS")) and pointer_targets:
+    if (isinstance(image, PE) or target.machine in ("EM_386", "EM_ARM", "EM_MIPS", *PPC_MACHINES)) and pointer_targets:
         for start, end in reference_ranges(image):
             for source, destination in isa.iter_pointer_references(image, start, end, pointer_targets):
                 for hook in interior[destination]:
@@ -681,12 +684,26 @@ def _hook_reference_errors(
     targets = frozenset(interior)
     pending: list[tuple[str, int, str]] = []
     for start, end in reference_ranges(image, ranges):
+        if isinstance(isa, PPC32ISA):
+            addresses = ((s, d, "memory access" if access else "address")
+                         for s, d, access in isa.iter_data_references(image, start, end, targets))
+        else:
+            addresses = ((s, d, "address") for s, d in isa.iter_address_references(image, start, end, targets))
         references = chain(
-            ((s, d, "address") for s, d in isa.iter_address_references(image, start, end, targets)),
+            addresses,
             ((s, d, "control flow") for s, d in isa.iter_control_flow_references(image, start, end, targets)),
         )
         for source, destination, kind in references:
             for hook in interior[destination]:
+                if kind == "memory access" or (
+                    target.machine in PPC_MACHINES and kind == "address" and destination > hook.start
+                ):
+                    yield hook.name, HookError(
+                        "scanned-entry-reference",
+                        f"hook {hook.name!r} has a reference from {source:#x} into its entry window "
+                        f"at {destination:#x} ({kind})",
+                    )
+                    continue
                 scan_hook = scan_interior or hook.body_ranges or hook.plt_slot is not None
                 if not (scan_hook or target.machine == "EM_ARM"):
                     continue
@@ -695,7 +712,8 @@ def _hook_reference_errors(
                     entry = function.start_address
                     ranges = hook.body_ranges or ((entry, entry + function.length),)
                     in_body = any(lo <= source < hi for lo, hi in ranges)
-                    if in_body and source not in instruction_starts[hook.name] and target.machine != "EM_MIPS":
+                    if (in_body and source not in instruction_starts[hook.name]
+                            and target.machine not in ("EM_MIPS", *PPC_MACHINES)):
                         continue
                     # Calls to the entry are valid. An omitted fragment that
                     # transfers back to it could unexpectedly re-enter the hook.
@@ -736,7 +754,7 @@ def _hook_reference_targets(hooks: Sequence[Hook], target: Target) -> dict[int, 
     for hook in hooks:
         alignment = 2 if target.arm_mixed else target.alignment
         start = hook.start - len(hook.landing_pad) if hook.body_ranges else hook.start + alignment
-        if target.machine == "EM_MIPS":
+        if target.machine in ("EM_MIPS", *PPC_MACHINES):
             start = hook.start
         for address in range(start, hook.resume, alignment):
             references.setdefault(address, []).append(hook)
@@ -844,9 +862,17 @@ def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow
                 lower, upper = max(lower, lo - bias), min(upper, hi - bias)
     elif target.machine in PPC_MACHINES:
         for instruction in hook.instructions:
-            word = int.from_bytes(instruction.original_data, target.byteorder)
-            if word >> 26 in (16, 18) and not word & 2:
-                lo, hi = ppc_displacement_range(word).sources(instruction.flows_to[0].value)
+            word = ppc_enc.instruction_word(instruction.original_data, target.byteorder)
+            if instruction.type is InstructionType.PC_RELATIVE:
+                if instruction.length == 4:
+                    alignment = 65536
+                if target.bits == 64:
+                    bounds = ppc_enc.ADDPCIS if instruction.length == 4 else ppc_enc.PREFIXED
+                    lo, hi = bounds.sources(unchanged_base + ppc_enc.data_offset(word))
+                    lower, upper = max(lower, lo), min(upper, hi)
+            elif word >> 26 in (16, 18) and not word & 2:
+                # Keep the target on the source side of any address wrap.
+                lo, hi = ppc_enc.displacement_range(word).sources(unchanged_base + ppc_enc.branch_offset(word))
                 lower, upper = max(lower, lo), min(upper, hi)
     elif target.machine == "EM_AARCH64":
         for instruction in hook.instructions:
@@ -868,10 +894,16 @@ def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow
 def _trampoline(hook: Hook, space: Space, isa: ISA, target: Target) -> Fragment:
     window = _trampoline_window(hook, isa, target)
     failure = None
-    for index, address in space.candidates(
+    candidates = space.candidates(
         window.size, window.alignment, 5, bounds=window.bounds, near=hook.start,
         endpoints=True, residue=window.residue,
-    ):
+    )
+    prefixed = target.machine in PPC_MACHINES and hook.size == 8
+    if prefixed:
+        # Both endpoints can be at byte 60 of a fetch block. Any interior
+        # eight-byte-aligned start avoids the forbidden prefix position.
+        candidates = chain(candidates, space.candidates(window.size, 8, 5, bounds=window.bounds, near=hook.start))
+    for index, address in candidates:
         try:
             fragment = _trampoline_at(hook, address, isa, target)
         except ValueError as exc:
@@ -898,7 +930,7 @@ def _trampoline(hook: Hook, space: Space, isa: ISA, target: Target) -> Fragment:
     if space.growth is not None:
         try:
             region = space.growth.allocate(
-                window.size, window.alignment, 5, bounds=window.bounds, residue=window.residue,
+                window.size, 8 if prefixed else window.alignment, 5, bounds=window.bounds, residue=window.residue,
             )
             fragment = _trampoline_at(hook, region.start, isa, target)
             fragment.permissions = region.flags
@@ -988,7 +1020,7 @@ def _instruction_starts(
                 break
             if address in sources:
                 starts.add(address)
-            if isinstance(isa, MIPS32ISA) and flow.length == 8 and address + 4 in sources:
+            if isinstance(isa, (MIPS32ISA, PPC32ISA)) and flow.length == 8 and address + 4 in sources:
                 starts.add(address + 4)
             address += flow.length
     return starts
@@ -1110,7 +1142,9 @@ def _check_trampoline_space(
 
 def _trampoline_space_error(hook: Hook, possible: Space, isa: ISA, target: Target) -> HookError | None:
     window = _trampoline_window(hook, isa, target)
-    if next(possible.spans(window.size, window.alignment, 5, window.bounds, residue=window.residue), None) is not None:
+    for _, first, last in possible.spans(window.size, window.alignment, 5, window.bounds, residue=window.residue):
+        if target.machine in PPC_MACHINES and hook.size == 8 and first == last and first % 64 == 60:
+            continue
         return None
     lower, upper = window.bounds
     return HookError(

@@ -2,11 +2,41 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
+
+from elftools.elf.elffile import ELFFile
+
+from isa import ISA_REGISTRY
+from recompiler.arm_target import ARM_ISAS, application_mapping
+from recompiler.target import executable_target
+from test import powerpc_toolchain
+
+
+@dataclass(frozen=True)
+class Variant:
+    isa: str
+    abi: str = ""
+    single_only: bool = False
+
+
+TARGETS = {name: Variant(name) for name in ISA_REGISTRY}
+for isa in ARM_ISAS:
+    TARGETS[isa] = Variant(isa, "soft")
+    if isa != "cortex_m3":
+        for abi in ("softfp", "hard"):
+            TARGETS[f"{isa}_{abi}"] = Variant(isa, abi)
+            if isa == "cortex_m7":
+                TARGETS[f"{isa}_sp_{abi}"] = Variant(isa, abi, single_only=True)
+for isa, base in (("riscv32", "ilp32"), ("riscv64", "lp64")):
+    TARGETS[isa] = Variant(isa, base + "d")
+    for abi in (base, base + "f"):
+        TARGETS[f"{isa}_{abi}"] = Variant(isa, abi)
+TARGETS[powerpc_toolchain.ELFV1] = Variant("ppc64", "elfv1")
 
 
 @dataclass(frozen=True)
@@ -32,9 +62,35 @@ class Target:
     ret: str
     context: str
     cpu: str = ""
+    abi: str = ""
 
 
 def target_for(name: str) -> Target:
+    variant = TARGETS[name]
+    target = _template(variant.isa)
+    if variant.abi == "elfv1":
+        return replace(
+            target, abi=variant.abi, header=".abiversion 1",
+            entry="stdu 1,-128(1); bl drive; nop; mr 4,3; li 5,{size}; li 3,1; li 0,4; sc; li 3,0; li 0,1; sc",
+            save="mflr 0; stdu 1,-128(1); std 0,144(1)",
+            restore="ld 0,144(1); addi 1,1,128; mtlr 0",
+            direct="bl .Lnoop",
+            indirect="std 2,40(1); ld 12,0(4); ld 2,8(4); ld 11,16(4); mtctr 12; bctrl; ld 2,40(1)",
+            recursive="cmpwi 3,0; beq 1f; li 3,0; bl .L{site}; 1:",
+        )
+    cpu = target.cpu
+    if variant.isa in ARM_ISAS:
+        if variant.abi == "soft" and cpu == "cortex_a9":
+            cpu += "-neon-vfp3-vfp3d16-vfp3sp-vfp3d16sp-vfp2-vfp2sp"
+        if variant.abi != "soft" and cpu != "cortex_a9":
+            cpu += {"cortex_m4": "+vfp4d16sp", "cortex_m7": "+fp_armv8d16",
+                    "cortex_m33": "+fp_armv8d16sp"}[cpu]
+            if variant.single_only:
+                cpu += "sp"
+    return replace(target, abi=variant.abi, cpu=cpu)
+
+
+def _template(name: str) -> Target:
     if name in ("x86", "x86_64"):
         wide = name == "x86_64"
         sp = "rsp" if wide else "esp"
@@ -252,6 +308,11 @@ def _variant(t: Target, index: int, prefix: str, suffix: str) -> tuple[str, str,
 def assembly(t: Target, size: int) -> str:
     def function(name: str, *body: str) -> str:
         lines = [f".global {name}", f".type {name},%function"]
+        if t.abi == "elfv1":
+            lines.extend(('.pushsection ".opd","aw"', ".balign 8", name + ":",
+                          f".quad .L{name},.TOC.@tocbase,0", ".popsection"))
+            lines.extend((f".L{name}:", *body, f".size {name},.-.L{name}"))
+            return "\n".join(lines).replace("; ", "\n")
         if t.triple == "thumb":
             lines.append(".thumb_func")
         lines.extend((name + ":", *body, f".size {name},.-{name}"))
@@ -282,11 +343,36 @@ SPACE = 256
 LEVELS = {"O2": ["-O2"], "Os": ["-Os"], "pic": ["-Os", "-fPIC"]}
 
 
-def build(directory: Path, t: Target) -> tuple[Path, int]:
+def _check_float_results(output: bytes) -> None:
+    """Check the last nine words of each ARM and RISC-V row independently."""
+    stride = len(output) // 3
+    for k, value in enumerate((0, 11, 0xffffffcc)):
+        # IEEE single 1.5 and the high word of IEEE double -2.5.
+        x = (value ^ 0x3fc00000 ^ 0xc0040000) + 9
+        x = ((x ^ (x >> 7)) * 197) & 0xffffffff
+        x = ((x ^ (x << 9)) * 113) & 0xffffffff
+        x ^= x >> 5
+        expected = tuple(x + i for i in (1, 2, 3)) * len(LEVELS)
+        actual = struct.unpack_from("<9I", output, (k + 1) * stride - 36)
+        if actual != expected:
+            raise ValueError(f"floating-point arguments failed on input {value}: {actual} != {expected}")
+
+
+def _write_sources(directory: Path, t: Target) -> int:
     names = [f"{family}_{i}" for family in (*families(t), *LEVELS) for i in range(3)]
     names = ["observe_" + name if name.startswith(("live_return_", "restore_")) else name for name in names]
-    declarations = [f"unsigned {name}(unsigned, callback);" for name in names]
-    calls = [f"out[{len(names)} * k + {i}] = {name}(inputs[k], noop);" for i, name in enumerate(names)]
+    declarations, calls = [], []
+    params, arguments, setup = "unsigned x, callback fn", "inputs[k], noop", ""
+    if t.cpu or t.triple.startswith("riscv"):
+        # Bit casts exercise both parameter widths without soft-float helper libraries.
+        params, arguments = "unsigned x, float a, double b", "inputs[k], 1.5f, -2.5"
+        setup = ("x ^= ((union { float f; unsigned u; }){a}).u;"
+                 "x ^= ((union { double d; unsigned u[2]; }){b}).u[1];")
+    for i, name in enumerate(names):
+        compiled = name.rpartition("_")[0] in LEVELS
+        declarations.append(f"unsigned {name}({params if compiled else 'unsigned, callback'});")
+        args = arguments if compiled else "inputs[k], noop"
+        calls.append(f"out[{len(names)} * k + {i}] = {name}({args});")
     size = 4 * len(calls) * 3
     (directory / "cases.s").write_text(assembly(t, size))
     (directory / "driver.c").write_text("\n".join([
@@ -297,31 +383,86 @@ def build(directory: Path, t: Target) -> tuple[Path, int]:
         "unsigned inputs[] = {0, 11, 0xffffffcc};",
         "for (unsigned k = 0; k < 3; ++k) {", *calls, "} return out; }",
     ]))
-    target = [t.triple + "-linux-musleabi", "-mcpu=" + t.cpu] if t.cpu else [t.triple + "-linux-musl"]
-    cc = [os.environ.get("ZIG", "zig"), "cc", "-target", *target, "-g", "-fno-pic",
-          "-fno-stack-protector", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables"]
-    for level, flags in LEVELS.items():
-        (directory / f"{level}.c").write_text("unsigned bump(unsigned);\n" + "\n".join(
-            f"unsigned {level}_{i}(unsigned x, void (*fn)(void)) {{ x = bump(x);"
+    for level in LEVELS:
+        (directory / f"{level}.c").write_text("typedef void (*callback)(void);\nunsigned bump(unsigned);\n" + "\n".join(
+            f"unsigned {level}_{i}({params}) {{ {setup} x = bump(x);"
             " x ^= x >> 7; x *= 197; x ^= x << 9; x *= 113; x ^= x >> 5;"
             f" return x + {i + 1}; }}" for i in range(3)
         ))
+    return size
+
+
+def _build_elfv1(directory: Path, cc: list[str]) -> None:
+    # Zig emits ELFv1 descriptors but its object writer sets the ELFv2
+    # flag. Assemble the compiler output and link with GNU binutils.
+    for unit, flags in {**LEVELS, "driver": ["-Os"]}.items():
+        subprocess.run([*cc, *flags, "-g0", "-fno-addrsig", "-S", unit + ".c", "-o", unit + ".s"],
+                       cwd=directory, check=True)
+    units = ("cases", "driver", *LEVELS)
+    for unit in units:
+        subprocess.run(["powerpc64-linux-gnu-as", "-a64", unit + ".s", "-o", unit + ".o"],
+                       cwd=directory, check=True)
+    subprocess.run(["powerpc64-linux-gnu-ld", "-melf64ppc", *(unit + ".o" for unit in units),
+                    "-o", "original"], cwd=directory, check=True)
+
+
+def build(directory: Path, t: Target) -> tuple[Path, int]:
+    size = _write_sources(directory, t)
+    target = [t.triple + "-linux-musl"]
+    if t.cpu:
+        target = [t.triple + "-linux-musleabi" + ("hf" if t.abi == "hard" else ""), "-mcpu=" + t.cpu]
+    elif t.triple.startswith("riscv") or t.abi == "elfv1":
+        target.append("-mabi=" + t.abi)
+    cc = [os.environ.get("ZIG", "zig"), "cc", "-target", *target, "-g", "-fno-pic",
+          "-fno-stack-protector", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables"]
+    if t.abi == "elfv1":
+        _build_elfv1(directory, cc)
+        return directory / "original", size
+    for level, flags in LEVELS.items():
         subprocess.run([*cc, *flags, "-c", level + ".c", "-o", level + ".o"], cwd=directory, check=True)
+    link = ["-Wl,-e,_start"] if t.triple.startswith("mips") else []
+    if t.triple == "arm":
+        # Unaligned bytes across an A32 call resemble an interior pointer
+        # to branch_1 at the default link address.
+        link.append("-Wl,--image-base=0x08000000")
     subprocess.run([
-        *cc, "-Os", "-static", "-nostdlib", *(["-Wl,-e,_start"] if t.triple.startswith("mips") else []), "driver.c", "cases.s",
+        *cc, "-Os", "-static", "-nostdlib", *link, "driver.c", "cases.s",
         *(level + ".o" for level in LEVELS), "-o", "original",
     ], cwd=directory, check=True)
     return directory / "original", size
 
 
+def verify_abi(original: Path, name: str) -> None:
+    variant = TARGETS[name]
+    with original.open("rb") as stream:
+        elf = ELFFile(stream)
+        if variant.isa in powerpc_toolchain.TARGETS:
+            powerpc_toolchain.verify_abi(elf, name)
+        elif variant.isa in ARM_ISAS:
+            target = executable_target(elf)
+            isa = "cortex_m4" if variant == Variant("cortex_m7", "soft") else variant.isa
+            if (target.isa != isa or target.arm.float_abi != variant.abi
+                    or target.arm.single_only != variant.single_only
+                    or variant.isa.startswith("armv7a") and application_mapping(elf).mixed):
+                raise ValueError(f"{name}: unexpected {target.isa} profile or ABI {target.arm}")
+        elif variant.isa.startswith("riscv"):
+            target = executable_target(elf)
+            if target.isa != variant.isa or f"-mabi={variant.abi}" not in target.compiler_flags:
+                raise ValueError(f"{name}: unexpected {target.isa} ABI flags {target.flags:#x}")
+
+
 def run_original(directory: Path, name: str, target: Target) -> tuple[Path, str, bytes]:
     """Build and execute the unmodified audit workload for one target."""
     qemu = f"qemu-{target.qemu}"
-    runner = os.environ.get(name.upper() + "_QEMU") or shutil.which(qemu + "-static") or shutil.which(qemu)
+    runner = (os.environ.get(name.upper() + "_QEMU") or os.environ.get(TARGETS[name].isa.upper() + "_QEMU")
+              or shutil.which(qemu + "-static") or shutil.which(qemu))
     if not runner:
         raise RuntimeError(f"Missing {qemu}")
     original, size = build(directory, target)
+    verify_abi(original, name)
     output = subprocess.check_output([runner, original], timeout=15)
     if len(output) != size:
         raise RuntimeError(f"{name}: {runner} returned {len(output)} bytes, expected {size}")
+    if target.cpu or target.triple.startswith("riscv"):
+        _check_float_results(output)
     return original, runner, output

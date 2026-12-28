@@ -33,17 +33,17 @@
 
 ## 4. Complete end-to-end and ABI coverage
 
-- [ ] Add pinned [PCRE2 workloads](test/e2e/README.md) for PPC32, PPC64 BE
+- [x] Add pinned [PCRE2 workloads](test/e2e/README.md#powerpc-pcre2) for PPC32, PPC64 BE
   and PPC64 LE. Cover the supported PPC64 ELFv1 and ELFv2 configurations.
   Export `pcre2test` and `pcre2grep` with Ghidra, run the upstream suite and
   grep corpus before and after compaction under QEMU, check the receipts
   and record [compactness minima](test/e2e/README.md#compactness-minima).
   Keep the graph workloads as focused outlining checks.
-- [ ] Extend the [ARM firmware matrix](test/e2e/arm_pcre2.py) to cover the
+- [x] Extend the [ARM firmware matrix](test/e2e/arm_pcre2.py) to cover the
   missing supported soft, softfp and hard-float configurations on M4/M4F,
   M7, M33 and ARMv7-A in ARM, Thumb and mixed states. Verify the linked ABI
   and instruction states for each build.
-- [ ] Extend the [CPU outlining audit](test/e2e/outline_audit.md) to cover
+- [x] Extend the [CPU outlining audit](test/e2e/outline_audit.md) to cover
   missing ABI variants, including big-endian PPC64 ELFv1. Run
   `make -C test e2e-outline-audit` across the registry.
 
@@ -69,5 +69,5 @@ or rejected in-scope forms.
 - [x] **ARMv7-A** — Audit A32 and Thumb separately, including interworking.
 - [x] **AArch64** — Reconcile the assembled A64 families and individual
   cases with the complete in-scope manual index.
-- [x] **PowerPC** — Map the assembler corpus to the supported manual entries
-  and check each applicable word size and byte order.
+- [x] **PowerPC** — Cover [Power ISA v3.1C Appendix H](test/isa/manual/README.md#powerpc)
+  across both PPC64 ABIs, both byte orders and the native PPC32 profile.

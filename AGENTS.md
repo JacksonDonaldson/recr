@@ -81,7 +81,7 @@ Run the listed end-to-end targets with `make -C test <target>`.
 | ARMv7-A little-endian non-PIE ELF and raw | ARM and Thumb share reference scans and free space. Outlining stays within each state. | Simultaneous ARM and Thumb hooks with interworking. A32 `R_ARM_CALL` accepts BL and immediate BLX. Verify each function using ELF mapping symbols, Ghidra TMode ranges or raw function states. | `e2e-recr-arm`, `e2e-arm-pcre2` |
 | Little-endian AArch64 LP64 ELF and raw | Function removal and X30-safe A64 outlining, optional CUDA or Vulkan | A64 B hooks require contiguous extension sections. Direct branches and returns can be relocated. GNU branch protection properties and context-dependent entry instructions are rejected. | `e2e-aarch64`, `e2e-recr ARCH=aarch64` |
 | MIPS32 O32 and MIPS64 N64, both byte orders, static non-PIC ELF and raw | Classic integer, floating-point, privileged and coprocessor decoding, function removal and link-safe outlining with indivisible delay slots, optional Vulkan | Eight-byte J and NOP hooks, contiguous sections, direct transfers within the PC + 4 region. | `e2e-mips-pcre2`, `e2e-recr-mips-pcre2`, `e2e-mips`, `e2e-recr-mips` |
-| Big-endian PPC32 and either byte order PPC64, static non-PIE ELF and raw | Function removal and LR-safe outlining around fixed calls and synchronization barriers, optional Vulkan. Load-reserve instructions with either hint exclude the function from outlining. ELFv2 supports verified eight-byte TOC setup. Big-endian ELFv1 descriptors preserve code. | System V PPC32 and ELFv2 PPC64. Four-byte B hooks, contiguous extension sections, no new TOC. | `e2e-powerpc`, `e2e-recr-powerpc` |
+| Big-endian PPC32 and either byte order PPC64, static non-PIE ELF and raw | Function removal and LR-safe outlining around fixed calls and synchronization barriers, optional Vulkan. Load-reserve instructions with either hint exclude the function from outlining. ELFv2 supports verified eight-byte TOC setup. Big-endian ELFv1 descriptors preserve code. | System V PPC32 and ELFv2 PPC64. Four-byte B hooks, contiguous extension sections, no new TOC. | `e2e-powerpc-pcre2`, `e2e-powerpc`, `e2e-recr-powerpc` |
 | AMD64 PE32+ EXE and DLL | Function removal outside protected loader and unwind ranges. Pointer scans recognize absolute addresses and 32-bit RVAs. | Unsigned native images, including classic CFG and leaf IAT thunks. COFF sections and replacement tables require contiguous space. CFG extensions use Windows-targeted Clang. | `e2e-recr-pe`, `e2e-recr-pe-cfg` |
 
 - Codezip checks the selected decoder, including `--isa`, against the ELF
@@ -165,7 +165,11 @@ Run the listed end-to-end targets with `make -C test <target>`.
   non-root typedefs over Ghidra scalar names while preserving compiler and
   Windows ABI types. A function datatype can supply a missing import signature.
 - The [manual instruction inventories](test/isa/manual/README.md) cover both
-  x86 modes, RV32 and RV64, Cortex-M, ARMv7-A, A64 and classic PowerPC.
+  x86 modes, RV32 and RV64, Cortex-M, ARMv7-A, A64 and Power ISA v3.1C.
+  Both PPC64 byte orders decode the full Appendix H inventory. PPC32
+  uses the native-width profile. Relocation preserves ADDPCIS and
+  PC-relative prefixed targets. Eight-byte instructions cannot straddle
+  a 64-byte boundary. Hooks and compaction protect separate suffix entries.
   [Local Ghidra additions](other_peoples_bugs.md) cover IA-32 VEX FMA,
   CLFLUSHOPT and 64-bit-index gathers and scatters, plus RISC-V FENCE.TSO
   and HFENCE. The x86 specifications also correct MPX, prefetch, VERR,
@@ -205,7 +209,9 @@ Run the listed end-to-end targets with `make -C test <target>`.
 - MIPS reference scans follow SLL address calculations in both byte orders
   and sign-extend the 32-bit result on MIPS64. The scan retains the original
   base across in-place SLL and index additions or ORs, up to 4,096 values.
-- PPC64 reference scans follow `addis r2,r12,imm` using both the tracked
+- PowerPC reference scans track ADDPCIS, PADDI and prefixed displacement
+  loads and stores. PADDI and PNOP retain both paths through the suffix,
+  up to 4,096 merged addresses per register. PPC64 reference scans follow `addis r2,r12,imm` using both the tracked
   values of r12 and the possible ELFv2 global entry address.
 - The shared outliner tries profitable contiguous subsets of failed
   matches after assigning blocks to successful full matches. It scores
@@ -225,7 +231,8 @@ Run the listed end-to-end targets with `make -C test <target>`.
   x86 and RISC-V check for references into candidate endings. RISC-V
   emits C.J only when the matched ending contains compressed code.
 - `e2e-outline-audit` measures CPU outlining by function family on all
-  registered ISAs. It needs Zig and QEMU user mode. Use `ARCH=ppc32`
+  registered ISAs, including ARM and RISC-V float ABIs and PPC64 ELFv1.
+  It needs Zig, QEMU user mode and GNU PPC64 binutils. Use `ARCH=ppc32`
   to select one target. See [the audit guide](test/e2e/outline_audit.md).
 - The outlining audit and codezip end-to-end targets check
   [compactness minima](test/e2e/README.md#compactness-minima) per input build.
@@ -233,7 +240,9 @@ Run the listed end-to-end targets with `make -C test <target>`.
   raise the minimum for every verified increase. Run the affected target
   with `RAISE_MINIMA=1` and review the changes to `test/e2e/compactness.json`.
 - `e2e-arm-pcre2` runs the PCRE2 firmware and recr workloads on Cortex-M3,
-  M4, M4F, M7, M33 and ARMv7-A in ARM, Thumb and mixed states. It needs
+  M4/M4F, M7, M33 and ARMv7-A in ARM, Thumb and mixed states. The 21
+  builds cover soft, softfp and hard float where supported, including
+  single- and double-precision M7. The target needs
   newlib, arm-none-eabi GCC, Unicorn 2 and Ghidra. See the
   [ARM PCRE2 targets](test/e2e/README.md#arm-pcre2-firmware).
 - The [Zephyr shell trials](usability_testing/README.md#build-the-other-arm-variants)
@@ -359,10 +368,16 @@ compaction and `make -C test e2e-recr-mips-pcre2 VULKAN=1` for the matcher
 hooks. The separate `e2e-mips` and `e2e-recr-mips` graph tests check shared
 outline calls and a hook from a headless Ghidra export.
 
-PowerPC tests need Zig, QEMU user mode for ppc, ppc64 and ppc64le, and
-`powerpc64-linux-gnu-as` and `powerpc64-linux-gnu-ld` for ELFv1. Run
+PowerPC tests need Zig and QEMU user mode for ppc, ppc64 and ppc64le.
+The PPC64 dispatch test uses QEMU's `power10` CPU. The manual inventory
+needs `powerpc64-linux-gnu-as` with Power10 support. ELFv1 also uses
+`powerpc64-linux-gnu-ld`. Run
 `make -C test e2e-powerpc` to execute the graph workload on all three targets.
-Add `VULKAN=1` to either PowerPC target to require Vulkan scans.
+Run `make -C test e2e-powerpc-pcre2` for all four PCRE2 builds. The ELFv1
+build uses `PPC64_ELFV1_CC` with static glibc. The runner decodes all
+exported function ranges, including split functions and runtime code,
+then selects complete PCRE2 functions for compaction using DWARF extents.
+Add `VULKAN=1` to require Vulkan scans.
 
 Build and run the sample ELF:
 

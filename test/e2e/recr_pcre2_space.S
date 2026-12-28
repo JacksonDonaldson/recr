@@ -29,9 +29,9 @@
     .size \name, . - \name
 .endm
 
-#if defined(RECR_A32)
+#if defined(RECR_SEPARATE_SPARES)
 /* Keep spares in separate gaps between potential MOVW address references.
-   The mixed build assembles these functions in Thumb state. */
+   The Thumb and mixed builds assemble these functions in Thumb state. */
 #ifdef __thumb__
 #define WORDS(n) ((n) / 2 - 1)
 #else
@@ -57,7 +57,12 @@ spare recr_pcre2_spare_code, .text.recr_pcre2_spare, ax, 768
 
 /* Leave room for placement even when conservative scans retain a spare. */
 .section .recr_storage,"awx",%progbits
+#if defined(__ARM_ARCH_PROFILE) && __ARM_ARCH_PROFILE == 'M'
+/* Thumb MOVT scans can retain all three spares at the lower offsets. */
+.org 0x600
+#else
 .space 272, 0
+#endif
 spare recr_pcre2_spare_data_a, .recr_storage, awx, 89
 .space 19, 0
 spare recr_pcre2_spare_data_b, .recr_storage, awx, 113

@@ -260,7 +260,7 @@ def test_control_flow_and_call_state(isa, tmp_path):
     0x7C6429AC,  # stdcx. without the required record bit
 ])
 def test_invalid_indexed_transfer_low_bit(word: int) -> None:
-    # Capstone can reject these before the backend sees them.
+    # Check the structural rule independently of the opcode mask.
     with pytest.raises(ValueError, match="invalid PowerPC indexed transfer"):
         classify(word, wide=True)
 

@@ -12,7 +12,7 @@ actually notice a corrupted rewrite.
 make -C test e2e
 ```
 
-The x86-32, RISC-V, MIPS and AArch64 targets cross-compile the same fixture and run the
+The x86-32, RISC-V, MIPS, PowerPC and AArch64 targets cross-compile the same fixture and run the
 original and codezipped executables under QEMU. AArch64 uses static musl via
 Zig by default and accepts `ZIG`, `AARCH64_CC`, and `AARCH64_QEMU` overrides.
 The AArch64 target also builds a small ELF without unwind metadata, verifies
@@ -33,7 +33,7 @@ make -C test e2e-aarch64
 [compactness.json](compactness.json) records the minimum verified savings in
 bytes per target, workload and input build. The codezip runners check each
 binary's freed ranges independently, including the ARM firmware and
-PowerPC graph workloads. The outlining audit checks each ISA's net savings
+PowerPC graph workloads. The outlining audit checks each ABI build's net savings
 after charging for shared bodies. A gain in one binary cannot offset a loss
 in another.
 
@@ -108,6 +108,46 @@ shared body, their delay slots and the graph results under QEMU.
 XML export and verifies two calls to the original. Recr can grow the
 ELF when Ghidra omits spare space. Add `VULKAN=1` to require Vulkan.
 
+## PowerPC PCRE2
+
+Run `make -C test e2e-powerpc-pcre2` to build and compact the pinned PCRE2
+release for all four targets. Add `VULKAN=1` to require Vulkan scans.
+
+| Make target | Linked ABI | Default compiler and libc | QEMU |
+| --- | --- | --- | --- |
+| `e2e-ppc32` | Big-endian PPC32 System V | Zig, musl | ppc |
+| `e2e-ppc64` | Big-endian PPC64 ELFv2 | Zig, musl | ppc64 |
+| `e2e-ppc64le` | Little-endian PPC64 ELFv2 | Zig, musl | ppc64le |
+| `e2e-ppc64-elfv1` | Big-endian PPC64 ELFv1 | GCC, glibc | ppc64 |
+
+The runner verifies the static executable, byte order, ABI flags and
+descriptor section before running the upstream suite. The compiler and
+emulator overrides below also apply here. For ELFv1 set `PPC64_ELFV1_CC`
+and optionally `PPC64_ELFV1_QEMU` (defaults to the PPC64 emulator). See
+[tool setup](../setup.md). The GNU builds use libtool's `-all-static`.
+The ELFv1 grep corpus uses the C locale because static glibc cannot load
+the host locale archive. The upstream tests retain their locale selection.
+
+The runner saves full Ghidra XML for both executables. It decodes all
+parsed function ranges, including split functions and the static runtime.
+A rejected instruction or a range ending mid-instruction fails the run.
+The per-binary `decoded_instructions` count includes each address once.
+
+Ghidra can split functions at interior labels and assign unreachable code
+to a function. For compaction, a [second XML file](powerpc_pcre2.py) selects
+single ranges from PCRE2 compilation units whose starts and ends agree
+with DWARF. It joins an eight-byte ELFv2 global entry to the local body
+when the symbol records that offset and accounts for LLVM's trailing
+12 zero traceback bytes. Selection must include the complete
+`pcre2_match_8` in each binary. Every selected function goes through the
+normal codezip CLI. The full images run under QEMU before and after
+compaction, including both plain and UTF grep patterns. Each binary must
+reclaim space, pass receipt validation and meet its own minimum.
+
+See `test/build/e2e/<arch>/results/summary.json` for the full export and
+compaction function counts. The ELFv1 directory is `ppc64_elfv1`.
+The graph checks below exercise outlining separately.
+
 ## PowerPC shortest paths
 
 `make -C test e2e-powerpc` builds a freestanding graph workload with Zig
@@ -155,7 +195,7 @@ make -C test e2e-recr ARCH=armv7a_mixed
 ```
 
 The target builds the pinned release's upstream `pcre2test` for x86-32, x86-64,
-RV32, RV64, AArch64 and the eight [ARM firmware configurations](#arm-pcre2-firmware).
+RV32, RV64, AArch64 and the 21 [ARM firmware configurations](#arm-pcre2-firmware).
 Select a MIPS target with `ARCH` or run `e2e-recr-mips-pcre2` for all four MIPS variants.
 It runs natively on x86-64, under QEMU user mode on x86-32, RISC-V, MIPS and AArch64,
 and under Unicorn with newlib stdin/stdout adapters on 32-bit ARM.
@@ -295,20 +335,27 @@ Run `make -C test e2e-arm-pcre2` for both workloads across the full table.
 To select one configuration, use its codezip target or pass its name to
 `make -C test e2e-recr ARCH=armv7a_mixed`.
 
-| Codezip target | recr ARCH | Instruction state | Float ABI |
-| --- | --- | --- | --- |
-| `e2e-cortex-m3` | `cortex_m3` | Thumb | soft |
-| `e2e-cortex-m4` | `cortex_m4` | Thumb | soft |
-| `e2e-cortex-m4f` | `cortex_m4f` | Thumb | hard, FPv4 single |
-| `e2e-cortex-m7` | `cortex_m7` | Thumb | hard, FPv5 double |
-| `e2e-cortex-m33` | `cortex_m33` | Thumb | hard, FPv5 single |
-| `e2e-armv7a` | `armv7a` | ARM | soft |
-| `e2e-armv7a-thumb` | `armv7a_thumb` | Thumb | soft |
-| `e2e-armv7a-mixed` | `armv7a_mixed` | ARM and Thumb | soft |
+The table gives the `ARCH` names. For a codezip target, prefix the name
+with `e2e-` and replace underscores with hyphens. For example, run
+`make -C test e2e-cortex-m7-sp-softfp`.
 
-Both runners check the linked ELF profile, float ABI and matcher states.
-The ARM-only build selects ARM-state newlib and libgcc via GCC's ARMv4T
-multilib search paths. The mixed build compiles `pcre2_match.c` in ARM
+| Processor and instruction state | Soft | Softfp | Hard |
+| --- | --- | --- | --- |
+| Cortex-M3 Thumb | `cortex_m3` | — | — |
+| Cortex-M4/M4F Thumb, FPv4 single | `cortex_m4` | `cortex_m4f_softfp` | `cortex_m4f` |
+| Cortex-M7 Thumb, FPv5 double | `cortex_m7_soft` | `cortex_m7_softfp` | `cortex_m7` |
+| Cortex-M7 Thumb, FPv5 single | — | `cortex_m7_sp_softfp` | `cortex_m7_sp_hard` |
+| Cortex-M33 Thumb, FPv5 single | `cortex_m33_soft` | `cortex_m33_softfp` | `cortex_m33` |
+| ARMv7-A ARM | `armv7a` | `armv7a_softfp` | `armv7a_hard` |
+| ARMv7-A Thumb | `armv7a_thumb` | `armv7a_thumb_softfp` | `armv7a_thumb_hard` |
+| ARMv7-A mixed | `armv7a_mixed` | `armv7a_mixed_softfp` | `armv7a_mixed_hard` |
+
+Both runners check the linked ELF profile, float ABI, FPU, entry and
+matcher states. Soft M7 and M4 have the same ARMv7E-M ELF attributes.
+The M7 build selects Cortex-M7 in GCC and Unicorn. The ARMv7-A floating
+point configurations use VFPv3-D16. ARM-only builds link ARM-state newlib
+and libgcc from the ARMv4T (soft) or ARMv5TE+FP (softfp and hard)
+multilibs. The mixed build compiles `pcre2_match.c` in ARM
 state and the DFA matcher and harness in Thumb. Both matchers run before
 and after rewriting. The raw mixed manifest records each function's state.
 For ARMv7-A firmware the runner rejoins two one-byte Ghidra aliases only

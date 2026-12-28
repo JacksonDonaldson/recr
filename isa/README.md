@@ -7,6 +7,29 @@ Read the rewriting constraints in [AGENTS.md](../AGENTS.md) and the normative
 See the backend instruction inventories and rewriting limits.
 [x86-32](x86_32.md), [Cortex-M and ARMv7-A](cortex_m3/README.md), [AArch64](aarch64/README.md), [MIPS](mips/README.md), and [PowerPC](powerpc/README.md).
 
+## Required instruction coverage
+
+**Every ISA implementation must decode the full instruction set and
+relocate every instruction that can safely move. Subset-only implementations
+are prohibited.** This applies to new backends and extensions to existing
+backends. Complete decoding and relocation together.
+
+Use the full architecture reference for each target revision and mode.
+Include the extension and system manuals needed to complete the inventory.
+An application programming guide, a compiler's output, a decoder library
+or a passing workload cannot define the instruction set. Document which
+forms the architecture excludes from each target and cite the relevant
+manual sections. Tool limitations and missing implementations are coverage
+gaps. Report them by name and keep the implementation open until resolved.
+
+Decoding, relocation and outlining are separate decisions. Decode a valid
+instruction even when it must execute in place. Implement relocation when
+the instruction can move, even when it cannot enter a shared body or a
+hook trampoline. Apply each restriction to the narrowest affected operand,
+destination or execution context. Never use `context_dependent` to defer
+relocation work. A family-wide restriction requires a reason that applies
+to every form and operand in that family.
+
 ## Decoder implementation
 
 ### Every ISA
@@ -14,31 +37,19 @@ See the backend instruction inventories and rewriting limits.
 - Ship every new ISA with test coverage comparable to x86-64 in breadth and
   depth. Use `test/isa/test_intel_manual.py`, `test/isa/test_malformed.py`,
   and the x86-64 state and relocation tests as the baseline. Include a
-  corpus spanning the supported instruction forms, exact expected state
+  corpus spanning all applicable instruction forms, exact expected state
   effects across the corpus, control-flow checks, systematic rejection of
   malformed and truncated encodings, and relocation checks against an
   independent assembler where available. Judge parity by the instruction
   forms and behaviors exercised, regardless of how pytest groups the cases.
-- Implement and test every instruction form in the requested ISA scope.
-  Complete the [manual coverage audit](#manual-coverage-audit) before
-  shipping a new backend.
+- Complete the [manual coverage audit](#manual-coverage-audit) for both
+  decoding and relocation before shipping a backend or adding a family.
 - Canonicalize registers at the parser/IR boundary according to `ir.md`.
   Keep a corpus-wide state-effect golden and hand-check representative cases.
   Derive expectations from independent tools or hand-computed cases.
 - Test invalid operand combinations across encoding families and truncation at
   every byte boundary. Account for any shorter encoding that is itself a valid
   instruction.
-- Test relocation across the instruction corpus. Move each relocatable
-  position-independent case to a different address. Check that `can_encode`
-  accepts the move, the bytes, length, and state effects stay the same, and
-  any fallthrough follows the relocated instruction. Exercise address
-  alignments that affect relocation. For cases that require their original
-  address or execution context, check that `can_encode` returns `False` and
-  `relocate_instruction` rejects the move.
-- For each supported PC-relative relocation form, verify that the relocated
-  encoding preserves instruction length and the absolute branch or operand
-  target. Check the encoding boundaries against an independent assembler
-  where available and verify rejection just outside the encodable range.
 - Validate external fixtures before declaring an upstream bug. Record the tool,
   version, exact bytes, and evidence in `other_peoples_bugs.md`, and keep the
   test strict `xfail` until the external cause is fixed.
@@ -49,31 +60,59 @@ See the backend instruction inventories and rewriting limits.
 
 ### Manual coverage audit
 
-1. Before implementing the decoder, identify the requested ISA revisions,
-   modes and extensions. Cite the authoritative instruction manuals and
-   editions. Build a checked-in inventory from their instruction indexes
-   and encoding tables, independently of the decoder, assembler and
-   instructions observed in pcre2.
+1. Identify the ISA revisions, modes and extensions. Cite the authoritative
+   instruction manuals and editions. Build a checked-in inventory from their
+   instruction indexes and encoding tables, independently of the decoder,
+   assembler and instructions observed in pcre2.
 2. Map each manual entry to its concrete forms and applicable targets.
    Expand grouped formats, condition codes and operand variants. Include
-   privileged, system, floating-point and coprocessor instructions within
-   scope. Record aliases and explain any exclusions by reference to the
-   requested scope.
+   privileged, system, floating-point, vector, coprocessor and multiword
+   instructions. Record aliases. Split cases where operand values change
+   state effects, control flow or relocation eligibility.
 3. Test at least one independently verified encoding of every form on each
    applicable word size, ABI and byte order. If the default assembler lacks
    a mnemonic, use another assembler or pin bytes verified against the
-   manual. Check full and flow-only decoding, state effects and relocation
-   behavior. Instructions that must stay fixed still need a successful
-   decode and a test that rejects moving them.
-4. Make the suite fail if a manual entry lacks a case or an in-scope form
-   fails to decode. Check the inventory against the manual entry and form
-   totals per target. Report missing and rejected forms by name. A skip,
-   expected failure or rejection test cannot satisfy positive coverage.
+   manual. Check full and flow-only decoding, state effects and
+   [relocation](#relocation). Record an independent expectation for each
+   form. Identify unchanged encodings, encodings that require fixups and
+   instructions that require their original context. Give a concrete
+   architectural or rewriting constraint for each fixed case.
+4. Check manual entry and form totals per target. Fail on missing cases,
+   rejected valid encodings, missing relocation expectations and unexpected
+   refusals to move. Report the affected forms by name. A skip, expected
+   failure, same-address round trip or rejection test cannot satisfy a
+   required positive move.
 
 See the [MIPS inventory](../test/isa/mips_manual.txt) and its
 [decoder tests](../test/isa/test_mips_manual.py) for an example.
 The [remaining manual inventories](../test/isa/manual/README.md) list
 editions, scope, entry totals, concrete forms and the tests for each target.
+
+### Relocation
+
+- Test an actual move for every movable case. Check `can_encode` before
+  relocating. Verify `required_length`, decode the result at its new PC
+  and compare state effects, targets and fallthrough. Position-independent
+  instructions must retain their bytes. Preserve instruction width and
+  reject changes that would violate the layout contract.
+- Implement fixups for every movable PC-relative branch, address calculation
+  and memory operand. Preserve the absolute target using the architectural PC
+  base, scale, signed range, address width and byte order. Check both
+  displacement limits against independent encodings and reject the nearest
+  unencodable values. Exercise legal and illegal alignments, split fields,
+  multiword fetch boundaries and address wrapping where applicable.
+- For a genuinely fixed instruction, verify successful decoding and encoding
+  at its original address. Verify that `can_encode` returns `False` and
+  `required_length` and `relocate_instruction` reject an unsafe move. Include
+  the nearest movable operand or context when one exists.
+- Carry placement constraints through to the outliner and hook planner.
+  Exercise valid interior placements when both ends of a range fail.
+  Protect independent entries into multiword instructions and code bytes
+  accessed as data. Run representative rewritten code under emulation or
+  on hardware and verify that an impossible placement leaves outputs intact.
+
+The [Power ISA inventory tests](../test/isa/test_powerpc_manual_31.py)
+exercise these distinctions across word sizes, byte orders and ABIs.
 
 ### x86-64
 
@@ -153,6 +192,8 @@ once the backend implements the following behavior.
   length and validate displacement and alignment when `set_instruction_target`
   patches it. The optional `outline_call_target_bounds` and
   `outline_call_target_intervals` hooks can narrow the placement search.
+  Override `outline_body_starts` when instruction alignment or fetch
+  boundaries can rule out both ends of a usable range.
 - Use `is_outlinable` to admit only safe straight-line instructions and
   `can_reorder_across` to mark architecture-specific barriers. Check the
   call's effects on the reordered window and its control-flow paths in

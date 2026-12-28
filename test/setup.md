@@ -19,8 +19,9 @@ a writable home directory. Review pending offline updates before installing
 packages on Fedora. DNF can invalidate a queued update.
 
 In each new Bash session, run `source .venv/test-env`. This activates the
-checkout's Python environment and selects the JDK, Ghidra, and matching RV64
-compiler and sysroot. Activating only `.venv/bin/activate` misses these settings.
+checkout's Python environment and selects the JDK, Ghidra, the RV64 compiler
+and sysroot, and the PPC64 ELFv1 compiler. Activating only
+`.venv/bin/activate` misses these settings.
 The installer leaves shell startup files alone. Rerun it to update the environment
 after dependency changes.
 
@@ -28,10 +29,10 @@ Run `./install.sh --check` on the host to repeat the checks without installing
 packages or fetching test inputs. It verifies Python dependencies and JDK 25,
 links native and cross-target probes, and checks MinGW and Windows Clang with
 Control Flow Guard. It builds the original outlining workload with Zig and
-checks its output length under QEMU for each registered ISA. A separate RV64
-program checks the Linux loader and libc with the configured sysroot. Ghidra
-must export a native ELF whose XML the parser can read as x86-64 with a
-`main` function.
+checks its output under QEMU for each audited ABI. Separate probes check
+the RV64 Linux loader and libc with the configured sysroot and static
+glibc for big-endian PPC64 ELFv1. Ghidra must export a native ELF whose
+XML the parser can read as x86-64 with a `main` function.
 
 The check runs `wine --version` and `podman unshare true`. Running Windows
 executables and starting containers remain part of the end-to-end and smoke
@@ -46,7 +47,7 @@ tests, respectively.
 | Headless exports | [Ghidra 12.2](https://github.com/NationalSecurityAgency/ghidra/releases/tag/Ghidra_12.2_build) and a full JDK 25, including `javac`. |
 | RV32 and RV64 | RISC-V GNU binutils for both XLENs, cross GCC, an RV64 glibc sysroot with development files and loader, and Zig for the static RV32 musl workload. |
 | Cortex-M and ARMv7-A | `arm-none-eabi` GCC, assembler, linker, objdump and newlib with `nosys.specs`. The [PCRE2 firmware workloads](e2e/README.md#arm-pcre2-firmware) use Unicorn 2 and require ARM-state and Thumb multilibs. |
-| AArch64, MIPS and PowerPC | Zig with cross-target support. Set `MIPS_AS=mips64-linux-gnu-as` for the full MIPS manual assembler cross-check. PowerPC ELFv1 also uses `powerpc64-linux-gnu-as` and `powerpc64-linux-gnu-ld`. |
+| AArch64, MIPS and PowerPC | Zig with cross-target support. Set `MIPS_AS=mips64-linux-gnu-as` for the full MIPS manual assembler cross-check. The Power ISA inventory uses `powerpc64-linux-gnu-as` with Power10 support. The PPC64 dispatch test needs QEMU with `-cpu power10`. ELFv1 also uses `powerpc64-linux-gnu-ld`. The ELFv1 PCRE2 workload needs a cross GCC with static glibc. |
 | Cross-execution and outlining audit | QEMU user mode for i386, x86_64, arm, aarch64, riscv32, riscv64, mips, mipsel, mips64, mips64el, ppc, ppc64 and ppc64le. The runners accept either `qemu-<cpu>-static` or `qemu-<cpu>`. |
 | PCRE2 end-to-end tests and audits | Git, Autoconf, Automake, Libtool, Perl, pkg-config and CMake. The first build fetches the pinned upstream source. |
 | Windows PE end-to-end tests | MinGW-w64 GCC and binutils for x86-64, Wine with 64-bit support, and Windows-targeted Clang for Control Flow Guard. |
@@ -66,6 +67,11 @@ tests, respectively.
   under `~/opt`. Debian and Ubuntu use the packaged cross GCC and
   `/usr/riscv64-linux-gnu`. Override `RISCV64_CC` and `RISCV64_SYSROOT` together
   after sourcing the environment to use another SDK.
+- For [PowerPC PCRE2](e2e/README.md#powerpc-pcre2), the installer uses
+  `PPC64_ELFV1_CC` when set. By default it tries a static libc link with
+  `powerpc64-linux-gnu-gcc`. If that fails, it installs the pinned Bootlin
+  powerpc64-power8 glibc SDK under `~/opt`. The freestanding ELFv1 audit
+  uses Zig to emit assembly and GNU binutils to assemble and link it.
 - The installer puts `zig` in `.venv/bin`. If the distribution NASM is too old,
   it builds NASM 3.02 there. NASM 2.16.01 emits an incorrect PTWRITE encoding.
   The Ghidra, SDK and NASM downloads are checked against pinned SHA-256 hashes.
@@ -74,6 +80,7 @@ tests, respectively.
 
 ```sh
 make -C test e2e-outline-audit
+make -C test e2e-powerpc-pcre2
 make -C test e2e
 make -C test e2e-mutation
 make -C test e2e-recr
@@ -123,6 +130,7 @@ recr requires neither Ghidra nor Java.
 ### Locale differences
 
 PCRE2's upstream `RunTest` selects its French locale case using `locale -a`
-on the host. The x86-32, RV32 and AArch64 musl builds skip that case because
-musl classifies accented bytes differently from the single-byte French locale
-the case expects. The glibc builds run it when the locale is available.
+on the host. The x86-32, RV32, AArch64, MIPS and PowerPC musl builds skip
+that case because musl classifies accented bytes differently from the
+single-byte French locale the case expects. The glibc builds run it when
+the locale is available.

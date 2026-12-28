@@ -143,6 +143,7 @@ ISA contract:
         function make_outline_skip(function, address, resume) -> Instruction | None
         function outline_call_target_bounds(first, last) -> (min, max) | None
         function outline_call_target_intervals(first, last) -> tuple[(min, max), ...] | None
+        function outline_body_starts(instructions, first, last, bounds) -> Iterator[int]
         function jump_displacement_range() -> JumpRange
         function make_return_instruction() -> Instruction
         function make_return_for_call(call) -> Instruction
@@ -230,6 +231,12 @@ ISA contract:
         inclusive intervals for wrapped address spaces, or None when the ISA
         has no bound. The intervals may include unencodable addresses. They
         only rule out placements and every chosen encoding is still validated.
+
+        outline_body_starts suggests addresses within one free range and
+        the inclusive call bounds. The default uses the endpoints. PowerPC
+        tries each four-byte position in a 64-byte block when a shared body
+        includes prefixes. The outliner checks every instruction at its
+        actual address before accepting a placement.
 
         jump_displacement_range describes the recompiler's direct entry,
         return, and fragment jumps without address wrapping. Placement uses
@@ -462,9 +469,14 @@ ISA contract:
 
         On PowerPC, r0-r31, lr, ctr, xer and pc use the native width.
         A zero RA field in base-or-zero operands omits the base read.
-        All condition fields alias cr. PPC64 scalar floating registers
-        alias the low-numbered 128-bit VSX registers. Reservation state
-        and floating-point status are tracked separately.
+        All condition fields alias cr. Scalar floating registers alias the
+        low 32 VSX registers, named vs0-vs31 on PPC64 and f0-f31 on PPC32.
+        Vector registers alias vs32-vs63. Each accumulator aliases four
+        consecutive low VSX registers. Reservation, vector status and
+        floating-point status are tracked separately. BCTAR uses TAR.
+        Prefixed instructions contain two words in target byte order,
+        with a single eight-byte extent and fallthrough at PC + 8.
+        ADDPCIS and PC-relative prefixed address forms use PC_RELATIVE.
 
         On AArch64, W registers alias X registers, WSP aliases SP, and
         scalar and lane views of SIMD registers alias the full 128-bit V
@@ -508,6 +520,12 @@ ISA contract:
             PowerPC B and BC use the current instruction address or a
             sign-extended absolute target and retain their four-byte width.
             Original link branches stay fixed because LR can supply data.
+            ADDPCIS uses PC + 4 and a signed 16-bit immediate shifted left
+            by 16. A move must preserve the low 16 bits of the PC. Prefixed
+            instructions retain both words at a four-byte-aligned address
+            within one 64-byte block. PC-relative PADDI, loads and stores
+            use the prefix address and a signed 34-bit byte displacement.
+            Re-encoding preserves the native-width data address.
             AArch64 branches, ADR, and literal loads use the current
             instruction address. ADRP uses its 4 KiB page address. All
             relocated AArch64 instructions retain their 4-byte width.

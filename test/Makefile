@@ -62,7 +62,10 @@ e2e-riscv:
 e2e-riscv32:
 	$(CURDIR)/e2e/run_e2e.py --arch riscv32 $(COMPACTNESS_FLAGS)
 
-ARM_PCRE2_ARCHES := cortex_m3 cortex_m4 cortex_m4f cortex_m7 cortex_m33 armv7a armv7a_thumb armv7a_mixed
+ARM_PCRE2_ARCHES := cortex_m3 cortex_m4 cortex_m4f_softfp cortex_m4f \
+	cortex_m7_soft cortex_m7_softfp cortex_m7 cortex_m7_sp_softfp cortex_m7_sp_hard \
+	cortex_m33_soft cortex_m33_softfp cortex_m33 \
+	$(foreach state,armv7a armv7a_thumb armv7a_mixed,$(state) $(state)_softfp $(state)_hard)
 ARM_PCRE2_TARGETS := $(addprefix e2e-,$(subst _,-,$(ARM_PCRE2_ARCHES)))
 .PHONY: $(ARM_PCRE2_TARGETS) e2e-arm-pcre2
 $(ARM_PCRE2_TARGETS):
@@ -79,12 +82,15 @@ e2e-aarch64:
 
 MIPS_ARCHES := mips32 mips32le mips64 mips64le
 MIPS_PCRE2 := $(addprefix e2e-,$(MIPS_ARCHES))
-.PHONY: e2e-mips e2e-recr-mips e2e-mips-pcre2 e2e-recr-mips-pcre2 $(MIPS_PCRE2)
+POWERPC_PCRE2 := e2e-ppc32 e2e-ppc64 e2e-ppc64le e2e-ppc64-elfv1
+.PHONY: e2e-mips e2e-recr-mips e2e-mips-pcre2 e2e-recr-mips-pcre2 $(MIPS_PCRE2) e2e-powerpc-pcre2 $(POWERPC_PCRE2)
 
 e2e-mips-pcre2: $(MIPS_PCRE2)
 
-$(MIPS_PCRE2):
-	$(PYTHON) $(CURDIR)/e2e/run_e2e.py --arch $(@:e2e-%=%) $(GPU_FLAGS) $(COMPACTNESS_FLAGS)
+e2e-powerpc-pcre2: $(POWERPC_PCRE2)
+
+$(MIPS_PCRE2) $(POWERPC_PCRE2):
+	$(PYTHON) $(CURDIR)/e2e/run_e2e.py --arch $(subst -,_,$(@:e2e-%=%)) $(GPU_FLAGS) $(COMPACTNESS_FLAGS)
 
 e2e-recr-mips-pcre2:
 	$(PYTHON) $(CURDIR)/e2e/run_recr_pcre2.py $(foreach arch,$(MIPS_ARCHES),--arch $(arch)) $(GPU_FLAGS)

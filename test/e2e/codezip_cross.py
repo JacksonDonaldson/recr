@@ -1,4 +1,4 @@
-"""Run the normal codezip CLI on the full MIPS export with optional required Vulkan scans."""
+"""Run the codezip CLI on MIPS and PowerPC exports with optional required Vulkan scans."""
 
 from __future__ import annotations
 

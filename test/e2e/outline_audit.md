@@ -1,22 +1,47 @@
 # CPU outlining audit
 
-Run the complete audit from the project root, or select a registered ISA.
+Run the complete audit from the project root, or select one build.
 
 ```sh
 make -C test e2e-outline-audit
-make -C test e2e-outline-audit ARCH=ppc64le
+make -C test e2e-outline-audit ARCH=ppc64_elfv1
+make -C test e2e-outline-audit ARCH=cortex_m7_sp_hard
 ```
 
 The [runner](audit_outlining.py) uses Zig and QEMU user mode. Set `ZIG`
-or the uppercased ISA name followed by `_QEMU` to override a tool.
+or the uppercased target or ISA name followed by `_QEMU` to override a tool.
 The emulator names are `qemu-i386`, `qemu-x86_64`, `qemu-arm`, `qemu-aarch64`,
 `qemu-riscv32`, `qemu-riscv64`, `qemu-mips`, `qemu-mipsel`, `qemu-mips64`,
 `qemu-mips64el`, `qemu-ppc`, `qemu-ppc64` and `qemu-ppc64le`.
 The runner tries the static variants first. It writes sources, input and
-rewritten ELFs and `results.json` under `test/build/outline-audit/<isa>/`.
+rewritten ELFs and `results.json` under `test/build/outline-audit/<target>/`.
 After verifying the rewritten images, the audit checks the
 [net byte minimum](README.md#compactness-minima) for each target. Use
 `RAISE_MINIMA=1` to record gains for the selected targets.
+
+## ABI coverage
+
+The [target list](outline_corpus.py) includes every registered ISA and
+17 additional ABI configurations. Existing `ARCH` names still work.
+
+- Cortex-M3 runs soft float. Cortex-M4, M7, M33, ARMv7-A ARM and
+  ARMv7-A Thumb use soft float by default. Append `_softfp` or `_hard`
+  for the other float configurations. On M7 these select FPv5 double.
+  Use `_sp_softfp` or `_sp_hard` for FPv5 single. The
+  [firmware checks](README.md#arm-pcre2-firmware) also cover mixed state.
+- `riscv32` and `riscv64` use ILP32D and LP64D. Select the integer or
+  single-float ABI with `riscv32_ilp32`, `riscv32_ilp32f`,
+  `riscv64_lp64` or `riscv64_lp64f`.
+- `ppc64` and `ppc64le` use ELFv2. Big-endian `ppc64_elfv1` uses Zig
+  assembly output and GNU `powerpc64-linux-gnu-as` and
+  `powerpc64-linux-gnu-ld`. The driver calls through function descriptors.
+  The audit lifts the code at each descriptor's first address and checks
+  that the complete `.opd` section is unchanged.
+
+The runner checks each ARM, RISC-V and PowerPC ELF before execution. ARM and
+RISC-V C cases pass an unsigned integer, a float and a double across
+compilation units. The runner independently computes the nine expected
+result words for each input using the arguments' bit patterns.
 
 ## What counts
 
@@ -35,9 +60,8 @@ family then competes for its own 256 bytes of nearby executable space
 so other families cannot consume its placement. The runner exercises
 the shared CPU outliner directly, with interior-reference and PPC64 local
 entry protection. Function removal contributes no space. The audit does
-not exercise CLI format checks, Ghidra, loader or unwind policy, CUDA,
-or every ABI. For example, PPC64 uses ELFv2 and the Cortex-M3 build
-runs Thumb code in QEMU user mode.
+not exercise CLI format checks, Ghidra, loader or unwind policy, or GPU
+backends. Cortex-M images run Thumb code in QEMU user mode.
 
 - **Positive windows** count all sites sharing the complete marked sequence,
   including the retained copy. The denominator includes deliberately difficult cases such
@@ -75,36 +99,36 @@ cases against regression. Extend it as additional families start passing.
 
 ## Results with tail sharing
 
-Zig 0.17.1 built 1,818 measured functions. All 18 rewritten images
-reproduced the original outputs under QEMU.
+Zig 0.17.1 generated 3,732 measured functions. All 35 rewritten
+images reproduced the original outputs under QEMU. Each row shows
+per-image counts. Grouped targets had identical results.
 
-| Target | Full windows | Accepted | Live checked | C rewrites | Net bytes |
+| Targets | Full windows | Accepted | Live checked | C rewrites | Net bytes |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | x86 | 42/42 | 42 | 42/42 | 1/9 | 1,301 |
 | x86_64 | 42/42 | 42 | 42/42 | 9/9 | 1,513 |
-| riscv32 | 87/87 | 87 | 90/90 | 9/9 | 1,976 |
-| riscv64 | 87/87 | 87 | 90/90 | 9/9 | 1,976 |
-| cortex_m3 | 39/39 | 39 | 42/42 | 7/9 | 1,110 |
-| cortex_m4 | 39/39 | 39 | 42/42 | 7/9 | 1,110 |
-| cortex_m7 | 39/39 | 39 | 42/42 | 7/9 | 1,110 |
-| cortex_m33 | 39/39 | 39 | 42/42 | 6/9 | 1,060 |
-| armv7a | 39/39 | 39 | 42/42 | 9/9 | 1,248 |
-| armv7a_thumb | 39/39 | 39 | 42/42 | 8/9 | 1,070 |
+| riscv32, riscv32_ilp32f | 87/87 | 87 | 90/90 | 9/9 | 1,880 |
+| riscv32_ilp32, riscv64 | 87/87 | 87 | 90/90 | 9/9 | 1,916 |
+| riscv64_lp64, riscv64_lp64f | 87/87 | 87 | 90/90 | 9/9 | 1,880 |
+| cortex_m3, cortex_m4, cortex_m4_softfp, cortex_m4_hard | 39/39 | 39 | 42/42 | 7/9 | 1,070 |
+| cortex_m7, cortex_m7_softfp, cortex_m7_sp_softfp | 39/39 | 39 | 42/42 | 7/9 | 1,070 |
+| cortex_m7_hard, cortex_m7_sp_hard | 39/39 | 39 | 42/42 | 9/9 | 1,090 |
+| cortex_m33, cortex_m33_softfp | 39/39 | 39 | 42/42 | 9/9 | 1,066 |
+| cortex_m33_hard | 39/39 | 39 | 42/42 | 6/9 | 1,060 |
+| armv7a, armv7a_softfp, armv7a_hard | 39/39 | 39 | 42/42 | 9/9 | 1,256 |
+| armv7a_thumb, armv7a_thumb_softfp | 39/39 | 39 | 42/42 | 9/9 | 1,066 |
+| armv7a_thumb_hard | 39/39 | 39 | 42/42 | 6/9 | 1,060 |
 | aarch64 | 39/39 | 39 | 42/42 | 9/9 | 1,156 |
-| mips32 | 39/39 | 39 | 42/42 | 9/9 | 1,104 |
-| mips32le | 39/39 | 39 | 42/42 | 9/9 | 1,104 |
-| mips64 | 39/39 | 39 | 42/42 | 9/9 | 1,160 |
-| mips64le | 39/39 | 39 | 42/42 | 9/9 | 1,160 |
+| mips32, mips32le | 39/39 | 39 | 42/42 | 9/9 | 1,104 |
+| mips64, mips64le | 39/39 | 39 | 42/42 | 9/9 | 1,160 |
 | ppc32 | 39/39 | 39 | 42/42 | 6/9 | 1,352 |
-| ppc64 | 39/39 | 39 | 42/42 | 9/9 | 1,428 |
-| ppc64le | 39/39 | 39 | 42/42 | 9/9 | 1,428 |
+| ppc64, ppc64le, ppc64_elfv1 | 39/39 | 39 | 42/42 | 9/9 | 1,428 |
 
-Of 1,803 functions in profitable matches, 1,308 were rewritten using
-564 shared bodies. The outliner retained 337 of those bodies in place.
-Net savings rose from 14,354 to 23,366 bytes. All 804 positive windows
-shared their complete sequence and all 852 live controls passed. The
-compiler scan identified 142 candidates. Of these, 141 were rewritten
-and one x86 function supplied the retained ending for its partner.
+Of 3,710 functions in profitable matches, 2,705 were rewritten using
+1,130 shared bodies. The outliner retained 609 of those bodies in place.
+Net savings totaled 45,308 bytes. All 1,659 positive windows shared
+their complete sequence and all 1,758 live controls passed. The compiler
+scan identified 287 candidates and the outliner rewrote 284 C functions.
 
 ### What changed
 
@@ -114,7 +138,7 @@ return needs a live link. A branch to a retained ending also avoids the
 cost of allocating another copy. The audit charges only the sites that
 actually change and any separately placed code.
 
-The 45 `live_return_*` controls also return `t0` to an unlifted caller.
+On each RISC-V build the 45 `live_return_*` controls also return `t0` to an unlifted caller.
 The other 45 controls read it locally. Both sets read `ra` before a
 possible restore. The audit checks the call destination, the register
 encoded in the shared return, the marked instructions and QEMU output.
@@ -134,7 +158,7 @@ preserves the stack pointer and link register at each access. The
 [stack tests](../optimizers/test_stack_tails.py) also check mismatched
 offsets, reach, encoding failures and competition with a larger subset.
 
-All 18 PPC64 C functions have a local entry eight bytes past a verified
+All 18 PPC64 ELFv2 C functions have a local entry eight bytes past a verified
 TOC setup. The
 [ELFv2 CLI test](../test_recr_powerpc.py) exercises global and local
 calls with distinct TOC values and checks three protected variants.

@@ -68,9 +68,53 @@ def test_bad_archive_is_rejected(tmp_path: Path) -> None:
     assert (tmp_path / "download").read_bytes() == archive.read_bytes()
 
 
+def test_powerpc_compiler_override_and_fallback(tmp_path: Path) -> None:
+    result = _run("""
+        tmp=$1
+        install_bootlin() { echo "$1"; }
+        powerpc64-linux-gnu-gcc() { cat >/dev/null; return "$status"; }
+        status=0
+        PPC64_ELFV1_CC="my-compiler -m64"
+        configure_powerpc
+        echo "$PPC64_ELFV1_CC"
+        unset PPC64_ELFV1_CC
+        configure_powerpc
+        echo "$PPC64_ELFV1_CC"
+        unset PPC64_ELFV1_CC
+        status=1
+        configure_powerpc
+        echo "$PPC64_ELFV1_CC"
+    """, str(tmp_path))
+    assert result.returncode == 0, result.stderr
+    override, system, release, path = result.stdout.splitlines()
+    assert override == "my-compiler -m64"
+    assert system == "powerpc64-linux-gnu-gcc"
+    assert release.startswith("powerpc64-power8--glibc--stable-")
+    assert path.endswith(f"/opt/{release}/bin/powerpc64-linux-gcc")
+
+
+def test_powerpc_sdk_relocates_only_shipped_files(tmp_path: Path) -> None:
+    result = _run("""
+        HOME=$1
+        tmp=$1/tmp
+        release=powerpc64-test--glibc--stable
+        mkdir -p "$HOME/opt" "$tmp" "$HOME/$release/share/buildroot"
+        cd "$HOME"
+        echo './relocate-sdk.sh' > "$release/share/buildroot/sdk-relocs"
+        echo './bin/absent' >> "$release/share/buildroot/sdk-relocs"
+        printf '%s\\n' '#!/bin/sh' 'cat "$(dirname "$0")/share/buildroot/sdk-relocs"' > "$release/relocate-sdk.sh"
+        chmod +x "$release/relocate-sdk.sh"
+        download() { tar -cJf "$3" "$release"; }
+        install_bootlin "$release" unused
+    """, str(tmp_path))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["./relocate-sdk.sh"]
+
+
 def test_check_rejects_empty_qemu_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PPC32_QEMU", "true")
     monkeypatch.setattr(outline_corpus, "build", lambda directory, target: (directory / "original", 12))
+    monkeypatch.setattr(outline_corpus, "verify_abi", lambda *_: None)
     with pytest.raises(RuntimeError, match="ppc32: true returned 0 bytes, expected 12"):
         outline_corpus.run_original(tmp_path, "ppc32", outline_corpus.target_for("ppc32"))
 

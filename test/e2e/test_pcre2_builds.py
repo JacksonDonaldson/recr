@@ -11,6 +11,7 @@ import sys
 import xml.etree.ElementTree as ET
 from types import ModuleType, SimpleNamespace
 
+from elftools.elf.elffile import ELFFile
 import pytest
 
 from arm_pcre2 import PROFILES, arm_compiler, join_thumb_aliases
@@ -24,6 +25,8 @@ import run_recr_pcre2
 from binary.raw import Region
 from recompiler.exports import read_ghidra_exports
 from recompiler.target import X86_64
+from test import powerpc_toolchain
+from test.e2e.powerpc_pcre2 import check_decoding, pcre2_export
 
 
 @pytest.mark.parametrize("backend", ["vulkan", "cuda"])
@@ -116,6 +119,7 @@ def test_recr_cpu_cold_launch(prepared: bool, tmp_path: Path, monkeypatch: pytes
 
 @pytest.mark.parametrize(("arch", "selector"), [
     ("mips32", "~3"), ("mips64le", "~3"),
+    ("ppc32", "~3"), ("ppc64", "~3"), ("ppc64le", "~3"), ("ppc64_elfv1", ""),
     ("x86", "~3"), ("riscv32", "~3"), ("aarch64", "~3"),
     ("x86_64", ""), ("riscv64", ""),
 ])
@@ -159,9 +163,11 @@ def test_pcre2_library_build_flags(
 
     monkeypatch.setattr(runner, "_run", record)
     arm = arch in PROFILES
-    if arch == "armv7a":
+    a32 = arch in {"armv7a", "armv7a_softfp", "armv7a_hard"}
+    if a32:
         def runtime(command: list[str], **kwargs: object) -> str:
-            assert "-march=armv4t" in command and "-marm" in command
+            runtime_arch = "armv4t" if arch == "armv7a" else "armv5te+fp"
+            assert {f"-march={runtime_arch}", "-marm", f"-mfloat-abi={PROFILES[arch].abi}"} <= set(command)
             return "/runtime/" + command[-1].split("=")[1]
 
         monkeypatch.setattr(subprocess, "check_output", runtime)
@@ -179,12 +185,51 @@ def test_pcre2_library_build_flags(
     assert (flag in flags) == arm
     if arm:
         assert set(PROFILES[arch].flags) <= set(flags)
-        assert ("-marm" in flags) == (arch == "armv7a")
+        assert ("-marm" in flags) == a32
         assert ("-mpure-code" in flags) == arch.startswith("cortex_")
-        assert ("-mfloat-abi=hard" in flags) == (arch in {"cortex_m4f", "cortex_m7", "cortex_m33"})
-        assert any(arg.endswith("/arm_mixed.cmake") for arg in commands[0]) == (arch == "armv7a_mixed")
-        assert ("-L/runtime" in commands[-1]) == (arch == "armv7a")
+        hard = arch.endswith("_hard") or arch in {"cortex_m4f", "cortex_m7", "cortex_m33"}
+        expected = "hard" if hard else "softfp" if arch.endswith("_softfp") else "soft"
+        assert f"-mfloat-abi={expected}" in flags
+        mixed = arch.startswith("armv7a_mixed")
+        assert any(arg.endswith("/arm_mixed.cmake") for arg in commands[0]) == mixed
+        assert ("-L/runtime" in commands[-1]) == a32
+        if runner is run_recr_pcre2:
+            assert ("-DRECR_SEPARATE_SPARES" in commands[2]) == (a32 or mixed or arch.startswith("armv7a_thumb_"))
     assert all(flag not in command for command in commands[1:])
+
+
+def test_arm_profile_matrix() -> None:
+    abis = {"soft", "softfp", "hard"}
+    for cpu in ("cortex_m4", "cortex_m7", "cortex_m33", "armv7a", "armv7a_thumb"):
+        assert {p.abi for p in PROFILES.values() if p.isa == cpu and not p.mixed} == abis
+    assert {p.abi for p in PROFILES.values() if p.mixed} == abis
+    assert {(p.abi, p.fpu) for p in PROFILES.values() if p.isa == "cortex_m7" and p.fpu} == {
+        (abi, fpu) for abi in ("softfp", "hard") for fpu in ("fpv5-d16", "fpv5-sp-d16")
+    }
+
+
+@pytest.mark.parametrize("arch", PROFILES)
+def test_linked_arm_profile(arch: str, tmp_path: Path) -> None:
+    profile = PROFILES[arch]
+    fixture = tmp_path / "matchers.c"
+    fixture.write_text(
+        ('__attribute__((target("arm"))) ' if profile.mixed else "")
+        + "int pcre2_match_8(void) { return 1; }\n"
+          "int pcre2_dfa_match_8(void) { return 2; }\n"
+    )
+    binary = tmp_path / "matchers"
+    subprocess.run([arm_compiler(arch), *profile.flags, "-nostdlib", "-Wl,-e,pcre2_dfa_match_8",
+                    str(fixture), "-o", str(binary)], check=True)
+    profile.verify(binary)
+    assert profile.raw_abi == {
+        "float_abi": profile.abi, **({"single_only": True} if arch.startswith("cortex_m7_sp_") else {}),
+    }
+    with pytest.raises(ValueError, match="ABI"):
+        replace(profile, abi="soft" if profile.abi == "softfp" else "softfp").verify(binary)
+    if profile.isa == "cortex_m7" and profile.fpu:
+        other = "fpv5-d16" if profile.fpu == "fpv5-sp-d16" else "fpv5-sp-d16"
+        with pytest.raises(ValueError, match="ABI"):
+            replace(profile, fpu=other).verify(binary)
 
 
 def test_arm_make_targets_cover_both_runners() -> None:
@@ -296,3 +341,126 @@ def test_mips_pcre2_targets(arch, cpu, abi, monkeypatch):
     assert not any(flag.startswith("-Wl,-T,") for flag in target.ldflags)
     assert ("-Wl,--image-base=0x1000000" in target.ldflags) == ("32" in arch)
     assert {"-mno-abicalls", "-fno-pic", "-G0", f"-march={arch[:6]}r2"} <= set(target.cflags)
+
+
+@pytest.mark.parametrize("arch,cpu,compiler", [
+    ("ppc32", "ppc", "zig cc -target powerpc-linux-musleabihf"),
+    ("ppc64", "ppc64", "zig cc -target powerpc64-linux-musl"),
+    ("ppc64le", "ppc64le", "zig cc -target powerpc64le-linux-musl"),
+    ("ppc64_elfv1", "ppc64", "powerpc64-linux-gnu-gcc"),
+])
+def test_powerpc_pcre2_targets(arch: str, cpu: str, compiler: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(f"{arch.upper()}_CC", raising=False)
+    monkeypatch.delenv("PPC64_ELFV1_QEMU", raising=False)
+    monkeypatch.setenv("ZIG", "zig")
+    monkeypatch.setenv(arch.removesuffix("_elfv1").upper() + "_QEMU", f"/bin/qemu-{cpu}")
+    target = run_e2e._target(arch)
+    assert target.compiler == compiler
+    assert target.runner == f"/bin/qemu-{cpu}"
+    assert "-static" in target.ldflags and "-no-pie" in target.ldflags
+    if arch != "ppc32":
+        assert ("-mabi=elfv1" if arch == "ppc64_elfv1" else "-mabi=elfv2") in target.cflags
+    if arch == "ppc64_elfv1":
+        assert "-all-static" in target.make_flags[0]
+        assert target.configure_host == "powerpc64-linux-gnu"
+        monkeypatch.setenv("PPC64_ELFV1_CC", "sdk-gcc -m64")
+        assert run_e2e._target(arch).compiler == "sdk-gcc -m64"
+    elif arch != "ppc32":
+        monkeypatch.setenv(f"{arch.upper()}_CC", f"{powerpc_toolchain.TARGETS[arch]}-linux-gnu-gcc")
+        assert "-mtraceback=no" in run_e2e._target(arch).cflags
+
+
+def test_powerpc_make_targets() -> None:
+    output = subprocess.check_output([
+        "make", "-s", "--no-print-directory", "-C", str(run_e2e.TEST_DIR), "PYTHON=echo",
+        "e2e-powerpc-pcre2", "VULKAN=1", "RAISE_MINIMA=1",
+    ], text=True)
+    assert [shlex.split(line) for line in output.splitlines()] == [
+        [str(run_e2e.TEST_DIR / "e2e/run_e2e.py"), "--arch", arch, "--vulkan", "--raise-minima"]
+        for arch in ("ppc32", "ppc64", "ppc64le", "ppc64_elfv1")
+    ]
+
+
+@pytest.mark.parametrize("empty", ["plain", "utf"])
+def test_elfv1_grep_corpus_requires_both_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], empty: str,
+) -> None:
+    monkeypatch.setattr(run_e2e, "BUILD_ROOT", tmp_path)
+    layout = run_e2e._layout("ppc64_elfv1")
+    layout.source.mkdir(parents=True)
+    target = run_e2e._target("ppc64_elfv1")
+    for name in run_e2e.PROGRAMS:
+        (layout.source / name).write_bytes(b"fixture")
+    run_e2e._install_wrappers(layout, target)
+    assert "LC_ALL=" not in (layout.source / "pcre2grep").read_text()
+    patterns = {mode: tmp_path / mode for mode in ("plain", "utf")}
+    for mode, path in patterns.items():
+        path.write_bytes(b"\n" if mode == empty else b"pattern\n")
+
+    def build(source: Path, root: Path, executable: Path, *, reference_image: Path):
+        assert "LC_ALL=C exec" in executable.read_text()
+        assert reference_image == source / "pcre2grep.ppc64_elfv1"
+        return run_e2e.grep_corpus.Corpus(root, patterns, {})
+
+    monkeypatch.setattr(run_e2e.grep_corpus, "build", build)
+    monkeypatch.setattr(run_e2e.grep_corpus, "capture", lambda *_: {})
+    with pytest.raises(SystemExit):
+        run_e2e._grep_corpus_baseline(layout, target)
+    assert f"no {empty} patterns" in capsys.readouterr().err
+
+
+def test_powerpc_export_requires_complete_matcher_and_excludes_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The fixture checks LLVM's 12-byte traceback record.
+    monkeypatch.delenv("PPC64_CC", raising=False)
+    source, runtime, binary = (tmp_path / name for name in ("pcre2_demo.c", "runtime.c", "image"))
+    source.write_text("extern int value; int pcre2_match_8(void) { return value; }\n")
+    runtime.write_text("int value; void _start(void) {}\n")
+    subprocess.run([*powerpc_toolchain.compiler("ppc64"), "-mabi=elfv2", "-static", "-nostdlib", "-O0",
+                    "-g", "-fno-pic", "-fno-stack-protector", "-fno-sanitize=all",
+                    str(source), str(runtime), "-o", str(binary)], check=True)
+    with binary.open("rb") as stream:
+        elf = ELFFile(stream)
+        powerpc_toolchain.verify_abi(elf, "ppc64")
+        for wrong in ("ppc32", "ppc64le", "ppc64_elfv1"):
+            with pytest.raises(ValueError, match="expected PowerPC"):
+                powerpc_toolchain.verify_abi(elf, wrong)
+        symbols = elf.get_section_by_name(".symtab")
+        matcher, = symbols.get_symbol_by_name("pcre2_match_8")
+        other, = symbols.get_symbol_by_name("_start")
+    start = matcher["st_value"]
+    assert matcher["st_other"]["local"] == 3
+    end = start + matcher["st_size"] - 12
+    root = ET.Element("PROGRAM")
+    ET.SubElement(root, "PROCESSOR", LANGUAGE_PROVIDER="PowerPC:BE:64:default")
+    functions = ET.SubElement(root, "FUNCTIONS")
+    export = tmp_path / "full.xml"
+    for name, first, stop in (
+        ("runtime", other["st_value"], other["st_value"] + other["st_size"] - 12),
+        ("pcre2_match_8", start, start + 8), (".pcre2_match_8", start + 8, end),
+    ):
+        node = ET.SubElement(functions, "FUNCTION", NAME=name, ENTRY_POINT=f"{first:x}")
+        span = ET.SubElement(node, "ADDRESS_RANGE", START=f"{first:x}", END=f"{stop - 1:x}")
+    ET.ElementTree(root).write(export)
+    original = export.read_bytes()
+    assert check_decoding(binary, export) == (end - start + other["st_size"] - 12) // 4
+    selected = pcre2_export(binary, export)
+    assert export.read_bytes() == original
+    assert run_e2e._parse_export(selected, run_e2e._target("ppc64")) == 1
+    fn, = run_e2e.parse_re_file(str(selected)).functions
+    assert (fn.name, fn.start_address, fn.length) == ("pcre2_match_8", start, end - start)
+    # A bad word in the runtime must still fail even though the compaction
+    # export only retains the matcher.
+    with binary.open("rb") as stream:
+        offset, = ELFFile(stream).address_offsets(other["st_value"])
+    broken = tmp_path / "broken"
+    data = bytearray(binary.read_bytes())
+    data[offset:offset + 4] = bytes(4)
+    broken.write_bytes(data)
+    with pytest.raises(ValueError, match=f"failed to decode {other['st_value']:#x}"):
+        check_decoding(broken, export)
+    span.set("END", f"{end - 5:x}")
+    ET.ElementTree(root).write(export)
+    with pytest.raises(ValueError, match="complete PCRE2 matcher"):
+        pcre2_export(binary, export)

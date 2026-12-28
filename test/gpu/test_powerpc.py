@@ -44,7 +44,13 @@ def test_powerpc_vulkan_build(vulkan, firmware, mode, tmp_path, monkeypatch) -> 
 def test_powerpc_vulkan_flow_corpus(vulkan, name, tmp_path, monkeypatch) -> None:
     isa = create_isa(name)
     assembly = "\n".join(asm for asm, _, _ in cases(isa.bits == 64))
-    code = assemble(tmp_path, name, assembly + """
+    # Include prefixed forms, ADDPCIS, BCTAR, SCV and interrupt returns
+    # before the assembler corpus, with the prefix on an aligned boundary.
+    prefix = b"".join(w.to_bytes(4, isa.byteorder) for w in (
+        0x06100000, 0x38800010, 0x07000000, 0, 0x4C864284, 0x4C860460, 0x4C860461,
+        0x4C000124, 0x4C000024, 0x4C000224, 0x4C000264, 0x4C0000A4, 0x44000001, 0x7C8645E4, 0x7C864564,
+    ))
+    code = prefix + assemble(tmp_path, name, assembly + """
         bl .+4
         b .-33554432
         b .+33554428
@@ -66,7 +72,7 @@ def test_powerpc_vulkan_flow_corpus(vulkan, name, tmp_path, monkeypatch) -> None
     """)
     base = 0x1010000 if isa.bits == 32 else 0x1fffffc00
     image = _ImageBinary(code + b"\x48\0\0", base)
-    start, end = base + 1, base + len(image.data)
+    start, end = base - 1, base + len(image.data)
     monkeypatch.setattr(isa, "_RANGE_CHUNK", 127)
     expected = list(ISA.decode_range(isa, image, start, end))
     flows = [flow for flow in expected if flow and flow.type not in (InstructionType.ARITHMETIC, InstructionType.NOP)]
@@ -258,3 +264,14 @@ def test_powerpc_vulkan_overlap(vulkan, monkeypatch) -> None:
     with pytest.raises(gpu.BackendError, match="overlapping image mappings"):
         with gpu.require_backend("vulkan"):
             list(isa.iter_control_flow_references(image, 0, 8, {4, 8}))
+
+
+def test_powerpc_vulkan_prefixed_wrap(vulkan) -> None:
+    isa = create_isa("ppc32")
+    base = 0xfffffff8
+    image = _ImageBinary(bytes.fromhex("0610000038800010"), base)
+    with patch.object(gpu, "available", lambda: False):
+        scalar = list(isa.iter_control_flow_references(image, base, base + 8, {0}))
+    assert scalar == [(base, 0)]
+    with gpu.require_backend("vulkan"):
+        assert list(isa.iter_control_flow_references(image, base, base + 8, {0})) == scalar

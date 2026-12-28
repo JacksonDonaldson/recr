@@ -152,6 +152,15 @@ class ISA(ABC):
         """Bound targets of a call anywhere in an inclusive source extent."""
         return None
 
+    def outline_body_starts(
+        self, instructions: Sequence[Instruction], first: int, last: int, bounds: tuple[int, int] | None,
+    ) -> Iterator[int]:
+        """Suggest placements in one free range, subject to final encoding checks."""
+        if bounds is None or bounds[0] <= first <= bounds[1]:
+            yield first
+        if last != first and (bounds is None or bounds[0] <= last <= bounds[1]):
+            yield last
+
     def jump_displacement_range(self) -> JumpRange:
         """Return non-wrapping bounds for the recompiler's fixed-width direct jump."""
         raise NotImplementedError(f"fixed-width direct jump placement is unavailable for {self.name}")

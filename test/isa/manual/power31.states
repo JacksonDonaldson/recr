@@ -1,0 +1,364 @@
+# State regression groups for the operands in power31.txt. Fields are profile, relocation, reads, writes and cases.
+# Fixed cases preserve these architectural effects and rewriting constraints.
+# Link branches materialize PC+4 in LR. Traps, system calls, exception returns,
+# STOP and WAIT can expose the instruction or resume address.
+# Reservations and the copy buffer require an intact sequence. BHRB observes added branches.
+# Synchronization, MSR writes, ICBI and SLB/TLB changes can affect fetching the relocated code.
+# See isa/powerpc/README.md for operand-dependent exceptions and placement rules.
+64 move r6,r8 r4 | add divd divdu divw divwu mulhd mulhdu mulhw mulhwu mulld mullw subf
+32 move r6,r8 r4 | add divw divwu mulhw mulhwu mullw subf
+64 move r6,r8,xer cr,r4 | add. divd. divdu. divw. divwu. mulhd. mulhdu. mulhw. mulhwu. mulld. mullw. subf.
+32 move r6,r8,xer cr,r4 | add. divw. divwu. mulhw. mulhwu. mullw. subf.
+64 move r6,r8 r4,xer | addc addco addo divdo divduo divwo divwuo mulldo mullwo subfc subfco subfo
+32 move r6,r8 r4,xer | addc addco addo divwo divwuo mullwo subfc subfco subfo
+64 move r6,r8,xer cr,r4,xer | addc. addco. adde. addeo. addo. divdo. divduo. divwo. divwuo. mulldo. mullwo. subfc. subfco. subfe. subfeo. subfo.
+32 move r6,r8,xer cr,r4,xer | addc. addco. adde. addeo. addo. divwo. divwuo. mullwo. subfc. subfco. subfe. subfeo. subfo.
+both move r6,r8,xer r4,xer | adde addeo subfe subfeo
+both move r0,r8,xer r4,xer | addex
+64 move r6,r8 r4 | addg6s divde divdeu divwe divweu modsd modsw modud moduw
+32 move r6,r8 r4 | addg6s divwe divweu modsw moduw
+both move r6 r4 | addi addis mulli neg
+both move r6 r4,xer | addic nego subfic
+both move r6,xer cr,r4,xer | addic. addme. addmeo. addze. addzeo. nego. subfme. subfmeo. subfze. subfzeo.
+both move r6,xer r4,xer | addme addmeo addze addzeo subfme subfmeo subfze subfzeo
+both move pc r4 | addpcis
+64 move r4,r8 r6 | and andc eqv nand nor or orc rldcl rldcr rlwnm sld slw srd srw xor
+32 move r4,r8 r6 | and andc eqv nand nor or orc rlwnm slw srw xor
+64 move r4,r8,xer cr,r6 | and. andc. eqv. nand. nor. or. orc. rldcl. rldcr. rlwnm. sld. slw. srd. srw. xor.
+32 move r4,r8,xer cr,r6 | and. andc. eqv. nand. nor. or. orc. rlwnm. slw. srw. xor.
+64 move r4,xer cr,r6 | andi. andis. cntlzd. cntlzw. cnttzd. cnttzw. extsb. extsh. extsw. rldic. rldicl. rldicr. rlwinm.
+32 move r4,xer cr,r6 | andi. andis. cntlzw. cnttzw. extsb. extsh. rlwinm.
+both move pc pc | b
+64 fixed cr,memory,pc,r1,r10,r2,r3,r4,r5,r6,r7,r8,r9,vs1,vs10,vs11,vs12,vs13,vs2,vs3,vs34,vs35,vs36,vs37,vs38,vs39,vs4,vs40,vs41,vs42,vs43,vs44,vs45,vs5,vs6,vs7,vs8,vs9 cr,ctr,fpscr,lr,memory,pc,r0,r10,r11,r12,r3,r4,r5,r6,r7,r8,r9,reservation,vs0,vs1,vs10,vs11,vs12,vs13,vs14,vs15,vs16,vs17,vs18,vs19,vs2,vs20,vs21,vs22,vs23,vs24,vs25,vs26,vs27,vs28,vs29,vs3,vs30,vs31,vs32,vs33,vs34,vs35,vs36,vs37,vs38,vs39,vs4,vs40,vs41,vs42,vs43,vs44,vs45,vs46,vs47,vs48,vs49,vs5,vs50,vs51,vs6,vs7,vs8,vs9,xer | bl bla
+32 fixed cr,f1,f10,f11,f12,f13,f2,f3,f4,f5,f6,f7,f8,f9,memory,pc,r1,r10,r2,r3,r4,r5,r6,r7,r8,r9 cr,ctr,f0,f1,f10,f11,f12,f13,f2,f3,f4,f5,f6,f7,f8,f9,fpscr,lr,memory,pc,r0,r10,r11,r12,r3,r4,r5,r6,r7,r8,r9,reservation,xer | bl bla
+both move - pc | ba
+both move cr,ctr,pc ctr,pc | bc
+64 fixed cr,ctr,memory,pc,r1,r10,r2,r3,r4,r5,r6,r7,r8,r9,vs1,vs10,vs11,vs12,vs13,vs2,vs3,vs34,vs35,vs36,vs37,vs38,vs39,vs4,vs40,vs41,vs42,vs43,vs44,vs45,vs5,vs6,vs7,vs8,vs9 cr,ctr,fpscr,lr,memory,pc,r0,r10,r11,r12,r3,r4,r5,r6,r7,r8,r9,reservation,vs0,vs1,vs10,vs11,vs12,vs13,vs14,vs15,vs16,vs17,vs18,vs19,vs2,vs20,vs21,vs22,vs23,vs24,vs25,vs26,vs27,vs28,vs29,vs3,vs30,vs31,vs32,vs33,vs34,vs35,vs36,vs37,vs38,vs39,vs4,vs40,vs41,vs42,vs43,vs44,vs45,vs46,vs47,vs48,vs49,vs5,vs50,vs51,vs6,vs7,vs8,vs9,xer | bcl bcla bcctrl
+32 fixed cr,ctr,f1,f10,f11,f12,f13,f2,f3,f4,f5,f6,f7,f8,f9,memory,pc,r1,r10,r2,r3,r4,r5,r6,r7,r8,r9 cr,ctr,f0,f1,f10,f11,f12,f13,f2,f3,f4,f5,f6,f7,f8,f9,fpscr,lr,memory,pc,r0,r10,r11,r12,r3,r4,r5,r6,r7,r8,r9,reservation,xer | bcl bcla bcctrl
+both move cr,ctr ctr,pc | bca
+both move cr,ctr pc | bcctr
+both move vs38,vs40 cr,vs36 | bcdadd. bcdcpsgn. bcds. bcdsr. bcdsub. bcdtrunc. bcdus. bcdutrunc. vcmpequb. vcmpequd. vcmpequh. vcmpequq. vcmpequw. vcmpgtsb. vcmpgtsd. vcmpgtsh. vcmpgtsq. vcmpgtsw. vcmpgtub. vcmpgtud. vcmpgtuh. vcmpgtuq. vcmpgtuw. vcmpneb. vcmpneh. vcmpnew. vcmpnezb. vcmpnezh. vcmpnezw.
+both move vs40 cr,vs36 | bcdcfn. bcdcfsq. bcdcfz. bcdctn. bcdctsq. bcdctz. bcdsetsgn. vstribl. vstribr. vstrihl. vstrihr.
+both move cr,lr pc | bclr
+64 fixed cr,lr,memory,pc,r1,r10,r2,r3,r4,r5,r6,r7,r8,r9,vs1,vs10,vs11,vs12,vs13,vs2,vs3,vs34,vs35,vs36,vs37,vs38,vs39,vs4,vs40,vs41,vs42,vs43,vs44,vs45,vs5,vs6,vs7,vs8,vs9 cr,ctr,fpscr,lr,memory,pc,r0,r10,r11,r12,r3,r4,r5,r6,r7,r8,r9,reservation,vs0,vs1,vs10,vs11,vs12,vs13,vs14,vs15,vs16,vs17,vs18,vs19,vs2,vs20,vs21,vs22,vs23,vs24,vs25,vs26,vs27,vs28,vs29,vs3,vs30,vs31,vs32,vs33,vs34,vs35,vs36,vs37,vs38,vs39,vs4,vs40,vs41,vs42,vs43,vs44,vs45,vs46,vs47,vs48,vs49,vs5,vs50,vs51,vs6,vs7,vs8,vs9,xer | bclrl
+32 fixed cr,f1,f10,f11,f12,f13,f2,f3,f4,f5,f6,f7,f8,f9,lr,memory,pc,r1,r10,r2,r3,r4,r5,r6,r7,r8,r9 cr,ctr,f0,f1,f10,f11,f12,f13,f2,f3,f4,f5,f6,f7,f8,f9,fpscr,lr,memory,pc,r0,r10,r11,r12,r3,r4,r5,r6,r7,r8,r9,reservation,xer | bclrl
+both move cr,tar pc | bctar
+64 fixed cr,memory,pc,r1,r10,r2,r3,r4,r5,r6,r7,r8,r9,tar,vs1,vs10,vs11,vs12,vs13,vs2,vs3,vs34,vs35,vs36,vs37,vs38,vs39,vs4,vs40,vs41,vs42,vs43,vs44,vs45,vs5,vs6,vs7,vs8,vs9 cr,ctr,fpscr,lr,memory,pc,r0,r10,r11,r12,r3,r4,r5,r6,r7,r8,r9,reservation,vs0,vs1,vs10,vs11,vs12,vs13,vs14,vs15,vs16,vs17,vs18,vs19,vs2,vs20,vs21,vs22,vs23,vs24,vs25,vs26,vs27,vs28,vs29,vs3,vs30,vs31,vs32,vs33,vs34,vs35,vs36,vs37,vs38,vs39,vs4,vs40,vs41,vs42,vs43,vs44,vs45,vs46,vs47,vs48,vs49,vs5,vs50,vs51,vs6,vs7,vs8,vs9,xer | bctarl
+32 fixed cr,f1,f10,f11,f12,f13,f2,f3,f4,f5,f6,f7,f8,f9,memory,pc,r1,r10,r2,r3,r4,r5,r6,r7,r8,r9,tar cr,ctr,f0,f1,f10,f11,f12,f13,f2,f3,f4,f5,f6,f7,f8,f9,fpscr,lr,memory,pc,r0,r10,r11,r12,r3,r4,r5,r6,r7,r8,r9,reservation,xer | bctarl
+64 move r4,r8 r6 | bpermd cfuged cmpb cntlzdm cnttzdm pdepd pextd
+64 move r4 r6 | brd brh brw cbcdtd cdtbcd extswsli popcntb popcntd popcntw prtyd prtyw
+32 move r4 r6 | brh brw cbcdtd cdtbcd popcntb popcntw prtyw
+both fixed - bhrb | clrbhrb
+both move r6,r8,xer cr | cmp cmpl
+32 move r4,r8 r6 | cmpb
+both move r6,r8 cr | cmpeqb cmprb
+both move r6,xer cr | cmpi cmpli
+64 move r4 r6 | cntlzd cntlzw cnttzd cnttzw extsb extsh extsw ori oris rldic rldicl rldicr rlwinm xori xoris
+32 move r4 r6 | cntlzw cnttzw extsb extsh ori oris rlwinm xori xoris
+both fixed memory,r6,r8 copy_buffer | copy
+both fixed - copy_buffer | cpabort
+both move cr cr | crand crandc creqv crnand crnor cror crorc crxor mcrf
+64 move fpscr,vs6,vs8 fpscr,vs4 | dadd ddiv diex dmul dqua drrnd dsub fcpsgn fmrgew fmrgow xsadddp xsaddsp xscmpeqdp xscmpgedp xscmpgtdp xsdivdp xsdivsp xsmaxcdp xsmaxdp xsmaxjdp xsmincdp xsmindp xsminjdp xsmuldp xsmulsp xssubdp xssubsp xvadddp xvaddsp xvcmpeqdp xvcmpeqsp xvcmpgedp xvcmpgesp xvcmpgtdp xvcmpgtsp xvdivdp xvdivsp xvmaxdp xvmaxsp xvmindp xvminsp xvmuldp xvmulsp xvsubdp xvsubsp
+32 move f6,f8,fpscr f4,fpscr | dadd ddiv diex dmul dqua drrnd dsub fcpsgn fmrgew fmrgow xsadddp xsaddsp xscmpeqdp xscmpgedp xscmpgtdp xsdivdp xsdivsp xsmaxcdp xsmaxdp xsmaxjdp xsmincdp xsmindp xsminjdp xsmuldp xsmulsp xssubdp xssubsp xvadddp xvaddsp xvcmpeqdp xvcmpeqsp xvcmpgedp xvcmpgesp xvcmpgtdp xvcmpgtsp xvdivdp xvdivsp xvmaxdp xvmaxsp xvmindp xvminsp xvmuldp xvmulsp xvsubdp xvsubsp
+64 move fpscr,vs6,vs8 cr,fpscr,vs4 | dadd. ddiv. diex. dmul. dqua. drrnd. dsub. fcpsgn. xvcmpeqdp. xvcmpeqsp. xvcmpgedp. xvcmpgesp. xvcmpgtdp. xvcmpgtsp.
+32 move f6,f8,fpscr cr,f4,fpscr | dadd. ddiv. diex. dmul. dqua. drrnd. dsub. fcpsgn. xvcmpeqdp. xvcmpeqsp. xvcmpgedp. xvcmpgesp. xvcmpgtdp. xvcmpgtsp.
+64 move fpscr,vs6,vs7,vs8,vs9 fpscr,vs4,vs5 | daddq ddivq dmulq dquaq dsubq
+32 move f6,f7,f8,f9,fpscr f4,f5,fpscr | daddq ddivq dmulq dquaq dsubq
+64 move fpscr,vs6,vs7,vs8,vs9 cr,fpscr,vs4,vs5 | daddq. ddivq. dmulq. dquaq. dsubq.
+32 move f6,f7,f8,f9,fpscr cr,f4,f5,fpscr | daddq. ddivq. dmulq. dquaq. dsubq.
+both move rng r4,rng | darn
+both fixed memory,r6,r8 memory | icbi
+both move memory,r6,r8 memory | dcbf dcbst dcbt dcbtst dcbz icbt
+64 move fpscr,vs8 fpscr,vs4 | dcffix dctdp dctfix ddedpd denbcd dquai drintn drintx drsp dxex fcfids fcfidu fcfidus fctidu fctiduz fctiwu fctiwuz frim frin frip friz mffscdrn mffscrn xscvdphp xscvdpsp xscvdpspn xscvdpsxds xscvdpsxws xscvdpuxds xscvdpuxws xscvhpdp xscvspdp xscvspdpn xscvsxddp xscvsxdsp xscvuxddp xscvuxdsp xsrdpi xsrdpic xsrdpim xsrdpip xsrdpiz xsredp xsresp xsrsp xsrsqrtedp xsrsqrtesp xssqrtdp xssqrtsp xvcvbf16spn xvcvdpsp xvcvdpsxds xvcvdpsxws xvcvdpuxds xvcvdpuxws xvcvhpsp xvcvspbf16 xvcvspdp xvcvsphp xvcvspsxds xvcvspsxws xvcvspuxds xvcvspuxws xvcvsxddp xvcvsxdsp xvcvsxwdp xvcvsxwsp xvcvuxddp xvcvuxdsp xvcvuxwdp xvcvuxwsp xvrdpi xvrdpic xvrdpim xvrdpip xvrdpiz xvredp xvresp xvrspi xvrspic xvrspim xvrspip xvrspiz xvrsqrtedp xvrsqrtesp xvsqrtdp xvsqrtsp xvtstdcdp xvtstdcsp
+32 move f8,fpscr f4,fpscr | dcffix dctdp dctfix ddedpd denbcd dquai drintn drintx drsp dxex fctiwu fctiwuz frim frin frip friz mffscdrn mffscrn xscvdphp xscvdpsp xscvdpspn xscvdpsxds xscvdpsxws xscvdpuxds xscvdpuxws xscvhpdp xscvspdp xscvspdpn xscvsxddp xscvsxdsp xscvuxddp xscvuxdsp xsrdpi xsrdpic xsrdpim xsrdpip xsrdpiz xsredp xsresp xsrsp xsrsqrtedp xsrsqrtesp xssqrtdp xssqrtsp xvcvbf16spn xvcvdpsp xvcvdpsxds xvcvdpsxws xvcvdpuxds xvcvdpuxws xvcvhpsp xvcvspbf16 xvcvspdp xvcvsphp xvcvspsxds xvcvspsxws xvcvspuxds xvcvspuxws xvcvsxddp xvcvsxdsp xvcvsxwdp xvcvsxwsp xvcvuxddp xvcvuxdsp xvcvuxwdp xvcvuxwsp xvrdpi xvrdpic xvrdpim xvrdpip xvrdpiz xvredp xvresp xvrspi xvrspic xvrspim xvrspip xvrspiz xvrsqrtedp xvrsqrtesp xvsqrtdp xvsqrtsp xvtstdcdp xvtstdcsp
+64 move fpscr,vs8 cr,fpscr,vs4 | dcffix. dctdp. dctfix. ddedpd. denbcd. dquai. drintn. drintx. drsp. dxex. fcfids. fcfidu. fcfidus. fctidu. fctiduz. fctiwu. fctiwuz. frim. frin. frip. friz.
+32 move f8,fpscr cr,f4,fpscr | dcffix. dctdp. dctfix. ddedpd. denbcd. dquai. drintn. drintx. drsp. dxex. fctiwu. fctiwuz. frim. frin. frip. friz.
+64 move fpscr,vs8 fpscr,vs4,vs5 | dcffixq dctqpq
+32 move f8,fpscr f4,f5,fpscr | dcffixq dctqpq
+64 move fpscr,vs8 cr,fpscr,vs4,vs5 | dcffixq. dctqpq.
+32 move f8,fpscr cr,f4,f5,fpscr | dcffixq. dctqpq.
+64 move fpscr,vs40 fpscr,vs4,vs5 | dcffixqq
+32 move fpscr,vs40 f4,f5,fpscr | dcffixqq
+64 move fpscr,vs6,vs8 cr,fpscr | dcmpo dcmpu dtstex dtstsf ftdiv xscmpexpdp xscmpodp xscmpudp xstdivdp xvtdivdp xvtdivsp
+32 move f6,f8,fpscr cr,fpscr | dcmpo dcmpu dtstex dtstsf ftdiv xscmpexpdp xscmpodp xscmpudp xstdivdp xvtdivdp xvtdivsp
+64 move fpscr,vs6,vs7,vs8,vs9 cr,fpscr | dcmpoq dcmpuq dtstexq
+32 move f6,f7,f8,f9,fpscr cr,fpscr | dcmpoq dcmpuq dtstexq
+64 move fpscr,vs8,vs9 fpscr,vs4 | dctfixq dxexq
+32 move f8,f9,fpscr f4,fpscr | dctfixq dxexq
+64 move fpscr,vs8,vs9 cr,fpscr,vs4 | dctfixq. dxexq.
+32 move f8,f9,fpscr cr,f4,fpscr | dctfixq. dxexq.
+64 move fpscr,vs8,vs9 fpscr,vs36 | dctfixqq
+32 move f8,f9,fpscr fpscr,vs36 | dctfixqq
+64 move fpscr,vs8,vs9 fpscr,vs4,vs5 | ddedpdq denbcdq dquaiq drdpq drintnq drintxq
+32 move f8,f9,fpscr f4,f5,fpscr | ddedpdq denbcdq dquaiq drdpq drintnq drintxq
+64 move fpscr,vs8,vs9 cr,fpscr,vs4,vs5 | ddedpdq. denbcdq. dquaiq. drdpq. drintnq. drintxq.
+32 move f8,f9,fpscr cr,f4,f5,fpscr | ddedpdq. denbcdq. dquaiq. drdpq. drintnq. drintxq.
+64 move fpscr,vs6,vs8,vs9 fpscr,vs4,vs5 | diexq drrndq
+32 move f6,f8,f9,fpscr f4,f5,fpscr | diexq drrndq
+64 move fpscr,vs6,vs8,vs9 cr,fpscr,vs4,vs5 | diexq. drrndq.
+32 move f6,f8,f9,fpscr cr,f4,f5,fpscr | diexq. drrndq.
+64 move r6,r8,xer cr,r4 | divde. divdeu. divwe. divweu.
+64 move r6,r8 r4,xer | divdeo divdeuo divweo divweuo
+64 move r6,r8,xer cr,r4,xer | divdeo. divdeuo. divweo. divweuo.
+32 move r6,r8,xer cr,r4 | divwe. divweu.
+32 move r6,r8 r4,xer | divweo divweuo
+32 move r6,r8,xer cr,r4,xer | divweo. divweuo.
+64 move fpscr,vs6 fpscr,vs4 | dscli dscri
+32 move f6,fpscr f4,fpscr | dscli dscri
+64 move fpscr,vs6 cr,fpscr,vs4 | dscli. dscri.
+32 move f6,fpscr cr,f4,fpscr | dscli. dscri.
+64 move fpscr,vs6,vs7 fpscr,vs4,vs5 | dscliq dscriq
+32 move f6,f7,fpscr f4,f5,fpscr | dscliq dscriq
+64 move fpscr,vs6,vs7 cr,fpscr,vs4,vs5 | dscliq. dscriq.
+32 move f6,f7,fpscr cr,f4,f5,fpscr | dscliq. dscriq.
+64 move fpscr,vs6 cr,fpscr | dtstdc dtstdg
+32 move f6,fpscr cr,fpscr | dtstdc dtstdg
+64 move fpscr,vs6,vs7 cr,fpscr | dtstdcq dtstdgq
+32 move f6,f7,fpscr cr,fpscr | dtstdcq dtstdgq
+64 move fpscr,vs8 cr,fpscr | dtstsfi ftsqrt mtfsf. xstsqrtdp xststdcdp xststdcsp xvtsqrtdp xvtsqrtsp
+32 move f8,fpscr cr,fpscr | dtstsfi ftsqrt mtfsf. xstsqrtdp xststdcdp xststdcsp xvtsqrtdp xvtsqrtsp
+64 move fpscr,vs8,vs9 cr,fpscr | dtstsfiq
+32 move f8,f9,fpscr cr,fpscr | dtstsfiq
+64 move fpscr,vs6,vs8,vs9 cr,fpscr | dtstsfq
+32 move f6,f8,f9,fpscr cr,fpscr | dtstsfq
+both fixed memory memory | eieio isync sync
+64 move r4,xer cr,r6 | extswsli.
+64 move fpscr,vs8 fpscr,vs4 | fabs fcfid fctid fctidz fctiw fctiwz fmr fnabs fneg fre fres frsp frsqrte frsqrtes fsqrt fsqrts
+32 move f8,fpscr f4,fpscr | fabs fctiw fctiwz fmr fnabs fneg fre fres frsp frsqrte frsqrtes fsqrt fsqrts
+64 move fpscr,vs8 cr,fpscr,vs4 | fabs. fcfid. fctid. fctidz. fctiw. fctiwz. fmr. fnabs. fneg. fre. fres. frsp. frsqrte. frsqrtes. fsqrt. fsqrts.
+32 move f8,fpscr cr,f4,fpscr | fabs. fctiw. fctiwz. fmr. fnabs. fneg. fre. fres. frsp. frsqrte. frsqrtes. fsqrt. fsqrts.
+64 move fpscr,vs6,vs8 fpscr,vs4 | fadd fadds fdiv fdivs fsub fsubs
+32 move f6,f8,fpscr f4,fpscr | fadd fadds fdiv fdivs fsub fsubs
+64 move fpscr,vs6,vs8 cr,fpscr,vs4 | fadd. fadds. fdiv. fdivs. fsub. fsubs.
+32 move f6,f8,fpscr cr,f4,fpscr | fadd. fadds. fdiv. fdivs. fsub. fsubs.
+64 move fpscr,vs6,vs8 cr,fpscr | fcmpo fcmpu
+32 move f6,f8,fpscr cr,fpscr | fcmpo fcmpu
+64 move fpscr,vs10,vs6,vs8 fpscr,vs4 | fmadd fmadds fmsub fmsubs fnmadd fnmadds fnmsub fnmsubs fsel
+32 move f10,f6,f8,fpscr f4,fpscr | fmadd fmadds fmsub fmsubs fnmadd fnmadds fnmsub fnmsubs fsel
+64 move fpscr,vs10,vs6,vs8 cr,fpscr,vs4 | fmadd. fmadds. fmsub. fmsubs. fnmadd. fnmadds. fnmsub. fnmsubs. fsel.
+32 move f10,f6,f8,fpscr cr,f4,fpscr | fmadd. fmadds. fmsub. fmsubs. fnmadd. fnmadds. fnmsub. fnmsubs. fsel.
+64 move fpscr,vs10,vs6 fpscr,vs4 | fmul fmuls
+32 move f10,f6,fpscr f4,fpscr | fmul fmuls
+64 move fpscr,vs10,vs6 cr,fpscr,vs4 | fmul. fmuls.
+32 move f10,f6,fpscr cr,f4,fpscr | fmul. fmuls.
+64 fixed cr,ctr,fpscr,hashkeyr,lr,memory,pc,r0,r1,r10,r11,r12,r13,r14,r15,r16,r17,r18,r19,r2,r20,r21,r22,r23,r24,r25,r26,r27,r28,r29,r3,r30,r31,r4,r5,r6,r7,r8,r9,reservation,vs0,vs1,vs10,vs11,vs12,vs13,vs14,vs15,vs16,vs17,vs18,vs19,vs2,vs20,vs21,vs22,vs23,vs24,vs25,vs26,vs27,vs28,vs29,vs3,vs30,vs31,vs32,vs33,vs34,vs35,vs36,vs37,vs38,vs39,vs4,vs40,vs41,vs42,vs43,vs44,vs45,vs46,vs47,vs48,vs49,vs5,vs50,vs51,vs52,vs53,vs54,vs55,vs56,vs57,vs58,vs59,vs6,vs60,vs61,vs62,vs63,vs7,vs8,vs9,xer cr,ctr,fpscr,lr,memory,pc,r0,r1,r10,r11,r12,r13,r14,r15,r16,r17,r18,r19,r2,r20,r21,r22,r23,r24,r25,r26,r27,r28,r29,r3,r30,r31,r4,r5,r6,r7,r8,r9,reservation,vs0,vs1,vs10,vs11,vs12,vs13,vs14,vs15,vs16,vs17,vs18,vs19,vs2,vs20,vs21,vs22,vs23,vs24,vs25,vs26,vs27,vs28,vs29,vs3,vs30,vs31,vs32,vs33,vs34,vs35,vs36,vs37,vs38,vs39,vs4,vs40,vs41,vs42,vs43,vs44,vs45,vs46,vs47,vs48,vs49,vs5,vs50,vs51,vs52,vs53,vs54,vs55,vs56,vs57,vs58,vs59,vs6,vs60,vs61,vs62,vs63,vs7,vs8,vs9,xer | hashchk
+64 fixed cr,ctr,fpscr,hashpkeyr,lr,memory,pc,r0,r1,r10,r11,r12,r13,r14,r15,r16,r17,r18,r19,r2,r20,r21,r22,r23,r24,r25,r26,r27,r28,r29,r3,r30,r31,r4,r5,r6,r7,r8,r9,reservation,vs0,vs1,vs10,vs11,vs12,vs13,vs14,vs15,vs16,vs17,vs18,vs19,vs2,vs20,vs21,vs22,vs23,vs24,vs25,vs26,vs27,vs28,vs29,vs3,vs30,vs31,vs32,vs33,vs34,vs35,vs36,vs37,vs38,vs39,vs4,vs40,vs41,vs42,vs43,vs44,vs45,vs46,vs47,vs48,vs49,vs5,vs50,vs51,vs52,vs53,vs54,vs55,vs56,vs57,vs58,vs59,vs6,vs60,vs61,vs62,vs63,vs7,vs8,vs9,xer cr,ctr,fpscr,lr,memory,pc,r0,r1,r10,r11,r12,r13,r14,r15,r16,r17,r18,r19,r2,r20,r21,r22,r23,r24,r25,r26,r27,r28,r29,r3,r30,r31,r4,r5,r6,r7,r8,r9,reservation,vs0,vs1,vs10,vs11,vs12,vs13,vs14,vs15,vs16,vs17,vs18,vs19,vs2,vs20,vs21,vs22,vs23,vs24,vs25,vs26,vs27,vs28,vs29,vs3,vs30,vs31,vs32,vs33,vs34,vs35,vs36,vs37,vs38,vs39,vs4,vs40,vs41,vs42,vs43,vs44,vs45,vs46,vs47,vs48,vs49,vs5,vs50,vs51,vs52,vs53,vs54,vs55,vs56,vs57,vs58,vs59,vs6,vs60,vs61,vs62,vs63,vs7,vs8,vs9,xer | hashchkp
+64 move hashkeyr,r6,r8 memory | hashst
+64 move hashpkeyr,r6,r8 memory | hashstp
+64 fixed hsrr0,hsrr1 msr,pc | hrfid
+both move cr,r6,r8 r4 | isel
+64 fixed memory,r6,r8 r4,reservation | lbarx ldarx lharx lwarx
+32 fixed memory,r6,r8 r4,reservation | lbarx lharx lwarx
+64 move memory,r6 r4 | lbz ld lha lhz lwa lwz
+32 move memory,r6 r4 | lbz lha lhz lwz
+64 move memory,r6,r8 r4 | lbzcix ldcix lhzcix lwzcix
+32 move memory,r6,r8 r4 | lbzcix lhzcix lwzcix
+64 move memory,r6 r4,r6 | lbzu ldu lhau lhzu lwzu
+32 move memory,r6 r4,r6 | lbzu lhau lhzu lwzu
+64 move memory,r6,r8 r4,r6 | lbzux ldux lhaux lhzux lwaux lwzux
+32 move memory,r6,r8 r4,r6 | lbzux lhaux lhzux lwzux
+64 move memory,r6,r8 r4 | lbzx ldbrx ldx lhax lhbrx lhzx lwax lwbrx lwzx
+32 move memory,r6,r8 r4 | lbzx lhax lhbrx lhzx lwbrx lwzx
+64 move memory,r5,r6 memory,r4 | ldat lwat
+64 move memory,r6 vs4 | lfd lfs
+32 move memory,r6 f4 | lfd lfs
+64 move memory,r6 vs4,vs5 | lfdp lxvp plxvp
+32 move memory,r6 f4,f5 | lfdp lxvp plxvp
+64 move memory,r6,r8 vs4,vs5 | lfdpx lxvpx
+32 move memory,r6,r8 f4,f5 | lfdpx lxvpx
+64 move memory,r6 r6,vs4 | lfdu lfsu
+32 move memory,r6 f4,r6 | lfdu lfsu
+64 move memory,r6,r8 r6,vs4 | lfdux lfsux
+32 move memory,r6,r8 f4,r6 | lfdux lfsux
+64 move memory,r6,r8 vs4 | lfdx lfsx lxvd2x lxvw4x
+32 move memory,r6,r8 f4 | lfdx lfsx
+64 move memory,r6,r8 vs4 | lfiwax lfiwzx lxsdx lxsibzx lxsihzx lxsiwax lxsiwzx lxsspx lxvb16x lxvdsx lxvh8x lxvl lxvll lxvrbx lxvrdx lxvrhx lxvrwx lxvwsx lxvx
+32 move memory,r6,r8 f4 | lfiwax lfiwzx lxsdx lxsibzx lxsihzx lxsiwax lxsiwzx lxsspx lxvb16x lxvd2x lxvdsx lxvh8x lxvl lxvll lxvrbx lxvrdx lxvrhx lxvrwx lxvw4x lxvwsx lxvx
+both move memory,r6 r10,r11,r12,r13,r14,r15,r16,r17,r18,r19,r20,r21,r22,r23,r24,r25,r26,r27,r28,r29,r30,r31 | lmw
+64 move memory,r6 r4,r5 | lq lswi plq
+64 fixed memory,r6,r8 r4,r5,reservation | lqarx
+32 move memory,r6 r4,r5 | lswi
+both move memory,r6,r8,xer r0,r1,r10,r11,r12,r13,r14,r15,r16,r17,r18,r19,r2,r20,r21,r22,r23,r24,r25,r26,r27,r28,r29,r3,r30,r31,r4,r5,r6,r7,r8,r9 | lswx
+both move memory,r6,r8 vs36 | lvebx lvehx lvewx lvx lvxl
+both move r6,r8 vs36 | lvsl lvsr
+32 move memory,r5,r6 memory,r4 | lwat
+both move memory,r6 vs36 | lxsd lxssp lxv plxsd plxssp
+64 move - vs4 | lxvkq xxspltib xxspltidp xxspltiw
+32 move - f4 | lxvkq xxspltib xxspltidp xxspltiw
+64 move r10,r6,r8 r4 | maddhd maddhdu maddld
+both move fpscr cr,fpscr | mcrfs mtfsb0. mtfsb1. mtfsfi.
+both move xer cr | mcrxrx
+both fixed bhrb r4 | mfbhrbe
+both move cr r4 | mfcr mfocrf
+64 move fpscr vs4 | mffs mffsl
+32 move fpscr f4 | mffs mffsl
+64 move fpscr cr,vs4 | mffs.
+32 move fpscr cr,f4 | mffs.
+64 move fpscr fpscr,vs4 | mffscdrni mffsce mffscrni
+32 move fpscr f4,fpscr | mffscdrni mffsce mffscrni
+both move msr r4 | mfmsr
+both move vrsave r4 | mfspr
+both move tb r4 | mftb
+both move vscr vs36 | mfvscr
+64 move vs36 r6 | mfvsrd mfvsrwz
+64 move vs4 r6 | mfvsrld
+32 move vs36 r6 | mfvsrwz
+both fixed memory,r8,system memory,system | slbie
+both move memory,r8,system memory,system | msgclr msgclrp msgclru msgsnd msgsndp msgsndu
+both fixed memory,system memory,system | msgsync slbia slbsync tlbsync
+both move r4 cr | mtcrf mtocrf
+both move fpscr fpscr | mtfsb0 mtfsb1 mtfsfi
+64 move fpscr,vs8 fpscr | mtfsf
+32 move f8,fpscr fpscr | mtfsf
+64 fixed msr,r4 msr | mtmsr mtmsrd
+32 fixed msr,r4 msr | mtmsr
+both move r4 vrsave | mtspr
+both move vs40 vscr | mtvscr
+both move r8 vs36 | mtvsrbm mtvsrdm mtvsrhm mtvsrqm mtvsrwm
+both move - vs36 | mtvsrbmi vspltisb vspltish vspltisw
+64 move r6 vs36 | mtvsrd mtvsrwa mtvsrwz
+64 move r6,r8 vs4 | mtvsrdd xsiexpdp
+32 move r6 vs36 | mtvsrwa mtvsrwz
+64 move r6 vs4 | mtvsrws
+32 move r6 f4 | mtvsrws
+both move r6,xer cr,r4 | neg.
+both move r6 r4 | paddi
+both fixed copy_buffer,r6,r8,xer copy_buffer,cr,memory | paste.
+64 move memory,r6 r4 | plbz pld plha plhz plwa plwz
+32 move memory,r6 r4 | plbz plha plhz plwz
+64 move memory,r6 vs4 | plfd plfs plxv
+32 move memory,r6 f4 | plfd plfs plxv
+64 move fpscr,vs6,vs8 fpscr,vs12,vs13,vs14,vs15 | pmxvbf16ger2 pmxvf16ger2 pmxvf32ger xvbf16ger2 xvf16ger2 xvf32ger
+32 move f6,f8,fpscr f12,f13,f14,f15,fpscr | pmxvbf16ger2 pmxvf16ger2 pmxvf32ger xvbf16ger2 xvf16ger2 xvf32ger
+64 move fpscr,vs12,vs13,vs14,vs15,vs6,vs8 fpscr,vs12,vs13,vs14,vs15 | pmxvbf16ger2nn pmxvbf16ger2np pmxvbf16ger2pn pmxvbf16ger2pp pmxvf16ger2nn pmxvf16ger2np pmxvf16ger2pn pmxvf16ger2pp pmxvf32gernn pmxvf32gernp pmxvf32gerpn pmxvf32gerpp xvbf16ger2nn xvbf16ger2np xvbf16ger2pn xvbf16ger2pp xvf16ger2nn xvf16ger2np xvf16ger2pn xvf16ger2pp xvf32gernn xvf32gernp xvf32gerpn xvf32gerpp
+32 move f12,f13,f14,f15,f6,f8,fpscr f12,f13,f14,f15,fpscr | pmxvbf16ger2nn pmxvbf16ger2np pmxvbf16ger2pn pmxvbf16ger2pp pmxvf16ger2nn pmxvf16ger2np pmxvf16ger2pn pmxvf16ger2pp pmxvf32gernn pmxvf32gernp pmxvf32gerpn pmxvf32gerpp xvbf16ger2nn xvbf16ger2np xvbf16ger2pn xvbf16ger2pp xvf16ger2nn xvf16ger2np xvf16ger2pn xvf16ger2pp xvf32gernn xvf32gernp xvf32gerpn xvf32gerpp
+64 move fpscr,vs6,vs7,vs8 fpscr,vs12,vs13,vs14,vs15 | pmxvf64ger xvf64ger
+32 move f6,f7,f8,fpscr f12,f13,f14,f15,fpscr | pmxvf64ger xvf64ger
+64 move fpscr,vs12,vs13,vs14,vs15,vs6,vs7,vs8 fpscr,vs12,vs13,vs14,vs15 | pmxvf64gernn pmxvf64gernp pmxvf64gerpn pmxvf64gerpp xvf64gernn xvf64gernp xvf64gerpn xvf64gerpp
+32 move f12,f13,f14,f15,f6,f7,f8,fpscr f12,f13,f14,f15,fpscr | pmxvf64gernn pmxvf64gernp pmxvf64gerpn pmxvf64gerpp xvf64gernn xvf64gernp xvf64gerpn xvf64gerpp
+64 move vs6,vs8 vs12,vs13,vs14,vs15 | pmxvi16ger2 pmxvi4ger8 pmxvi8ger4 xvi16ger2 xvi4ger8 xvi8ger4
+32 move f6,f8 f12,f13,f14,f15 | pmxvi16ger2 pmxvi4ger8 pmxvi8ger4 xvi16ger2 xvi4ger8 xvi8ger4
+64 move vs12,vs13,vs14,vs15,vs6,vs8 vs12,vs13,vs14,vs15 | pmxvi16ger2pp pmxvi4ger8pp pmxvi8ger4pp xvi16ger2pp xvi4ger8pp xvi8ger4pp
+32 move f12,f13,f14,f15,f6,f8 f12,f13,f14,f15 | pmxvi16ger2pp pmxvi4ger8pp pmxvi8ger4pp xvi16ger2pp xvi4ger8pp xvi8ger4pp
+64 move vs6,vs8,vscr vs12,vs13,vs14,vs15,vscr | pmxvi16ger2s xvi16ger2s
+32 move f6,f8,vscr f12,f13,f14,f15,vscr | pmxvi16ger2s xvi16ger2s
+64 move vs12,vs13,vs14,vs15,vs6,vs8,vscr vs12,vs13,vs14,vs15,vscr | pmxvi16ger2spp pmxvi8ger4spp xvi16ger2spp xvi8ger4spp
+32 move f12,f13,f14,f15,f6,f8,vscr f12,f13,f14,f15,vscr | pmxvi16ger2spp pmxvi8ger4spp xvi16ger2spp xvi8ger4spp
+both move - - | pnop
+64 move r4,r6 memory | pstb pstd psth pstw
+32 move r4,r6 memory | pstb psth pstw
+64 move r6,vs4 memory | pstfd pstfs pstxv
+32 move f4,r6 memory | pstfd pstfs pstxv
+64 move r4,r5,r6 memory | pstq stq stswi
+both move r6,vs36 memory | pstxsd pstxssp stxsd stxssp stxv
+64 move r6,vs4,vs5 memory | pstxvp stfdp stxvp
+32 move f4,f5,r6 memory | pstxvp stfdp stxvp
+both fixed bescr,ebbrr bescr,pc | rfebb
+64 fixed srr0,srr1 msr,pc | rfid
+64 fixed ctr,lr msr,pc | rfscv
+64 move r4,r6 r6 | rldimi rlwimi
+64 move r4,r6,xer cr,r6 | rldimi. rlwimi.
+32 move r4,r6 r6 | rlwimi
+32 move r4,r6,xer cr,r6 | rlwimi.
+64 fixed cr,ctr,fpscr,lr,memory,pc,r0,r1,r10,r11,r12,r13,r14,r15,r16,r17,r18,r19,r2,r20,r21,r22,r23,r24,r25,r26,r27,r28,r29,r3,r30,r31,r4,r5,r6,r7,r8,r9,reservation,vs0,vs1,vs10,vs11,vs12,vs13,vs14,vs15,vs16,vs17,vs18,vs19,vs2,vs20,vs21,vs22,vs23,vs24,vs25,vs26,vs27,vs28,vs29,vs3,vs30,vs31,vs32,vs33,vs34,vs35,vs36,vs37,vs38,vs39,vs4,vs40,vs41,vs42,vs43,vs44,vs45,vs46,vs47,vs48,vs49,vs5,vs50,vs51,vs52,vs53,vs54,vs55,vs56,vs57,vs58,vs59,vs6,vs60,vs61,vs62,vs63,vs7,vs8,vs9,xer cr,ctr,fpscr,lr,memory,pc,r0,r1,r10,r11,r12,r13,r14,r15,r16,r17,r18,r19,r2,r20,r21,r22,r23,r24,r25,r26,r27,r28,r29,r3,r30,r31,r4,r5,r6,r7,r8,r9,reservation,vs0,vs1,vs10,vs11,vs12,vs13,vs14,vs15,vs16,vs17,vs18,vs19,vs2,vs20,vs21,vs22,vs23,vs24,vs25,vs26,vs27,vs28,vs29,vs3,vs30,vs31,vs32,vs33,vs34,vs35,vs36,vs37,vs38,vs39,vs4,vs40,vs41,vs42,vs43,vs44,vs45,vs46,vs47,vs48,vs49,vs5,vs50,vs51,vs52,vs53,vs54,vs55,vs56,vs57,vs58,vs59,vs6,vs60,vs61,vs62,vs63,vs7,vs8,vs9,xer | sc scv td tdi tw twi
+32 fixed cr,ctr,f0,f1,f10,f11,f12,f13,f14,f15,f16,f17,f18,f19,f2,f20,f21,f22,f23,f24,f25,f26,f27,f28,f29,f3,f30,f31,f4,f5,f6,f7,f8,f9,fpscr,lr,memory,pc,r0,r1,r10,r11,r12,r13,r14,r15,r16,r17,r18,r19,r2,r20,r21,r22,r23,r24,r25,r26,r27,r28,r29,r3,r30,r31,r4,r5,r6,r7,r8,r9,reservation,xer cr,ctr,f0,f1,f10,f11,f12,f13,f14,f15,f16,f17,f18,f19,f2,f20,f21,f22,f23,f24,f25,f26,f27,f28,f29,f3,f30,f31,f4,f5,f6,f7,f8,f9,fpscr,lr,memory,pc,r0,r1,r10,r11,r12,r13,r14,r15,r16,r17,r18,r19,r2,r20,r21,r22,r23,r24,r25,r26,r27,r28,r29,r3,r30,r31,r4,r5,r6,r7,r8,r9,reservation,xer | sc scv tw twi
+both move cr r4 | setb setbc setbcr setnbc setnbcr
+both move r8,system,xer cr,r4 | slbfee.
+both fixed memory,r4,system memory,system | slbiag
+64 fixed memory,r4,r8,system memory,system | slbieg slbmte tlbie tlbiel
+32 fixed memory,r4,r8,system memory,system | slbieg slbmte
+both move r8,system r4 | slbmfee slbmfev
+64 move r4,r8 r6,xer | srad sraw
+64 move r4,r8,xer cr,r6,xer | srad. sraw.
+64 move r4 r6,xer | sradi srawi
+64 move r4,xer cr,r6,xer | sradi. srawi.
+32 move r4,r8 r6,xer | sraw
+32 move r4,r8,xer cr,r6,xer | sraw.
+32 move r4 r6,xer | srawi
+32 move r4,xer cr,r6,xer | srawi.
+64 move r4,r6 memory | stb std sth stw
+32 move r4,r6 memory | stb sth stw
+64 move r4,r6,r8 memory | stbcix stdcix sthcix stwcix
+32 move r4,r6,r8 memory | stbcix sthcix stwcix
+64 fixed r4,r6,r8,reservation,xer cr,memory,reservation | stbcx. stdcx. sthcx. stwcx.
+32 fixed r4,r6,r8,reservation,xer cr,memory,reservation | stbcx. sthcx. stwcx.
+64 move r4,r6 memory,r6 | stbu stdu sthu stwu
+32 move r4,r6 memory,r6 | stbu sthu stwu
+64 move r4,r6,r8 memory,r6 | stbux stdux sthux stwux
+32 move r4,r6,r8 memory,r6 | stbux sthux stwux
+64 move r4,r6,r8 memory | stbx stdbrx stdx sthbrx sthx stwbrx stwx
+32 move r4,r6,r8 memory | stbx sthbrx sthx stwbrx stwx
+64 move memory,r4,r6 memory | stdat stwat
+64 move r6,vs4 memory | stfd stfs
+32 move f4,r6 memory | stfd stfs
+64 move r6,r8,vs4,vs5 memory | stfdpx stxvpx
+32 move f4,f5,r6,r8 memory | stfdpx stxvpx
+64 move r6,vs4 memory,r6 | stfdu stfsu
+32 move f4,r6 memory,r6 | stfdu stfsu
+64 move r6,r8,vs4 memory,r6 | stfdux stfsux
+32 move f4,r6,r8 memory,r6 | stfdux stfsux
+64 move r6,r8,vs4 memory | stfdx stfiwx stfsx stxvd2x stxvw4x
+32 move f4,r6,r8 memory | stfdx stfiwx stfsx
+both move r10,r11,r12,r13,r14,r15,r16,r17,r18,r19,r20,r21,r22,r23,r24,r25,r26,r27,r28,r29,r30,r31,r4,r5,r6,r7,r8,r9 memory | stmw
+both fixed msr,system msr,pc,system | stop
+64 fixed r4,r5,r6,r8,reservation,xer cr,memory,reservation | stqcx.
+32 move r4,r5,r6 memory | stswi
+both move r0,r1,r10,r11,r12,r13,r14,r15,r16,r17,r18,r19,r2,r20,r21,r22,r23,r24,r25,r26,r27,r28,r29,r3,r30,r31,r4,r5,r6,r7,r8,r9,xer memory | stswx
+both move r6,r8,vs36 memory | stvebx stvehx stvewx stvx stvxl
+32 move memory,r4,r6 memory | stwat
+64 move r6,r8,vs4 memory | stxsdx stxsibx stxsihx stxsiwx stxsspx stxvb16x stxvh8x stxvl stxvll stxvrbx stxvrdx stxvrhx stxvrwx stxvx
+32 move f4,r6,r8 memory | stxsdx stxsibx stxsihx stxsiwx stxsspx stxvb16x stxvd2x stxvh8x stxvl stxvll stxvrbx stxvrdx stxvrhx stxvrwx stxvw4x stxvx
+64 fixed usrr0,usrr1 msr,pc | urfid
+both move vs38,vs40 vs36 | vabsdub vabsduh vabsduw vaddcuq vaddcuw vaddubm vaddudm vadduhm vadduqm vadduwm vand vandc vavgsb vavgsh vavgsw vavgub vavguh vavguw vbpermd vbpermq vcfuged vcipher vcipherlast vclzdm vcmpequb vcmpequd vcmpequh vcmpequq vcmpequw vcmpgtsb vcmpgtsd vcmpgtsh vcmpgtsq vcmpgtsw vcmpgtub vcmpgtud vcmpgtuh vcmpgtuq vcmpgtuw vcmpneb vcmpneh vcmpnew vcmpnezb vcmpnezh vcmpnezw vctzdm vdivesd vdivesq vdivesw vdiveud vdiveuq vdiveuw vdivsd vdivsq vdivsw vdivud vdivuq vdivuw veqv vmaxsb vmaxsd vmaxsh vmaxsw vmaxub vmaxud vmaxuh vmaxuw vminsb vminsd vminsh vminsw vminub vminud vminuh vminuw vmodsd vmodsq vmodsw vmodud vmoduq vmoduw vmrgew vmrghb vmrghh vmrghw vmrglb vmrglh vmrglw vmrgow vmul10ecuq vmul10euq vmulesb vmulesd vmulesh vmulesw vmuleub vmuleud vmuleuh vmuleuw vmulhsd vmulhsw vmulhud vmulhuw vmulld vmulosb vmulosd vmulosh vmulosw vmuloub vmuloud vmulouh vmulouw vmuluwm vnand vncipher vncipherlast vnor vor vorc vpdepd vpextd vpkpx vpkudum vpkuhum vpkuwum vpmsumb vpmsumd vpmsumh vpmsumw vrlb vrld vrldnm vrlh vrlq vrlqnm vrlw vrlwnm vsl vslb vsld vsldbi vsldoi vslh vslo vslq vslv vslw vsr vsrab vsrad vsrah vsraq vsraw vsrb vsrd vsrdbi vsrh vsro vsrq vsrv vsrw vsubcuq vsubcuw vsububm vsubudm vsubuhm vsubuqm vsubuwm vxor xscpsgnqp xsiexpqp
+both move vs38,vs40,vs42 vs36 | vaddecuq vaddeuqm vmladduhm vmsumcud vmsummbm vmsumshm vmsumubm vmsumudm vmsumuhm vperm vpermr vpermxor vsel vsubecuq vsubeuqm
+both move vs38,vs40,vscr vs36 | vaddfp vcmpbfp vcmpeqfp vcmpgefp vcmpgtfp vmaxfp vminfp vsubfp
+both move vs38,vs40,vscr vs36,vscr | vaddsbs vaddshs vaddsws vaddubs vadduhs vadduws vpksdss vpksdus vpkshss vpkshus vpkswss vpkswus vpkudus vpkuhus vpkuwus vsubsbs vsubshs vsubsws vsububs vsubuhs vsubuws vsum2sws vsum4sbs vsum4shs vsum4ubs vsumsws
+both move vs40,vscr vs36 | vcfsx vcfux vexptefp vlogefp vrefp vrfim vrfin vrfip vrfiz vrsqrtefp
+both move r8,vs38 vs36 | vclrlb vclrrb
+both move vs40 vs36 | vclzb vclzd vclzh vclzw vctzb vctzd vctzh vctzw vexpandbm vexpanddm vexpandhm vexpandqm vexpandwm vextractd vextractub vextractuh vextractuw vextsb2d vextsb2w vextsd2q vextsh2d vextsh2w vextsw2d vgbbd vnegd vnegw vpopcntb vpopcntd vpopcnth vpopcntw vprtybd vprtybq vprtybw vspltb vsplth vspltw vstribl vstribr vstrihl vstrihr vupkhpx vupkhsb vupkhsh vupkhsw vupklpx vupklsb vupklsh vupklsw xsabsqp xsnabsqp xsnegqp xsxexpqp xsxsigqp
+both move vs40 r4 | vclzlsbb vcntmbb vcntmbd vcntmbh vcntmbw vctzlsbb vextractbm vextractdm vextracthm vextractqm vextractwm vgnb
+both move vs38,vs40,vscr cr,vs36 | vcmpbfp. vcmpeqfp. vcmpgefp. vcmpgtfp.
+both move vs38,vs40 cr | vcmpsq vcmpuq
+both move vs40,vscr vs36,vscr | vctsxs vctuxs
+both move r10,vs38,vs40 vs36 | vextddvlx vextddvrx vextdubvlx vextdubvrx vextduhvlx vextduhvrx vextduwvlx vextduwvrx
+both move r6,vs40 r4 | vextublx vextubrx vextuhlx vextuhrx vextuwlx vextuwrx
+64 move r6,r8,vs36 vs36 | vinsblx vinsbrx vinsdlx vinsdrx vinshlx vinshrx vinswlx vinswrx
+32 move r6,r8,vs36 vs36 | vinsblx vinsbrx vinshlx vinshrx vinswlx vinswrx
+both move r6,vs36,vs40 vs36 | vinsbvlx vinsbvrx vinshvlx vinshvrx vinswvlx vinswvrx
+64 move r8,vs36 vs36 | vinsd vinsw
+both move vs36,vs40 vs36 | vinsertb vinsertd vinserth vinsertw
+32 move r8,vs36 vs36 | vinsw
+both move vs38,vs40,vs42,vscr vs36 | vmaddfp vnmsubfp
+both move vs38,vs40,vs42,vscr vs36,vscr | vmhaddshs vmhraddshs vmsumshs vmsumuhs
+both move vs38 vs36 | vmul10cuq vmul10uq vsbox vshasigmad vshasigmaw
+both move vs36,vs38,vs40 vs36 | vrldmi vrlqmi vrlwmi
+both fixed reservation,system reservation,system | wait
+64 move vs8 vs4 | xsabsdp xsnabsdp xsnegdp xvabsdp xvabssp xvnabsdp xvnabssp xvnegdp xvnegsp xvxexpdp xvxexpsp xvxsigdp xvxsigsp xxbrd xxbrh xxbrq xxbrw xxextractuw xxspltw
+32 move f8 f4 | xsabsdp xsnabsdp xsnegdp xvabsdp xvabssp xvnabsdp xvnabssp xvnegdp xvnegsp xvxexpdp xvxexpsp xvxsigdp xvxsigsp xxbrd xxbrh xxbrq xxbrw xxextractuw xxspltw
+both move fpscr,vs38,vs40 fpscr,vs36 | xsaddqp xsaddqpo xscmpeqqp xscmpgeqp xscmpgtqp xsdivqp xsdivqpo xsmaxcqp xsmincqp xsmulqp xsmulqpo xssubqp xssubqpo
+both move fpscr,vs38,vs40 cr,fpscr | xscmpexpqp xscmpoqp xscmpuqp
+64 move vs6,vs8 vs4 | xscpsgndp xvcpsgndp xvcpsgnsp xviexpdp xviexpsp xxleqv xxlnand xxlorc xxmrghw xxmrglw xxpermdi xxsldwi
+32 move f6,f8 f4 | xscpsgndp xvcpsgndp xvcpsgnsp xviexpdp xviexpsp xxland xxlandc xxleqv xxlnand xxlnor xxlor xxlorc xxlxor xxmrghw xxmrglw xxpermdi xxsldwi
+both move fpscr,vs40 fpscr,vs36 | xscvdpqp xscvqpdp xscvqpdpo xscvqpsdz xscvqpsqz xscvqpswz xscvqpudz xscvqpuqz xscvqpuwz xscvsdqp xscvsqqp xscvudqp xscvuqqp xsrqpi xsrqpix xsrqpxp xssqrtqp xssqrtqpo
+64 move fpscr,vs4,vs6,vs8 fpscr,vs4 | xsmaddadp xsmaddasp xsmaddmdp xsmaddmsp xsmsubadp xsmsubasp xsmsubmdp xsmsubmsp xsnmaddadp xsnmaddasp xsnmaddmdp xsnmaddmsp xsnmsubadp xsnmsubasp xsnmsubmdp xsnmsubmsp xvmaddadp xvmaddasp xvmaddmdp xvmaddmsp xvmsubadp xvmsubasp xvmsubmdp xvmsubmsp xvnmaddadp xvnmaddasp xvnmaddmdp xvnmaddmsp xvnmsubadp xvnmsubasp xvnmsubmdp xvnmsubmsp
+32 move f4,f6,f8,fpscr f4,fpscr | xsmaddadp xsmaddasp xsmaddmdp xsmaddmsp xsmsubadp xsmsubasp xsmsubmdp xsmsubmsp xsnmaddadp xsnmaddasp xsnmaddmdp xsnmaddmsp xsnmsubadp xsnmsubasp xsnmsubmdp xsnmsubmsp xvmaddadp xvmaddasp xvmaddmdp xvmaddmsp xvmsubadp xvmsubasp xvmsubmdp xvmsubmsp xvnmaddadp xvnmaddasp xvnmaddmdp xvnmaddmsp xvnmsubadp xvnmsubasp xvnmsubmdp xvnmsubmsp
+both move fpscr,vs36,vs38,vs40 fpscr,vs36 | xsmaddqp xsmaddqpo xsmsubqp xsmsubqpo xsnmaddqp xsnmaddqpo xsnmsubqp xsnmsubqpo
+both move fpscr,vs40 cr,fpscr | xststdcqp
+64 move vs8 r4 | xsxexpdp xsxsigdp
+64 move vs8 cr | xvtlsbb
+32 move f8 cr | xvtlsbb
+64 move vs10,vs6,vs8 vs4 | xxblendvb xxblendvd xxblendvh xxblendvw xxeval xxpermx xxsel
+32 move f10,f6,f8 f4 | xxblendvb xxblendvd xxblendvh xxblendvw xxeval xxpermx xxsel
+64 move vs40 vs4 | xxgenpcvbm xxgenpcvdm xxgenpcvhm xxgenpcvwm
+32 move vs40 f4 | xxgenpcvbm xxgenpcvdm xxgenpcvhm xxgenpcvwm
+64 move vs4,vs8 vs4 | xxinsertw
+32 move f4,f8 f4 | xxinsertw
+64 move vs6,vs8 vs4 | xxland xxlandc xxlnor xxlor xxlxor
+64 move vs4,vs5,vs6,vs7 vs4,vs5,vs6,vs7 | xxmfacc xxmtacc
+32 move f4,f5,f6,f7 f4,f5,f6,f7 | xxmfacc xxmtacc
+64 move vs4,vs6,vs8 vs4 | xxperm xxpermr
+32 move f4,f6,f8 f4 | xxperm xxpermr
+64 move - vs4,vs5,vs6,vs7 | xxsetaccz
+32 move - f4,f5,f6,f7 | xxsetaccz
+64 move vs4 vs4 | xxsplti32dx
+32 move f4 f4 | xxsplti32dx

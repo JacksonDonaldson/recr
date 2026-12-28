@@ -58,7 +58,7 @@ def _memory_format(word: int) -> tuple[bool, bool, bool]:
 
 
 def classify(word: int, wide: bool) -> Form:
-    """Restrict Capstone's accepted words to the modeled subset and width."""
+    """Validate operand combinations for the classic instruction families."""
     op, xo = word >> 26, word >> 1 & 1023
     t, a, b = word >> 21 & 31, word >> 16 & 31, word >> 11 & 31
     if word == NOP:
@@ -81,7 +81,7 @@ def classify(word: int, wide: bool) -> Form:
     if op == 19 and xo == 150 or op == 31 and xo in (598, 854):
         return Form.BARRIER
     if op in (46, 47):
-        if op == 47 or not a or a < t:
+        if op == 47 or a < t:
             return Form.MULTIPLE
     elif 32 <= op <= 55 or op in (58, 62) or op == 31 and xo in _LOAD | _STORE | _FLOAT_LOAD | _FLOAT_STORE:
         load, floating, update = _memory_format(word)
@@ -97,9 +97,9 @@ def classify(word: int, wide: bool) -> Form:
     elif op == 31:
         if xo & 31 == 15 and not word & 1:
             return Form.SELECT
-        if wide and xo in (780, 844, 908, 972):
+        if xo in (780, 844, 908, 972):
             return Form.VSX_MEMORY
-        if xo in (339, 467) and not word & 1 and a + 32 * b in (1, 8, 9):
+        if xo in (339, 467) and not word & 1:
             return Form.SPECIAL
         if xo in (19, 144) and not word & 1:
             return Form.MOVE_CR
@@ -112,13 +112,20 @@ def classify(word: int, wide: bool) -> Form:
         if xo in _LOGICAL | _COUNT | {824, 826, 827}:
             if (wide or xo not in _DOUBLE | {826, 827}) and (xo not in _COUNT or not b):
                 return Form.LOGICAL
-    elif wide and op == 60 and word & 0x7F8 in (0x410, 0x450, 0x490, 0x4D0, 0x510):
+    elif op == 60 and word & 0x7F8 in (0x410, 0x450, 0x490, 0x4D0, 0x510):
         return Form.VSX_LOGIC
     elif op in (59, 63):
         if (op == 63 and (xo in (0, 12, 14, 15, 32, 40, 72, 136, 264) or wide and xo in (814, 815, 846))
                 or xo & 31 in (18, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30, 31)):
             return Form.FLOAT
     raise ValueError(f"invalid or unsupported PowerPC instruction {word:#010x}")
+
+
+def spr_requires_context(number: int, *, read: bool) -> bool:
+    # XER, LR, CTR, VRSAVE, SPRG0-3 and TAR are ordinary register
+    # transfers. Reading TB, TBU or PVR cannot change the fetch context.
+    return (number not in (1, 8, 9, 256, 272, 273, 274, 275, 815)
+            and not (read and number in (268, 269, 287)))
 
 
 class State:
@@ -129,7 +136,10 @@ class State:
         self.gpr = tuple(register(f"r{i}") for i in range(32))
         self.wide = width == 8
         self.vsr = tuple(register(f"vs{i}", 16) for i in range(64)) if self.wide else ()
-        self.fpr = self.vsr[:32] if self.wide else tuple(register(f"f{i}", 8) for i in range(32))
+        self.fpr = self.vsr[:32] if self.wide else tuple(register(f"f{i}", 16) for i in range(32))
+        # Keep the original scalar names and call ABI on PPC32. Vector and
+        # floating-point operands referring to the same VSR must alias.
+        self.vector = self.vsr or self.fpr + tuple(register(f"vs{i}", 16) for i in range(32, 64))
         self.pc, self.lr, self.ctr = register("pc"), register("lr"), register("ctr")
         self.cr = StateSpace(StateSpaceKind.FLAG, "cr", 4)
         self.xer = register("xer")
@@ -142,6 +152,21 @@ class State:
             self.gpr[0], *self.gpr[3:13], *self.fpr[:14], *self.vsr[14:52], self.lr, self.ctr,
             self.cr, self.xer, self.fpscr, self.memory, self.reservation,
         }
+
+    def system_register(self, name: str) -> StateSpace:
+        return StateSpace(StateSpaceKind.REGISTER, name, 4 if name in ("vrsave", "vscr") else self.pc.size)
+
+    def spr(self, number: int) -> StateSpace:
+        if number in (1, 8, 9):
+            return {1: self.xer, 8: self.lr, 9: self.ctr}[number]
+        names = {
+            26: "srr0", 27: "srr1", 256: "vrsave", 268: "tb", 269: "tb",
+            314: "hsrr0", 315: "hsrr1", 468: "hashkeyr", 469: "hashpkeyr",
+            506: "usrr0", 507: "usrr1",
+            800: "bescr", 801: "bescr", 802: "bescr", 803: "bescr",
+            805: "ebbrr", 806: "bescr", 815: "tar",
+        }
+        return self.system_register(names.get(number, f"spr{number}"))
 
     def effects(self, word: int, form: Form) -> tuple[list[StateSpace], list[StateSpace], bool]:
         op, xo = word >> 26, (word >> 1) & 1023
@@ -159,7 +184,7 @@ class State:
         elif form is Form.BRANCH:
             writes.add(self.pc)
             if op == 19:
-                reads.add(self.lr if xo == 16 else self.ctr)
+                reads.add(self.spr(815) if xo == 560 else self.lr if xo == 16 else self.ctr)
             elif not word & 2:
                 reads.add(self.pc)
             if op != 18:
@@ -236,14 +261,16 @@ class State:
             reads.add(rb)
             if a:
                 reads.add(ra)
-            (writes if load else reads).add(self.vsr[t + 32 * (word & 1)])
+            (writes if load else reads).add(self.vector[t + 32 * (word & 1)])
             (reads if load else writes).add(self.memory)
         elif form is Form.VSX_LOGIC:
-            reads.add(self.vsr[a + 32 * (word >> 2 & 1)])
-            reads.add(self.vsr[b + 32 * (word >> 1 & 1)])
-            writes.add(self.vsr[t + 32 * (word & 1)])
+            reads.add(self.vector[a + 32 * (word >> 2 & 1)])
+            reads.add(self.vector[b + 32 * (word >> 1 & 1)])
+            writes.add(self.vector[t + 32 * (word & 1)])
         elif form is Form.SPECIAL:
-            spr = {1: self.xer, 8: self.lr, 9: self.ctr}[a + 32 * b]
+            number = a + 32 * b
+            spr = self.spr(number)
+            fixed = spr_requires_context(number, read=xo == 339)
             reads.add(spr if xo == 339 else rt)
             writes.add(rt if xo == 339 else spr)
         elif form is Form.MOVE_CR:

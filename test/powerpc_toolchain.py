@@ -10,14 +10,28 @@ import subprocess
 
 from elftools.elf.elffile import ELFFile
 
+from recompiler.target import powerpc_target
+
 
 TARGETS = {"ppc32": "powerpc", "ppc64": "powerpc64", "ppc64le": "powerpc64le"}
+ELFV1 = "ppc64_elfv1"
+PCRE2_TARGETS = (*TARGETS, ELFV1)
+
+
+def verify_abi(elf: ELFFile, name: str) -> None:
+    target = powerpc_target(elf, compaction=True)
+    actual = ELFV1 if elf.get_section_by_name(".opd") is not None else target.isa
+    if actual != name:
+        raise ValueError(f"expected PowerPC target {name}, got {actual}")
 
 
 def compiler(isa: str) -> list[str]:
     if command := os.environ.get(isa.upper() + "_CC"):
         return shlex.split(command)
-    return [os.environ.get("ZIG", "zig"), "cc", "-target", TARGETS[isa] + "-linux-musl"]
+    if isa == ELFV1:
+        return ["powerpc64-linux-gnu-gcc"]
+    abi = "musleabihf" if isa == "ppc32" else "musl"
+    return [os.environ.get("ZIG", "zig"), "cc", "-target", f"{TARGETS[isa]}-linux-{abi}"]
 
 
 def build(directory: Path, isa: str, source: str, name: str, *options: str) -> Path:
@@ -35,6 +49,8 @@ def assemble(directory: Path, isa: str, source: str) -> bytes:
 
 
 def emulator(isa: str) -> str:
+    if isa == ELFV1:
+        return os.environ.get("PPC64_ELFV1_QEMU") or emulator("ppc64")
     cpu = "ppc" if isa == "ppc32" else isa
     return os.environ.get(isa.upper() + "_QEMU") or shutil.which(f"qemu-{cpu}-static") or f"qemu-{cpu}"
 

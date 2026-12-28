@@ -166,10 +166,12 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
     ], cwd=layout.root, log_name="build.log", logs=layout.logs)
 
     spare = build / "space.o"
-    has_arm_state = arch in ("armv7a", "armv7a_mixed")
+    # Moving the soft Thumb spare out of .text makes ld insert a conditional
+    # branch veneer in newlib that straddles two Thumb mapping symbols.
+    separate_spares = arm and not PROFILES[arch].cortex and arch != "armv7a_thumb"
     assembly = "recr_pcre2_pe_space.S" if pe else "recr_pcre2_space.S"
     _run([
-        *compiler, *target_flags, *(["-DRECR_A32"] if has_arm_state else []),
+        *compiler, *target_flags, *(["-DRECR_SEPARATE_SPARES"] if separate_spares else []),
         "-c", str(HERE / assembly), "-o", str(spare),
     ], cwd=layout.root, log_name="space.log", logs=layout.logs)
     output = _pcre2test(layout, arch)
@@ -199,8 +201,11 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
             *PROFILES[arch].runtime(compiler), "-nostartfiles", "--specs=nosys.specs", f"-Wl,-T,{HERE / 'cortex_m3.ld'}",
             str(HERE / "recr_pcre2_cortex_io.c"),
         ]
-        if has_arm_state:
-            link += ["-Wl,--section-start,.recrx=0x080cfc60"]
+        if separate_spares:
+            # A byte sequence in the ARM-state FP builds looks like a
+            # pointer to 0x080cfce0, inside the soft build's spare.
+            spare_start = 0x080cf400 if PROFILES[arch].isa == "armv7a" and PROFILES[arch].fpu else 0x080cfc60
+            link += [f"-Wl,--section-start,.recrx={spare_start:#x}"]
     elif rv32 or aarch64 or x86 or mips:
         link += ["-static"]
         if x86 and Path(cmake_compiler[0]).name == "zig":
@@ -701,7 +706,7 @@ def _check_raw(
     document = {
         "binary": raw.name,
         "isa": profile.isa,
-        "arm": {"float_abi": profile.abi},
+        "arm": profile.raw_abi,
         "regions": regions,
         "entry_points": [symbols["cortex_entry"][0]],
         "functions": functions,

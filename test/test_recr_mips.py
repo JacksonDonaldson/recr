@@ -580,7 +580,7 @@ table:
 
 def test_pcre2_decodes_coprocessor_function(firmware, tmp_path, monkeypatch, capsys):
     import sys
-    from test.e2e import codezip_mips
+    from test.e2e import codezip_cross
 
     name, elf, xml, _, records, _ = firmware
     spare = records["spare"]
@@ -589,8 +589,8 @@ def test_pcre2_decodes_coprocessor_function(firmware, tmp_path, monkeypatch, cap
     image.write(start, (0x44020000).to_bytes(4, create_isa(name).byteorder))
     elf.write_bytes(image.image_bytes())
     output, receipt = tmp_path / "out", tmp_path / "receipt"
-    monkeypatch.setattr(sys, "argv", ["codezip_mips", str(elf), str(xml), "-o", str(output), "-r", str(receipt)])
-    assert codezip_mips.main() == 0
+    monkeypatch.setattr(sys, "argv", ["codezip_cross", str(elf), str(xml), "-o", str(output), "-r", str(receipt)])
+    assert codezip_cross.main() == 0
     assert Binary(output).read(start, size) == bytes([255]) * size
     assert [r["address"] for r in yaml.safe_load(receipt.read_text())["freed"]] == [start]
     saved = output.read_bytes(), receipt.read_bytes()
@@ -598,7 +598,7 @@ def test_pcre2_decodes_coprocessor_function(firmware, tmp_path, monkeypatch, cap
     # A reserved low bit in the same MFC1 must reach the decoder, too.
     image.write(start, (0x44020001).to_bytes(4, create_isa(name).byteorder))
     elf.write_bytes(image.image_bytes())
-    assert codezip_mips.main() == 1
+    assert codezip_cross.main() == 1
     assert "0x44020001" in capsys.readouterr().err
     assert (output.read_bytes(), receipt.read_bytes()) == saved
 

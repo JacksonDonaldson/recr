@@ -14,10 +14,10 @@ from elftools.elf.elffile import ELFFile
 from binary.binary import Binary
 from codezip import _protected_interiors
 from ir import Address, FreeSpace, Function, Instruction, InstructionType
-from isa import ArmISA, ISA, ISA_REGISTRY, RISCV32ISA, RISCV64ISA
+from isa import ArmISA, ISA, RISCV32ISA, RISCV64ISA
 from optimizers import outliner
 from test.e2e.compactness import add_raise_minima, check_compactness
-from test.e2e.outline_corpus import LEVELS, SPACE, families, run_original, target_for
+from test.e2e.outline_corpus import LEVELS, SPACE, TARGETS, families, run_original, target_for
 from uplifter import Uplifter
 
 
@@ -259,16 +259,29 @@ def audit(name: str) -> list[dict]:
     directory = BUILD / name
     directory.mkdir(parents=True, exist_ok=True)
     target = target_for(name)
+    isa = TARGETS[name].isa
     original, runner, expected = run_original(directory, name, target)
     image = Binary(original)
-    local_entries = image.ppc64_local_entries if name.startswith("ppc64") else {}
+    local_entries = image.ppc64_local_entries if isa.startswith("ppc64") and target.abi != "elfv1" else {}
     groups = [*families(target), *LEVELS]
     with original.open("rb") as stream:
-        symbols = list(ELFFile(stream).get_section_by_name(".symtab").iter_symbols())
+        elf = ELFFile(stream)
+        symbols = list(elf.get_section_by_name(".symtab").iter_symbols())
         addresses = {s.name: s["st_value"] & (~1 if target.triple == "thumb" else -1) for s in symbols}
         lengths = {s.name: s["st_size"] for s in symbols}
+        if target.abi == "elfv1":
+            opd = elf.get_section_by_name(".opd")
+            descriptors = opd.data()
+            for family in groups:
+                for i in range(3):
+                    label = f"{family}_{i}"
+                    offset = addresses[label] - opd["sh_addr"]
+                    assert 0 <= offset <= len(descriptors) - 24 and offset % 8 == 0
+                    start = int.from_bytes(descriptors[offset:offset + 8], "big")
+                    assert any(lo <= start < start + lengths[label] <= hi for lo, hi in image.executable_file_ranges())
+                    addresses[label] = start
 
-    uplifter = Uplifter(name, image)
+    uplifter = Uplifter(isa, image)
     helper = None
     if name.startswith("riscv"):
         helper = Function("noop", -1, addresses["noop"], lengths["noop"])
@@ -278,7 +291,7 @@ def audit(name: str) -> list[dict]:
         for i in range(3):
             label = f"{family}_{i}"
             start, length = addresses[label], lengths[label]
-            # ELFv2 symbol sizes can include LLVM's minimal traceback table.
+            # PPC64 symbol sizes can include LLVM's minimal traceback table.
             if name.startswith("ppc64") and image.read(start + length - 12, 12) == bytes(12):
                 length -= 12
             fn = Function(label, -1, start, length)
@@ -293,6 +306,8 @@ def audit(name: str) -> list[dict]:
         row = audit_family(uplifter, family, addresses, addresses["spare"] + SPACE * index, local_entries, helper)
         rows.append(row)
     output = directory / "rewritten"
+    if target.abi == "elfv1":
+        assert image.read(opd["sh_addr"], len(descriptors)) == descriptors
     output.write_bytes(image.image_bytes())
     output.chmod(0o755)
     assert output.stat().st_size == original.stat().st_size
@@ -307,11 +322,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("targets", nargs="*")
     add_raise_minima(parser)
     args = parser.parse_args(argv)
-    targets = args.targets or list(ISA_REGISTRY)
+    targets = args.targets or list(TARGETS)
     for name in targets:
-        if name not in ISA_REGISTRY:
+        if name not in TARGETS:
             parser.error(f"unknown target {name}")
-    print("Target       Full windows   Live checked    Compiled rewrites   Net bytes")
+    print("Target               Full windows   Live checked    Compiled rewrites   Net bytes")
     results = {}
     for name in targets:
         rows = audit(name)
@@ -321,7 +336,7 @@ def main(argv: list[str] | None = None) -> None:
         unsafe = sum(r["functions"] for r in rows if r["unsafe"])
         compiled = sum(r["rewritten"] for r in rows if r["family"] in LEVELS)
         net = sum(r["net_bytes"] for r in rows)
-        print(f"{name:<12} {full:>3}/{total:<3} {unsafe:>13} {compiled:>19} {net:>14}", flush=True)
+        print(f"{name:<20} {full:>3}/{total:<3} {unsafe:>13} {compiled:>19} {net:>14}", flush=True)
         results[f"{name}/outline"] = (BUILD / name / "original", net)
     check_compactness(results, raise_minima=args.raise_minima)
 

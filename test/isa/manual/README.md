@@ -23,14 +23,16 @@ from the concrete cases checked on each applicable target.
 | A64 LP64 | 631 | 1,536 encoding rows plus 390 condition variants | [A64](../test_aarch64_manual.py) |
 | MIPS32 O32, both byte orders | 200 | 293 each | [MIPS](../test_mips_manual.py) |
 | MIPS64 N64, both byte orders | 246 | 339 each plus PAUSE | [MIPS](../test_mips_manual.py) |
-| PPC32 big-endian | 162 | 325 | [PowerPC](../test_powerpc_manual.py) |
-| PPC64 big-endian ELFv1 and ELFv2, little-endian ELFv2 | 209 | 404 each | [PowerPC](../test_powerpc_manual.py) |
+| Power ISA v3.1C, native PPC32 | 1,085 | 1,273 | [Appendix H](../test_powerpc_manual_31.py) |
+| Power ISA v3.1C, PPC64 BE ELFv1 and ELFv2, LE ELFv2 | 1,184 | 1,406 each | [Appendix H](../test_powerpc_manual_31.py) |
+| Additional classic PPC32 operand tests | 162 | 325 | [PowerPC](../test_powerpc_manual.py) |
+| Additional classic PPC64 operand tests | 209 | 404 each | [PowerPC](../test_powerpc_manual.py) |
 
 The existing [MIPS inventory](../mips_manual.txt) has its own tests.
 See [MIPS Volume II editions and counts](../../../isa/mips/README.md#instruction-inventory)
 for the shared PAUSE encoding and the 47 N64-only forms.
 
-For the other targets, the [shared checks](../manual_cases.py) compare the exact bytes, full
+For the other targets and classic PowerPC operand tests, the [shared checks](../manual_cases.py) compare the exact bytes, full
 instruction, flow-only decode, state names, and relocation by 32 bytes.
 A moved instruction must also decode at its destination. In the golden
 files, `+` means fallthrough, `?` and `*` mean unknown local and nonlocal
@@ -158,9 +160,39 @@ rows, choosing the most specific match for named hints.
 
 ## PowerPC
 
-The [index](powerpc.txt) follows the mnemonic and instruction format
+[Power ISA v3.1C](https://openpower.foundation/specifications/isa/),
+May 26, 2024, [Appendix H, Table H.1](https://wiki.raptorcs.com/w/images/5/5f/OPF_PowerISA_v3.1C.pdf#page=1462)
+lists 1,184 instructions across Books I, II and III. The
+[index](power31.txt) records the book and page, grouped mnemonic,
+profile, big-endian words and assembly. It expands the bracketed
+record, link, absolute, round-to-odd and exact variants. Separate overflow
+rows remain separate. These totals count the manual's entries and
+mnemonic variants, not every possible combination of operand bits.
+The native PPC32 profile preserves the existing integer width restrictions.
+The `64` marker describes the backend profile. A 64-bit processor running
+in 32-bit mode can still execute many of those instructions.
+
+The [test](../test_powerpc_manual_31.py) checks the exact inventory against
+the decoder names and checks for overlapping patterns. GNU as assembles
+all rows in Power10 mode with `-many`. MFTB uses `.machine ppc` to preserve
+the original encoding. For little-endian LMW, STMW, LSWI, LSWX, STSWI and
+STSWX, GNU as rejects the mnemonic. The test uses the big-endian-verified
+word with `.long`. Prefixed instructions reverse each word independently.
+The [state groups](power31.states) pin register effects and relocation
+as regression snapshots. The test relocates 1,353 of 1,406 PPC64 rows
+and 1,235 of 1,273 PPC32 rows, decodes each at the destination and moves
+it back. Every fixed row must reject a move. These totals describe the
+indexed operands. Other operands can change relocation eligibility. GNU as
+independently encodes ADDPCIS and the 25 PC-relative prefixed forms
+at both original and relocated displacements, including signed limits.
+The [Power10 tests](../../test_recr_powerpc.py) execute PADDI, PNOP and
+POPCNTD under QEMU before and after compaction and call relocated PLBZ
+and PADDI through hook trampolines in both PPC64 byte orders. The inventory
+does not execute every instruction.
+
+The [classic index](powerpc.txt) follows the mnemonic and instruction format
 tables in [Power ISA v3.0B, Books I and II](https://openpowerfoundation.org/specifications/isa/)
-for the [classic backend subset](../../../isa/powerpc/README.md#instruction-inventory).
+for additional operand coverage of the original instruction families.
 It counts primary instructions once. LI, LIS, NOP, width-specific compares,
 LR/CTR/XER transfers and synchronization spellings map to their parent
 entries. `rc` expands the record bit, `oe` crosses it with overflow enable,

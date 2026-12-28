@@ -38,8 +38,9 @@ from test.e2e import grep_corpus  # noqa: E402
 from input_parser import ParseError, parse_re_file  # noqa: E402
 from ir import InstructionType  # noqa: E402
 from isa.aarch64 import AArch64ISA  # noqa: E402
-from test import mips_toolchain  # noqa: E402
+from test import mips_toolchain, powerpc_toolchain  # noqa: E402
 from test.e2e.compactness import add_raise_minima, check_compactness  # noqa: E402
+from test.e2e.powerpc_pcre2 import check_decoding, pcre2_export  # noqa: E402
 
 BUILD_ROOT = TEST_DIR / "build" / "e2e"
 GHIDRA_SCRIPT_DIR = TEST_DIR / "ghidra_scripts"
@@ -85,6 +86,14 @@ class Target:
     def is_native(self) -> bool:
         return self.native
 
+    @property
+    def make_flags(self) -> tuple[str, ...]:
+        # libtool's -static still permits a dynamic libc with GCC. Only
+        # libtool understands -all-static, so omit it from configure probes.
+        if self.name in powerpc_toolchain.PCRE2_TARGETS and self.configure_host.endswith("-gnu"):
+            return ("LDFLAGS=" + " ".join((*self.ldflags, "-all-static")),)
+        return ()
+
     def real_name(self, program: str) -> str:
         """Return the on-disk name of the actual target executable."""
         return program if self.is_native else f"{program}.{self.name}"
@@ -125,7 +134,8 @@ X86_64 = "x86_64"
 RISCV32 = "riscv32"
 RISCV64 = "riscv64"
 AARCH64 = "aarch64"
-ARCHES = (X86_64, X86_32, RISCV32, RISCV64, AARCH64, *mips_toolchain.TARGETS)
+ARCHES = (X86_64, X86_32, RISCV32, RISCV64, AARCH64, *mips_toolchain.TARGETS, *powerpc_toolchain.PCRE2_TARGETS)
+MIPS_AND_POWERPC = (*mips_toolchain.TARGETS, *powerpc_toolchain.PCRE2_TARGETS)
 X86_LAYOUT = _layout(X86_64)
 
 # Compatibility aliases for mutation_check.py, which mutates the native build.
@@ -155,6 +165,32 @@ def _target(arch: str) -> Target:
             runner=None,
             sysroot=None,
             native=True,
+        )
+
+    if arch in powerpc_toolchain.PCRE2_TARGETS:
+        compiler = powerpc_toolchain.compiler(arch)
+        cpu = powerpc_toolchain.TARGETS[arch.removesuffix("_elfv1")]
+        libc = "musl" if any("musl" in arg for arg in compiler) else "gnu"
+        flags = ("-fno-stack-protector", "-fno-sanitize=all")
+        if arch == powerpc_toolchain.ELFV1:
+            # ELFv1 descriptors reference even unused functions. Leave PCRE2
+            # code available for outlining without changing libc's unwind data.
+            flags += ("-mabi=elfv1", "-mcpu=powerpc64", "-mtraceback=no",
+                      "-fno-unwind-tables", "-fno-asynchronous-unwind-tables")
+        elif arch != "ppc32":
+            flags += ("-mabi=elfv2",)
+            if libc == "gnu":
+                # GCC includes nonzero traceback records in the DWARF extents.
+                flags += ("-mtraceback=no",)
+        return Target(
+            name=arch,
+            configure_host=f"{cpu}-linux-{libc}",
+            compiler=shlex.join(compiler),
+            runner=powerpc_toolchain.emulator(arch),
+            sysroot=None,
+            native=False,
+            cflags=(*CFLAGS, *flags),
+            ldflags=(*LDFLAGS, "-static"),
         )
 
     if arch in mips_toolchain.TARGETS:
@@ -386,6 +422,8 @@ def _build_identity(target: Target) -> dict[str, object]:
         "cflags": list(target.cflags),
         "ldflags": list(target.ldflags),
     }
+    if target.make_flags:
+        identity["make_flags"] = list(target.make_flags)
     return identity
 
 
@@ -468,6 +506,12 @@ def _install_wrappers(layout: Layout, target: Target) -> None:
             encoding="utf-8",
         )
         program.chmod(0o755)
+        if name == "pcre2grep" and target.name == powerpc_toolchain.ELFV1:
+            # Static glibc cannot use the host locale archive. Keep RunGrepTest's
+            # own locale selection separate from the plain and UTF corpus.
+            corpus = layout.source / "pcre2grep-corpus"
+            corpus.write_text(f'#!/bin/sh\nLC_ALL=C exec {launcher} "$@"\n')
+            corpus.chmod(0o755)
 
 
 def _git_head(layout: Layout) -> str:
@@ -557,7 +601,7 @@ def _build(layout: Layout, target: Target) -> None:
         logs=layout.logs,
     )
     _run(
-        ["make", f"-j{os.cpu_count() or 1}"],
+        ["make", f"-j{os.cpu_count() or 1}", *target.make_flags],
         cwd=layout.source,
         log_name="make.log",
         logs=layout.logs,
@@ -677,7 +721,7 @@ def _parse_export(path: Path, target: Target, *, expected_isa: str | None = None
         result = parse_re_file(str(path))
     except ParseError as exc:
         _fail(f"cannot parse Ghidra export {path}: {exc}")
-    expected_isa = expected_isa or target.name
+    expected_isa = expected_isa or target.name.removesuffix("_elfv1")
     if result.isa != expected_isa:
         _fail(
             f"Ghidra export {path} was parsed as ISA {result.isa!r}, "
@@ -807,12 +851,15 @@ def _verify_codezipped(
 
 
 def _codezip_all(layout: Layout, target: Target, *, vulkan: bool = False) -> dict[str, dict[str, int]]:
-    mips = target.name in mips_toolchain.TARGETS
-    script = Path(__file__).with_name("codezip_mips.py") if mips else PROJECT_ROOT / "codezip.py"
+    script = (Path(__file__).with_name("codezip_cross.py") if target.name in MIPS_AND_POWERPC
+              else PROJECT_ROOT / "codezip.py")
     stats: dict[str, dict[str, int]] = {}
     for name in BINARIES:
         binary = _real_binary(layout, target, name)
         export = layout.results / f"{name}.xml"
+        if target.name in powerpc_toolchain.PCRE2_TARGETS:
+            decoded = check_decoding(binary, export)
+            export = pcre2_export(binary, export)
         output = layout.results / f"{name}.codezip"
         receipt = layout.results / f"{name}.receipt.yaml"
 
@@ -839,8 +886,8 @@ def _codezip_all(layout: Layout, target: Target, *, vulkan: bool = False) -> dic
         )
         if target.name in (RISCV32, RISCV64) and not modified_ranges:
             _fail(f"{name}: no RISC-V outlines were written")
-        if mips and not freed_bytes:
-            _fail(f"{name}: no MIPS space reclaimed")
+        if target.name in MIPS_AND_POWERPC and not freed_bytes:
+            _fail(f"{name}: no {target.name} space reclaimed")
         stats[name] = {
             "freed_bytes": freed_bytes,
             "freed_ranges": freed_ranges,
@@ -849,6 +896,9 @@ def _codezip_all(layout: Layout, target: Target, *, vulkan: bool = False) -> dic
                 size for _, size in Binary(binary).mapped_ranges()
             ),
         }
+        if target.name in powerpc_toolchain.PCRE2_TARGETS:
+            stats[name]["decoded_instructions"] = decoded
+            stats[name]["compaction_functions"] = _parse_export(export, target)
     return stats
 
 
@@ -919,24 +969,32 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _corpus_executable(layout: Layout, target: Target) -> Path:
+    return layout.source / ("pcre2grep-corpus" if target.name == powerpc_toolchain.ELFV1 else "pcre2grep")
+
+
 def _grep_corpus_baseline(
     layout: Layout, target: Target,
 ) -> tuple[grep_corpus.Corpus, dict[str, grep_corpus.RunResult]]:
     print("building the pcre2grep library corpus")
+    executable = _corpus_executable(layout, target)
     try:
         corpus = grep_corpus.build(
             layout.source,
             layout.root / "grep-corpus",
-            layout.source / "pcre2grep",
+            executable,
             reference_image=None if target.is_native else _real_binary(layout, target, "pcre2grep"),
         )
-        expected = grep_corpus.capture(layout.source / "pcre2grep", corpus)
+        expected = grep_corpus.capture(executable, corpus)
     except (grep_corpus.CorpusError, subprocess.TimeoutExpired) as error:
         _fail(f"pcre2grep corpus baseline failed: {error}")
     counts = {
         mode: sum(1 for line in path.read_bytes().split(b"\n") if line)
         for mode, path in corpus.patterns.items()
     }
+    for mode in grep_corpus.MODES:
+        if not counts.get(mode):
+            _fail(f"pcre2grep corpus has no {mode} patterns")
     print("  " + ", ".join(f"{mode}={count}"
                            for mode, count in counts.items()))
     return corpus, expected
@@ -976,7 +1034,7 @@ def _post_codezip_check(
 
         if corpus is not None and expected is not None:
             problem = grep_corpus.compare(
-                layout.source / "pcre2grep", corpus, expected
+                _corpus_executable(layout, target), corpus, expected
             )
             if problem is not None:
                 _fail(f"pcre2grep library corpus: {problem}")
@@ -1073,8 +1131,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--vulkan", action="store_true", help="require Vulkan scans for both pcre2 binaries")
     add_raise_minima(parser)
     args = parser.parse_args(argv)
-    if args.vulkan and (args.arch not in mips_toolchain.TARGETS or args.baseline_only):
-        parser.error("--vulkan requires a MIPS rewrite")
+    if args.vulkan and (args.arch not in MIPS_AND_POWERPC or args.baseline_only):
+        parser.error("--vulkan requires a MIPS or PowerPC rewrite")
     if args.baseline_only and args.raise_minima:
         parser.error("--raise-minima requires a rewrite, omit --baseline-only")
 
@@ -1089,6 +1147,10 @@ def main(argv: list[str] | None = None) -> int:
     _prepare_dirs(layout)
     _checkout(layout)
     _build(layout, target)
+    if target.name in powerpc_toolchain.PCRE2_TARGETS:
+        for name in PROGRAMS:
+            with _real_binary(layout, target, name).open("rb") as stream:
+                powerpc_toolchain.verify_abi(ELFFile(stream), target.name)
     _run_check(layout, target, "check-baseline.log")
 
     corpus: grep_corpus.Corpus | None = None

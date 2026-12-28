@@ -8,9 +8,11 @@ import shlex
 import subprocess
 import sys
 
+from elftools.elf.elffile import ELFFile
+
 from input_parser import ParseError, parse_re_file
-from isa import ISA_REGISTRY
-from test.e2e.outline_corpus import run_original, target_for
+from test import powerpc_toolchain
+from test.e2e.outline_corpus import TARGETS, run_original, target_for
 
 
 def check_ghidra(directory: Path) -> None:
@@ -46,8 +48,22 @@ def check_riscv64(directory: Path, runner: str) -> None:
         raise RuntimeError(f"Unexpected RV64 libc output from {runner}: {output!r}")
 
 
+def check_elfv1(directory: Path, runner: str) -> None:
+    print("Checking PPC64 ELFv1 compiler and static libc", flush=True)
+    compiler = powerpc_toolchain.compiler(powerpc_toolchain.ELFV1)
+    binary = directory / "ppc64-libc"
+    subprocess.run([
+        *compiler, "-mabi=elfv1", "-static", "-no-pie", directory / "probe.c", "-o", binary,
+    ], check=True)
+    with binary.open("rb") as stream:
+        powerpc_toolchain.verify_abi(ELFFile(stream), powerpc_toolchain.ELFV1)
+    output = subprocess.check_output([runner, binary], timeout=15)
+    if output != b"recr\n":
+        raise RuntimeError(f"Unexpected ELFv1 libc output from {runner}: {output!r}")
+
+
 def check_setup(directory: Path) -> None:
-    for name in ISA_REGISTRY:
+    for name in TARGETS:
         target = target_for(name)
         print(f"Checking Zig and QEMU for {name}", flush=True)
         work = directory / name
@@ -55,6 +71,8 @@ def check_setup(directory: Path) -> None:
         _, runner, _ = run_original(work, name, target)
         if name == "riscv64":
             check_riscv64(directory, runner)
+        if name == powerpc_toolchain.ELFV1:
+            check_elfv1(directory, runner)
     check_ghidra(directory)
 
 

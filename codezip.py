@@ -36,7 +36,7 @@ from gpu import BackendError, fail_on_fallback, prepare as prepare_cuda
 from input_parser import ParseError, parse_re_file
 from ir import Address, FreeSpace, Function
 from isa import ISA_REGISTRY, MIPS32ISA
-from isa.powerpc import PPC64ISA
+from isa.powerpc import PPC32ISA, PPC64ISA
 from isa.powerpc.encoding import toc_prologue
 from optimizers import function_remover, outliner
 from parsers.alignment import join_alignment_gaps
@@ -88,7 +88,8 @@ def _protected_interiors(uplifter: Uplifter, local_entries: dict[int, int]) -> s
                 protected.add(start)
                 continue
         local = start + local_entries.get(start, 0)
-        if any(ref.to.value not in (start, local) for ref in function.incoming_references):
+        if (start in uplifter.accessed_code or local in uplifter.accessed_code
+                or any(ref.to.value not in (start, local) for ref in function.incoming_references)):
             protected.add(start)
     return protected
 
@@ -445,6 +446,8 @@ def run_pipeline(
             functions.append(function)
     if isinstance(uplifter.isa, MIPS32ISA):
         protected_entries |= {f.start_address for f in functions if uplifter.isa.in_delay_slot(binary, f.start_address)}
+    if isinstance(uplifter.isa, PPC32ISA):
+        protected_entries |= {f.start_address for f in functions if uplifter.isa.in_prefixed_suffix(binary, f.start_address)}
     for state, decoder in lifters.items():
         decoder.isa.prepare_disassembly(binary, [f for f in functions if (f.arm_state or isa_name) == state])
     failures = 0

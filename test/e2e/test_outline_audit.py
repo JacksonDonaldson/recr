@@ -2,18 +2,35 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
+from elftools.elf.elffile import ELFFile
 import pytest
 
+from binary.binary import Binary
 from binary.raw import RawBinary, Region
 from ir import Function
 from isa import ISA_REGISTRY
+from test.e2e import audit_outlining
 from test.e2e.audit_outlining import _compiler_opportunities, audit_family, required_families
-from test.e2e.outline_corpus import SPACE, assembly, families, target_for
+from test.e2e.outline_corpus import (
+    SPACE, TARGETS, _check_float_results, assembly, families, run_original, target_for, verify_abi,
+)
 from test.powerpc_toolchain import assemble
 from uplifter import Uplifter
 
 
-@pytest.mark.parametrize("name", ISA_REGISTRY)
+def test_audit_variants_cover_the_registry() -> None:
+    assert set(ISA_REGISTRY) <= TARGETS.keys()
+    assert {t.isa for t in TARGETS.values()} == set(ISA_REGISTRY)
+    assert TARGETS["ppc64_elfv1"].isa == "ppc64"
+    for isa, base in (("riscv32", "ilp32"), ("riscv64", "lp64")):
+        assert {t.abi for t in TARGETS.values() if t.isa == isa} == {base, base + "f", base + "d"}
+    for isa in ("cortex_m4", "cortex_m7", "cortex_m33", "armv7a", "armv7a_thumb"):
+        assert {t.abi for t in TARGETS.values() if t.isa == isa} == {"soft", "softfp", "hard"}
+
+
+@pytest.mark.parametrize("name", TARGETS)
 def test_registered_target_has_paired_controls(name):
     target = target_for(name)
     cases = families(target)
@@ -28,6 +45,44 @@ def test_registered_target_has_paired_controls(name):
                     assert "restore_" + family in cases
         for i in range(3):
             assert source.count(f"\n{family}_{i}_begin:\n") == source.count(f"\n{family}_{i}_end:\n") == 1
+
+
+def test_elfv1_audit_executes_descriptors_and_outlines_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(audit_outlining, "BUILD", tmp_path)
+    rows = audit_outlining.audit("ppc64_elfv1")
+    directory = tmp_path / "ppc64_elfv1"
+    original, rewritten = (directory / f for f in ("original", "rewritten"))
+    with pytest.raises(ValueError, match="expected PowerPC target"):
+        verify_abi(original, "ppc64")
+    with original.open("rb") as stream:
+        elf = ELFFile(stream)
+        assert elf.header.e_flags in (0, 1) and not elf.little_endian
+        opd = elf.get_section_by_name(".opd")
+        assert Binary(rewritten).read(opd["sh_addr"], opd["sh_size"]) == opd.data()
+        symbols = elf.get_section_by_name(".symtab")
+        for family in ("direct", "indirect", "recursive", "O2", "Os", "pic"):
+            row, = [r for r in rows if r["family"] == family]
+            assert row["rewritten"] > 0 and row["local_entries"] == 0
+            for i in range(3):
+                symbol, = symbols.get_symbol_by_name(f"{family}_{i}")
+                assert elf.get_section(symbol["st_shndx"]).name == ".opd"
+
+
+@pytest.mark.parametrize("name,wrong", [
+    ("cortex_m4_hard", "cortex_m4_softfp"), ("cortex_m7_sp_softfp", "cortex_m7_softfp"),
+    ("armv7a_thumb_softfp", "armv7a_thumb"), ("riscv32_ilp32f", "riscv32"),
+    ("riscv64_lp64", "riscv64_lp64f"),
+])
+def test_audit_rejects_wrong_float_abi(name: str, wrong: str, tmp_path: Path) -> None:
+    original, _, output = run_original(tmp_path, name, target_for(name))
+    with pytest.raises(ValueError, match="ABI"):
+        verify_abi(original, wrong)
+    corrupt = bytearray(output)
+    corrupt[-1] ^= 1
+    with pytest.raises(ValueError, match="floating-point arguments"):
+        _check_float_results(corrupt)
 
 
 @pytest.mark.parametrize("count,profitable", [(0, False), (1, True)])
