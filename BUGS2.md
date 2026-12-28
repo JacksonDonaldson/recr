@@ -26,13 +26,14 @@ The numbers prefixed with `#` identify commits in this review. The order weighs
 what a successful run can change, how specific the trigger is and how far the
 reproduction went. Frequency in real builds is unknown.
 
-**Addressed since the review** · #23. Codezip and recr now warn about
-overlapping ELF file ranges and preserve both segments.
+**Addressed since the review** · #23 and #30. Codezip and recr now warn about
+overlapping ELF file ranges and preserve both segments. The grep corpus
+runner rejects a timed-out baseline and reports a timeout during comparison.
 
-Next, fix **#20 (direct branch)** and **#115** together. Both miss
-transfers from other functions to interior instructions. Test #115 separately
-after joining the ranges. Fix **#30** in parallel so a timed-out baseline
-cannot hide a regression during validation.
+**WONTFIX** · #20 (direct branch), #43 (skipped raw extent) and #115 (joined Ghidra ranges).
+The separate #20 signed-immediate finding remains open.
+
+Next, fix **#36** (Ghidra XML overlays).
 
 ### P0 · Block release (20)
 
@@ -43,9 +44,9 @@ first, then weighs the evidence for each affected target.
 | Rank | Finding | Reason |
 | --- | --- | --- |
 | 1 | #23 ELF file aliases | Clearing an apparently unused mapping overwrites the live entry. The virtual ranges are disjoint, so the existing overlap check accepts both. |
-| 2 | #20 x86-64 direct branch | Codezip decodes the jump but erases the destination `RET` in an adjacent function on fixed-address ELF. |
-| 3 | #115 joined Ghidra ranges | Joining a NOP gap turns a live fragment into an interior target. The same scan misses the call and all nine bytes are cleared. |
-| 4 | #43 skipped raw extent | Skipping a body that crosses regions drops protection for the bytes reached by fallthrough from a declared entry. |
+| 2 | #20 x86-64 direct branch · WONTFIX | Codezip decodes the jump but erases the destination `RET` in an adjacent function on fixed-address ELF. |
+| 3 | #115 joined Ghidra ranges · WONTFIX | Joining a NOP gap turns a live fragment into an interior target. The same scan misses the call and all nine bytes are cleared. |
+| 4 | #43 skipped raw extent · WONTFIX | Skipping a body that crosses regions drops protection for the bytes reached by fallthrough from a declared entry. |
 | 5 | #36 Ghidra XML overlays | An ordinary `@` hook for an overlay can patch RAM. The overlap warning excludes both functions from compaction but still allows the hook. |
 | 6 | #67 Thumb MOVS/MOVT | Clang emitted this sequence. The rewritten firmware faults at a destination that previously returned 42. |
 | 7 | #71 PE RVA tables | An ordinary image-relative table entry can be the only reference to live code. The rewritten indirect jump faults. |
@@ -126,7 +127,7 @@ Adapt the native x87 regression to reserve 512 stack bytes, use `fxsave [rsp]` a
 
 For 1,000, 2,000, 4,000 and 8,000 branches, the flow recovery took approximately 0.059, 0.232, 0.912 and 3.428 CPU seconds on main. #17 took 0.060, 0.231, 0.908 and 3.411 seconds. This probe has no outgoing references and exercises predecessor collection independently of the outgoing-reference issue in BUGS.md.
 
-### #20 · `29b1610` · A direct branch into a function interior fails to keep it live
+### #20 · WONTFIX · `29b1610` · A direct branch into a function interior fails to keep it live
 
 Fixed-address x86-64 ELF builds leave interior scanning disabled (`codezip.py:304,490–501`, `uplifter.py:246–263`). In a sectionless executable, put `eb 01 90 c3` at entry `0x401000`, followed by a pointer to `0x401000`. Export two adjacent functions, each two bytes long, beginning at `0x401000` and `0x401002`.
 
@@ -176,7 +177,7 @@ The reference scan tracks a left shift in address construction but loses the con
 
 In a sectionless ELF, the caller at `0x40000` ran `lui t0,0x400`, `srli t0,t0,4` and `jalr zero,288(t0)`. Both the caller and the 16-byte destination at `0x40120` were exported. A mapped pointer to `0x40000` kept the caller live on #37. The original exited 42 under QEMU. Both #37 and main cleared the destination, and both outputs stopped with `SIGILL`. Using `lui t0,0x4` and `slli t0,t0,4` to form the same base kept the destination live and preserved the exit status on both revisions.
 
-### #43 · `0f5ad98` · Skipping a raw function drops protection for its mapped bytes
+### #43 · WONTFIX · `0f5ad98` · Skipping a raw function drops protection for its mapped bytes
 
 Raw function validation skips a body spanning adjacent executable regions and checks overlaps only among accepted functions (`recompiler/raw.py:236–242,257,347`). In a raw x86-64 image, use `90 90 c3`, adjacent RX mappings `[0x1000,0x1001)` and `[0x1001,0x1003)`, entry point `0x1000`, an outer function of length three at `0x1000` and an inner function of length two at `0x1001`.
 
@@ -256,7 +257,7 @@ The outliner applies the callee's ordinary `ret` summary to a call that writes i
 
 Codezip borrowed `s0` for the shared body because it counted the bypassed load as an overwrite. Under QEMU the original and the parent's output exited with 37 on both targets. The outputs of #112 and main exited with 240 on RV32 and 44 on RV64.
 
-### #115 · `e9094cd` · Joining split Ghidra ranges exposes a live fragment to removal
+### #115 · WONTFIX · `e9094cd` · Joining split Ghidra ranges exposes a live fragment to removal
 
 Joining ranges across alignment NOPs brings previously preserved fragments into compaction (`codezip.py:324`). In a fixed-address x86-64 ELF, the later ranges then face the interior scanning limitation described in #20 (`codezip.py:304,490–501`).
 

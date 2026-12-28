@@ -1,14 +1,22 @@
-"""Tests for the pcre2grep library-corpus builder."""
+"""Tests for building and comparing the pcre2grep library corpus."""
 
 from __future__ import annotations
 
+from pathlib import Path
+import subprocess
+
 import pytest
 
+import grep_corpus
 from grep_corpus import (
+    Corpus,
     CorpusError,
+    RunResult,
     _curated_cases,
     _subjects,
     _write_case_files,
+    capture,
+    compare,
     extract,
 )
 
@@ -148,3 +156,33 @@ def test_curated_cases_are_well_formed() -> None:
             assert b"\0" not in encoded
             assert b"\n" not in encoded
             assert len(encoded) <= 8000
+
+
+@pytest.mark.parametrize("group", ["plain", "utf", "negative", "default", "special"])
+def test_corpus_timeouts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, group: str,
+) -> None:
+    subject = tmp_path / "subject"
+    corpus = Corpus(
+        tmp_path,
+        patterns={mode: tmp_path / mode for mode in grep_corpus.MODES},
+        subjects={mode: subject for mode in grep_corpus.MODES},
+        negative=(("plain", tmp_path / "negative", subject, ()),),
+        defaults=(("plain", tmp_path / "default", subject, ()),),
+        specials=(("plain", tmp_path / "special", subject, ()),),
+    )
+    fast, slow = tmp_path / "fast", tmp_path / "slow"
+
+    def run_patterns(
+        executable: Path, pattern: Path, subject: Path, mode: str, *, timeout: float, **kwargs: object,
+    ) -> RunResult:
+        if executable == slow and pattern.name == group:
+            raise subprocess.TimeoutExpired(str(executable), timeout)
+        return RunResult(2 if pattern.name == "negative" else 0, b"", b"")
+
+    monkeypatch.setattr(grep_corpus, "_run_patterns", run_patterns)
+    expected = capture(fast, corpus)
+    assert compare(fast, corpus, expected) is None
+    with pytest.raises(subprocess.TimeoutExpired):
+        capture(slow, corpus)
+    assert compare(slow, corpus, expected) == f"{group} corpus timed out"

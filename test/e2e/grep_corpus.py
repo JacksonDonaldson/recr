@@ -319,13 +319,10 @@ def _run_case_files(
     """Run special cases and frame each result for comparison."""
     chunks: list[bytes] = []
     for index, (mode, pattern, subject, args) in enumerate(cases):
-        try:
-            result = _run_patterns(
-                executable, pattern, subject, mode, timeout=timeout,
-                output=output, extra_args=args,
-            )
-        except subprocess.TimeoutExpired:
-            return RunResult(-999, b"", b"special corpus timed out")
+        result = _run_patterns(
+            executable, pattern, subject, mode, timeout=timeout,
+            output=output, extra_args=args,
+        )
         if validate:
             if require_error and result.returncode != 2:
                 raise CorpusError(

@@ -448,7 +448,8 @@ happens once per checkout. The bulk corpus has roughly 3,000 plain and 1,800
 UTF patterns over about 4,000 subject lines. Running both modes natively takes
 roughly 10–15 seconds. Under QEMU, a single mode can take several minutes.
 `run_e2e.py` allows 240 seconds per `pcre2grep` invocation when capturing
-the baseline and comparing the rewritten binary.
+the baseline and comparing the rewritten binary. A timeout invalidates
+the baseline or fails the comparison, including for individual curated cases.
 
 `run_e2e.py` captures the corpus output before codezip and requires the
 codezipped `pcre2grep` to produce identical stdout, stderr, and exit status.
