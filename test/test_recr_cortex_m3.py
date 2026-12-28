@@ -12,7 +12,6 @@ import yaml
 from binary.binary import Binary
 from binary.permissions import PermissionRange
 import codezip
-from ir import InstructionType
 from isa import create_isa
 from parsers import ghidra_xml
 from recr import Hook, _trampoline_at, _trampoline_window, main
@@ -20,6 +19,7 @@ from recompiler import compaction_cache
 from recompiler.placement import Object, Space, place, validate_relocations
 from recompiler.raw import read_raw_input
 from recompiler.target import CORTEX_M3
+from test.e2e.run_e2e import verify_retained_tail
 from test.isa.test_cortex_m3 import Image, assemble
 from test.optimizers.test_cortex_m3_outliner import BODY
 from test.test_recr import _apply_patchstream
@@ -394,8 +394,8 @@ end _start
         start, length = records[name]["start_address"], records[name]["length"]
         if unwind or name == "site_a":
             assert compacted.read(start, length) == original.read(start, length)
-        else:
-            assert isa.decode_flows(compacted, start + 2).type is InstructionType.CALL
+    if not unwind:
+        verify_retained_tail(isa, original, compacted, [records[n]["start_address"] + 2 for n in sites[1:]], length - 2)
     ranges = yaml.safe_load(receipt.read_text())
     spare = records["spare"]["start_address"]
     assert any(spare <= row["address"] < spare + records["spare"]["length"] for row in ranges["freed"])

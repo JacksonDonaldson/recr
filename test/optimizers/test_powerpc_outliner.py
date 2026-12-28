@@ -33,6 +33,7 @@ def _stack_frame(name: str) -> tuple[str, str]:
 @pytest.mark.parametrize("name", TARGETS)
 @pytest.mark.parametrize("reachable", [True, False])
 @pytest.mark.parametrize("call", ["", "bl .+1024", "bctrl"], ids=["leaf", "direct", "indirect"])
+@pytest.mark.usefixtures("call_outlining")
 def test_outline_or_reject_placement(name, reachable, call, tmp_path):
     prefix, suffix = "mflr 0", "mtlr 0\nblr"
     if call:
@@ -111,6 +112,7 @@ def _run_subset_sites(tmp_path, sites):
 @pytest.mark.parametrize("usable", [0, 1])
 @pytest.mark.parametrize("suffix", ["blr", "b 1f\n1: blr", "beq 1f\nmtlr 0\n1: blr"],
                          ids=["local", "successor", "one-live-path"])
+@pytest.mark.usefixtures("call_outlining")
 def test_live_lr_skips_subset_search(tmp_path, monkeypatch, usable, suffix):
     body = "\n".join(f"addi 3,3,{i}" for i in range(1, 161))
     leaf = assemble(tmp_path, "ppc32", f"{body}\n{suffix}")
@@ -188,6 +190,7 @@ def test_calls_and_barriers_around_window(tmp_path, prefix, suffix, safe):
 
 @pytest.mark.parametrize("name", TARGETS)
 @pytest.mark.parametrize("following", ["bl .+1024", "bctrl", "sync", "isync", "eieio"])
+@pytest.mark.usefixtures("call_outlining")
 def test_outline_before_fixed_powerpc_instruction(tmp_path, name, following):
     save, restore = _stack_frame(name)
     site = assemble(tmp_path, name, f"{save}\nbl .+1024\n{_BODY}\n{following}\n{restore}\nmtlr 0\nblr")

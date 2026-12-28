@@ -57,6 +57,7 @@ def test_arm_skip_limits_match_assembler(tmp_path, name):
     ("aarch64", "adr x2,.-128"),
     ("aarch64", "cbz w2,1f\nmov w2,#0\nbl 0b\n1:"),
 ])
+@pytest.mark.usefixtures("call_outlining")
 def test_outline_before_fixed_instruction(tmp_path, name, following):
     if name == "cortex_m3":
         site = assemble(tmp_path, f"0: push.w {{r4,lr}}\n{THUMB_BODY}\n{following}\npop {{r4,pc}}")

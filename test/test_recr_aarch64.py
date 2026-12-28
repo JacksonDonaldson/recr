@@ -17,7 +17,6 @@ from binary.binary import Binary
 from binary.permissions import PermissionRange
 import codezip
 from input_parser import ParseError, parse_re_file
-from ir import InstructionType
 from isa import create_isa
 from recr import main
 from recompiler.aarch64 import plt_addresses
@@ -26,6 +25,7 @@ from recompiler.placement import Object, Space, place, validate_relocations
 from recompiler.raw import read_raw_input
 from recompiler.target import AARCH64
 from test.aarch64_toolchain import build, compiler, run, section
+from test.e2e.run_e2e import verify_retained_tail
 from test.test_recr import _apply_patchstream
 
 
@@ -172,13 +172,8 @@ def test_codezip_leaves_a64_unwind_sources_and_destinations_out_of_outlining(tmp
     start, length = protected["start_address"], protected["length"]
     assert compacted.read(start, length) == original.read(start, length)
     isa = create_isa("aarch64")
-    destinations = set()
-    for name in ("outline_b", "outline_c"):
-        start = records[name]["start_address"] + 4
-        call = isa.decode_flows(compacted, start)
-        assert call.type is InstructionType.CALL
-        destinations.add(call.flows_to[0].value)
-    assert destinations == {records["spare_plain"]["start_address"]}
+    sites = [records[name]["start_address"] + 4 for name in ("outline_b", "outline_c")]
+    verify_retained_tail(isa, original, compacted, sites, length - 4)
     reclaimed = yaml.safe_load(receipt.read_text())["freed"]
     assert any(row["address"] == records["spare_unwind"]["start_address"] for row in reclaimed)
 

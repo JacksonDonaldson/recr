@@ -22,6 +22,7 @@ from recompiler.exports import read_exports
 from recompiler.placement import Fragment, Relocation, Section, Symbol
 from recompiler.raw import read_raw_input
 from recompiler.target import PPC_TARGETS
+from test.e2e.run_e2e import verify_retained_tail
 from test.powerpc_toolchain import TARGETS, build, compiler, run
 from test.test_recr import _apply_patchstream
 
@@ -319,7 +320,10 @@ def test_outline_elfv2_global_and_local_entries(name, tmp_path):
         start, size = records[site]["start_address"], records[site]["length"]
         assert before.ppc64_local_entries[start] == (4 if site == "bad_offset" else 8)
         assert after.read(start, 12) == before.read(start, 12)
-        assert (after.read(start, size) != before.read(start, size)) == (site in sites[:3])
+        if site not in sites[:3]:
+            assert after.read(start, size) == before.read(start, size)
+    starts = [records[site]["start_address"] + 16 for site in sites[:3]]
+    verify_retained_tail(create_isa(name), before, after, starts, 36)
     assert output.stat().st_size == elf.stat().st_size
     assert run(name, output) == 252
 

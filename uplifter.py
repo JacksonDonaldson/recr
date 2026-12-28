@@ -9,7 +9,8 @@ from functools import partial
 from itertools import chain
 from typing import TYPE_CHECKING, AbstractSet
 
-from binary.elf import reference_ranges
+from binary.elf import ELF, reference_ranges
+from binary.raw import RawBinary
 from ir import (
     Address,
     AddressKind,
@@ -19,7 +20,7 @@ from ir import (
     InstructionType,
     Reference,
 )
-from isa import ISA, ArmISA, MIPS32ISA, RISCV32ISA, RISCV64ISA, create_isa
+from isa import ISA, ArmISA, MIPS32ISA, RISCV32ISA, RISCV64ISA, X86_32ISA, X86_64ISA, create_isa
 from isa.riscv.call_targets import indirect_targets
 
 if TYPE_CHECKING:
@@ -269,30 +270,69 @@ class Uplifter:
             functions = tuple(f for f in self.function_map.values() if not f.arm_state or f.arm_state == self.isa.name)
             inputs = self.isa.movt_inputs(self.binary, functions, thumb_entries, arm_decoder=arm_decoder)
             address_references = partial(self.isa.iter_address_references, movt_inputs=inputs)
+        # Some targets scan only function entries for removal. Tail sharing
+        # must also respect alternate entries and code read as data, including
+        # offsets within an instruction. Keep these extra hits out of the
+        # independent function-removal and call-placement decisions.
+        endings: dict[int, BasicBlock] = {}
+        if isinstance(self.isa, (X86_32ISA, X86_64ISA, RISCV32ISA, RISCV64ISA)):
+            for function in self.function_map.values():
+                for block in function.basic_blocks:
+                    bounds = self.isa.outline_tail(block)
+                    if bounds is None:
+                        continue
+                    first = block.instructions[bounds[0]]
+                    last = block.instructions[-1]
+                    for pc in range(first.address, last.address + last.length):
+                        endings[pc] = block
+        scan_targets = targets.union(endings) if endings else targets
+        scan_pointers = scan_targets if pointer_targets is targets else pointer_targets.union(endings)
+        fixed_rip = isinstance(self.isa, X86_64ISA) and (
+            isinstance(self.binary, RawBinary) or isinstance(self.binary, ELF) and not self.binary.position_independent
+        )
         seen: dict[int, set[Reference]] = {}
         for start, end in sorted(reference_ranges(self.binary)):
-            for address, target in chain(
-                self.isa.iter_pointer_references(self.binary, start, end, pointer_targets),
-                address_references(self.binary, start, end, targets),
-                self.isa.iter_control_flow_references(self.binary, start, end, targets),
-            ):
-                owner = interior_owners.get(target)
-                if owner is not None and owner.start_address <= address < owner.start_address + owner.length:
-                    continue
-                destination, references = entries[target]
-                known = seen.get(target)
-                if known is None:
-                    known = seen[target] = set(references)
-                reference = Reference(Address.absolute(address), destination)
-                if reference not in known:
-                    known.add(reference)
-                    references.append(reference)
+            scans = [
+                (self.isa.iter_pointer_references, pointer_targets, scan_pointers, False),
+                (address_references, targets, scan_targets, False),
+                (self.isa.iter_control_flow_references, targets, scan_targets, True),
+            ]
+            if fixed_rip and endings:
+                scans.append((self.isa.iter_rip_references, frozenset(), endings.keys(), False))
+            for scan, regular, search, control in scans:
+                for address, target in scan(self.binary, start, end, search):
+                    block = endings.get(target)
+                    if block is not None:
+                        owner = block.containing_function
+                        local = owner.start_address <= address < owner.start_address + owner.length
+                        # An entry jump preserves calls to the entry, but
+                        # even the first byte can be loaded as data.
+                        if not control or (not local and target != owner.start_address):
+                            block.tail_referenced = True
+                    if target not in regular:
+                        continue
+                    owner = interior_owners.get(target)
+                    if owner is not None and owner.start_address <= address < owner.start_address + owner.length:
+                        continue
+                    destination, references = entries[target]
+                    known = seen.get(target)
+                    if known is None:
+                        known = seen[target] = set(references)
+                    reference = Reference(Address.absolute(address), destination)
+                    if reference not in known:
+                        known.add(reference)
+                        references.append(reference)
 
         if isinstance(self.isa, (RISCV32ISA, RISCV64ISA)):
             # A branch can separate AUIPC from its consumer in file order.
             # Keep these callees alive before the outliner analyzes calls.
             for call, target in indirect_targets(self.function_map.values(), self.isa.xlen):
                 callee = self.function_map.get(Address.absolute(target))
+                if callee is None and target in endings:
+                    # A proven indirect call may bypass the new jump, even
+                    # when the linear reference scan missed the calculation.
+                    endings[target].tail_referenced = True
+                    callee = endings[target].containing_function
                 if callee is not None:
                     _append_unique(callee.incoming_references, Reference(
                         Address.absolute(call.address), Address.absolute(target),

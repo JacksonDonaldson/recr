@@ -11,7 +11,7 @@ once when its findings have different priorities. The ranking weighs the
 consequence of a successful run, the conditions needed to trigger it, and how
 far the reported reproduction went. Trigger frequency in real builds is unknown.
 
-**Addressed since the review** · #8, #9, #13, #15, #16, #17 (reference collection), #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #47, #52, #53, #54, #68, #69, #71 (compiler arguments), #74, #76, #78, #80, #81, #82, #91, #92, #94, #99, #101, #112, #115, #118, #121, #122, #126, #128, #130, #131, #132 and #137.
+**Addressed since the review** · #8, #9, #13, #15, #16, #17 (reference collection), #18, #19, #21, #24, #27, #29, #35, #40, #41, #42, #44, #47, #52, #53, #54, #68, #69, #71 (compiler arguments), #74, #76, #78, #80, #81, #82, #91, #92, #94, #99, #101, #105, #112, #115, #118, #121, #122, #126, #128, #130, #131, #132 and #137.
 The usability gateway joins each event's `data:` lines before reading token
 counts and costs while forwarding each line unchanged.
 Vulkan resolves overlapping mappings once and uses binary search to find
@@ -38,6 +38,8 @@ Template headers preserve import declaration order and append missing hook
 prototypes in source order.
 The outliner scores contiguous subsets by index and constructs only the
 winning replacement. Link liveness includes successor blocks.
+When function endings diverge, the outliner continues searching each
+subgroup and compares their combined savings with the shorter shared ending.
 The end-to-end runner verifies the SHA-256 of cached Ghidra XML before reuse.
 The XML parser skips external entries before checking switch label bodies.
 Ghidra functions with mismatched entries are skipped with a warning.
@@ -89,9 +91,7 @@ All P2 findings from this review have been addressed or closed.
 
 ### P3 · Backlog
 
-| Area | Findings |
-| --- | --- |
-| Optimization and specialized scaling cases | #105 missed tail savings |
+All P3 findings from this review have been addressed or closed.
 
 ## Findings
 
@@ -299,7 +299,7 @@ The QEMU output comparison at `test/e2e/audit_outlining.py:252–255` uses `asse
 
 For three PPC32 leaf functions with `n` distinct `addi 3,3,i` instructions and a final `blr`, the live link register rules out every call. `_best_subset` retries contiguous runs and builds new keys and instruction tuples for each (`optimizers/outliner.py:931–946`). At 40, 80 and 160 additions per leaf, `run_optimizer` took about 0.07, 0.51 and 3.9 CPU seconds on both #101 and HEAD. The parent took under 0.003 seconds at 160. All runs selected zero matches.
 
-### #105 · `e39c1d1` · An extra Thumb function can hide a profitable shared ending
+### #105 · `e39c1d1` · An extra Thumb function can hide a profitable shared ending · Fixed
 
 Two copies of `00f10100 00f10200 00f10300 0090 7047` saved eight bytes via a shared tail in a Cortex-M3 raw image. Adding `00f10400 0090 7047` reduced savings to zero on both revisions. `_find_tail_matches` groups all three by the final stack store and return, then stops extending when their preceding instructions differ (`optimizers/outliner.py:539–564`). It never tries the longer suffix shared by the first two. The parent did not support tail sharing.
 

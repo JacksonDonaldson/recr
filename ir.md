@@ -49,6 +49,7 @@ Types:
     class BasicBlock:
         list[Instruction] instructions
         bool used_for_outlining
+        bool tail_referenced  # an independent reference prevents sharing the ending
         Address start_location
         Function containing_function
 
@@ -130,6 +131,10 @@ ISA contract:
         pointer_size: int
         function is_outlinable(instruction) -> bool
         function is_call_outlinable(instruction) -> bool
+        function tail_context(function) -> bool
+        function is_tail_return(instruction) -> bool
+        function is_tail_jump(instruction) -> bool
+        function short_tail_branch(ending) -> Instruction | None
         function outline_tail(block) -> (first_start, last_start) | None
         function make_tail_branch() -> Instruction
         function can_reorder_across(instruction) -> bool
@@ -172,26 +177,34 @@ ISA contract:
         to consider under a new link. It defaults to is_outlinable.
         The call also needs the region proof below.
 
-        outline_tail defaults to None. It may return an inclusive interval
-        of instruction indices where a shareable suffix can start. The
-        suffix must end in the exact make_return_instruction encoding.
-        Match every instruction in order, including duplicates. Replace
-        the suffix and return with make_tail_branch, a direct BRANCH of
-        the same length and reach as the outline call. It has exactly one
-        successor and preserves all state except the PC. Use one copy of
-        the body with no stack bias, followed by one matching return.
-        Reject a relocation that changes any body bytes.
+        tail_context admits a function for non-linking transfers. It defaults
+        to false. For each terminal block, outline_tail returns the inclusive
+        interval of allowed suffix starts or None. Each body instruction must
+        be outlinable, contiguous and fall through to the next. No interior
+        entry or context-dependent instruction may be included. The exit
+        must separately pass is_tail_return (by default the ISA's exact
+        return) or is_tail_jump (by default false). The latter requires
+        an unconditional direct branch with no effect other than changing
+        the PC and one absolute destination outside the function.
 
-        32-bit ARM, AArch64, MIPS and PowerPC allow this form in single-block
-        functions with a supported SP-relative data access. The transfer
-        leaves the stack pointer and link register unchanged. The same
-        operations run in the same order, including any frame restore.
-        A fault sees the original effective address and register values
-        at the relocated instruction PC.
+        Match in order, preserving duplicates. Use the original return
+        encoding or an equal-width jump to the same absolute destination.
+        Check can_encode and relocation of every source at the shared PC.
+        Reject changes to body bytes, return bytes or jump destinations.
+        No stack bias applies. A fault sees the original effective address
+        and register values at the relocated instruction PC.
+
+        make_tail_branch builds a non-linking BRANCH with the outline
+        call's size and reach. short_tail_branch can offer a shorter form
+        for a known target. RISC-V permits C.J only if the identical ending
+        includes a compressed instruction. Both forms must reach one successor and
+        preserve all state except the PC. A retained suffix becomes a
+        basic block of its original function. Only a newly allocated
+        body counts against free space.
 
         make_return_for_call builds the shared return from one patched
-        transfer. All sites must agree on the return encoding. The default
-        calls make_return_instruction, including for tail branches.
+        call. All sites must agree on the return encoding. The default
+        calls make_return_instruction.
 
         make_outline_skip normally returns None so the remaining code can
         move up. To preserve later instruction addresses, it can emit a

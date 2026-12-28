@@ -26,6 +26,7 @@ BODY = """
 
 
 @pytest.mark.parametrize("reachable", [True, False])
+@pytest.mark.usefixtures("call_outlining")
 def test_a64_outline_emits_calls_that_reach_a_shared_ret(tmp_path, reachable):
     site = section(build(tmp_path, f"stp x29,x30,[sp,#-16]!\n{BODY}\nldp x29,x30,[sp],#16\nret", "site"))
     content = bytes(0x80) + site * 3

@@ -18,6 +18,90 @@ from uplifter import Uplifter
 TARGETS = ("armv7a", "aarch64", "cortex_m3", "ppc32", "ppc64", "ppc64le")
 
 
+def _require_separate_tail(monkeypatch, isa, start, end):
+    """Model sites unable to reach each other but within reach of the spare range."""
+    patch = isa.set_instruction_target
+
+    def checked(item, target):
+        if item.type is InstructionType.BRANCH and start <= target.value < end:
+            raise ValueError("site outside branch range")
+        return patch(item, target)
+
+    monkeypatch.setattr(isa, "set_instruction_target", checked)
+
+
+def _run_thumb_tail(data: bytes, base: int, start: int) -> tuple[int, int, int, int]:
+    import unicorn
+    from unicorn import arm_const as arm
+
+    cpu = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_THUMB | unicorn.UC_MODE_MCLASS)
+    cpu.mem_map(base, 4096)
+    cpu.mem_write(base, data)
+    stack, stop = base + 2048, base + 1024
+    cpu.reg_write(arm.UC_ARM_REG_SP, stack)
+    cpu.reg_write(arm.UC_ARM_REG_LR, stop | 1)
+    cpu.emu_start(start | 1, stop, count=32)
+    assert cpu.reg_read(arm.UC_ARM_REG_PC) == stop
+    return (
+        cpu.reg_read(arm.UC_ARM_REG_R0), int.from_bytes(cpu.mem_read(stack, 4), "little"),
+        cpu.reg_read(arm.UC_ARM_REG_SP), cpu.reg_read(arm.UC_ARM_REG_LR),
+    )
+
+
+@pytest.mark.parametrize("adds,first,expected", [
+    pytest.param(["123", "123", "4"], None, {(0, 1): 8}, id="divergent"),
+    pytest.param(["123", "123", "124"], None, {(0, 1): 8}, id="equal-length"),
+    pytest.param(["123", "", "123"], None, {(0, 2): 8}, id="shorter"),
+    pytest.param(["5123", "78423"] * 2, None, {(0, 2): 12, (1, 3): 16}, id="siblings"),
+    # The 24-byte root beats its 20-byte child, but loses to the two grandchildren.
+    pytest.param(["5123", "78423"] * 2 + ["13", "43", "53", "63"], None,
+                 {(0, 2): 12, (1, 3): 16}, id="grandchildren"),
+    pytest.param(["123", "423"] * 2, None, {(0, 1, 2, 3): 20}, id="parent"),
+    pytest.param(["1123", "423"] * 2, None, {(0, 1, 2, 3): 20}, id="tie"),
+    pytest.param(["123"] * 3, 1, {(0, 1, 2): 12}, id="at-limit"),
+    pytest.param(["123"] * 3, 2, {(0, 1): 8}, id="past-limit"),
+])
+def test_thumb_tail_subgroups(tmp_path, monkeypatch, adds, first, expected):
+    # ADD.W r0, r0, #imm followed by STR r0, [sp] and BX lr.
+    sites = [
+        b"".join(bytes((0, 0xf1, int(i), 0)) for i in values) + bytes.fromhex("0090 7047")
+        for values in adds
+    ]
+    original = bytes(128) + b"".join(sites)
+    base = 0x400000
+    path = tmp_path / "image"
+    path.write_bytes(original)
+    image = RawBinary(path, [Region(base, 0, len(original), 5)])
+    up = Uplifter("cortex_m3", image)
+    starts = []
+    pc = base + 128
+    for i, data in enumerate(sites):
+        starts.append(pc)
+        up.uplift_function(Function(str(i), -1, pc, len(data)), require_terminator=True)
+        pc += len(data)
+    _require_separate_tail(monkeypatch, up.isa, starts[0], pc)
+    if first is not None:
+        # Identical bytes can have different ISA-approved start positions.
+        outline_tail = up.isa.outline_tail
+        monkeypatch.setattr(up.isa, "outline_tail", lambda block: (
+            (first, 3) if block.start_location.value == starts[-1] else outline_tail(block)
+        ))
+    space = [FreeSpace(Address.absolute(base), 128)]
+    result = outliner.run_optimizer(image, up, up.isa, space)
+    assert all(m.is_tail for m in result.selected_matches)
+    assert {
+        tuple(int(b.containing_function.name) for b in m.blocks): m.estimated_savings
+        for m in result.selected_matches
+    } == expected
+    assert sum(s.size for s in space) - 128 == sum(expected.values())
+    for i, start in enumerate(starts):
+        if not any(i in group for group in expected):
+            assert image.read(start, len(sites[i])) == sites[i]
+        before = _run_thumb_tail(original, base, start)
+        assert before[:2] == (sum(map(int, adds[i])),) * 2
+        assert _run_thumb_tail(image.image_bytes(), base, start) == before
+
+
 def _assemble(tmp_path, name, text):
     text = text.replace("; ", "\n")
     if name == "aarch64":
@@ -72,7 +156,7 @@ def test_larger_arithmetic_subset_beats_short_stack_tail(tmp_path):
     result = outliner.run_optimizer(image, up, up.isa, [FreeSpace(Address.absolute(base), 128)])
     tail, = [m for m in result.matches if m.is_tail]
     match, = result.selected_matches
-    assert tail.estimated_savings == 44
+    assert tail.estimated_savings == 48
     assert match.is_subset and match.estimated_savings == 56
 
 
@@ -107,6 +191,7 @@ def test_stack_tail(tmp_path, name, case, monkeypatch):
         pos = next(i for i, item in enumerate(items) if item.address == start + len(prefix)) + 1
         assert not isa.can_outline_region(fn, block, items, pos, 4)
         assert all(not isa.can_reorder_across(i) for i in items[pos + 1:pos + 3])
+    _require_separate_tail(monkeypatch, isa, starts[0], base + len(original))
     if case == "encoding":
         can_encode = isa.can_encode
         load = items[pos + 2].original_data
@@ -115,6 +200,16 @@ def test_stack_tail(tmp_path, name, case, monkeypatch):
         ))
     space = [FreeSpace(Address.absolute(0x40000000 if case == "unreachable" else base), 128)]
     result = outliner.run_optimizer(image, up, isa, space)
+    if case in ("live", "offset") and result.selected_matches:
+        # A shorter ending can still be shared after the differing access or live use.
+        match, = result.selected_matches
+        shared, = result.extracted_instructions
+        size = sum(i.length for i in shared.instructions)
+        assert size <= starts[-1] + len(sites[-1]) - items[pos + (4 if case == "live" else 2)].address
+        for start, data in zip(starts, sites, strict=True):
+            assert image.read(start, len(data) - size) == data[:-size]
+            assert image.read(shared.start_location.value, size) == data[-size:]
+        return
     if case != "shared":
         assert not result.selected_matches
         assert image.image_bytes() == original

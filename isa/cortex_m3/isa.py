@@ -550,12 +550,26 @@ class ArmISA(LinkRegisterISA):
     def make_tail_branch(self) -> Instruction:
         return self._instruction(self._decode(jump(0, 0), 0))
 
+    def is_tail_return(self, item: Instruction) -> bool:
+        word = int.from_bytes(item.original_data, "little")
+        return (word == 0x4770 or word & 0xff00 == 0xbd00 and item.length == 2
+                or word & 0xe000ffff == 0x8000e8bd)
+
+    def is_tail_jump(self, item: Instruction) -> bool:
+        word = int.from_bytes(item.original_data, "little")
+        return (word & 0xf800 == 0xe000 if item.length == 2
+                else word & 0xd000f800 == 0x9000f000)
+
+    def short_tail_branch(self, ending: Sequence[Instruction]) -> Instruction:
+        return self._instruction(self._decode(b"\x00\xe0", 0))
+
     def _tail_operation(self, instruction: Instruction) -> TailOperation | None:
         word = int.from_bytes(instruction.original_data, "little")
         if instruction.length == 2:
             if word & 0xF000 == 0x9000:  # STR/LDR Rt,[sp,#imm]
                 return TailOperation.STACK_ACCESS
-            if word & 0xFF80 == 0xB000:  # ADD sp,#imm
+            # ADD sp,#imm, MOV sp,r7 and POP of low registers.
+            if word & 0xFF80 == 0xB000 or word == 0x46BD or 0xBC00 < word <= 0xBCFF:
                 return TailOperation.FRAME_RESTORE
         elif word & 0xFFFF in (0xF8CD, 0xF8DD) and word >> 28 < 13:
             return TailOperation.STACK_ACCESS

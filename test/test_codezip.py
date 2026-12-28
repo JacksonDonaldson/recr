@@ -18,6 +18,7 @@ from ir import Address, FreeSpace
 
 SHARED_BLOCK = bytes.fromhex("897dfc8b45fc01c083c00389c7c3")
 MIX_CALLERS = ("mix_a", "mix_b", "mix_c")
+TAIL_PAIRS = (("reverse_bits", "popcount"), ("count_bytes", "checksum"), ("max_array", "sum_array"))
 
 
 @pytest.fixture(scope="module")
@@ -40,6 +41,11 @@ def sample_ranges(sample_xml: Path) -> tuple[list[tuple[int, int]], list[tuple[i
         caller = functions[name]
         modified.append((caller.start_address, caller.length - saved))
         freed.append((caller.start_address + caller.length - saved, saved))
+    # A short jump replaces the five-byte return sequence at each second site.
+    for name, _ in TAIL_PAIRS:
+        caller = functions[name]
+        modified.append((caller.start_address, caller.length - 3))
+        freed.append((caller.start_address + caller.length - 3, 3))
     return sorted(freed), sorted(modified)
 
 
@@ -141,6 +147,15 @@ def test_pipeline_writes_binary_with_free_space_filled(
         call = actual[offset + 0xC : offset + 0x11]
         assert call[0] == 0xE8
         assert address + 0x11 + int.from_bytes(call[1:], "little", signed=True) == unused_address
+
+    functions = {f.name: f for f in parse_re_file(str(sample_xml)).functions}
+    for source, retained in TAIL_PAIRS:
+        src, dst = functions[source], functions[retained]
+        pc = src.start_address + src.length - 5
+        target = dst.start_address + dst.length - 5
+        offset = binary.virtual_to_file(pc)
+        assert actual[offset:offset + 2] == struct.pack("Bb", 0xeb, target - pc - 2)
+        assert binary.read(pc, 5) == binary.read(target, 5)
 
 
 def test_outline_report_prints_matches_and_exits(
@@ -685,9 +700,18 @@ def test_native_x87_instruction_pointer(tmp_path: Path, observe: bool) -> None:
     export.write_text(yaml.safe_dump({"isa": "x86_64", "functions": functions}))
     assert main([str(binary), str(export), "-o", str(output)]) == 0
     rewritten = Binary(output)
-    for i in range(3):
-        start = image.symbol_address(f"f{i}")
-        assert rewritten.read(start, 1) == (b"\xd9" if observe else b"\xe8")
+    from isa import create_isa
+    from test.e2e.run_e2e import verify_retained_tail
+
+    starts = [image.symbol_address(f"f{i}") for i in range(3)]
+    size = functions["f0"]["length"]
+    if observe:
+        for start in starts:
+            assert rewritten.read(start, size) == image.read(start, size)
+    else:
+        # The reference scan protects the first site in this fixture.
+        assert rewritten.read(starts[0], size) == image.read(starts[0], size)
+        verify_retained_tail(create_isa("x86_64"), image, rewritten, starts[1:], size)
     expected = struct.pack("<I", image.symbol_address("last2")) if observe else b""
     assert subprocess.check_output([binary]) == subprocess.check_output([output]) == expected
 

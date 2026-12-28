@@ -585,6 +585,25 @@ class _RISCVISA(ISA):
             for block in reversed(function.basic_blocks) for item in reversed(block.instructions)
         )
 
+    def tail_context(self, function: Function) -> bool:
+        return not self._has_reservation(tuple(b.instructions for b in function.basic_blocks))
+
+    def is_tail_return(self, item: Instruction) -> bool:
+        return item.original_data in (b"\x67\x80\0\0", b"\x82\x80")
+
+    def is_tail_jump(self, item: Instruction) -> bool:
+        word = int.from_bytes(item.original_data, "little")
+        return word & 0xe003 == 0xa001 if item.length == 2 else word & 0xfff == 0x6f
+
+    def short_tail_branch(self, ending: Sequence[Instruction]) -> Instruction | None:
+        # Require evidence of compressed instructions at every matched site.
+        if any(i.length == 2 for i in ending):
+            return Instruction(b"\x01\xa0", InstructionType.BRANCH, 2)
+        return None
+
+    def make_tail_branch(self) -> Instruction:
+        return Instruction(b"\x6f\0\0\0", InstructionType.BRANCH, 4)
+
     def _encode_outline_skip(self, address: int, resume: int) -> Instruction:
         if resume <= address + 4:
             raise ValueError("no space for a RISC-V jump before the original call")

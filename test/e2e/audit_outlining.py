@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from dataclasses import replace
 import json
 from pathlib import Path
 import subprocess
@@ -12,7 +13,7 @@ from elftools.elf.elffile import ELFFile
 
 from binary.binary import Binary
 from codezip import _protected_interiors
-from ir import Address, FreeSpace, Function, InstructionType
+from ir import Address, FreeSpace, Function, Instruction, InstructionType
 from isa import ArmISA, ISA, ISA_REGISTRY, RISCV32ISA, RISCV64ISA
 from optimizers import outliner
 from test.e2e.compactness import add_raise_minima, check_compactness
@@ -38,15 +39,19 @@ def required_families(name: str) -> set[str]:
 def _compiler_opportunities(functions: list[Function], isa: ISA) -> int:
     """Count functions with a profitable, identical contiguous run before layout."""
     runs: dict[tuple[bytes, int], dict[int, int]] = defaultdict(dict)
-    tails: dict[bytes, set[int]] = defaultdict(set)
+    tails: dict[tuple[bytes, bytes | Address, int], dict[int, tuple[int, Instruction | None]]] = defaultdict(dict)
     call_length = isa.call_instruction_length()
     for fn in functions:
         for block in fn.basic_blocks:
             items = block.instructions
             bounds = isa.outline_tail(block)
-            if bounds is not None:
+            if bounds is not None and not block.tail_referenced and isa.tail_context(fn):
+                end = items[-1]
+                exit_key = end.flows_to[0] if end.type is InstructionType.BRANCH else end.original_data
                 for start in range(bounds[0], bounds[1] + 1):
-                    tails[b"".join(i.original_data for i in items[start:])].add(fn.start_address)
+                    data = b"".join(i.original_data for i in items[start:-1])
+                    jump = isa.short_tail_branch(items[start:]) if len(data) + end.length <= call_length else None
+                    tails[data, exit_key, end.length][items[start].address] = fn.start_address, jump
             for start in range(len(items)):
                 data = b""
                 for i in range(start, len(items)):
@@ -74,9 +79,22 @@ def _compiler_opportunities(functions: list[Function], isa: ISA) -> int:
                             sites[fn.start_address] = saved
                         mask ^= bit
     candidates = set()
-    for data, sites in tails.items():
-        if len(sites) * (len(data) - call_length) > len(data):
-            candidates.update(sites)
+    for (data, _, width), sites in tails.items():
+        size = len(data) + width
+        if len(sites) < 2:
+            continue
+        for pc, (owner, jump) in sites.items():
+            if size > call_length:
+                candidates.add(owner)
+                continue
+            if jump is None or jump.length >= size:
+                continue
+            for target in sites.keys() - {pc}:
+                try:
+                    isa.set_instruction_target(replace(jump, address=pc), Address.absolute(target))
+                except ValueError:
+                    continue
+                candidates.update((owner, sites[target][0]))
     for (data, _), sites in runs.items():
         if sum(sites.values()) > len(data) + isa.ret_instruction_length():
             candidates.update(sites)
@@ -96,9 +114,11 @@ def _windows(isa: ISA, functions: list[Function], symbols: dict[str, int]) -> tu
         windows[fn.start_address] = {i.address for i in selected}
         offset = block.instructions.index(selected[0])
         bounds = isa.outline_tail(block)
+        if fn.name.startswith("live_return_"):
+            assert not isa.can_outline_region(fn, block, block.instructions, offset, len(selected))
         if not all(isa.is_outlinable(i) for i in selected):
             results["instruction"] += 1
-        elif bounds is not None and bounds[0] <= offset:
+        elif bounds is not None and bounds[0] <= offset and isa.tail_context(fn):
             results["accepted"] += 1
         elif not isa.can_outline_region(fn, block, block.instructions, offset, len(selected)):
             results["region"] += 1
@@ -133,6 +153,7 @@ def audit_family(
     ]
     space = [FreeSpace(Address.absolute(spare), SPACE)]
     baseline = {fn.start_address: image.read(fn.start_address, fn.length) for fn in functions}
+    exits = {b.instructions[-1].address: b.instructions[-1] for fn in functions for b in fn.basic_blocks}
     result = outliner.extract_instruction_regions(image, uplifter, isa, protected_entries=frozenset(protected))
     assert result is not None
     planned = len(result.layouts)
@@ -146,16 +167,29 @@ def audit_family(
         family == "bare" and (isinstance(isa, ArmISA) or isa.name.startswith(("aarch64", "ppc", "mips")))
     )
     targets = {}
+    for plan in result.plans:
+        if plan.retained is None:
+            continue
+        block = plan.retained
+        addr = block.containing_function.start_address
+        items = block.instructions
+        if addr in windows and windows[addr] <= {i.address for i in items}:
+            targets[addr] = Address.absolute(items[0].address)
     for layout in result.layouts.values():
         address = layout.function.start_address
         for replacement in layout.replacements:
             if address in windows and windows[address] <= set(replacement.removed_addresses):
-                targets[address] = replacement.call.outline_target.start_location
+                targets[address] = layout.old_to_new[replacement.replaced_first_address].outline_target.start_location
         if live:
-            # Independent prologues and epilogues may still be extracted.
+            # A live slot or link forbids a call. A tail jump must instead
+            # pass the exact original-byte and destination checks below.
+            merged = set()
             for replacement in layout.replacements:
-                assert windows[address].isdisjoint(replacement.removed_addresses), (isa.name, family)
-            for old in windows[address]:
+                if replacement.tail:
+                    merged.update(replacement.removed_addresses)
+                else:
+                    assert windows[address].isdisjoint(replacement.removed_addresses), (isa.name, family)
+            for old in windows[address] - merged:
                 item = layout.old_to_new[old]
                 offset = old - address
                 assert image.read(item.address, item.length) == baseline[address][offset:offset + item.length]
@@ -164,9 +198,19 @@ def audit_family(
             flow = isa.decode_flows(image, call.address)
             if call.type is InstructionType.BRANCH:
                 assert flow.type is InstructionType.BRANCH and flow.flows_to == (call.outline_target.start_location,)
-                offset = call.address - address
-                tail = baseline[address][offset:]
-                assert image.read(flow.flows_to[0].value, len(tail)) == tail
+                replacement, = [r for r in layout.replacements if r.call.outline_target is not None
+                                and layout.old_to_new[r.replaced_first_address].address == call.address]
+                offset = replacement.replaced_first_address - address
+                assert isa.is_tail_jump(isa.disassemble(image, call.address))
+                exit_item = exits[replacement.removed_addresses[-1]]
+                length = sum(i.length for i in call.outline_target.instructions)
+                if exit_item.type is InstructionType.BRANCH:
+                    length -= exit_item.length
+                    moved = isa.disassemble(image, flow.flows_to[0].value + length)
+                    assert isa.is_tail_jump(moved) and moved.flows_to == exit_item.flows_to
+                tail = baseline[address][offset:offset + length]
+                assert image.read(flow.flows_to[0].value, length) == tail
+                assert len(tail) == length
             elif isinstance(isa, (RISCV32ISA, RISCV64ISA)):
                 data = int.from_bytes(image.read(call.address, 4), "little")
                 rd = (data >> 7) & 31
@@ -188,16 +232,18 @@ def audit_family(
     for item in fixed:
         assert image.read(item.address, item.length) == item.original_data
     for shared in result.extracted_instructions:
-        ret = shared.instructions[-1] if isinstance(isa, (RISCV32ISA, RISCV64ISA)) else isa.make_return_instruction()
-        assert image.read(shared.instructions[-1].address, ret.length) == ret.original_data
+        end = shared.instructions[-1]
+        if end.type is InstructionType.BRANCH:
+            assert isa.is_tail_jump(end)
+        elif not isinstance(isa, (RISCV32ISA, RISCV64ISA)):
+            assert isa.is_tail_return(end)
+        assert image.read(end.address, end.length) == end.original_data
     net = sum(slot.size for slot in space) - SPACE
     assert net == sum(end - start for r in rewrites for start, end in r.freed_ranges()) - sum(
         i.length for b in result.extracted_instructions for i in b.instructions
     )
     if family in required_families(isa.name):
         assert len(targets) == len(functions) and len(set(targets.values())) == 1 and net > 0, (isa.name, family)
-    if family.startswith("live_return_"):
-        assert safety == {"region": len(functions)}, (isa.name, family, safety)
     return dict(
         family=family, functions=len(functions), unsafe=live, eligible=len(eligible),
         local_entries=len(local_entries.keys() & baseline.keys()),
@@ -205,7 +251,7 @@ def audit_family(
         interior_references=len(protected - local_entries.keys()),
         matched=len(matched), window_checks=dict(safety), compiler_candidates=compiler_candidates,
         planned=planned, rewritten=len(rewrites), full=len(targets),
-        bodies=len(result.extracted_instructions), net_bytes=net,
+        bodies=len(result.plans), retained=sum(plan.retained is not None for plan in result.plans), net_bytes=net,
     )
 
 
@@ -265,7 +311,7 @@ def main(argv: list[str] | None = None) -> None:
     for name in targets:
         if name not in ISA_REGISTRY:
             parser.error(f"unknown target {name}")
-    print("Target       Full windows   Unsafe intact   Compiled rewrites   Net bytes")
+    print("Target       Full windows   Live checked    Compiled rewrites   Net bytes")
     results = {}
     for name in targets:
         rows = audit(name)

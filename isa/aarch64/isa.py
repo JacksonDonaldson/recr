@@ -412,11 +412,17 @@ class AArch64ISA(LinkRegisterISA):
     def make_tail_branch(self) -> Instruction:
         return self._instruction(self._decode(jump(0, 0), 0))
 
+    def is_tail_jump(self, item: Instruction) -> bool:
+        return item.original_data[3] & 0xfc == 0x14
+
     def _tail_operation(self, instruction: Instruction) -> TailOperation | None:
         word = int.from_bytes(instruction.original_data, "little")
         # Unsigned-offset STR/LDR Wt or Xt, [sp, #imm], without writeback.
         if word & 0xBF8003E0 == 0xB90003E0 and word & 31 != 30:
             return TailOperation.STACK_ACCESS
+        # LDP Xt,Xt2,[sp,#imm] with distinct destinations and no writeback.
+        if word & 0xffc003e0 == 0xa94003e0 and word & 31 != word >> 10 & 31:
+            return TailOperation.FRAME_RESTORE
         # LDP x29,x30,[sp],#positive
         if word & 0xFFE07FFF == 0xA8C07BFD and word & 0x1F8000:
             return TailOperation.FRAME_RESTORE

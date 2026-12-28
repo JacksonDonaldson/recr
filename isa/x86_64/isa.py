@@ -461,7 +461,58 @@ class X86ISA(ISA):
                     if relative is not None and relative[1:] == (offset - at, 4) and relative[0] in targets:
                         yield base + at, relative[0]
 
+    def tail_context(self, function: "Function") -> bool:
+        # A transfer inserted in an interrupt shadow changes which instruction
+        # executes with interrupts inhibited. Look past legacy and REX prefixes.
+        for block in function.basic_blocks:
+            for item in block.instructions:
+                data = item.original_data
+                if self._loads_ss(item):
+                    return False
+                if b"\xfb" in data or b"\x17" in data or b"\x0f\xb2" in data:
+                    info = self._opcode_info(data)
+                    if info and (info[-1] in (0x17, 0xfb) or data[info[-2]:].startswith(b"\x0f\xb2")):
+                        return False
+        return True
+
+    def is_tail_return(self, item: Instruction) -> bool:
+        return item.original_data == b"\xc3" or (item.length == 3 and item.original_data[0] == 0xc2)
+
+    def is_tail_jump(self, item: Instruction) -> bool:
+        return item.original_data[0] in (0xeb, 0xe9)
+
+    def _tail_jump(self, raw: bytes) -> Instruction:
+        jump = self._sleigher.parse(raw, 0)
+        if jump is None:
+            raise ValueError("cannot decode tail jump")
+        return jump
+
+    def make_tail_branch(self) -> Instruction:
+        return self._tail_jump(b"\xe9" + bytes(4))
+
+    def short_tail_branch(self, ending: Sequence[Instruction]) -> Instruction:
+        return self._tail_jump(b"\xeb\0")
+
     def is_outlinable(self, instruction: Instruction) -> bool:
+        if self.is_call_outlinable(instruction):
+            return True
+        if instruction.type is not InstructionType.ARITHMETIC or not self._is_fallthrough(instruction):
+            return False
+        data = instruction.original_data
+        # Near epilogues may restore SP or pop a GPR without a new return slot.
+        if self.pointer_size == 8 and data[0] == 0x41:
+            return len(data) == 2 and 0x58 <= data[1] <= 0x5f
+        if len(data) == 1:
+            return data[0] == 0xc9 or 0x58 <= data[0] <= 0x5f and data[0] != 0x5c
+        if self.pointer_size == 8:
+            if data[0] != 0x48:
+                return False
+            data = data[1:]
+        return (data in (b"\x89\xec", b"\x8b\xe5")
+                or data[:2] == b"\x83\xc4" and len(data) == 3
+                or data[:2] == b"\x81\xc4" and len(data) == 6)
+
+    def is_call_outlinable(self, instruction: Instruction) -> bool:
         if instruction.type in self._NON_OUTLINABLE_TYPES:
             return False
         if not self._is_fallthrough(instruction):
@@ -2096,10 +2147,23 @@ class X86_64ISA(X86ISA):
             return self._mnemonic(instruction) not in self._SHADOW_STACK
         return True
 
-    def is_outlinable(self, instruction: Instruction) -> bool:
+    def outline_tail(self, block: "BasicBlock") -> tuple[int, int] | None:
+        bounds = super().outline_tail(block)
+        if bounds is None:
+            return None
+        # SLEIGH also classifies RIP-relative memory operands as arithmetic.
+        # Equal displacements at different PCs refer to different data.
+        first, last = bounds
+        for index in range(last, first - 1, -1):
+            item = block.instructions[index]
+            if self._sleigher.spec.relative_target(self._resolve(item), item.original_data, item.address) is not None:
+                return (index + 1, last) if index < last else None
+        return bounds
+
+    def is_call_outlinable(self, instruction: Instruction) -> bool:
         return (self.can_reorder_across(instruction)
                 and not self._sleigher.is_eip_relative_lea(instruction.original_data)
-                and super().is_outlinable(instruction))
+                and super().is_call_outlinable(instruction))
 
     def can_encode(self, instruction: Instruction, address: int) -> bool:
         # Shrinking a preceding block can move x87 even outside the match.

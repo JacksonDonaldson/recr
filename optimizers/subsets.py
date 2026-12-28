@@ -69,6 +69,7 @@ class BlockIndex:
         self.links: Callable[[int, int], list[int]] | None = None
         checker = getattr(isa.can_outline_region, "__func__", None)
         self.stack = checker is X86ISA.can_outline_region
+        self.stack_limits: dict[tuple[int, int], int] = {}
         if isinstance(isa, LinkRegisterISA) and checker is LinkRegisterISA.can_outline_region:
             self.ends = isa.contiguous_outline_ends(block)
         elif isinstance(isa, (RISCV32ISA, RISCV64ISA)):
@@ -99,7 +100,10 @@ class BlockIndex:
         elif self.links is not None:
             masks = self.links(start, count)
         elif isinstance(isa, X86ISA) and self.stack:
-            limit = isa.contiguous_outline_limit(block.containing_function, block, start, end)
+            key = start, end
+            if key not in self.stack_limits:
+                self.stack_limits[key] = isa.contiguous_outline_limit(block.containing_function, block, start, end)
+            limit = self.stack_limits[key]
             masks = [1] * (limit - start) + [0] * (end - limit)
         else:
             masks = [

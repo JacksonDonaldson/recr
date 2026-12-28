@@ -345,11 +345,12 @@ def test_negative_pointer_size_is_rejected(x86_64_isa: X86_64ISA) -> None:
         ("rsm", "0faa"),
     ],
 )
-def test_stack_and_control_flow_instructions_are_not_outlinable(
+def test_stack_and_control_flow_instructions_are_not_call_outlinable(
     assembly: str,
     original: str,
     x86_64_isa: X86_64ISA,
 ) -> None:
     instruction = _disassemble(x86_64_isa, bytes.fromhex(original))
 
-    assert x86_64_isa.is_outlinable(instruction) is False, assembly
+    assert not x86_64_isa.is_call_outlinable(instruction), assembly
+    assert x86_64_isa.is_outlinable(instruction) is (assembly in {"pop rbp", "leave", "add rsp, 8", "mov rsp, rbp"})

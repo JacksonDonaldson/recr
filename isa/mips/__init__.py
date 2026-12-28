@@ -338,6 +338,9 @@ class MIPS32ISA(WordScanISA, LinkRegisterISA):
                 and self._reserved.isdisjoint(instruction.modifies)
                 and self._reserved.isdisjoint(instruction.depends_on))
 
+    def is_tail_jump(self, item: Instruction) -> bool:
+        return self._word(item) >> 26 == 2 and item.original_data[4:] == bytes(4)
+
     def _tail_operation(self, instruction: Instruction) -> TailOperation | None:
         word = self._word(instruction)
         op, base, reg = word >> 26, word >> 21 & 31, word >> 16 & 31

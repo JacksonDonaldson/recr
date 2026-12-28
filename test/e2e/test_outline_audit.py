@@ -30,11 +30,11 @@ def test_registered_target_has_paired_controls(name):
             assert source.count(f"\n{family}_{i}_begin:\n") == source.count(f"\n{family}_{i}_end:\n") == 1
 
 
-@pytest.mark.parametrize("count,profitable", [(3, False), (4, True)])
+@pytest.mark.parametrize("count,profitable", [(0, False), (1, True)])
 def test_audit_distinguishes_protection_and_profitability(tmp_path, count, profitable):
-    # With two available sites, three words only break even after two BLs and a BLR.
+    # Redirecting a lone BLR breaks even. Adding one word pays for sharing.
     ops = "\n".join(f"addi 3,3,{i}" for i in range(1, count + 1))
-    site = assemble(tmp_path, "ppc64le", f"mflr 0\n{ops}\nmtlr 0\nblr")
+    site = assemble(tmp_path, "ppc64le", f"mflr 0\n{ops}\nblr")
     path = tmp_path / "image"
     path.write_bytes(bytes(SPACE) + site * 3)
     base = 0x40000
@@ -46,10 +46,11 @@ def test_audit_distinguishes_protection_and_profitability(tmp_path, count, profi
         fn = Function(f"O2_{i}", offset, base + offset, len(site))
         up.uplift_function(fn)
         functions.append(fn)
-    assert _compiler_opportunities(functions, up.isa) == 3
+    assert _compiler_opportunities(functions, up.isa) == (3 if profitable else 0)
     protected = functions[-1].start_address
     row = audit_family(up, "O2", {}, base, {protected: 8})
     assert row["eligible"] == 2 and row["local_entries"] == row["protected_local_entries"] == 1
-    assert row["compiler_candidates"] == row["rewritten"] == (2 if profitable else 0)
+    assert row["compiler_candidates"] == (2 if profitable else 0)
+    assert row["rewritten"] == int(profitable)
     assert row["net_bytes"] == (4 if profitable else 0)
     assert image.read(protected, len(site)) == site

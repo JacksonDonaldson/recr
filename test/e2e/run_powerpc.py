@@ -13,7 +13,7 @@ from types import ModuleType
 from elftools.elf.elffile import ELFFile
 import yaml
 
-from run_e2e import BUILD_ROOT, GHIDRA_SCRIPT_DIR, PROJECT_ROOT, _ghidra_headless, _verify_codezipped
+from run_e2e import BUILD_ROOT, GHIDRA_SCRIPT_DIR, PROJECT_ROOT, _ghidra_headless, _verify_codezipped, verify_retained_tail
 import codezip
 import gpu
 from binary.binary import Binary
@@ -115,25 +115,31 @@ def check(name: str, *, recr: bool, vulkan: bool) -> tuple[Path, int]:
     isa = create_isa(name)
     original, image = Binary(binary), Binary(output)
     targets = set()
+    endings = []
     mips = name in mips_toolchain.TARGETS
     offsets = (8, 8, 8) if mips else (20, 20, 32)
     for site, offset in zip(("cost_a", "cost_b", "cost_c"), offsets):
         start = addresses[site]
-        # Only the seven common operations should be replaced.
         if image.read(start, offset) != original.read(start, offset):
             raise RuntimeError(f"{name} changed the prologue or first call at {site}")
-        suffix = 12 if mips else 16
+        if not mips:
+            endings.append(start + offset)
+            continue
+        # MIPS replaces only the seven common operations.
+        suffix = 12
         if image.read(start + offset + isa.call_instruction_length(), suffix) != original.read(start + offset + 28, suffix):
             raise RuntimeError(f"{name} changed the stack or LR restore at {site}")
         call = isa.disassemble(image, start + offset)
         if call.type != InstructionType.CALL:
             raise RuntimeError(f"{name} missing outline call at {site}")
         targets.add(call.flows_to[0].value)
-    if len(targets) != 1 or isa.disassemble(image, targets.pop() + 28).type != InstructionType.RET:
+    if endings:
+        verify_retained_tail(isa, original, image, endings, 44)
+    elif len(targets) != 1 or isa.disassemble(image, targets.pop() + 28).type != InstructionType.RET:
         raise RuntimeError(f"{name} expected a shared body ending in a return")
     if subprocess.check_output([toolchain(name).emulator(name), output], cwd=directory, timeout=30) != expected:
         raise RuntimeError(f"{name} shortest-path results changed")
-    print(f"{name} verified {len(expected) // 4} distances, three outline calls and {free} free bytes")
+    print(f"{name} verified {len(expected) // 4} distances, three shared sites and {free} free bytes")
     if recr:
         check_recr(name, binary, expected, vulkan=vulkan)
     return binary, free

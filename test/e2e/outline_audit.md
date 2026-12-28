@@ -39,16 +39,17 @@ not exercise CLI format checks, Ghidra, loader or unwind policy, CUDA,
 or every ABI. For example, PPC64 uses ELFv2 and the Cortex-M3 build
 runs Thumb code in QEMU user mode.
 
-- **Positive windows** count only complete extractions of the marked
-  sequence. The denominator includes deliberately difficult cases such
+- **Positive windows** count all sites sharing the complete marked sequence,
+  including the retained copy. The denominator includes deliberately difficult cases such
   as barriers and calls that must stay at their original address. A miss
   can represent a necessary restriction. The sizes of these synthetic
   families have no relationship to their frequency in production binaries.
 - **Accepted** counts positive windows independently passing
   `is_outlinable` and either the call or suffix checks in their original order.
   Layout, matching and profitability can still prevent extraction.
-- **Unsafe** counts marked negative windows verified intact. A separate
-  epilogue in the same function can still be outlined. Every emitted call
+- **Live checked** counts negative windows that cannot safely take a call.
+  They may share a tail through a non-linking jump. The runner verifies
+  original bytes at the shared target and at surviving instructions. Every emitted call
   must reach its assigned body and continuation. A tail branch must have
   a single target containing the exact original suffix. The runner checks fixed
   instructions, file size, and output words from three inputs under QEMU.
@@ -72,43 +73,46 @@ the marked window. Use the rejection stage and the disassembly together
 when diagnosing a miss. `required_families` guards successful assembly
 cases against regression. Extend it as additional families start passing.
 
-## Results with RISC-V link selection
+## Results with tail sharing
 
 Zig 0.17.1 built 1,818 measured functions. All 18 rewritten images
 reproduced the original outputs under QEMU.
 
-| Target | Full windows | Accepted | Unsafe intact | C rewrites | Net bytes |
+| Target | Full windows | Accepted | Live checked | C rewrites | Net bytes |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| x86 | 42/42 | 42 | 42/42 | 0/9 | 474 |
-| x86_64 | 42/42 | 42 | 42/42 | 9/9 | 556 |
-| riscv32 | 87/87 | 87 | 90/90 | 9/9 | 1,876 |
-| riscv64 | 87/87 | 87 | 90/90 | 9/9 | 1,876 |
-| cortex_m3 | 39/39 | 39 | 42/42 | 7/9 | 746 |
-| cortex_m4 | 39/39 | 39 | 42/42 | 7/9 | 746 |
-| cortex_m7 | 39/39 | 39 | 42/42 | 7/9 | 746 |
-| cortex_m33 | 39/39 | 39 | 42/42 | 6/9 | 696 |
-| armv7a | 39/39 | 39 | 42/42 | 9/9 | 732 |
-| armv7a_thumb | 39/39 | 39 | 42/42 | 8/9 | 706 |
-| aarch64 | 39/39 | 39 | 42/42 | 9/9 | 860 |
-| mips32 | 39/39 | 39 | 42/42 | 9/9 | 480 |
-| mips32le | 39/39 | 39 | 42/42 | 9/9 | 480 |
-| mips64 | 39/39 | 39 | 42/42 | 9/9 | 528 |
-| mips64le | 39/39 | 39 | 42/42 | 9/9 | 528 |
-| ppc32 | 39/39 | 39 | 42/42 | 6/9 | 732 |
-| ppc64 | 39/39 | 39 | 42/42 | 9/9 | 796 |
-| ppc64le | 39/39 | 39 | 42/42 | 9/9 | 796 |
+| x86 | 42/42 | 42 | 42/42 | 1/9 | 1,301 |
+| x86_64 | 42/42 | 42 | 42/42 | 9/9 | 1,513 |
+| riscv32 | 87/87 | 87 | 90/90 | 9/9 | 1,976 |
+| riscv64 | 87/87 | 87 | 90/90 | 9/9 | 1,976 |
+| cortex_m3 | 39/39 | 39 | 42/42 | 7/9 | 1,110 |
+| cortex_m4 | 39/39 | 39 | 42/42 | 7/9 | 1,110 |
+| cortex_m7 | 39/39 | 39 | 42/42 | 7/9 | 1,110 |
+| cortex_m33 | 39/39 | 39 | 42/42 | 6/9 | 1,060 |
+| armv7a | 39/39 | 39 | 42/42 | 9/9 | 1,248 |
+| armv7a_thumb | 39/39 | 39 | 42/42 | 8/9 | 1,070 |
+| aarch64 | 39/39 | 39 | 42/42 | 9/9 | 1,156 |
+| mips32 | 39/39 | 39 | 42/42 | 9/9 | 1,104 |
+| mips32le | 39/39 | 39 | 42/42 | 9/9 | 1,104 |
+| mips64 | 39/39 | 39 | 42/42 | 9/9 | 1,160 |
+| mips64le | 39/39 | 39 | 42/42 | 9/9 | 1,160 |
+| ppc32 | 39/39 | 39 | 42/42 | 6/9 | 1,352 |
+| ppc64 | 39/39 | 39 | 42/42 | 9/9 | 1,428 |
+| ppc64le | 39/39 | 39 | 42/42 | 9/9 | 1,428 |
 
-Of 1,803 functions in profitable matches, 998 were rewritten using 339
-shared bodies, saving 14,354 bytes. All 804 positive windows were extracted
-and all 852 unsafe windows stayed intact. The compiler scan identified 140
-candidates and all 140 were rewritten.
+Of 1,803 functions in profitable matches, 1,308 were rewritten using
+564 shared bodies. The outliner retained 337 of those bodies in place.
+Net savings rose from 14,354 to 23,366 bytes. All 804 positive windows
+shared their complete sequence and all 852 live controls passed. The
+compiler scan identified 142 candidates. Of these, 141 were rewritten
+and one x86 function supplied the retained ending for its partner.
 
 ### What changed
 
-On each RISC-V target, 45 positive windows precede a definite overwrite
-of `t0`. Another 42 in the `restore_*` families use `ra` while preserving
-`t0` for a caller outside the lifted functions. These families save 688
-bytes per target. The bare leaf has no saved `ra` to restore.
+A tail branch leaves the caller's return address and registers intact.
+It can therefore share arithmetic and restores even when the original
+return needs a live link. A branch to a retained ending also avoids the
+cost of allocating another copy. The audit charges only the sites that
+actually change and any separately placed code.
 
 The 45 `live_return_*` controls also return `t0` to an unlifted caller.
 The other 45 controls read it locally. Both sets read `ra` before a
@@ -122,8 +126,7 @@ exercise both `t0` and `t6`, including calls through pointers loaded
 from memory, conditional overwrites and reads after nested returns.
 
 On PowerPC, `before` and `between` retain the original calls at their
-original addresses. The `context` family leaves SYNC in place. Together
-these recover nine more full windows and 120 bytes per target.
+original addresses. The `context` family leaves SYNC in place.
 
 The ARM and PowerPC `stack` cases use a non-linking branch to the same
 sequence of arithmetic, stack accesses, frame restore and return. This
@@ -132,7 +135,7 @@ preserves the stack pointer and link register at each access. The
 offsets, reach, encoding failures and competition with a larger subset.
 
 All 18 PPC64 C functions have a local entry eight bytes past a verified
-TOC setup. Allowing those entries saved 144 bytes per byte order. The
+TOC setup. The
 [ELFv2 CLI test](../test_recr_powerpc.py) exercises global and local
 calls with distinct TOC values and checks three protected variants.
 
@@ -167,14 +170,16 @@ interior and ADRs pointing inside the function prevent rewriting.
 
 ### Remaining restrictions
 
-- **x86-32** rejects unpaired calls to the next instruction and partial
-  stack operations. The compiler scan found no qualifying runs in its
-  nine C functions.
-- **RISC-V** requires a known eligible entry for proofs about a direct
+- **x86 and RISC-V** also scan for alternate entries and data references
+  into a proposed ending. A possible reference from an alternative decoding
+  can rule out a match.
+- **x86-32** rejects call matches with unpaired calls to the next
+  instruction or partial stack operations.
+- **RISC-V call outlining** requires a known eligible entry for proofs about a direct
   or statically resolved callee. A possible read of the outline link or
   a path that returns it from the rewritten function blocks extraction.
-- **ARM and PowerPC** share stack accesses only in identical endings of
-  single-block functions with a supported return. ARM still excludes
+- **ARM and PowerPC** share selected stack accesses in identical endings
+  of terminal blocks. ARM still excludes
   literal accesses and AArch64 ADRP. PowerPC still excludes traps,
   reservations and unrecognized ELFv2 entry layouts.
 

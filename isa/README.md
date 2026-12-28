@@ -154,8 +154,10 @@ once the backend implements the following behavior.
   `can_outline_region`. Prove that any register or stack slot the call
   overwrites is dead where it is overwritten or that its value is preserved.
 - For instructions that can move only in a shared ending, restrict
-  `is_call_outlinable` and `can_reorder_across`. Use `outline_tail` and
-  `make_tail_branch` to preserve the incoming link and stack state.
+  `is_call_outlinable` and `can_reorder_across`. Opt in with `tail_context`.
+  Check returns and non-linking jumps in `is_tail_return` and `is_tail_jump`.
+  The latter must recognize the branch emitted by `make_tail_branch`
+  and any optional `short_tail_branch`. Preserve the link and stack state.
   Check the effects of faults as well as successful execution. The
   [stack tests](../test/optimizers/test_stack_tails.py) verify the branch,
   exact suffix bytes, register effects and rejection paths.

@@ -31,6 +31,7 @@ class WritableImage(Image):
 
 
 @pytest.mark.parametrize("reachable", [True, False])
+@pytest.mark.usefixtures("call_outlining")
 def test_thumb_shared_outline_has_fixed_calls_and_returns(tmp_path, reachable):
     site = assemble(tmp_path, f"push {{r4,lr}}\n{BODY}\npop {{r4,pc}}")
     image = WritableImage(bytearray(0x80) + bytearray(site * 3), 0x08000000)

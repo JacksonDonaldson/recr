@@ -100,8 +100,8 @@ def _make_synthetic(
     return binary, functions, uplifter, free_space
 
 
-@pytest.fixture(scope="module")
-def synthetic_case(x86_64_isa):
+@pytest.fixture
+def synthetic_case(x86_64_isa, call_outlining):
     binary, functions, uplifter, free_space = _make_synthetic(x86_64_isa)
     result = outliner.run_optimizer(
         binary, uplifter, x86_64_isa, free_space
@@ -218,7 +218,9 @@ def test_x87_outlining_depends_on_environment_store(tmp_path, observer, listed, 
     if blocked:
         assert binary.image_bytes() == data
     else:
-        assert binary.read(0x1000, 1) == b"\xe8"
+        match, = result.selected_matches
+        assert match.is_tail
+        assert binary.read(0x1000, 1) == b"\xe9"
 
 
 @pytest.mark.parametrize("prepare", [True, False])
@@ -549,6 +551,7 @@ def test_generates_shared_block_and_calls(synthetic_case) -> None:
     }
 
 
+@pytest.mark.usefixtures("call_outlining")
 def test_extract_does_not_write_until_relink(x86_64_isa) -> None:
     binary, functions, uplifter, free_space = _make_synthetic(x86_64_isa)
     before = bytes(binary.data)
@@ -588,6 +591,7 @@ def test_extract_does_not_write_until_relink(x86_64_isa) -> None:
     ]
 
 
+@pytest.mark.usefixtures("call_outlining")
 def test_no_free_space_leaves_functions_unchanged(x86_64_isa) -> None:
     binary, functions, uplifter, free_space = _make_synthetic(
         x86_64_isa, with_free_space=False
@@ -686,22 +690,18 @@ def test_short_branch_out_of_range_drops_plan(caplog) -> None:
         assert bytes(binary.data[start : start + len(code)]) == before[start]
 
 
-def test_sample_red_zone_candidates_are_not_selected(sample_matches) -> None:
+def test_sample_red_zone_candidates_only_use_tail_branches(sample_matches) -> None:
     _, uplifter, result = sample_matches
     isa = uplifter.isa
 
-    # Red-zone functions now produce candidate matches, but every sample
-    # candidate touches a live slot, so none of them survives selection.
-    assert any(
-        isa.uses_red_zone(block.containing_function)
-        for match in result.matches
-        for block in match.blocks
-    )
-    assert all(
-        not isa.uses_red_zone(block.containing_function)
-        for match in result.selected_matches
-        for block in match.blocks
-    )
+    # A call would overwrite a live slot. The short jumps leave it intact.
+    plans = [plan for plan in result.plans
+             if any(isa.uses_red_zone(b.containing_function) for b in plan.match.blocks)]
+    assert len(plans) == 3
+    for plan in plans:
+        assert plan.match.is_tail and plan.match.estimated_savings == 3
+        replacement, = plan.replacements
+        assert isa.is_tail_jump(replacement.call)
 
 
 def test_sample_eligible_functions_include_red_zone(sample_matches) -> None:
@@ -726,17 +726,14 @@ def test_sample_outliner_selects_the_shared_mix_expression(
 ) -> None:
     _, _, result = sample_matches
 
-    assert len(result.selected_matches) == 1
-    match = result.selected_matches[0]
+    match, = [m for m in result.selected_matches if not m.is_tail]
     assert {block.containing_function.name for block in match.blocks} == {
         "mix_a",
         "mix_b",
         "mix_c",
     }
     assert match.common_length == 0xD
-    assert {
-        (space.start.value, space.size) for space in result.free_space
-    } == {
+    assert {(s.start.value, s.size) for s in result.free_space if s.size == 8} == {
         (block.containing_function.start_address + block.containing_function.length - 8, 8)
         for block in match.blocks
     }
@@ -804,6 +801,7 @@ def test_matching_keeps_full_intersections_and_skips_impossible_orders(
     assert [item.original_data for item in plan.extracted_instructions] == [first, third, second]
 
 
+@pytest.mark.usefixtures("call_outlining")
 def test_subset_keeps_original_call_and_chooses_more_profitable_side(x86_64_isa):
     binary = _MemoryBinary()
     prefix = bytes.fromhex("b801000000 b902000000")
@@ -943,6 +941,7 @@ def test_x86_skip_to_existing_block_checks_stack_and_preserves_branch(isa, read_
 
 
 @pytest.mark.parametrize("reject_jump", [False, True])
+@pytest.mark.usefixtures("call_outlining")
 def test_x86_subset_before_call_and_independent_tail(monkeypatch, reject_jump):
     binary = _MemoryBinary()
     up = Uplifter("x86", binary)

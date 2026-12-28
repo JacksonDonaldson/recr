@@ -170,8 +170,51 @@ class ISA(ABC):
         """Return whether the instruction may participate in a call-based match."""
         return self.is_outlinable(instruction)
 
+    def tail_context(self, function: "Function") -> bool:
+        """Check function-wide constraints once before considering any endings."""
+        return False
+
+    def is_tail_return(self, item: Instruction) -> bool:
+        return item.original_data == self.make_return_instruction().original_data
+
+    def is_tail_jump(self, item: Instruction) -> bool:
+        """Recognize an unconditional direct jump with no other effects."""
+        return False
+
     def outline_tail(self, block: "BasicBlock") -> tuple[int, int] | None:
-        """Return inclusive start indices for suffixes shareable via a direct branch."""
+        """Find movable suffix starts in a function admitted by tail_context."""
+        items = block.instructions
+        if not items or block.containing_function is None:
+            return None
+        end = items[-1]
+        if end.context_dependent:
+            return None
+        if end.type is InstructionType.RET:
+            if end.flows_to or not self.is_tail_return(end):
+                return None
+        elif end.type is InstructionType.BRANCH:
+            if (len(end.flows_to) != 1 or end.flows_to[0].kind is not AddressKind.ABSOLUTE
+                    or not self.is_tail_jump(end)):
+                return None
+            fn = block.containing_function
+            if fn.start_address <= end.flows_to[0].value < fn.start_address + fn.length:
+                return None
+        else:
+            return None
+        start = len(items) - 1
+        while start:
+            prev = items[start - 1]
+            if (prev.context_dependent or prev.type in (InstructionType.RIP_RELATIVE, InstructionType.PC_RELATIVE)
+                    or prev.address + prev.length != items[start].address
+                    or prev.flows_to != [Address.absolute(items[start].address)]
+                    or any(edge != Address.absolute(prev.address) for edge in items[start].flows_from)
+                    or not self.is_outlinable(prev)):
+                break
+            start -= 1
+        return (start, len(items) - 2) if start < len(items) - 1 else None
+
+    def short_tail_branch(self, ending: Sequence[Instruction]) -> Instruction | None:
+        """Optional short transfer for a known destination."""
         return None
 
     def make_tail_branch(self) -> Instruction:
@@ -207,7 +250,7 @@ class ISA(ABC):
         raise ValueError(f"outlining is disabled for {self.name}")
 
     def make_return_for_call(self, call: Instruction) -> Instruction:
-        """Build the shared return matching a patched outline call or tail branch."""
+        """Build the shared return matching a patched outline call."""
         return self.make_return_instruction()
 
     def make_outline_skip(self, function: "Function", address: int, resume: int) -> Instruction | None:

@@ -16,10 +16,9 @@ from grep_corpus import _subjects, _testdata_files, extract
 from run_e2e import (
     PCRE2_COMMIT, Binary, Layout, Target, X86_LAYOUT, _checkout, _fail, _ghidra_export, _git_head,
     _layout, _parse_export, _prepare_dirs, _run, _verify_codezipped, _write_json, pcre2_cmake_flags,
-    PROJECT_ROOT,
+    PROJECT_ROOT, verify_retained_tail,
 )
 from arm_pcre2 import PROFILES, arm_compiler, join_thumb_aliases
-from ir import Address, InstructionType
 from isa import create_isa
 from test.e2e.compactness import add_raise_minima, check_compactness
 
@@ -139,14 +138,7 @@ def _verify_outline(firmware: Path, output: Path, arch: str) -> None:
             for name in "abc"
         ]
     binary = Binary(output)
-    targets = set()
-    for address in sites:
-        call = isa.decode_flows(binary, address)
-        if call.type is not InstructionType.CALL or call.flows_to[1] != Address.absolute(address + 4):
-            _fail(f"expected a {arch} outline call with its continuation at {address:#x}")
-        targets.add(call.flows_to[0].value)
-    if len(targets) != 1:
-        _fail(f"the {arch} outline calls did not share a body")
+    verify_retained_tail(isa, Binary(firmware), binary, sites, 18 if isa.thumb else 36)
 
 
 def _host_comparable(data: bytes, cases: int) -> tuple[tuple[int, ...], ...]:

@@ -21,6 +21,7 @@ from recompiler.docs import documentation
 from recompiler.placement import Object, Space, place, validate_relocations
 from recompiler.raw import read_raw_input
 from recompiler.target import arm_target, executable_target
+from test.e2e.run_e2e import verify_retained_tail
 from test.test_recr import _apply_patchstream
 from test.test_recr_cortex_m3 import _FIRMWARE, _run, _wrap, arm_firmware
 
@@ -545,7 +546,6 @@ def test_mixed_outline_groups_and_references(tmp_path, monkeypatch, capsys):
         return build_index(functions, isa, cache)
 
     monkeypatch.setattr(outliner, "_build_instruction_index", check_group)
-    from ir import InstructionType
     from test.test_recr_cortex_m3 import build
 
     # The Thumb entry calls ARM functions and an ARM driver. Only that
@@ -578,20 +578,13 @@ def test_mixed_outline_groups_and_references(tmp_path, monkeypatch, capsys):
     assert codezip.main([str(elf), str(metadata), "-o", str(out)]) == 0
     # Each shared body contains nine additions and a return, 40 ARM bytes and 20 Thumb bytes.
     assert capsys.readouterr().err.splitlines()[-1] == (
-        "codezip reclaimed 398 bytes, used 60 bytes for outlined code, "
-        "and left 338 bytes free in 7 ranges."
+        "codezip reclaimed 368 bytes, used 0 bytes for outlined code, "
+        "and left 368 bytes free in 5 ranges."
     )
-    shared = {"arm": set(), "thumb": set()}
-    image = Binary(out)
-    for name in names:
-        mode = name[:-1]
-        decoder = create_isa("armv7a" if mode == "arm" else "armv7a_thumb")
-        site = document["functions"][name]["start_address"] + (4 if mode == "arm" else 2)
-        call = decoder.decode_flows(image, site)
-        assert call.type is InstructionType.CALL
-        shared[mode].add(call.flows_to[0].value)
-    assert len(shared["arm"]) == len(shared["thumb"]) == 1
-    assert shared["arm"].isdisjoint(shared["thumb"])
+    original, image = Binary(elf), Binary(out)
+    for mode, isa, width in (("arm", "armv7a", 4), ("thumb", "armv7a_thumb", 2)):
+        sites = [document["functions"][name]["start_address"] + width for name in names if name.startswith(mode)]
+        verify_retained_tail(create_isa(isa), original, image, sites, width * 10)
     assert _run(out) == 15
 
 

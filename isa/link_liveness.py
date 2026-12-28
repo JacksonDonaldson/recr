@@ -76,23 +76,10 @@ class LinkRegisterISA(ISA):
             instructions, end, by_address, self._link_is_dead,
         )
 
-    def outline_tail(self, block: BasicBlock) -> tuple[int, int] | None:
-        function, items = block.containing_function, block.instructions
-        if (function is None or len(function.basic_blocks) != 1 or not items
-                or items[-1].type is not InstructionType.RET
-                or items[-1].original_data != self.make_return_instruction().original_data):
-            return None
-        # The branch preserves LR. Execute the suffix in its original
-        # order and include an access beyond the frame restore itself.
-        latest = None
-        start = len(items) - 1
-        while start and self.is_outlinable(items[start - 1]):
-            start -= 1
-            if latest is None and self._tail_operation(items[start]) is TailOperation.STACK_ACCESS:
-                latest = start
-        if latest is None or not self._valid_outline_context(function, {i.address: i for i in items}):
-            return None
-        return start, latest
+    def tail_context(self, function: Function) -> bool:
+        return self._valid_outline_context(function, {
+            i.address: i for block in function.basic_blocks for i in block.instructions
+        })
 
 
 def arm_needs_outline_skip(function: Function, resume: int) -> bool:

@@ -144,6 +144,7 @@ _BODY = """
     ("mv t1,ra\njal ra,leaf\nmv ra,t1\nret", "add a0,a0,t0", False),
     ("jal ra,callee\nret", "", False),
 ])
+@pytest.mark.usefixtures("call_outlining")
 def test_precall_requires_dead_incoming_t0(fixture_builder, callee, after, safe):
     names = ("first", "second", "third")
     source = "".join(
@@ -606,10 +607,23 @@ def test_cli_precall_keeps_observable_links(
             assert int.from_bytes(rewritten.read(destination.value + 24, 4), "little") == (rd << 15 | 0x67)
             assert rewritten.read(destination.value, 24) == before.read(start + 8, 24)
         else:
-            assert rewritten.read(start, size) == before.read(start, size)
+            assert rewritten.read(start, site + length - start) == before.read(start, site + length - start)
+        resume = site + length
+        end = start + size
+        # A non-linking JAL may redirect an exact post-call suffix.
+        while resume < end:
+            instruction = isa.disassemble(before, resume)
+            if rewritten.read(resume, instruction.length) != instruction.original_data:
+                word = int.from_bytes(rewritten.read(resume, 4), "little")
+                assert word & 0xfff == 0x6f or word & 0xe003 == 0xa001
+                target, = isa.decode_flows(rewritten, resume).flows_to
+                assert rewritten.read(target.value, end - resume) == before.read(resume, end - resume)
+                break
+            resume += instruction.length
     assert len(shared) == int(safe)
 
 
+@pytest.mark.usefixtures("call_outlining")
 def test_outline_drops_live_link_site_and_leaves_stack_operands_alone(fixture_builder):
     body = """
         addi sp,sp,-16
@@ -787,6 +801,7 @@ def test_common_link_at_profitable_sites(fixture_builder, kills, chosen, partici
         assert sum(s.size for s in space) - 128 == len(participants) * 20 - 28
 
 
+@pytest.mark.usefixtures("call_outlining")
 def test_links_survive_subset_selection_and_placement(fixture_builder):
     # Including the last write in a full match leaves no register available.
     # The two profitable prefixes require different links in the same pass.
@@ -945,6 +960,7 @@ def test_relink_skips_impossible_placements(fixture_builder, monkeypatch, start,
 
 
 @pytest.mark.parametrize("xlen", [32, 64])
+@pytest.mark.usefixtures("call_outlining")
 def test_relink_can_place_a_shared_target_across_address_wrap(tmp_path, xlen):
     body = bytes.fromhex("13051500 93852500 13063600 93864600 93020000 67800000")
     path = tmp_path / "wrap.bin"

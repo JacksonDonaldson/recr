@@ -259,8 +259,8 @@ class X86_32ISA(X86ISA):
     def can_reorder_across(self, instruction: Instruction) -> bool:
         return not self._position_sensitive(instruction)
 
-    def is_outlinable(self, instruction: Instruction) -> bool:
-        return not self._position_sensitive(instruction) and super().is_outlinable(instruction)
+    def is_call_outlinable(self, instruction: Instruction) -> bool:
+        return not self._position_sensitive(instruction) and super().is_call_outlinable(instruction)
 
     def _position_sensitive(self, instruction: Instruction) -> bool:
         if instruction.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT):

@@ -113,6 +113,9 @@ class PPC32ISA(WordScanISA, LinkRegisterISA):
     def make_tail_branch(self) -> Instruction:
         return self._instruction((0x48000000).to_bytes(4, self.byteorder), 0)
 
+    def is_tail_jump(self, item: Instruction) -> bool:
+        return int.from_bytes(item.original_data, self.byteorder) & 0xfc000003 == 0x48000000
+
     def _tail_operation(self, instruction: Instruction) -> TailOperation | None:
         word = int.from_bytes(instruction.original_data, self.byteorder)
         op, reg, base = word >> 26, word >> 21 & 31, word >> 16 & 31

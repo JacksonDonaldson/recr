@@ -34,9 +34,9 @@ PROJECT_ROOT = TEST_DIR.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from binary.binary import Binary  # noqa: E402
-import grep_corpus  # noqa: E402
+from test.e2e import grep_corpus  # noqa: E402
 from input_parser import ParseError, parse_re_file  # noqa: E402
-from ir import Address, InstructionType  # noqa: E402
+from ir import InstructionType  # noqa: E402
 from isa.aarch64 import AArch64ISA  # noqa: E402
 from test import mips_toolchain  # noqa: E402
 from test.e2e.compactness import add_raise_minima, check_compactness  # noqa: E402
@@ -850,6 +850,27 @@ def _codezip_all(layout: Layout, target: Target, *, vulkan: bool = False) -> dic
     return stats
 
 
+def verify_retained_tail(
+    isa, original: Binary, image: Binary, sites: list[int], size: int,
+) -> None:
+    """Require exactly one original ending and direct jumps from all other sites."""
+    expected = original.read(sites[0], size)
+    retained = []
+    targets = set()
+    for pc in sites:
+        if original.read(pc, size) != expected:
+            _fail(f"fixture endings differ at {pc:#x}")
+        if image.read(pc, size) == expected:
+            retained.append(pc)
+            continue
+        jump = isa.disassemble(image, pc)
+        if jump.type is not InstructionType.BRANCH or len(jump.flows_to) != 1 or not isa.is_tail_jump(jump):
+            _fail(f"expected a direct tail branch at {pc:#x}")
+        targets.add(jump.flows_to[0].value)
+    if len(retained) != 1 or targets != set(retained):
+        _fail(f"expected all tail branches to reach one unchanged ending at {sites}")
+
+
 def _check_a64_outline(layout: Layout, target: Target) -> None:
     source = TEST_DIR / "e2e" / "aarch64_outline.S"
     original = layout.results / "aarch64-outline"
@@ -883,17 +904,7 @@ def _check_a64_outline(layout: Layout, target: Target) -> None:
 
     image = Binary(output)
     isa = AArch64ISA()
-    destinations = set()
-    for site in sites:
-        flow = isa.decode_flows(image, site)
-        if flow.type is not InstructionType.CALL or flow.flows_to[1] != Address.absolute(site + 4):
-            _fail(f"expected an AArch64 outline call with continuation at {site:#x}")
-        destinations.add(flow.flows_to[0].value)
-    if len(destinations) != 1:
-        _fail("the AArch64 outline calls did not share a body")
-    (destination,) = destinations
-    if isa.decode_flows(image, destination + 32).type is not InstructionType.RET:
-        _fail("the outlined AArch64 body did not end in RET")
+    verify_retained_tail(isa, Binary(original), image, sites, 40)
     _run([*runner, str(output)], cwd=layout.root, log_name="outline-rewritten.log", logs=layout.logs)
     print("  AArch64 shared body executed from all three call sites")
 

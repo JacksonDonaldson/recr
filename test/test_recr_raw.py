@@ -523,7 +523,7 @@ def test_recr_classifies_uplift_failures(
     assert receipt.read_bytes() == previous_receipt
 
 
-@pytest.mark.parametrize("case", ["unused-tail", "used-tail", "used-gap"])
+@pytest.mark.parametrize("case", ["unused-tail", "used-tail", "used-gap", "retained-tail"])
 def test_recr_reuses_raw_compaction_across_hook_edits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str,
 ) -> None:
@@ -551,8 +551,13 @@ def test_recr_reuses_raw_compaction_across_hook_edits(
         start = 0x20 + 0x20 * index
         data[start:start + len(sequence)] = sequence
         functions[f"retained_{index}"] = dict(start_address=base + start, length=len(sequence))
-        # The image contains pointers to the retained functions.
-        data[0x200 + 4 * index:0x204 + 4 * index] = (base + start).to_bytes(4, "little")
+        if case == "retained-tail":
+            # A direct call can follow an entry jump. A possible data
+            # reference to the first byte rules out replacing that byte.
+            pc = 0x200 + 5 * index
+            data[pc:pc + 5] = b"\xe8" + (start - pc - 5).to_bytes(4, "little", signed=True)
+        else:
+            data[0x200 + 4 * index:0x204 + 4 * index] = (base + start).to_bytes(4, "little")
     image.write_bytes(data)
     layout = {
         "binary": image.name, "isa": "x86" if case == "used-gap" else "x86_64", "functions": functions,
@@ -574,7 +579,11 @@ def test_recr_reuses_raw_compaction_across_hook_edits(
     full_summary = json.loads(capsys.readouterr().err.splitlines()[-1])
     assert compactions == 1
     initial_output, initial_receipt = output.read_bytes(), receipt.read_bytes()
-    assert initial_output[0x20] == 0xe8  # An outlined call in the cached patch set.
+    if case == "retained-tail":
+        assert initial_output[0x20:0x22] == bytes.fromhex("eb1e")
+        assert initial_output[0x40:0x40 + len(sequence)] == sequence
+    else:
+        assert initial_output[0x20] == 0xe8
     patch = tmp_path / "stream"
     assert main([*args, "-p", str(patch)]) == 0
     patch_summary = json.loads(capsys.readouterr().err.splitlines()[-1])
@@ -592,8 +601,12 @@ def test_recr_reuses_raw_compaction_across_hook_edits(
     assert replay[0] == 0xe9
     for start in (0x20, 0x40, 0x60):
         expected = initial_output[start:start + len(sequence)] if uses_space and start == 0x20 else sequence
+        if case == "retained-tail" and start == 0x20:
+            # The jump and extension are live. Replay leaves unused bytes intact.
+            expected = bytes.fromhex("eb1e b811000000 c3") + sequence[8:]
         assert replay[start:start + len(sequence)] == expected
-    assert replay[0x100:0x100 + len(shared)] == (shared if uses_space else data[0x100:0x100 + len(shared)])
+    if case != "retained-tail":
+        assert replay[0x100:0x100 + len(shared)] == (shared if uses_space else data[0x100:0x100 + len(shared)])
     if case == "used-gap":
         assert replay[0x25:0x30] == bytes.fromhex("eb06 b811000000 c3 ffd2 c3")
 

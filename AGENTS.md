@@ -74,7 +74,7 @@ Run the listed end-to-end targets with `make -C test <target>`.
 | --- | --- | --- | --- |
 | x86-32 non-PIE ELF and raw | Function removal and outlining, optional CUDA or Vulkan. Outlining preserves call addresses by jumping over reclaimed bytes and excludes functions with MOV to SS. | System V i386, checked entry trampolines, and contiguous extension sections. Dynamic ELF calls use existing absolute PLT stubs. | `e2e-x86`, `e2e-recr ARCH=x86` |
 | x86-64 ELF and raw | Function removal and outlining, optional CUDA or Vulkan | Fixed-width entry jumps and trampolines. Dynamic ELF calls use existing PLT entries, and verified import stubs accept `@@` hooks. | `e2e`, `e2e-recr` |
-| Little-endian RV32 ELF and raw | Function removal and outlining around fixed calls, including proven JALR and C.JALR targets. Each shared body uses one proven dead link register. All registers are live at returns. Optional CUDA or Vulkan. | Fixed-width jumps must reach their targets. Compressed entry windows may span a conditional branch and its fallthrough. Raw manifests declare the ISA and ABI. C and Zc extensions enable two-byte alignment. | `e2e-riscv32`, `e2e-recr` |
+| Little-endian RV32 ELF and raw | Function removal and outlining around fixed calls, including proven JALR and C.JALR targets. Each shared call body uses one proven dead link register. All registers are live at returns. Optional CUDA or Vulkan. | Fixed-width jumps must reach their targets. Compressed entry windows may span a conditional branch and its fallthrough. Raw manifests declare the ISA and ABI. C and Zc extensions enable two-byte alignment. | `e2e-riscv32`, `e2e-recr` |
 | Little-endian RV64 ELF and raw | Same as RV32 | Same hook and placement limits as RV32. Absolute `HI20` relocations accept high addresses reachable with a sign-extended LUI and signed 12-bit offset. | `e2e-riscv`, `e2e-recr` |
 | Cortex-M3 soft-float ELF and raw | Function removal and LR-safe Thumb outlining, optional CUDA or Vulkan | Thumb B.W hooks require contiguous extension sections. Direct branches and returns can be relocated. Calls, indirect branches, and IT blocks are rejected in entry windows. | `e2e-cortex-m3`, `e2e-recr` |
 | Cortex-M4/M4F, M7 and M33 non-PIE ELF and raw | Thumb-2 removal and LR-safe outlining as on M3 | Soft, softfp or hard float. M33 excludes TrustZone transitions. | `e2e-recr-arm`, `e2e-arm-pcre2` |
@@ -159,7 +159,7 @@ Run the listed end-to-end targets with `make -C test <target>`.
   the same base register after a call/pop sequence or PC thunk.
 - On x86-64, escaped or indexed stack addresses block outlining in their
   blocks and downstream blocks. Local or unresolved calls in such functions
-  exclude the entire function. Other paths still need a dead return slot.
+  exclude the entire function. Call-based matches still need a dead return slot.
   A leading PUSH RBP, optionally after ENDBR64, can save the caller's
   frame pointer when the prologue has no back edge. EIP-relative LEA
   must stay at its original address. If one function cannot be relocated,
@@ -175,9 +175,13 @@ Run the listed end-to-end targets with `make -C test <target>`.
 - 32-bit ARM and AArch64 can outline around recursive BLs to the entry
   and ADRs targeting addresses outside the function. Both stay at their
   original PCs. Calls into the function interior exclude it from outlining.
-- 32-bit ARM, AArch64, MIPS and PowerPC can share identical endings containing
-  selected stack loads and stores in single-block functions. A non-linking
-  branch preserves the original stack and link registers.
+- All outlining targets can share terminal sequences in single-block and
+  multi-block functions. Non-linking branches preserve stack and link state.
+  The matcher compares disjoint subgroups against their common ending and
+  competing calls. It can keep an existing copy or allocate a shared body.
+  Supported exits include exact returns and direct jumps outside the function.
+  x86 and RISC-V check for references into candidate endings. RISC-V
+  emits C.J only when the matched ending contains compressed code.
 - `e2e-outline-audit` measures CPU outlining by function family on all
   registered ISAs. It needs Zig and QEMU user mode. Use `ARCH=ppc32`
   to select one target. See [the audit guide](test/e2e/outline_audit.md).

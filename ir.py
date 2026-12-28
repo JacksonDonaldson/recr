@@ -118,6 +118,8 @@ class Instruction:
     return depends on it, even when raw decoding would report a branch.
     A synthesized outline call has a continuation. A BRANCH with an
     outline_target transfers to a shared function ending without linking.
+    This target can be a block owned by the original function, with a new
+    leader at the start of its retained suffix, or a separately placed block.
     """
 
     original_data: bytes
@@ -146,6 +148,7 @@ class BasicBlock:
     containing_function: Optional["Function"] = None
     instructions: list[Instruction] = field(default_factory=list)
     used_for_outlining: bool = False
+    tail_referenced: bool = False  # An independent entry or data reference can observe the ending.
 
 
 @dataclass

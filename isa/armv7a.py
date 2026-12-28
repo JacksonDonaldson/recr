@@ -277,6 +277,16 @@ class ARMv7AISA(ARMv7AThumbISA):
     def make_tail_branch(self) -> Instruction:
         return self._instruction(self._decode(arm_jump(0, 0), 0))
 
+    def short_tail_branch(self, ending: Sequence[Instruction]) -> Instruction | None:
+        return None
+
+    def is_tail_return(self, item: Instruction) -> bool:
+        word = int.from_bytes(item.original_data, "little")
+        return word in (0xE12FFF1E, 0xE1A0F00E, 0xE49DF004) or word & 0xFFFFE000 == 0xE8BD8000
+
+    def is_tail_jump(self, item: Instruction) -> bool:
+        return item.original_data[3] == 0xEA
+
     def _tail_operation(self, instruction: Instruction) -> TailOperation | None:
         word = int.from_bytes(instruction.original_data, "little")
         if word & 0xFFEF0000 == 0xE58D0000 and (word >> 12) & 15 < 13:

@@ -30,7 +30,7 @@ from ir import (
 )
 from isa.mips import MIPS32ISA
 from isa.riscv import RISCV32ISA, RISCV64ISA
-from optimizers import subsets
+from optimizers import subsets, tail_merger
 
 if TYPE_CHECKING:
     import gpu
@@ -76,7 +76,11 @@ class BasicBlockMatch:
     common_length: int
     estimated_savings: int
     is_subset: bool = False
-    is_tail: bool = False
+    tail: tail_merger.Tail | None = None
+
+    @property
+    def is_tail(self) -> bool:
+        return self.tail is not None
 
     @property
     def block_count(self) -> int:
@@ -175,6 +179,7 @@ class _BlockReplacement:
     removed_addresses: tuple[int, ...]
     replaced_first_address: int
     skip: Instruction | None
+    tail: bool = False
 
 
 @dataclass(frozen=True)
@@ -194,6 +199,11 @@ class _ReplacementPlan:
     replacements: list[_BlockReplacement]
     extracted: BasicBlock
     extracted_instructions: list[Instruction]
+    retained: BasicBlock | None = None
+
+    def target_size(self, isa: ISA) -> int:
+        tail = self.match.tail
+        return self.extracted_length + (tail.exit.length if tail else isa.ret_instruction_length())
 
     @property
     def extracted_length(self) -> int:
@@ -212,16 +222,21 @@ class _OutlineCandidate:
     def build_plan(self, isa: "ISA") -> _ReplacementPlan:
         shared = _placeholder_block()
         replacements = []
-        for block, window in zip(self.match.blocks, self.windows, strict=True):
-            if self.match.is_tail:
-                transfer = isa.make_tail_branch()
+        for index, (block, window) in enumerate(zip(self.match.blocks, self.windows, strict=True)):
+            if self.match.tail is not None:
+                transfer = self.match.tail.branches[index]
+                if transfer is None:
+                    continue
+                transfer = replace(transfer)
             elif isinstance(isa, (RISCV32ISA, RISCV64ISA)):
                 assert self.link is not None and window.links & (1 << self.link)
                 transfer = isa.make_call_instruction(self.link)
             else:
                 transfer = isa.make_call_instruction()
             replacements.append(_make_replacement(block, window, shared, transfer))
-        return _ReplacementPlan(self.match, replacements, shared, self.extracted_instructions)
+        tail = self.match.tail
+        anchor = self.match.blocks[tail.retained] if tail and tail.retained is not None else None
+        return _ReplacementPlan(self.match, replacements, shared, self.extracted_instructions, anchor)
 
 
 @dataclass(eq=False)
@@ -311,6 +326,8 @@ def extract_instruction_regions(
     result = ExtractionResult()
     seen: set[tuple[frozenset[int], frozenset[bytes]]] = set()
 
+    references = tail_merger.referenced_addresses(uplifter.function_map.values())
+    result.matches.extend(_find_tail_matches(index.blocks, isa, references))
     for match in _find_indexed_matches(index, isa):
         signature = (
             frozenset(id(match_block) for match_block in match.blocks),
@@ -321,7 +338,6 @@ def extract_instruction_regions(
         seen.add(signature)
         result.matches.append(match)
 
-    result.matches.extend(_find_tail_matches(index.blocks, isa))
     result.matches.sort(key=_match_sort_key)
     if not result.matches:
         LOGGER.info("outliner found no profitable basic-block matches")
@@ -396,7 +412,7 @@ def _drop_failed_function(
         # A short branch can pin one function even when the other checked
         # sites can still pay for the shared body. Retry those sites last.
         for plan in selected:
-            if plan not in discard:
+            if plan not in discard or plan.match.is_tail:
                 continue
             sites = [r for r in plan.replacements if r.original.containing_function is not failed_function]
             savings = _outline_savings(
@@ -458,11 +474,13 @@ def relink_in_instructions(
 
     @lru_cache(maxsize=None)
     def may_place(plan: _ReplacementPlan) -> bool:
+        if plan.retained is not None:
+            return True
         targets = _potential_call_targets(plan, isa)
         if targets is None:
             return True
         starts, ends = potential_space()
-        needed = plan.extracted_length + isa.ret_instruction_length()
+        needed = plan.target_size(isa)
         for lower, upper in targets:
             index = bisect_right(starts, upper) - 1
             if index >= 0 and ends[index] >= lower + needed:
@@ -479,13 +497,14 @@ def relink_in_instructions(
             _finalize_layouts(layouts)
             _finalize_extracted_blocks(placements)
             _write_layouts(binary, layouts, placements)
-            _update_incoming_references(uplifter, layouts)
+            _update_incoming_references(uplifter, layouts, placements)
             _commit_layouts(layouts, selected)
+            _attach_retained_tails(placements)
 
             result.plans = selected
             result.selected_matches = [plan.match for plan in selected]
             result.extracted_instructions = [
-                placement.block for placement in placements
+                placement.block for placement in placements if placement.plan.retained is None
             ]
             result.extracted_basic_blocks = [
                 replacement.original
@@ -505,7 +524,7 @@ def relink_in_instructions(
         LOGGER.debug(
             "dropping outline match at %#x. Could not place its %d-byte shared block and return within reach of all %d call sites",
             failed.match.blocks[0].start_location.value,
-            failed.extracted_length + isa.ret_instruction_length(),
+            failed.target_size(isa),
             failed.match.block_count,
         )
         if not selected:
@@ -553,33 +572,18 @@ def _potential_call_targets(plan: _ReplacementPlan, isa: ISA) -> tuple[tuple[int
     return reachable
 
 
-def _find_tail_matches(blocks: list[BasicBlock], isa: ISA) -> Iterator[BasicBlockMatch]:
-    """Group by the last stack access through the return, then extend left in order."""
-    groups: dict[tuple[bytes, ...], list[tuple[BasicBlock, int]]] = {}
-    for block in blocks:
-        bounds = isa.outline_tail(block)
-        if bounds is not None:
-            first, last = bounds
-            key = tuple(i.original_data for i in block.instructions[last:])
-            groups.setdefault(key, []).append((block, first))
-    for key, sites in groups.items():
-        if len(sites) < 2:
-            continue
-        count = len(key)
-        limit = min(len(block.instructions) - first for block, first in sites)
-        while count < limit and len({b.instructions[-count - 1].original_data for b, _ in sites}) == 1:
-            count += 1
-        # The original returns disappear at every site. Generate one
-        # identical return after the shared body just as for a call match.
-        body = tuple(sites[0][0].instructions[-count:-1])
-        length = sum(i.length for i in body)
-        size = length + isa.ret_instruction_length()
-        savings = (len(sites) - 1) * size - len(sites) * isa.call_instruction_length()
-        if savings > 0:
-            yield BasicBlockMatch(
-                tuple(block for block, _ in sites), body, frozenset(i.original_data for i in body),
-                length, savings, is_tail=True,
-            )
+def _find_tail_matches(
+    blocks: list[BasicBlock], isa: ISA, references: list[int] | None = None,
+) -> Iterator[BasicBlockMatch]:
+    if references is None:
+        functions = {id(b.containing_function): b.containing_function for b in blocks if b.containing_function}
+        references = tail_merger.referenced_addresses(functions.values())
+    for sources, count, savings, tail in tail_merger.find_tails(blocks, isa, references):
+        body = tuple(sources[0].instructions[-count:-1])
+        yield BasicBlockMatch(
+            sources, body, frozenset(i.original_data for i in body),
+            sum(i.length for i in body), savings, tail=tail,
+        )
 
 
 def _tail_candidate(match: BasicBlockMatch) -> _OutlineCandidate:
@@ -862,7 +866,8 @@ def try_generate_replacement_bytes(
     """Try the full intersection, then its profitable contiguous subsets."""
     if match.is_tail:
         for tail in _find_tail_matches(list(match.blocks), isa):
-            if tail.blocks == match.blocks and tail.common_instructions == match.common_instructions:
+            if (tuple(map(id, tail.blocks)) == tuple(map(id, match.blocks))
+                    and tuple(map(id, tail.common_instructions)) == tuple(map(id, match.common_instructions))):
                 return _tail_candidate(tail).build_plan(isa)
         return None
     encodings_by_block: dict[int, dict[bytes, Instruction]] = {}
@@ -936,7 +941,7 @@ def _best_subset(
     match: BasicBlockMatch, isa: ISA,
     encodings_for: Callable[[BasicBlock], dict[bytes, Instruction]],
     find_window: Callable[[BasicBlock, tuple[bytes, ...]], _OutlineWindow | None],
-    *, custom: bool = False,
+    *, custom: bool = False, indices: dict[int, subsets.BlockIndex] | None = None,
 ) -> _OutlineCandidate | None:
     """Rank contiguous intervals, then build and recheck the winning replacement."""
     if len(match.blocks) < 2 or len(match.encodings) < 2:
@@ -956,14 +961,17 @@ def _best_subset(
         )
         return _find_replacement_sites(subset, isa, lambda block, encodings: keys, find_window)
 
-    indices = {}
+    if indices is None:
+        indices = {}
     if not custom:
         possible = 0
         for block in match.blocks:
             if block.containing_function is None:
                 continue
             encodings = encodings_for(block)
-            index = indices[id(block)] = subsets.BlockIndex(block, encodings, isa)
+            if id(block) not in indices:
+                indices[id(block)] = subsets.BlockIndex(block, encodings, isa)
+            index = indices[id(block)]
             if index.ends is None or any(
                 item.address in index.ends for key, item in encodings.items() if key in match.encodings
             ):
@@ -1366,10 +1374,13 @@ def _select_plans(
     def encodings_for(block: BasicBlock) -> dict[bytes, Instruction]:
         return index.instructions[index.positions[id(block)]]
 
+    # Many failed intersections compete with the same tail. Reuse the
+    # block analysis only while the input graph and all encodings are fixed.
+    indices: dict[int, subsets.BlockIndex] = {}
     fallback = []
     for match in failed:
         remaining = tuple(block for block in match.blocks if id(block) not in used)
-        candidate = _best_subset(replace(match, blocks=remaining), isa, encodings_for, find_window)
+        candidate = _best_subset(replace(match, blocks=remaining), isa, encodings_for, find_window, indices=indices)
         if candidate is not None:
             fallback.append(candidate)
     for candidate in sorted(fallback, key=lambda item: _match_sort_key(item.match)):
@@ -1379,10 +1390,24 @@ def _select_plans(
     if tails:
         # Each block belongs to at most one tail group. Compare that
         # group against all the calls it would displace, including subsets.
-        owners = {id(b): i for i, c in enumerate(selected) for b in c.match.blocks}
+        owners = {id(b): (i, window) for i, c in enumerate(selected)
+                  for b, window in zip(c.match.blocks, c.windows, strict=True)}
         displaced: set[int] = set()
         for tail in tails:
-            overlap = {owners[id(b)] for b in tail.blocks if id(b) in owners} - displaced
+            overlap = set()
+            count = len(tail.common_instructions) + 1
+            for b in tail.blocks:
+                if id(b) not in owners:
+                    continue
+                i, window = owners[id(b)]
+                if i in displaced:
+                    continue
+                # A skip after a call pins the continuation. The unchanged
+                # suffix can independently host or branch to a shared tail.
+                if (window.skip is None or window.start + len(window.selected) > len(b.instructions) - count
+                        or any(a is not b_item for a, b_item in zip(
+                            window.instructions[-count:], b.instructions[-count:], strict=True))):
+                    overlap.add(i)
             if tail.estimated_savings > sum(selected[i].match.estimated_savings for i in overlap):
                 displaced.update(overlap)
                 selected.append(_tail_candidate(tail))
@@ -1535,6 +1560,7 @@ def _make_replacement(
         removed_addresses=tuple(instruction.address for instruction in selected),
         replaced_first_address=selected[0].address,
         skip=window.skip,
+        tail=call.type is InstructionType.BRANCH,
     )
 
 
@@ -1565,7 +1591,7 @@ def _layout_functions(
             function_id = id(function)
             if function_id not in functions:
                 functions[function_id] = function, {}
-            functions[function_id][1][id(replacement.original)] = replacement
+            functions[function_id][1][id(replacement.call)] = replacement
 
     for function_id in cache.keys() - functions.keys():
         del cache[function_id]
@@ -1602,18 +1628,21 @@ def _layout_function(
     removed: set[int] = set()
     address = function.start_address
 
+    calls = {id(r.original): r for r in replacements.values() if not r.tail}
+    tails = {id(r.original): r for r in replacements.values() if r.tail}
     for block in function.basic_blocks:
-        replacement = replacements.get(id(block))
-        items = (
-            replacement.instructions
-            if replacement is not None
-            else block.instructions
-        )
+        call = calls.get(id(block))
+        tail = tails.get(id(block))
+        items = block.instructions if call is None else call.instructions
+        if tail is not None:
+            items = items[:-len(tail.removed_addresses)] + [tail.call]
         instructions: list[Instruction] = []
         block_layout = _BlockLayout(block=block, instructions=instructions, start_address=address)
         layouts.append(block_layout)
         for instruction in items:
-            if replacement is not None and instruction is replacement.call:
+            replacement = replacements.get(id(instruction))
+            if replacement is not None:
+                removed.update(replacement.removed_addresses)
                 new_instruction = replace(
                     instruction,
                     address=address,
@@ -1663,8 +1692,15 @@ def _layout_function(
                     block_layout = _BlockLayout(suffix, instructions, resume)
                     layouts.append(block_layout)
 
-        if replacement is not None:
-            removed.update(replacement.removed_addresses)
+        if tail is not None and block is not function.basic_blocks[-1]:
+            # A non-linking transfer already skips this gap. Keep every
+            # subsequent block at its old PC, including calls and labels.
+            end = block.instructions[-1].address + block.instructions[-1].length
+            if address > end:
+                return None
+            if address < end:
+                gaps.append((address, end))
+                address = end
 
     for old_instruction, block_layout, index in branches:
         target = old_instruction.flows_to[0]
@@ -1728,6 +1764,8 @@ def _modified_ranges(
         for start, end in layout.rewrite.live_ranges():
             ranges.append(FreeSpace(Address.absolute(start), end - start, f"outlined function {layout.function.name}"))
     for placement in placements:
+        if placement.plan.retained is not None:
+            continue
         size = sum(
             instruction.length
             for instruction in placement.block.instructions
@@ -1766,6 +1804,15 @@ def _place_targets(
     ranges = list(free_space)
 
     for plan in sorted(plans, key=lambda item: (item.match.is_subset, -item.extracted_length)):
+        anchor = plan.retained
+        if anchor is not None:
+            layout = layouts.get(id(anchor.containing_function))
+            if layout is not None and any(
+                (moved := layout.old_to_new.get(item.address)) is None
+                or moved.address != item.address or moved.original_data != item.original_data
+                for item in anchor.instructions[-1 - len(plan.extracted_instructions):]
+            ):
+                return placements, plan
         placement = _try_place(
             plan, call_sites.get(id(plan.extracted), []), ranges, isa
         )
@@ -1798,9 +1845,12 @@ def _try_place(
         checks.append(last)
     checks.extend(site for site in call_sites if site is not first and site is not last)
 
-    needed = plan.extracted_length + isa.ret_instruction_length()
+    needed = plan.target_size(isa)
     candidates: list[tuple[int, int, int]] = []
-    for index, free in enumerate(free_space):
+    anchor = plan.retained
+    if anchor is not None:
+        candidates.append((needed, anchor.instructions[-1 - len(plan.extracted_instructions)].address, -1))
+    for index, free in enumerate(free_space if anchor is None else ()):
         if free.size < needed:
             continue
         start = free.start.value
@@ -1816,40 +1866,34 @@ def _try_place(
         patches: list[tuple[_BlockLayout, int, Instruction]] = []
         try:
             for block_layout, position, call in checks:
-                patched = isa.set_instruction_target(call, destination)
-                if plan.match.is_tail and (
-                    patched.type is not InstructionType.BRANCH or patched.flows_to != [destination]
-                    or patched.length != call.length or not isa.can_encode(patched, patched.address)
-                ):
-                    raise ValueError("cannot encode the tail branch")
+                if plan.match.is_tail:
+                    patched = tail_merger.branch_to(isa, call, destination)
+                else:
+                    patched = isa.set_instruction_target(call, destination)
                 patches.append((block_layout, position, patched))
         except ValueError:
             continue
 
-        relocated: list[Instruction] = []
-        current = address
-        failed = False
-        for instruction in plan.extracted_instructions:
-            try:
-                new_instruction = _relocate(isa, instruction, current)
-            except ValueError:
-                failed = True
-                break
-            if new_instruction.length != instruction.length or (
-                plan.match.is_tail and new_instruction.original_data != instruction.original_data
-            ):
-                failed = True
-                break
-            relocated.append(new_instruction)
-            current += new_instruction.length
-        if failed:
+        try:
+            if plan.match.is_tail:
+                relocated = tail_merger.shared_instructions(
+                    plan.match.blocks, len(plan.extracted_instructions) + 1, address, isa,
+                )
+            else:
+                relocated = []
+                current = address
+                for instruction in plan.extracted_instructions:
+                    moved = _relocate(isa, instruction, current)
+                    if moved.length != instruction.length:
+                        raise ValueError("relocation changed instruction width")
+                    relocated.append(moved)
+                    current += moved.length
+                return_instruction = isa.make_return_for_call(patches[0][2])
+                return_instruction.address = current
+                relocated.append(return_instruction)
+        except ValueError:
             continue
-
-        return_instruction = isa.make_return_for_call(patches[0][2])
-        return_instruction.address = current
-        relocated.append(return_instruction)
-        current += return_instruction.length
-        if current - address != needed:
+        if sum(i.length for i in relocated) != needed:
             continue
 
         target = BasicBlock(
@@ -1865,7 +1909,7 @@ def _try_place(
             plan=plan,
             block=target,
             patches=patches,
-            free_space=_reserve_range(free_space, index, address, needed),
+            free_space=free_space if anchor is not None else _reserve_range(free_space, index, address, needed),
         )
     return None
 
@@ -1921,6 +1965,8 @@ def _finalize_layouts(layouts: dict[int, _FunctionLayout]) -> None:
         by_address = {
             instruction.address: instruction for instruction in instructions
         }
+        for old, item in layout.old_to_new.items():
+            layout.old_to_new[old] = by_address[item.address]
         for instruction in instructions:
             instruction.flows_from = []
 
@@ -1986,6 +2032,8 @@ def _write_layouts(
             binary.write(block_layout.start_address, data)
 
     for placement in placements:
+        if placement.plan.retained is not None:
+            continue
         data = b"".join(
             instruction.original_data
             for instruction in placement.block.instructions
@@ -1994,15 +2042,18 @@ def _write_layouts(
 
 
 def _update_incoming_references(
-    uplifter: "Uplifter", layouts: dict[int, _FunctionLayout]
+    uplifter: "Uplifter", layouts: dict[int, _FunctionLayout], placements: list[_Placement],
 ) -> None:
     old_to_new_address: dict[int, int] = {}
     for layout in layouts.values():
         for old_address, new_instruction in layout.old_to_new.items():
             old_to_new_address[old_address] = new_instruction.address
 
-    if not old_to_new_address:
-        return
+    for placement in placements:
+        exit_item = placement.block.instructions[-1]
+        if placement.plan.match.is_tail and exit_item.type is InstructionType.BRANCH:
+            for replacement in placement.plan.replacements:
+                old_to_new_address[replacement.removed_addresses[-1]] = exit_item.address
 
     for function in uplifter.function_map.values():
         updated: list[Reference] = []
@@ -2021,7 +2072,7 @@ def _update_incoming_references(
                 )
             else:
                 updated.append(reference)
-        function.incoming_references = updated
+        function.incoming_references = list(dict.fromkeys(updated))
 
 
 def _commit_layouts(
@@ -2038,6 +2089,35 @@ def _commit_layouts(
     for plan in plans:
         for replacement in plan.replacements:
             replacement.original.used_for_outlining = True
+
+
+def _attach_retained_tails(placements: list[_Placement]) -> None:
+    """Make each newly targeted suffix a leader in its original function."""
+    for placement in placements:
+        anchor = placement.plan.retained
+        if anchor is None:
+            continue
+        owner = anchor.containing_function
+        assert owner is not None
+        target = placement.block
+        # A simultaneous call extraction may have split the original block.
+        index = next(i for i, block in enumerate(owner.basic_blocks)
+                     if block.instructions[-1].address == target.instructions[-1].address)
+        block = owner.basic_blocks[index]
+        count = len(target.instructions)
+        target.instructions = block.instructions[-count:]
+        target.containing_function = owner
+        target.used_for_outlining = True
+        placement.plan.retained = target
+        prefix = block.instructions[:-count]
+        owner.basic_blocks[index:index + 1] = [replace(block, instructions=prefix), target] if prefix else [target]
+        first = target.instructions[0]
+        for source_block, _, jump in placement.patches:
+            source = Address.absolute(jump.address)
+            if source not in first.flows_from:
+                first.flows_from.append(source)
+            if source_block.block.containing_function is not owner:
+                owner.incoming_references.append(Reference(source, target.start_location))
 
 
 def _clone_block(block_layout: _BlockLayout) -> BasicBlock:

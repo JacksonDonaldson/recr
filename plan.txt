@@ -333,13 +333,28 @@ optimizers/outliner.py:
         each subset by net savings at the sites that pass the ISA checks.
         Keep full matches first during layout retries and target placement.
 
-        For an ISA with outline_tail, group eligible endings by the exact
-        sequence from the last supported stack access through the return.
-        Extend left while all instructions match within the proven limits.
-        A direct non-linking branch replaces each entire ending, including
-        its return. Charge one shared body and return plus every branch.
-        Choose the ending only if it saves more than all displaced calls.
-        Preserve instruction order and bytes with no stack adjustment.
+        Before selecting calls, find identical endings of terminal blocks
+        admitted by tail_context and outline_tail. Group by exact return
+        or by unconditional external jump width and absolute destination.
+        Exclude endings with independent interior references or code
+        read as data. Preserve entries found by the reference scan and
+        RISC-V indirect call analysis.
+        Extend left within each site's proven limits. When sites diverge
+        or reach a limit, group the remaining sites by the exact preceding
+        instruction and continue in each group of two or more. Score only
+        the longest ending for each unchanged set of sites. Working from
+        the leaves up, keep the parent on a tie or when it saves more than
+        the combined best choices in its children. Pass only profitable,
+        disjoint winners to the comparison with call matches.
+        Prefer an existing copy near the midpoint of the sites. Use the
+        shortest checked non-linking branch offered by the ISA at each
+        other site. Otherwise budget a separate copy and full-size branches.
+        If no such plan pays, check nearby groups for short-branch savings.
+        Compare net savings with all displaced calls. A call that skips to
+        an unchanged continuation can coexist with a tail in that suffix.
+        Keep later blocks at their original PCs after an interior tail jump.
+        Verify every source at the shared PC, preserving body bytes and
+        the original exit semantics without stack adjustment.
 
         if extracted_instructions or basic_blocks_to_regenerate are empty:
             return failure
