@@ -534,6 +534,47 @@ def test_ghidra_string_data_import_is_a_character_array(tmp_path: Path) -> None:
     assert exports.declarations["notify_format"] == "extern char notify_format[];"
 
 
+def test_nested_array_declarators() -> None:
+    types = GhidraTypes(ET.fromstring("""<PROGRAM><DATATYPES>
+      <TYPE_DEF NAME="P" DATATYPE="int[3] *" />
+    </DATATYPES></PROGRAM>"""), X86_64)
+    assert types.resolve("P[4] *").render("foo") == "int (* (* foo)[4])[3]"
+    assert types.resolve("const P[2][4] *").render("foo") == "int (* const (* foo)[2][4])[3]"
+    assert types.resolve("P[0] *") is None
+
+
+def test_nested_array_import_and_hook(tmp_path: Path, capsys) -> None:
+    xml, manifest, source = (tmp_path / name for name in ("program.xml", "image.yaml", "hook.re.c"))
+    xml.write_text("""<PROGRAM>
+      <PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default:gcc" />
+      <DATATYPES><TYPE_DEF NAME="P" DATATYPE="int[3] *" /></DATATYPES>
+      <FUNCTIONS><FUNCTION NAME="consume" ENTRY_POINT="1000">
+        <ADDRESS_RANGE START="1000" END="100f" />
+        <TYPEINFO_CMT>int consume(P[4] *rows)</TYPEINFO_CMT>
+      </FUNCTION></FUNCTIONS>
+      <DATA><DEFINED_DATA ADDRESS="1010" DATATYPE="P[4] *" SIZE="0x8" /></DATA>
+      <SYMBOL_TABLE><SYMBOL NAME="foo" ADDRESS="1010" /></SYMBOL_TABLE>
+    </PROGRAM>""")
+    (tmp_path / "image.bin").write_bytes(b"\x90" * 13 + b"\x31\xc0\xc3" + bytes(8 + 128))
+    manifest.write_text("""binary: image.bin
+regions: [{start_address: 0x1000, file_offset: 0, length: 152}]
+freed: [{address: 0x1018, length: 128, permissions: rx}]
+""")
+    out, receipt = tmp_path / "out", tmp_path / "receipt"
+    args = [str(manifest), str(xml), str(source), "--codezipless", "-o", str(out), "-r", str(receipt)]
+    source.write_text("""
+        typedef int (*P)[3];
+        _Static_assert(sizeof(*foo) == 32, "expected four pointers");
+        int @consume(P (*rows)[4]) { return rows == foo; }
+    """)
+    assert main(args) == 0
+    before = out.read_bytes(), receipt.read_bytes()
+    source.write_text("int @consume(int (**rows)[3][4]) { return 0; }")
+    assert main(args) == 1
+    assert "conflicting types" in capsys.readouterr().err
+    assert (out.read_bytes(), receipt.read_bytes()) == before
+
+
 def test_namespaced_uint16_import_and_hook(tmp_path: Path, capsys) -> None:
     xml, manifest, source = (tmp_path / name for name in ("program.xml", "image.yaml", "hook.re.c"))
     xml.write_text("""<PROGRAM>

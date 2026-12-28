@@ -154,7 +154,8 @@ Run the listed end-to-end targets with `make -C test <target>`.
   Windows typedefs, Zig pointer spellings, pointers to arrays and opaque
   types, and known Zig and C aggregates whose layouts match the export.
   XML and saved programs normalize equivalent C scalar spellings and
-  preserve qualifiers at each pointer level. Parameter storage checks
+  preserve qualifiers at each pointer level. Arrays of pointers to arrays
+  retain both sets of bounds through typedefs. Parameter storage checks
   use the resolved scalar type and pointer depth.
   XML imports and hooks use the entry's formal signature and prefer exact
   non-root typedefs over Ghidra scalar names while preserving compiler and

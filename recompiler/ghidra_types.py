@@ -73,6 +73,10 @@ class CType:
             self, pattern=self.render(declarator), postfix=False, qualifiers=self.qualifiers + (frozenset(),),
         )
 
+    def array(self, bounds: str) -> CType:
+        # Bind the new bounds to the name, inside any existing pointer parentheses.
+        return replace(self, pattern=self.pattern.format("{}" + bounds), postfix=True)
+
     def qualified(self, *words: str) -> CType | None:
         qualifiers = frozenset("restrict" if word.startswith("__restrict") else word for word in words)
         if "restrict" in qualifiers and (not self.is_pointer or (self.function_base and self.pointer_depth == 1)):
@@ -152,7 +156,7 @@ class GhidraTypes:
         if indirect and (match := _ARRAY.fullmatch(name)):
             element = self.resolve(match[1], namespace, seen=seen)
             if element is not None and not element.is_void:
-                return replace(element, pattern=element.pattern + match[2], postfix=True)
+                return element.array(match[2])
             return None
         if indirect and re.fullmatch(r"(?:struct|union) [A-Za-z_]\w*", name, re.ASCII):
             return CType(f"{name} {{}}", frozenset({name}))

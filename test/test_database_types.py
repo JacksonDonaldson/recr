@@ -33,6 +33,7 @@ class _Tables:
                 15: {"Data Type ID": 41, "Length": -1},
                 16: {"Data Type ID": 42, "Length": -1},
                 17: {"Data Type ID": 43, "Length": -1},
+                18: {"Data Type ID": 34, "Length": -1},
             },
             "Typedefs": {20: {"Data Type ID": 21}, 21: {"Data Type ID": 10}, 22: {"Data Type ID": 22}},
             "Arrays": {
@@ -40,6 +41,7 @@ class _Tables:
                 31: {"Data Type ID": 1, "Dimension": 0, "Length": -1},
                 32: {"Data Type ID": 1, "Dimension": 4, "Length": 8},
                 33: {"Data Type ID": 2, "Dimension": 4, "Length": -1},
+                34: {"Data Type ID": 12, "Dimension": 4, "Length": -1},
             },
             "Composite Data Types": {
                 40: {"Name": "Record", "Is Union": 0}, 41: {"Name": "Variant", "Is Union": 1},
@@ -69,7 +71,7 @@ def test_database_declarators() -> None:
     assert types.function(8, "f") is None
     for key, expected in {
         4: "char x[]", 11: "int * x", 12: "char (* x)[14]", 13: "struct Record * x", 14: "void * x",
-        15: "union Variant * x", 17: "struct Callback * x", 30: "char x[14]",
+        15: "union Variant * x", 17: "struct Callback * x", 18: "char (* (* x)[4])[14]", 30: "char x[14]",
     }.items():
         assert types.data(key).render("x") == expected
     assert types.data(13).tags == {"struct Record"}

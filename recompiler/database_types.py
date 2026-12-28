@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from recompiler.exports import _RUNTIME_VALUE_RESULT, _WIDE_ATOMIC
@@ -62,7 +61,7 @@ class DatabaseTypes:
             element = self._type(array["Data Type ID"], False, seen | {key})
             if element is None or element.is_void:
                 return None
-            return replace(element, pattern=element.pattern.format(f"{{}}[{count}]"), postfix=True)
+            return element.array(f"[{count}]")
         if indirect and (key in self.records or key in self.callbacks):
             record = self.records.get(key) or self.callbacks[key]
             if IDENTIFIER.fullmatch(record["Name"]):

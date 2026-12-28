@@ -27,7 +27,7 @@ what a successful run can change, how specific the trigger is and how far the
 reproduction went. Frequency in real builds is unknown.
 
 **Addressed since the review** · #15, #20 (signed immediate), #23, #30, #36,
-both #37 findings, #67, #71, #74, #78, #99, #112 and #139. The x86-64 outliner
+both #37 findings, #67, #71, #74, #78, #91, #99, #112 and #139. The x86-64 outliner
 now keeps x87 instructions at their original addresses when executable code
 contains FXSAVE, FXSAVE64, FNSAVE or FSAVE. The x86-64 pointer scan now
 checks both zero-extended and sign-extended 32-bit values.
@@ -36,6 +36,7 @@ ranges and preserve both segments. The grep corpus
 runner rejects a timed-out baseline and reports a timeout during comparison.
 Recr rejects hooks and imports for Ghidra overlay functions and functions
 intersecting RAM overlays. Compaction preserves their fragments.
+Recr preserves nested array bounds when a Ghidra XML typedef points to an array.
 Thumb reference recovery now recognizes MOVS followed by MOVT.
 PE pointer scans now resolve ordinary 32-bit RVAs against the preferred image base.
 The AArch64 scan now recognizes ADRP with 32-bit immediate ADD and SUB.
