@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from hashlib import sha256
+import json
 from pathlib import Path
 import subprocess
 
@@ -464,3 +465,88 @@ def test_saved_split_free_boundary(program, capsys, target, overlap, entry) -> N
     reason = "referenced split" if entry == 0x40 else "skipped"
     assert f"overlaps {reason} function 'saved'" in capsys.readouterr().err
     assert before == (binary.read_bytes(), receipt.read_bytes())
+
+
+@pytest.mark.parametrize("standalone", [False, True], ids=["project", "gbf"])
+@pytest.mark.parametrize("name", ["bank", "RAM"])
+def test_saved_overlay_boundary(program, tmp_path: Path, capsys, standalone: bool, name: str) -> None:
+    tables, args, binary, receipt = program
+    if standalone:
+        gbf = tmp_path / "standalone.gbf"
+        gbf.touch()
+        args[1] = str(gbf)
+    bank = REL + (1 << 32) + 0x100000
+    tables["ADDRESS MAP"][1] = {"Space Name": name, "Segment": 0, "Deleted": False}
+    tables["Overlay Spaces"] = {1: {"Overlay Space Name": name, "Base Space Name": "ram"}}
+    block = {"Start Address": bank + 32, "Flags": 5, "Length": 1}
+    tables["Memory Blocks"][1] = block
+    assert recr.main(args) == 0, capsys.readouterr().err
+    before = binary.read_bytes(), receipt.read_bytes()
+    block["Start Address"] -= 1
+    Path(args[2]).write_text("int @@hooked(void) { return 1; }")
+    assert recr.main(args) == 1
+    error = capsys.readouterr().err
+    assert "Ghidra overlay" in error and name in error and "hooked" in error
+    assert (binary.read_bytes(), receipt.read_bytes()) == before
+    tables["Overlay Spaces"][1]["Base Space Name"] = "OTHER"
+    assert recr.main(args) == 0, capsys.readouterr().err
+
+
+@pytest.mark.parametrize("overlay_entry", [True, False])
+def test_saved_overlay_function(program, tmp_path: Path, capsys, overlay_entry: bool) -> None:
+    tables, args, binary, receipt = program
+    bank = ABS + (1 << 32) + 0x100060
+    tables["ADDRESS MAP"][1] = {"Space Name": "bank", "Segment": 0, "Deleted": False}
+    tables["Overlay Spaces"] = {1: {"Overlay Space Name": "bank", "Base Space Name": "ram"}}
+    tables[BODY][bank] = {"To": bank + 1, "Value": 1}
+    if overlay_entry:
+        tables["Symbols"][1]["Address"] = bank
+    assert recr.main(["--inspect", "--json", *args[:2], "hooked"]) == 0
+    row, = json.loads(capsys.readouterr().out)["entries"]
+    assert row["normal_error"]["reason"] == row["forced_error"]["reason"] == "ghidra-overlay"
+    assert recr.main(args) == 1
+    assert "Ghidra overlay" in capsys.readouterr().err
+    assert not binary.exists() and not receipt.exists()
+    # The other hook and the rest of the saved program remain usable.
+    Path(args[2]).write_text("int @scanned(void) { return 3; }")
+    assert recr.main(args) == 0, capsys.readouterr().err
+    assert binary.read_bytes()[:32] == (tmp_path / "fw").read_bytes()[:32]
+
+
+def test_saved_other_overlay(program, tmp_path: Path, capsys) -> None:
+    tables, args, *_ = program
+    bank = ABS + (1 << 32) + 0x100000
+    tables["ADDRESS MAP"][1] = {"Space Name": "bank", "Segment": 0, "Deleted": False}
+    tables["Overlay Spaces"] = {1: {"Overlay Space Name": "bank", "Base Space Name": "OTHER"}}
+    tables["Symbols"][4] = dict(tables["Symbols"][1], Name="other", Address=bank)
+    tables["Function Data"][4] = tables["Function Data"][1]
+    tables[BODY][bank] = {"To": bank + 31, "Value": 4}
+    parsed = ghidra_db.read_program(tmp_path).parsed
+    assert not parsed.skipped_ranges and not parsed.rejected_ghidra_entries
+    assert recr.main(args) == 0, capsys.readouterr().err
+    Path(args[2]).write_text("int @other(void) { return 1; }")
+    assert recr.main(args) == 1
+    assert "Ghidra overlay" in capsys.readouterr().err
+
+
+def test_saved_switch_overlay(program, tmp_path: Path) -> None:
+    tables, *_ = program
+    tables["Symbols"][3]["Name"] = "caseD_0"
+    tables["ADDRESS MAP"][1] = {"Space Name": "bank", "Segment": 0, "Deleted": False}
+    tables["Overlay Spaces"] = {1: {"Overlay Space Name": "bank", "Base Space Name": "ram"}}
+    tables["Memory Blocks"][1] = {"Start Address": ABS + (1 << 32) + 0x10005f, "Length": 1}
+    assert ghidra_db.read_program(tmp_path).parsed.switch_case_ranges == [(0x100040, 0x100060)]
+
+
+@pytest.mark.parametrize("field", ["entry", "body"])
+def test_saved_overlay_without_block(program, tmp_path: Path, capsys, field: str) -> None:
+    tables, args, *_ = program
+    bank = ABS + (1 << 32) + 0x10001f
+    tables["ADDRESS MAP"][1] = {"Space Name": "bank", "Segment": 0, "Deleted": False}
+    tables["Overlay Spaces"] = {1: {"Overlay Space Name": "bank", "Base Space Name": "ram"}}
+    tables["Symbols"][3]["Address"] = bank if field == "entry" else bank + 0x40
+    if field == "body":
+        tables[BODY][bank] = {"To": bank, "Value": 3}
+    assert (0x10001f, 0x100020, "bank") in ghidra_db.read_program(tmp_path).parsed.overlay_ranges
+    assert recr.main(args) == 1
+    assert "Ghidra overlay" in capsys.readouterr().err

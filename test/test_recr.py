@@ -516,9 +516,26 @@ def test_recr_hooks_multiple_elf_plt_imports(
             env["LD_BIND_NOW"] = "1"
         assert subprocess.run([binary], env=env).returncode == 3
         assert subprocess.run([output], env=env).returncode == 8
+    if mode == "external":
+        # The hook was synthesized from an external prototype and the ELF PLT.
+        before = output.read_bytes(), receipt.read_bytes()
+        entry, = imports["free"]
+        last = verified["free", entry].end - 1
+        ET.SubElement(root.find("MEMORY_MAP"), "MEMORY_SECTION",
+                      NAME="bank", START_ADDR=f"bank::ram:{last:x}", LENGTH="1")
+        ET.ElementTree(root).write(export)
+        assert main([str(binary), str(export), str(source), "-o", str(output), "-r", str(receipt)]) == 1
+        assert "Ghidra overlay" in capsys.readouterr().err
+        assert before == (output.read_bytes(), receipt.read_bytes())
+        node = ET.SubElement(functions, "FUNCTION", NAME="free", ENTRY_POINT=f"{entry:x}")
+        ET.SubElement(node, "ADDRESS_RANGE", START=f"{entry:x}", END=f"{last:x}")
+        ET.ElementTree(root).write(export)
+        assert main(["--inspect", "--json", str(binary), str(export), "free"]) == 0
+        row, = json.loads(capsys.readouterr().out)["entries"]
+        assert row["normal_error"]["reason"] == row["forced_error"]["reason"] == "ghidra-overlay"
 
 
-@pytest.mark.parametrize("case", ["target", "namespaced-target", "interior", "after-window"])
+@pytest.mark.parametrize("case", ["target", "namespaced-target", "interior", "overlay", "after-window"])
 def test_recr_protects_ghidra_switch_cases(input_image, tmp_path, capsys, case):
     binary, original_export = input_image
     root = ET.parse(original_export)
@@ -533,9 +550,11 @@ def test_recr_protects_ghidra_switch_cases(input_image, tmp_path, capsys, case):
         hook = "caseD_0"
     else:
         # The overwritten window starts after ENDBR64 and ends at the first store's end.
-        start += 10 if case == "interior" else 11
+        start += 11 if case == "after-window" else 10
         node = ET.SubElement(functions, "FUNCTION", NAME=case_name, ENTRY_POINT=f"ram:{start:x}")
         ET.SubElement(node, "ADDRESS_RANGE", START=f"ram:{start:x}", END=f"ram:{end:x}")
+        if case == "overlay":
+            ET.SubElement(node, "ADDRESS_RANGE", START="bank::ram:71000000", END="bank::ram:71000000")
         hook = "min_int"
     export, rec, output, receipt = (tmp_path / name for name in ("input.xml", "hook.re.c", "output", "receipt.yaml"))
     root.write(export)

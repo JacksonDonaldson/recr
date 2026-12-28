@@ -49,6 +49,9 @@ class _Program(_Tables):
             "Data": {}, "TO REFS": {},
         }
 
+    def has_table(self, table: str) -> bool:
+        return table in self.tables
+
     def rows(self, table: str, versions: tuple[int, ...]) -> dict:
         return self.tables[table] if table in self.tables else super().rows(table, versions)
 
@@ -88,11 +91,13 @@ def program(tmp_path: Path, monkeypatch, request) -> _Program:
     """
     if indirect:
         source = source.replace("call middle", "call alias").replace(
-            "jmp middle", "mov $middle-1, %eax; inc %eax; jmp *%rax",
+            "jmp middle", "mov $middle-1, %eax; inc %eax; jmp *%rax; .fill 4, 1, 0xcc",
         )
     assembly.write_text(source)
     subprocess.run(["gcc", "-nostdlib", "-no-pie", assembly, "-o", binary], check=True)
     program = _Program(binary)
+    if indirect:
+        program.ranges[(1 << 60) + program.alias]["To"] -= 4
     monkeypatch.setattr(ghidra_db, "Database", lambda path: program)
     monkeypatch.setattr(recr, "locate_database", lambda selector: tmp_path / "db.1.gbf")
     return program
@@ -136,6 +141,36 @@ def test_skipped_thunk_target_cannot_be_imported(program, tmp_path: Path, capsys
     source = "extern int alias(void); int @other(void) { return alias(); }"
     assert _build(tmp_path, source, "--plan", "-Wno-ghidra-entry-point-mismatch") == 1
     assert "start of a body range" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("member", ["middle", "body"])
+def test_saved_thunk_overlay(program, tmp_path: Path, capsys, member: str) -> None:
+    program.tables["ADDRESS MAP"][1] = {"Space Name": "bank", "Segment": 0, "Deleted": False}
+    program.tables["Overlay Spaces"] = {1: {"Overlay Space Name": "bank", "Base Space Name": "ram"}}
+    program.tables["Memory Blocks"][1] = {
+        "Start Address": (1 << 60) + (1 << 32) + getattr(program, member), "Flags": 5, "Length": 1,
+    }
+    assert _build(tmp_path, "int @@alias(void) { return 8; }", "--plan") == 1
+    assert "Ghidra overlay" in capsys.readouterr().err
+    assert _build(tmp_path, "extern int alias(void); int @other(void) { return alias(); }") == 1
+    assert "Ghidra overlay" in capsys.readouterr().err
+    if member == "middle":
+        assert _build(tmp_path, "extern int alias(void); int @body(void) { return alias(); }") == 1
+        assert "Ghidra overlay" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("space", ["ram", "OTHER"])
+def test_saved_overlay_thunk_space(program, tmp_path: Path, capsys, space: str) -> None:
+    program.tables["ADDRESS MAP"][1] = {"Space Name": "bank", "Segment": 0, "Deleted": False}
+    program.tables["Overlay Spaces"] = {1: {"Overlay Space Name": "bank", "Base Space Name": space}}
+    original = program.symbols[2]["Address"]
+    program.symbols[2]["Address"] = bank = original + (1 << 32)
+    program.ranges[bank] = {"Value": 2, "To": program.ranges.pop(original)["To"] + (1 << 32)}
+    saved = ghidra_db.read_program(tmp_path)
+    assert saved.reference_sources[program.body] == {None}
+    assert (program.middle in saved.references) == (space == "ram")
+    assert _build(tmp_path, "int @@alias(void) { return 8; }", "--plan") == 1
+    assert "Ghidra overlay" in capsys.readouterr().err
 
 
 def test_uncommitted_hook_uses_source_prototype(program, tmp_path: Path, capsys) -> None:
@@ -452,6 +487,15 @@ def test_indirect_intermediate_thunk(program, tmp_path: Path) -> None:
     assert subprocess.run([after], timeout=5).returncode == 12
     saved = ghidra_db.read_program(before)
     assert saved.reference_sources == {program.middle: {program.alias}, program.body: {program.middle}}
+    program.tables["ADDRESS MAP"][1] = {"Space Name": "bank", "Segment": 0, "Deleted": False}
+    program.tables["Overlay Spaces"] = {1: {"Overlay Space Name": "bank", "Base Space Name": "ram"}}
+    program.tables["Memory Blocks"][1] = {
+        "Start Address": (1 << 60) + (1 << 32) + program.alias, "Flags": 5, "Length": 1,
+    }
+    assert ghidra_db.read_program(before).reference_sources == saved.reference_sources
+    assert _build(tmp_path, "int @other(void) { return 4; }") == 0
+    assert Binary(after).read(program.middle, 2) == Binary(before).read(program.middle, 2)
+    assert subprocess.run([after], timeout=5).returncode == 9
     program.symbols[3]["Address"] = 5 << 60
     assert ghidra_db.read_program(before).reference_sources == {program.middle: {program.alias}}
 
@@ -572,11 +616,10 @@ def test_thunk_split_target_and_bias(program, tmp_path: Path) -> None:
     for splits in ([split], []):
         exports = database_exports(saved, [alias, middle], [], X86_64, bias=bias, split_functions=splits,
                                    imports={}, plt_hooks={}, dll_imports={})
-        options = dict(thunk_targets=exports.thunk_targets)
         if splits:
-            selected, _ = recr._select_hook_function("alias", exports.functions["alias"], Diagnostics("recr"), **options)
+            selected, _ = recr._select_hook_function("alias", exports, Diagnostics("recr"))
             assert selected is body
             assert exports.function_declarations["alias", body.start_address] == "extern int alias(void);"
         else:
             with pytest.raises(recr.HookError, match="no mapped Ghidra thunk target"):
-                recr._select_hook_function("alias", exports.functions["alias"], Diagnostics("recr"), **options)
+                recr._select_hook_function("alias", exports, Diagnostics("recr"))

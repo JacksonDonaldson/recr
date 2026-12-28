@@ -184,6 +184,13 @@ def test_forced_hook_recovers_a_thumb_tag_in_the_first_halfword(firmware, tmp_pa
         assert main([str(elf), str(xml), str(source), "-o", str(output)]) == 0
         assert _run(elf) == 16
         assert _run(output) == 17
+        before = output.read_bytes()
+        ET.SubElement(ET.SubElement(root.getroot(), "MEMORY_MAP"), "MEMORY_SECTION",
+                      START_ADDR=f"bank::ram:{start + 1:x}", LENGTH="1")
+        root.write(xml)
+        assert main([str(elf), str(xml), str(source), "-o", str(output)]) == 1
+        assert "Ghidra overlay" in capsys.readouterr().err
+        assert output.read_bytes() == before
     else:
         assert main([str(elf), str(xml), str(source), "-o", str(output)]) == 1
         assert "within its entry range" in capsys.readouterr().err

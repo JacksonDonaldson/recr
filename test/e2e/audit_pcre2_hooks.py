@@ -49,7 +49,7 @@ def _select(function: Function, exports: Exports, diagnostics: Diagnostics, *, a
     name = function.name.rpartition("::")[2]
     if not IDENTIFIER.fullmatch(name):
         raise HookError("invalid-hook-name", f"{function.name!r} has no final name usable in a .re.c hook")
-    selected, _ = _select_hook_function(name, exports.functions.get(name, []), diagnostics, at=at)
+    selected, _ = _select_hook_function(name, exports, diagnostics, at=at)
     if selected is not function:
         raise HookError(
             "ignored-thunk", f"{name!r} resolves to {selected.start_address:#x} instead of {function.start_address:#x}",
@@ -96,6 +96,7 @@ def _audit(binary: Path, xml: Path) -> list[Entry]:
         binary, xml, parsed.functions, bias=bias, pe=image if isinstance(image, PE) else None,
         split_functions=parsed.split_functions, rejected_entries=parsed.rejected_ghidra_entries,
     )
+    exports.reject_overlays(parsed, bias)
     target = exports.target
     if parsed.isa != target.isa:
         raise ValueError(f"{xml} describes {parsed.isa}, but {binary} uses {target.isa}")

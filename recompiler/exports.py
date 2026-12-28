@@ -19,7 +19,7 @@ from binary.binary import Binary
 from binary.pe import PE
 from ir import Function
 from isa import create_isa
-from parsers.base import UNKNOWN_FILE_OFFSET, ParseError, SplitFunction
+from parsers.base import UNKNOWN_FILE_OFFSET, ParseError, ParseResult, SplitFunction
 from parsers.ghidra_db import SavedProgram
 from parsers.ghidra_xml import _address_ranges, _parse_hex, is_switch_case, read_xml_root
 from recompiler import aarch64, riscv, x86
@@ -84,6 +84,7 @@ class Exports:
     conflicting_declarations: set[str] = field(default_factory=set)
     split_import_errors: dict[int, str] = field(default_factory=dict)
     thunk_edges: dict[int, int] = field(default_factory=dict)
+    overlay_errors: dict[str, dict[int, str]] = field(default_factory=dict)
 
     @cached_property
     def _source_owners(self) -> SourceOwners:
@@ -173,6 +174,35 @@ class Exports:
         )
         self.filter_split_declarations()
 
+    def reject_overlays(self, parsed: ParseResult, bias: int = 0) -> None:
+        """Retain rejected names for diagnostics and prevent fallback to a same-named hook."""
+        if not parsed.overlay_functions and not parsed.overlay_ranges:
+            return
+        rejected = {}
+        for (qualified, address), message in parsed.overlay_functions.items():
+            name = qualified.rpartition("::")[2]
+            entry = address - bias
+            self.overlay_errors.setdefault(name, {})[entry] = message
+            if address in parsed.rejected_ghidra_entries:
+                self.addresses.setdefault(name, set()).add(entry)
+                rejected[entry] = message
+        # PLT hooks can be synthesized independently of Ghidra function records.
+        for (name, entry), stub in self.plt_hooks.items():
+            if (bank := parsed.overlay_at(entry, stub.end)) is not None:
+                rejected[entry] = f"PLT entry {name!r} at {entry:#x} intersects Ghidra overlay {bank!r}"
+                self.overlay_errors.setdefault(name, {})[entry] = rejected[entry]
+        self.split_import_errors.update(rejected)
+        for name, functions in self.functions.items():
+            for function in functions:
+                entry = function.start_address
+                for target in self.import_path(entry):
+                    if target in rejected:
+                        self.overlay_errors.setdefault(name, {})[entry] = rejected[target]
+                        break
+        for name in self.overlay_errors:
+            self.declarations.pop(name, None)
+        self.filter_split_declarations()
+
     def filter_split_declarations(self) -> None:
         """Labels and raw manifest aliases must respect rejected entries too."""
         if not self.split_import_errors:
@@ -198,6 +228,8 @@ class Exports:
         return None
 
     def address(self, name: str, *, ignored_entry: int | None = None) -> int:
+        if errors := self.overlay_errors.get(name):
+            raise ValueError(next(iter(errors.values())))
         values = self.addresses.get(name, set())
         if ignored_entry is not None:
             values = values - {ignored_entry}
@@ -216,6 +248,8 @@ class Exports:
 
     def declaration_error(self, name: str, *, manifest: bool) -> str:
         """Explain why a known name has no reusable import declaration."""
+        if errors := self.overlay_errors.get(name):
+            return next(iter(errors.values()))
         values = self.addresses.get(name, set())
         if len(values) != 1:
             return self._address_error(name, values)
@@ -494,6 +528,8 @@ def read_ghidra_exports(
             continue
         entry_point = node.get("ENTRY_POINT")
         if entry_point:
+            if "::" in entry_point:
+                continue
             try:
                 entry = _parse_hex(entry_point)
             except ValueError as exc:
@@ -578,7 +614,7 @@ def read_ghidra_exports(
     for node in root.findall("SYMBOL_TABLE/SYMBOL"):
         name = node.get("NAME", "")
         raw_address = node.get("ADDRESS", "")
-        if not IDENTIFIER.fullmatch(name) or raw_address.startswith("EXTERNAL:"):
+        if not IDENTIFIER.fullmatch(name) or raw_address.startswith("EXTERNAL:") or "::" in raw_address:
             continue
         try:
             address = _parse_hex(raw_address) - bias
@@ -625,7 +661,7 @@ def read_ghidra_exports(
     details = defaultdict(list)
     for node in root.findall("MARKUP/MEMORY_REFERENCE"):
         to_address = node.get("TO_ADDRESS")
-        if to_address:
+        if to_address and "::" not in to_address:
             try:
                 destination = _parse_hex(to_address) - bias
             except ValueError as exc:
@@ -633,7 +669,8 @@ def read_ghidra_exports(
                 raise ValueError(f"invalid TO_ADDRESS {to_address!r} for the MEMORY_REFERENCE at {source!r} in {xml}") from exc
             reference_addresses.add(destination)
             try:
-                origin = _parse_hex(node.get("ADDRESS", "")) - bias
+                source = node.get("ADDRESS", "")
+                origin = None if "::" in source else _parse_hex(source) - bias
             except ValueError:
                 origin = None
             details[destination].append((origin, "XML memory reference"))

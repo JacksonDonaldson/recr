@@ -163,6 +163,7 @@ class ELF(Binary):
             noreturn_entries=frozenset(address - bias for address in parsed.noreturn_entries),
             split_functions=[split.rebased(bias) for split in parsed.split_functions],
             skipped_ranges=[(lo - bias, hi - bias, name) for lo, hi, name in parsed.skipped_ranges],
+            overlay_ranges=[(lo - bias, hi - bias, name) for lo, hi, name in parsed.overlay_ranges],
         )
 
     @cached_property

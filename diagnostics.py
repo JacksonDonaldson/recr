@@ -8,6 +8,7 @@ from typing import NamedTuple
 
 
 GHIDRA_ENTRY_POINT_MISMATCH = "ghidra-entry-point-mismatch"
+GHIDRA_OVERLAY = "ghidra-overlay"
 INVALID_FUNCTION_EXTENT = "invalid-function-extent"
 OVERLAPPING_FUNCTIONS = "overlapping-functions"
 OVERLAPPING_SEGMENTS = "overlapping-segments"
@@ -23,6 +24,7 @@ CODEZIP_WARNINGS = {
     "ghidra-external-function": "an external function record is skipped",
     "ghidra-invalid-address-range": "a function address range is missing or invalid",
     "ghidra-noncontiguous-function": "a function has multiple address ranges",
+    GHIDRA_OVERLAY: "a function in a Ghidra overlay is skipped",
     GHIDRA_ENTRY_POINT_MISMATCH: "a function entry does not start a body range (enabled by default)",
 }
 

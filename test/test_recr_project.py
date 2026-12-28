@@ -340,3 +340,42 @@ def test_saved_entry_target(project, sample_elf: Path, tmp_path: Path, monkeypat
     assert recr.main(args) == 1
     assert "reference into its entry window" in capsys.readouterr().err
     assert (binary.read_bytes(), receipt.read_bytes()) == (b"original", b"old")
+
+
+def test_overlay_project_exports(sample_elf: Path, tmp_path: Path, capsys) -> None:
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    copyfile(Path(__file__).parent / "ghidra_scripts/ExportGhidraXml.java", scripts / "ExportGhidraXml.java")
+    entry = Binary(sample_elf).symbol_address("min_int")
+    (scripts / "AddOverlay.java").write_text("""
+import ghidra.app.script.GhidraScript;
+import ghidra.program.model.address.AddressSet;
+import ghidra.program.model.symbol.SourceType;
+
+public class AddOverlay extends GhidraScript {
+    @Override
+    public void run() throws Exception {
+        var block = currentProgram.getMemory().createInitializedBlock(
+            "bank1", toAddr(getScriptArgs()[0]), 6, (byte)0x90, monitor, true);
+        block.setExecute(true);
+        currentProgram.getFunctionManager().createFunction("bank_handler", block.getStart(),
+            new AddressSet(block.getStart(), block.getEnd()), SourceType.USER_DEFINED);
+    }
+}
+""")
+    xml = tmp_path / "banks.xml"
+    headless = Path(os.environ.get("GHIDRA_HOME", "~/opt/ghidra")).expanduser() / "support/analyzeHeadless"
+    subprocess.run([
+        headless, tmp_path, "banks", "-import", sample_elf, "-noanalysis", "-scriptPath", scripts,
+        "-postScript", "AddOverlay.java", f"{entry:x}", "-postScript", "ExportGhidraXml.java", xml,
+    ], check=True)
+    selector = f"sample@{tmp_path}/banks.gpr"
+    db = copyfile(locate_database(selector), tmp_path / "banks.gbf")
+    for parsed in (ghidra_xml.parse(str(xml)), read_program(db).parsed):
+        assert (entry, entry + 6, "bank1") in parsed.overlay_ranges
+        assert ("bank_handler", entry) in parsed.overlay_functions
+        assert ("min_int", entry) in parsed.overlay_functions
+    for metadata in (str(xml), selector, str(db)):
+        assert recr.main(["--inspect", "--json", str(sample_elf), metadata, "bank_handler"]) == 0
+        row, = json.loads(capsys.readouterr().out)["entries"]
+        assert row["normal_error"]["reason"] == row["forced_error"]["reason"] == "ghidra-overlay"

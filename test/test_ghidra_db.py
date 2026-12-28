@@ -307,3 +307,11 @@ def test_saved_arm_tmode(tables, tmp_path):
     tables["Range Map - Register_contextreg"][REL + 0x24]["Value"] = bytes(15)
     with pytest.raises(ParseError, match="ARM context"):
         ghidra_db.read_program(path)
+
+
+def test_overlay_block_length(tables, tmp_path: Path) -> None:
+    tables["ADDRESS MAP"][2] = {"Space Name": "bank", "Segment": 0, "Deleted": False}
+    tables["Overlay Spaces"] = {1: {"Overlay Space Name": "bank", "Base Space Name": "ram"}}
+    tables["Memory Blocks"][4] = {"Start Address": ABS + (2 << 32), "Flags": 5, "Length": 0}
+    with pytest.raises(ParseError, match="invalid Ghidra overlay 'bank'"):
+        ghidra_db.read_program(tmp_path)

@@ -108,10 +108,12 @@ def select_entries(
     }
     # Keep aliases only for requested addresses, including names resolved via __imp_.
     by_address: dict[int, list[str]] = {address: [] for address in numeric.values()}
-    names = exports.addresses.keys() | exports.functions.keys() | exports.declarations.keys()
+    names = exports.addresses.keys() | exports.functions.keys() | exports.declarations.keys() | exports.overlay_errors.keys()
     addresses = {}
     for name in names:
         values = exports.addresses.get(name)
+        if name in exports.overlay_errors:
+            values = (values or set()) | exports.overlay_errors[name].keys()
         if not values and name in exports.declarations:
             values = exports.addresses.get(f"__imp_{name}")
         addresses[name] = values or {None}
@@ -140,13 +142,13 @@ def select_entries(
             function = any(f.start_address == address for f in exports.functions.get(name, ()))
             if (name, address) in exports.plt_hooks:
                 kind = "PLT"
-            elif function:
+            elif function or address in exports.overlay_errors.get(name, {}):
                 kind = "function"
             entry = Entry(query, name, address, ghidra, kind, exports.declarations.get(name))
             if entry.declaration is None:
                 entry.import_error = exports.declaration_error(
                     name, manifest=bias is None or name in manifest_symbols,
                 )
-            if kind == "PLT" and not function:
+            if kind == "PLT" and not function and address not in exports.overlay_errors.get(name, {}):
                 entry.normal_error = Rejection("unmatched-name", "No exported hook entry for this PLT stub")
             report.entries.append(entry)

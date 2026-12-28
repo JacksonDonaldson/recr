@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import replace
 from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
 
 from diagnostics import Warning
-from ir import Function
 from parsers.base import UNKNOWN_FILE_OFFSET, ParseError, ParseResult, SplitFunction
 
 
@@ -83,20 +81,11 @@ def parse_with_program(
     )
     warnings = result.warnings
     elements = root.findall("./FUNCTIONS/FUNCTION")
+    overlays = _collect_overlays(root, elements, result)
     thumb_aliases, thumb_markers = (
         _thumb_aliases(elements, artificial_ranges) if isa in ("cortex_m3", "armv7a") else (set(), set())
     )
     for element in elements:
-        name = element.get("NAME", "")
-        if element in thumb_aliases:
-            warning = Warning(
-                f"skipping Thumb-tagged duplicate {name!r} at {element.get('ENTRY_POINT')}",
-                "ghidra-thumb-duplicate",
-            )
-            warnings.append(warning)
-            if skipped_functions is not None:
-                skipped_functions[element] = warning
-            continue
         entry = _function_entry(element, artificial_ranges, filename)
         if isinstance(entry, Warning):
             warnings.append(entry)
@@ -104,44 +93,118 @@ def parse_with_program(
                 skipped_functions[element] = entry
             continue
         name, start_address = entry
-        if is_switch_case(name):
-            try:
-                ranges = _address_ranges(element)
-                if not any(start <= start_address <= end for start, end in ranges):
-                    raise ValueError("ENTRY_POINT is outside the declared ADDRESS_RANGE elements")
-            except ValueError as exc:
+        ram_entry = not _non_ram_overlay(element.get("ENTRY_POINT", ""))
+        switch = is_switch_case(name) and ram_entry
+        try:
+            ranges = _address_ranges(element, ram_only=element in overlays)
+            spans = tuple((lo, hi + 1) for lo, hi in sorted(ranges))
+            if switch and not any(lo <= start_address < hi for lo, hi in spans):
+                raise ValueError("ENTRY_POINT is outside the declared ADDRESS_RANGE elements")
+        except ValueError as exc:
+            if switch:
                 raise ParseError(f"cannot preserve Ghidra switch case {name!r} in {filename}. {exc}") from exc
-            result.switch_case_ranges.extend((start, end + 1) for start, end in ranges)
+            spans = ()
+            invalid = Warning(f"skipping function {name}: {exc}", "ghidra-invalid-address-range")
+
+        if switch:
+            result.switch_case_ranges.extend(spans)
             if skipped_functions is not None:
                 skipped_functions[element] = Warning(
                     f"{name!r} is a protected switch case label", "ghidra-switch-label",
                 )
             continue
-        function = _parse_function(element, result, name, start_address)
-        if isinstance(function, SplitFunction):
-            start = function.function.start_address
-            # A one-byte odd entry inside the first Thumb halfword identifies
-            # the Thumb-tagged entry. Rejoin only that missing byte for hooks.
-            if (start % 2 == 0 and start + 1 in thumb_markers
-                    and function.ranges[0] == (start, start + 1)
-                    and function.ranges[1][0] == start + 2):
-                function = replace(function, thumb_entry_marker=True)
-            result.split_functions.append(function)
+        # A tagged one-byte duplicate can fill the first Thumb halfword for hooks.
+        marker = (
+            start_address % 2 == 0 and start_address + 1 in thumb_markers
+            and len(spans) > 1 and spans[0] == (start_address, start_address + 1)
+            and spans[1][0] == start_address + 2
+        )
+        effective = ((start_address, spans[1][1]), *spans[2:]) if marker else spans
+        if result.skip_overlay(name, start_address, effective, overlays.get(element), ram_entry=ram_entry):
             if skipped_functions is not None:
                 skipped_functions[element] = warnings[-1]
-        elif function is not None:
-            result.functions.append(function)
-        elif skipped_functions is not None:
+            continue
+        if element in thumb_aliases:
+            warnings.append(Warning(
+                f"skipping Thumb-tagged duplicate {name!r} at {element.get('ENTRY_POINT')}",
+                "ghidra-thumb-duplicate",
+            ))
+        elif not spans:
+            warnings.append(invalid)
+        elif (function := result.ghidra_function(name, start_address, spans)) is not None:
+            if len(spans) == 1:
+                result.functions.append(function)
+                continue
+            split = SplitFunction(function, spans, thumb_entry_marker=marker)
+            result.split_functions.append(split)
+            warnings.append(split.warning)
+        if skipped_functions is not None:
             skipped_functions[element] = warnings[-1]
 
     return result, root
+
+
+def _non_ram_overlay(value: str) -> bool:
+    # Unloaded ELF sections such as .debug_info::OTHER do not cover RAM.
+    _, separator, address = value.rpartition("::")
+    return bool(separator) and ":" in address and not address.lower().startswith("ram:")
+
+
+def _collect_overlays(
+    root: ET.Element, functions: list[ET.Element], result: ParseResult,
+) -> dict[ET.Element, str]:
+    """Identify overlay functions and the ranges shadowing ordinary RAM."""
+    owners = {}
+
+    def bank(value: str, function: ET.Element | None = None) -> str | None:
+        name, separator, _ = value.rpartition("::")
+        if not separator:
+            return None
+        if function is not None:
+            owners[function] = name
+        return None if _non_ram_overlay(value) else name
+
+    for section in root.iterfind("MEMORY_MAP/MEMORY_SECTION"):
+        address = section.get("START_ADDR", "")
+        name = bank(address)
+        if name is None:
+            continue
+        try:
+            start = _parse_hex(address)
+            length = _parse_hex(section.get("LENGTH", ""))
+            if start < 0 or length <= 0:
+                raise ValueError
+        except ValueError as exc:
+            raise ParseError(f"invalid Ghidra overlay {name!r} memory range at {address!r}") from exc
+        result.overlay_ranges.append((start, start + length, name))
+
+    # Exports can omit the memory map. Collect all qualified fragments before
+    # testing RAM functions so a later record can protect an earlier one.
+    for function in functions:
+        entry = function.get("ENTRY_POINT", "")
+        try:
+            name = bank(entry, function)
+            if name is not None:
+                start = _parse_hex(entry)
+                result.overlay_ranges.append((start, start + 1, name))
+            for node in function.iterfind("ADDRESS_RANGE"):
+                lo, hi = node.get("START", ""), node.get("END", "")
+                owner = bank(lo, function) or bank(hi, function) or name
+                if owner is not None:
+                    start, end = _parse_hex(lo), _parse_hex(hi)
+                    if start < 0 or end < start:
+                        raise ValueError
+                    result.overlay_ranges.append((start, end + 1, owner))
+        except ValueError as exc:
+            raise ParseError(f"invalid Ghidra overlay function range at {entry!r}") from exc
+    return owners
 
 
 def _arm_ranges(root: ET.Element) -> tuple[tuple[int, int, str], ...]:
     ranges = []
     for node in root.iterfind("REGISTER_VALUES/REGISTER_VALUE_RANGE"):
         register = node.get("REGISTER", "").lower()
-        if register not in ("tmode", "t", "contextreg"):
+        if register not in ("tmode", "t", "contextreg") or "::" in node.get("START_ADDRESS", ""):
             continue
         try:
             start = _parse_hex(node.get("START_ADDRESS", ""))
@@ -167,7 +230,7 @@ def _thumb_entry_points(root: ET.Element) -> frozenset[int]:
     ):
         for element in root.iterfind(path):
             value = element.get(attribute)
-            if value and not value.startswith("EXTERNAL:"):
+            if value and "::" not in value and not value.startswith("EXTERNAL:"):
                 try:
                     entries.add(_parse_hex(value) & ~1)
                 except ValueError:
@@ -186,6 +249,8 @@ def _thumb_aliases(
     for element in elements:
         name = element.get("NAME", "")
         try:
+            if "::" in element.get("ENTRY_POINT", ""):
+                continue
             entry = _parse_hex(element.get("ENTRY_POINT", ""))
             if _external_warning(name, entry, artificial_ranges):
                 continue
@@ -301,7 +366,7 @@ def _find_artificial_ranges(root: ET.Element) -> list[tuple[int, int]]:
     ranges: list[tuple[int, int]] = []
 
     for section in root.findall("./MEMORY_MAP/MEMORY_SECTION"):
-        if (section.get("ARTIFICIAL") or "").lower() != "y":
+        if (section.get("ARTIFICIAL") or "").lower() != "y" or "::" in section.get("START_ADDR", ""):
             continue
 
         start_value = section.get("START_ADDR")
@@ -339,6 +404,9 @@ def _function_entry(
 
     if not name:
         name = f"sub_{start_address:x}"
+    # An artificial block in the default space cannot classify a banked entry.
+    if "::" in entry_point:
+        return name, start_address
     return _external_warning(name, start_address, artificial_ranges) or (name, start_address)
 
 
@@ -356,25 +424,7 @@ def _external_warning(
     return None
 
 
-def _parse_function(
-    element: ET.Element, result: ParseResult, name: str, start_address: int,
-) -> Function | SplitFunction | None:
-    warnings = result.warnings
-    try:
-        ranges = tuple((start, end + 1) for start, end in sorted(_address_ranges(element)))
-    except ValueError as exc:
-        warnings.append(Warning(f"skipping function {name}: {exc}", "ghidra-invalid-address-range"))
-        return None
-
-    function = result.ghidra_function(name, start_address, ranges)
-    if function is None or len(ranges) == 1:
-        return function
-    split = SplitFunction(function, ranges)
-    warnings.append(split.warning)
-    return split
-
-
-def _address_ranges(element: ET.Element) -> list[tuple[int, int]]:
+def _address_ranges(element: ET.Element, *, ram_only: bool = False) -> list[tuple[int, int]]:
     """Read the inclusive bounds of each declared body range."""
     ranges: list[tuple[int, int]] = []
     for address_range in element.findall("ADDRESS_RANGE"):
@@ -382,6 +432,11 @@ def _address_ranges(element: ET.Element) -> list[tuple[int, int]]:
         end_value = address_range.get("END")
         if not start_value or not end_value:
             raise ValueError("incomplete ADDRESS_RANGE")
+        if ram_only and (
+            _non_ram_overlay(start_value) or _non_ram_overlay(end_value)
+            or _non_ram_overlay(element.get("ENTRY_POINT", ""))
+        ):
+            continue
         try:
             start = _parse_hex(start_value)
             end = _parse_hex(end_value)

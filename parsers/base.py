@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass, field, replace
+from functools import cached_property
+from operator import itemgetter
 
-from diagnostics import GHIDRA_ENTRY_POINT_MISMATCH, Warning
+from diagnostics import GHIDRA_ENTRY_POINT_MISMATCH, GHIDRA_OVERLAY, Warning
 from ir import Function
 
 UNKNOWN_FILE_OFFSET = -1
@@ -63,6 +66,46 @@ class ParseResult:
     arm_mixed: bool = False
     skipped_ranges: list[tuple[int, int, str]] = field(default_factory=list)  # Protected fragments and owner names.
     rejected_ghidra_entries: dict[int, str] = field(default_factory=dict)  # Original export addresses.
+    overlay_ranges: list[tuple[int, int, str]] = field(default_factory=list)  # RAM overlays, half-open.
+    overlay_functions: dict[tuple[str, int], str] = field(default_factory=dict)  # Original export addresses.
+
+    @cached_property
+    def _overlay_index(self) -> list[tuple[int, int, str]]:
+        # Both block and function records can describe the same bank. Keep
+        # increasing ends so a single predecessor test handles nested ranges.
+        spans = []
+        for span in sorted(self.overlay_ranges):
+            if not spans or span[1] > spans[-1][1]:
+                spans.append(span)
+        return spans
+
+    def overlay_at(self, start: int, end: int) -> str | None:
+        """Return a RAM overlay intersecting [start, end), after collecting all banks."""
+        index = bisect_left(self._overlay_index, end, key=itemgetter(0)) - 1
+        if index >= 0 and self._overlay_index[index][1] > start:
+            return self._overlay_index[index][2]
+        return None
+
+    def skip_overlay(
+        self, name: str, entry: int, ranges: tuple[tuple[int, int], ...], overlay: str | None = None,
+        *, ram_entry: bool = True,
+    ) -> bool:
+        """Exclude the complete body if any fragment belongs to a banked address range."""
+        if overlay is None and self.overlay_ranges:
+            overlay = self.overlay_at(entry, entry + 1)
+            for lo, hi in ranges:
+                if overlay is not None:
+                    break
+                overlay = self.overlay_at(lo, hi)
+        if overlay is None:
+            return False
+        message = f"function {name!r} at {entry:#x} intersects unsupported Ghidra overlay {overlay!r}"
+        self.warnings.append(Warning(f"skipping {message}", GHIDRA_OVERLAY))
+        self.overlay_functions[name, entry] = message
+        if ram_entry:
+            self.rejected_ghidra_entries[entry] = message
+        self.skipped_ranges.extend((lo, hi, name) for lo, hi in ranges)
+        return True
 
     def ghidra_function(
         self, name: str, entry: int, ranges: tuple[tuple[int, int], ...],

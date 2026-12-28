@@ -243,6 +243,19 @@ through a supported PLT entry. On PE, check the import address table.
 A header alone cannot add a new dynamic dependency. Additional object
 files and static archives must match the target and fit in the image.
 
+### Ghidra overlays
+
+Two banks can have different code at the same address. Recr rejects hooks
+and imports for overlay functions and for ordinary functions whose entry or
+any body fragment intersects a RAM overlay. This applies to XML, standalone
+GBF files and saved projects. Neither `@@` nor `--hook-entry` selects a bank.
+Use `--inspect` to see which bank affects a function. Use `-Wghidra-overlay`
+to list functions skipped during a build.
+
+Compaction preserves the affected fragments. Keep declared raw free space
+outside RAM overlays and the skipped functions. Unloaded sections such as
+`.debug_info::OTHER` do not reserve RAM.
+
 ### Call a split function
 
 Use the plain function name for a call or function pointer. A helper

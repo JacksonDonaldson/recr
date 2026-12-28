@@ -175,16 +175,26 @@ def _freed_ranges(
     return ranges
 
 
-def _check_saved_free(freed: list[PermissionRange], saved: SavedProgram, parsed: ParseResult) -> None:
+def _check_ghidra_free(freed: list[PermissionRange], saved: SavedProgram | None, parsed: ParseResult) -> None:
+    def overlaps(start: int, end: int) -> bool:
+        index = bisect_right(freed, start, key=lambda region: region.end)
+        return index < len(freed) and freed[index].start < end
+
+    for region in freed:
+        if (bank := parsed.overlay_at(region.start, region.end)) is not None:
+            raise ValueError(f"freed range at {region.start:#x} overlaps Ghidra overlay {bank!r}")
+    # The overlay can cover only one fragment of a split function.
+    overlay_names = {name for name, _ in parsed.overlay_functions}
+    for lo, hi, name in parsed.skipped_ranges:
+        if (saved is not None or name in overlay_names) and overlaps(lo, hi):
+            raise ValueError(f"freed range overlaps skipped function {name!r} at {lo:#x}")
+    if saved is None:
+        return
     targets = sorted(saved.references)
 
     def first_target(start: int, end: int) -> int | None:
         index = bisect_left(targets, start)
         return targets[index] if index < len(targets) and targets[index] < end else None
-
-    def overlaps(start: int, end: int) -> bool:
-        index = bisect_right(freed, start, key=lambda region: region.end)
-        return index < len(freed) and freed[index].start < end
 
     for region in freed:
         if (target := first_target(region.start, region.end)) is not None:
@@ -195,11 +205,6 @@ def _check_saved_free(freed: list[PermissionRange], saved: SavedProgram, parsed:
         end = start + function.length
         if overlaps(start, end) and first_target(start, end) is not None:
             raise ValueError(f"freed range overlaps protected function {function.name!r} at {start:#x}")
-
-    # A mismatched entry leaves no reliable body for assigning saved references.
-    for lo, hi, name in parsed.skipped_ranges:
-        if overlaps(lo, hi):
-            raise ValueError(f"freed range overlaps skipped function {name!r} at {lo:#x}")
 
     # A reference into one fragment keeps every fragment live. An unrelated
     # function or a free range may still occupy the gap between them.
@@ -342,8 +347,8 @@ def read_raw_input(
     if codezipless and "freed" not in document:
         raise ValueError("--codezipless requires a 'freed' list of address, length, and permissions mappings")
     freed = _freed_ranges(binary, document["freed"], points) if "freed" in document else None
-    if freed and saved is not None:
-        _check_saved_free(freed, saved, parsed)
+    if freed and xml is not None:
+        _check_ghidra_free(freed, saved, parsed)
     parsed.functions = _check_functions(binary, parsed.functions, target.alignment, warn)
     protected = set()
     if xml is None:
@@ -371,6 +376,7 @@ def read_raw_input(
         exports.addresses[name] = {address}
     declarations = _declarations(symbol_records)
     exports.declarations.update(declarations)
+    exports.reject_overlays(parsed)
     exports.filter_split_declarations()
     for name in declarations:
         exports.import_type_assumptions.pop(name, None)

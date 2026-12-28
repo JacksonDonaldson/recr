@@ -19,6 +19,7 @@ def join_alignment_gaps(parsed: ParseResult, image: Binary) -> ParseResult:
     spans = [(f.start_address, f.start_address + f.length) for f in parsed.functions]
     spans.extend(parsed.switch_case_ranges)
     spans.extend((lo, hi) for lo, hi, _ in parsed.skipped_ranges)
+    spans.extend((lo, hi) for lo, hi, _ in parsed.overlay_ranges)
     spans.extend(r for s in parsed.split_functions for r in s.ranges)
     starts = sorted(lo for lo, _ in spans)
     ends = sorted(hi for _, hi in spans)

@@ -213,6 +213,10 @@ Run the listed end-to-end targets with `make -C test <target>`.
   prototypes.
 - The Ghidra XML parser skips external entries before checking switch
   label bodies or identifying Thumb aliases.
+- Codezip and recr preserve functions in Ghidra overlays and functions
+  with any fragment intersecting a RAM overlay. Recr rejects imports and
+  hooks for them, including `@@`, with XML, GBF and saved projects.
+  Use `-Wghidra-overlay` to report skipped functions.
 - Codezip and recr warnings have individual `-W` switches. Both enable
   `-Woverlapping-functions` by default when compaction preserves overlapping
   function ranges. Both also enable `-Wghidra-entry-point-mismatch` by default.

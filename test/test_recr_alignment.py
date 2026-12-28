@@ -89,7 +89,7 @@ def test_bad_gap_before_decode_failure(tmp_path: Path, first: str) -> None:
 @pytest.mark.parametrize("case", [
     "join", "adjacent", "non-nop", "fallthrough", "truncated", "unreachable", "overlap",
     "wrong-entry", "other-function", "switch", "skipped", "nonexec", "short-map", "other-split", "cold",
-    "partial-start", "no-terminator", "context", "marker",
+    "partial-start", "no-terminator", "context", "marker", "overlay",
 ])
 def test_alignment_gaps(tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "input"
@@ -135,6 +135,8 @@ def test_alignment_gaps(tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPat
         parsed.functions.append(Function("other", -1, 12, 1))
     if case == "skipped":
         parsed.skipped_ranges.append((12, 13, "bad"))
+    if case == "overlay":
+        parsed.overlay_ranges.append((12, 13, "bank"))
     if case == "switch":
         parsed.switch_case_ranges.append((12, 13))
     if case in ("other-split", "cold"):

@@ -33,7 +33,7 @@ import cache
 import codezip
 import gpu
 from diagnostics import (
-    CODEZIP_DEFAULTS, CODEZIP_WARNINGS, GHIDRA_ENTRY_POINT_MISMATCH, INVALID_FUNCTION_EXTENT,
+    CODEZIP_DEFAULTS, CODEZIP_WARNINGS, GHIDRA_ENTRY_POINT_MISMATCH, GHIDRA_OVERLAY, INVALID_FUNCTION_EXTENT,
     OVERLAPPING_SEGMENTS, Diagnostics, Warning, WarningError, warning_help,
 )
 from input_parser import ParseError, ParseResult, parse_re_file
@@ -135,9 +135,14 @@ class HookError(ValueError):
 
 
 def _select_hook_function(
-    name: str, functions: list[Function], diagnostics: Diagnostics,
-    *, at: int | None = None, thunk_targets: dict[int, Function | None] | None = None, template: bool = False,
+    name: str, exports: Exports, diagnostics: Diagnostics, *, at: int | None = None, template: bool = False,
 ) -> tuple[Function, Function | None]:
+    errors = exports.overlay_errors.get(name)
+    if errors and (at is None or at in errors):
+        raise HookError(GHIDRA_OVERLAY, errors[at] if at is not None else next(iter(errors.values())))
+    functions = exports.functions.get(name, [])
+    thunk_targets = exports.thunk_targets
+
     def candidates() -> str:
         if not functions:
             return "Check the final component of the function name in the export and its executable mapping"
@@ -195,7 +200,7 @@ def _thunk_imports(exports: Exports, selected: Mapping[str, Function], names: se
         if body is not None and body.start_address in hooks:
             originals[entry] = originals[body.start_address] = hooks[body.start_address]
     aliases = {}
-    for name in names & exports.functions.keys():
+    for name in (names & exports.functions.keys()) - exports.overlay_errors.keys():
         choices = {originals.get(entry) for entry in exports.addresses.get(name, ())}
         if len(choices) == 1 and None not in choices:
             hook, = choices
@@ -1225,7 +1230,7 @@ def _write_template(args: argparse.Namespace, exports: Exports, diagnostics: Dia
     for pattern in dict.fromkeys(args.symbols or ["*"]):
         matches = {name for name in available if fnmatchcase(name, pattern)}
         if not matches:
-            known = exports.functions.keys() | exports.addresses.keys()
+            known = exports.functions.keys() | exports.addresses.keys() | exports.overlay_errors.keys()
             names = sorted(name for name in known if fnmatchcase(name, pattern))
             # A broad glob over an untyped program can match thousands of functions.
             details = [
@@ -1245,9 +1250,7 @@ def _write_template(args: argparse.Namespace, exports: Exports, diagnostics: Dia
         if name not in selected:
             continue
         if name in hooks:
-            function, _ = _select_hook_function(
-                name, exports.functions.get(name, []), diagnostics, thunk_targets=exports.thunk_targets, template=True,
-            )
+            function, _ = _select_hook_function(name, exports, diagnostics, template=True)
             declaration = _hook_declaration(
                 name, function, exports, diagnostics,
                 manifest=manifest, saved=args.saved is not None,
@@ -1296,17 +1299,20 @@ def _read_image(
             split_functions=parsed.split_functions, saved=args.saved, image=image, arm_ranges=parsed.arm_ranges,
             rejected_entries=parsed.rejected_ghidra_entries,
         )
+        exports.reject_overlays(parsed, bias)
     else:
         parsed, exports, image = raw.parsed, raw.exports, raw.binary
         if parsed.arm_ranges:
             mapping = context_mapping(parsed.arm_ranges, parsed.isa)
         bias = 0
     # Report skipped entries before selection, including templates and inspections.
-    if parsed.rejected_ghidra_entries:
+    if parsed.rejected_ghidra_entries or parsed.overlay_functions:
         for warning in parsed.warnings:
-            if warning.option == GHIDRA_ENTRY_POINT_MISMATCH:
+            if warning.option in (GHIDRA_ENTRY_POINT_MISMATCH, GHIDRA_OVERLAY):
                 diagnostics.warn(*warning)
-        parsed = replace(parsed, warnings=[w for w in parsed.warnings if w.option != GHIDRA_ENTRY_POINT_MISMATCH])
+        parsed = replace(parsed, warnings=[
+            w for w in parsed.warnings if w.option not in (GHIDRA_ENTRY_POINT_MISMATCH, GHIDRA_OVERLAY)
+        ])
     target = exports.target
     if target.machine == "EM_MIPS" and args.backend == "cuda":
         raise ValueError("MIPS compaction does not support --cuda")
@@ -1338,21 +1344,16 @@ def _inspect(args: argparse.Namespace, raw: RawInput | None, diagnostics: Diagno
         if row.kind not in ("function", "PLT") or row.normal_error:
             continue
         name = row.name
-        functions = exports.functions[name]
         try:
             # An address query identifies a candidate, but an ordinary @ hook
             # still has to select that same body by name alone.
             try:
-                function, ignored = _select_hook_function(
-                    name, functions, diagnostics, thunk_targets=exports.thunk_targets,
-                )
+                function, ignored = _select_hook_function(name, exports, diagnostics)
                 if ignored is not None and ignored.start_address == row.address:
                     raise HookError("ignored-thunk", f"@{name} selects {function.start_address:#x}")
             except HookError as exc:
                 row.normal_error = Rejection(exc.reason, str(exc))
-                function, _ = _select_hook_function(
-                    name, functions, diagnostics, at=row.address, thunk_targets=exports.thunk_targets,
-                )
+                function, _ = _select_hook_function(name, exports, diagnostics, at=row.address)
                 row.hook_entry = f"{name}={row.address:#x}"
             split = splits.get(id(function))
             prototype_entry = function
@@ -1458,10 +1459,7 @@ def _build(
     declarations = dict(exports.declarations)
     for name in names:
         try:
-            function, ignored = _select_hook_function(
-                name, exports.functions.get(name, []), diagnostics, at=hook_entries.get(name),
-                thunk_targets=exports.thunk_targets,
-            )
+            function, ignored = _select_hook_function(name, exports, diagnostics, at=hook_entries.get(name))
             if id(function) in split_functions and name not in forced:
                 raise _split_hook_error(name, split_functions[id(function)])
             if exports.parameter_storage:

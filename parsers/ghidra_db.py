@@ -118,10 +118,21 @@ class SavedProgram:
 class _Addresses:
     def __init__(self, db: Database, base: int, bits: int):
         self.spaces = db.rows("ADDRESS MAP", (1,))
+        self.overlays = {
+            row["Overlay Space Name"]: row["Base Space Name"]
+            for row in db.rows("Overlay Spaces", (0, 1)).values()
+        } if db.has_table("Overlay Spaces") else {}
         self.mask = (1 << bits) - 1
         self.base = base
 
-    def decode(self, key: int) -> int | None:
+    def overlay(self, key: int) -> str | None:
+        if key >> 60 in (1, 2):
+            space = self.spaces[(key >> 32) & 0xfffffff]
+            if not space["Deleted"] and space["Space Name"] in self.overlays:
+                return space["Space Name"]
+        return None
+
+    def decode(self, key: int, *, include_overlays: bool = False) -> int | None:
         # AddressMapDB packs a kind, a segment index and a low 32-bit offset.
         kind = key >> 60
         if kind in (3, 4, 5, 6, 7, -1):
@@ -129,9 +140,15 @@ class _Addresses:
         if kind not in (1, 2):
             raise ParseError(f"unsupported Ghidra database address key {key:#x}")
         space = self.spaces[(key >> 32) & 0xfffffff]
-        if space["Deleted"] or space["Space Name"].lower() != "ram":
+        if space["Deleted"]:
             return None
         offset = (space["Segment"] << 32) + (key & 0xffffffff)
+        # AddressMapDB adds the image base only in the default address space,
+        # even when the overlay uses a relocatable (kind 2) key.
+        if space["Space Name"] in self.overlays:
+            return offset & self.mask if include_overlays else None
+        if space["Space Name"].lower() != "ram":
+            return None
         return (offset + (self.base if kind == 2 else 0)) & self.mask
 
 
@@ -255,6 +272,13 @@ def _program(db: Database) -> SavedProgram:
         raise ParseError("Ghidra program has no executable SHA-256. Verify the build and use a Ghidra XML export")
     artificial = []
     for block in db.rows("Memory Blocks", (3,)).values():
+        if (bank := addresses.overlay(block["Start Address"])) is not None:
+            if addresses.overlays[bank].lower() == "ram":
+                start = addresses.decode(block["Start Address"], include_overlays=True)
+                if start is None or block["Length"] <= 0:
+                    raise ParseError(f"invalid Ghidra overlay {bank!r} memory range")
+                parsed.overlay_ranges.append((start, start + block["Length"], bank))
+            continue
         start = addresses.decode(block["Start Address"])
         # 11.1 renamed Permissions to Flags and added ARTIFICIAL without
         # changing the table version. Even after a project upgrade, a
@@ -265,20 +289,38 @@ def _program(db: Database) -> SavedProgram:
             artificial.append((start, start + block["Length"]))
 
     bodies = defaultdict(list)
+    overlay_bodies = {}
     for key, record in db.rows("Range Map - SCOPE ADDRESSES", (0,)).items():
-        start, end = addresses.decode(key), addresses.decode(record["To"])
+        start = addresses.decode(key, include_overlays=True)
+        end = addresses.decode(record["To"], include_overlays=True)
         if start is None and end is None:
             continue
         if start is None or end is None or end < start:
             raise ParseError("invalid Ghidra function body range")
+        bank = addresses.overlay(key) or addresses.overlay(record["To"])
+        if bank is not None:
+            overlay_bodies[record["Value"]] = bank
+            if addresses.overlays[bank].lower() != "ram":
+                continue
+            parsed.overlay_ranges.append((start, end + 1, bank))
         bodies[record["Value"]].append((start, end + 1))
 
     # GBF resolves the different sparse column positions by name.
     symbols = db.rows("Symbols", (3, 4, 5))
     functions = db.rows("Function Data", (3,))
+    if addresses.overlays:
+        for key, symbol in symbols.items():
+            if key not in functions or symbol["Symbol Type"] != 5:
+                continue
+            address = symbol["Address"]
+            bank = addresses.overlay(address)
+            if bank is not None and addresses.overlays[bank].lower() == "ram":
+                entry = addresses.decode(address, include_overlays=True)
+                parsed.overlay_ranges.append((entry, entry + 1, bank))
     thunks = db.rows("Thunk Functions", (0,))
     thunk_targets = {}
     thunk_edges = {}
+    overlay_thunk_refs = set()
     signatures = {}
     externals = defaultdict(list)
     entries = set()
@@ -290,11 +332,16 @@ def _program(db: Database) -> SavedProgram:
         if symbol["Address"] >> 60 == 5:
             externals[symbol["Name"]].append(key)
             continue
-        entry = addresses.decode(symbol["Address"])
+        entry = addresses.decode(symbol["Address"], include_overlays=True)
         if entry is None:
             raise ParseError(f"unsupported Ghidra address space for function {key}")
-        if any(lo <= entry < hi for lo, hi in artificial):
+        entry_bank = addresses.overlay(symbol["Address"])
+        if entry_bank is None and any(lo <= entry < hi for lo, hi in artificial):
             continue
+        ranges = tuple(sorted(bodies[key]))
+        name = _qualified_name(symbols, key) if symbol["Name"] else f"FUN_{entry:08x}"
+        ram_entry = entry_bank is None or addresses.overlays[entry_bank].lower() == "ram"
+        bank = entry_bank or overlay_bodies.get(key)
         target = key
         seen = set()
         while target in thunks:
@@ -304,30 +351,35 @@ def _program(db: Database) -> SavedProgram:
             target = thunks[target]["Linked Function ID"]
             if target not in functions:
                 raise ParseError(f"missing Ghidra thunk target {target} at {entry:#x}")
-            if len(seen) == 1:
-                direct = addresses.decode(symbols[target]["Address"])
+            address = symbols[target]["Address"]
+            target_bank = addresses.overlay(address)
+            if target_bank is not None and addresses.overlays[target_bank].lower() != "ram":
+                bank = bank or target_bank
+            elif len(seen) == 1:
+                direct = addresses.decode(address, include_overlays=True)
                 if direct is not None:
-                    thunk_edges[entry] = direct
+                    if entry_bank is None:
+                        thunk_edges[entry] = direct
+                    else:
+                        overlay_thunk_refs.add(direct)
+        if not symbol["Name"] and symbols[target]["Address"] >> 60 == 5:
+            name = "<EXTERNAL>::" + symbols[target]["Name"]
+        if is_switch_case(name) and ram_entry:
+            if not any(start <= entry < end for start, end in ranges):
+                raise ParseError(f"Ghidra function {name!r} has no body at its entry {entry:#x}")
+            parsed.switch_case_ranges.extend(ranges)
+            continue
+        if parsed.skip_overlay(name, entry, ranges, bank, ram_entry=ram_entry):
+            continue
         # An external symbol supplies a prototype but has no patchable
         # address. Keep such calls on their local import stub.
         if target != key and symbols[target]["Address"] >> 60 != 5:
-            destination = addresses.decode(symbols[target]["Address"])
+            destination = addresses.decode(symbols[target]["Address"], include_overlays=True)
             if destination is None:
                 raise ParseError(f"unsupported Ghidra thunk target address space at {entry:#x}")
             thunk_targets[entry] = destination
-        if symbol["Name"]:
-            name = _qualified_name(symbols, key)
-        elif symbols[target]["Address"] >> 60 == 5:
-            name = "<EXTERNAL>::" + symbols[target]["Name"]
-        else:
-            name = f"FUN_{entry:08x}"
-        ranges = tuple(sorted(bodies[key]))
-        switch_case = is_switch_case(name)
-        if not ranges or (switch_case and not any(start <= entry < end for start, end in ranges)):
+        if not ranges:
             raise ParseError(f"Ghidra function {name!r} has no body at its entry {entry:#x}")
-        if switch_case:
-            parsed.switch_case_ranges.extend(ranges)
-            continue
         if entry in entries:
             raise ParseError(f"duplicate Ghidra function entry {entry:#x}")
         function = parsed.ghidra_function(name, entry, ranges)
@@ -361,6 +413,9 @@ def _program(db: Database) -> SavedProgram:
     # Preserve each local hop, including chains ending at an external symbol.
     for entry, direct in thunk_edges.items():
         details.setdefault(direct, []).append((entry, "thunk"))
+        jumps.pop(direct, None)
+    for direct in overlay_thunk_refs:
+        details.setdefault(direct, []).append((None, "thunk"))
         jumps.pop(direct, None)
     sources = {target: {source for source, _ in refs} for target, refs in details.items()}
     references = set(sources)
