@@ -56,7 +56,8 @@ known header macros and warns with `-Wghidra-label-name`.
 **WONTFIX** · #20 (direct branch), #43 (skipped raw extent), #69 (x86-64 PIE
 mapping boundary), #76 (AArch64 call movement), #92 (forced x86 hook),
 #102 (x86-32 call/pop), #115 (joined Ghidra ranges),
-#121 (external helper thunk) and #159 (GCC response files).
+#121 (external helper thunk), #159 (GCC response files) and #175 (old-style C
+definition).
 
 Next, fix **#13** (Intel prefixed transfers).
 
@@ -113,7 +114,7 @@ first, then weighs the evidence for each affected target.
 
 | Rank | Finding | Reason |
 | --- | --- | --- |
-| 31 | #175 old-style C definition | GCC rejects the leftover marker. A prototype-style definition avoids the discovery failure. |
+| 31 | #175 old-style C definition · WONTFIX | GCC rejects the leftover marker. A prototype-style definition avoids the discovery failure. |
 | 32 | #33 RIP-relative matching | The high-base example loses 24 bytes of savings. The missed match leaves the code intact. |
 | 33 | #183 CR-only event streams | The trial gateway loses usage and cost for bare CR delimiters. It forwards the response unchanged. |
 
@@ -324,7 +325,7 @@ The separate compile and link invocations send a GCC `@response-file` argument t
 
 Compile an extension calling `helper()` and pass either `helper.o` directly or a response file containing its path. On the parent, both invocations defined `helper` in the linked object. On #159 and main, the direct path still defined it and the response file left it undefined. This probe inspected the intermediate ELF symbol table.
 
-### #175 · `c8ce5da` · Hook discovery rejects old-style C definitions with a known prototype
+### #175 · WONTFIX · `c8ce5da` · Hook discovery rejects old-style C definitions with a known prototype
 
 The C parser skips a function definition containing an old-style parameter declaration list. The hook name then keeps its literal `@` when the source reaches GCC. This also happens when the original function has a separate, usable prototype and recr can skip source prototype inference (`recompiler/c_source.py:67–76,231–246`).
 
