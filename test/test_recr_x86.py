@@ -242,6 +242,64 @@ def test_elf32_outline_and_keep_absolute_lea_reference(elf32, tmp_path: Path) ->
     assert {i for i, (before, after) in enumerate(zip(original, output.read_bytes())) if before != after} <= described
 
 
+@pytest.mark.parametrize("prefix,blocked", [
+    ("8cd0 50 17", True),   # MOV EAX,SS / PUSH EAX / POP SS
+    ("90 6a17 58", False),  # NOP / PUSH 0x17 / POP EAX
+])
+def test_elf32_pop_ss_blocks_outlining(elf32, tmp_path: Path, prefix: str, blocked: bool) -> None:
+    binary, export, locations = elf32
+    output = tmp_path / "optimized"
+    original = Binary(binary)
+    sites = [locations[name] for name in ("fn_a", "fn_b", "fn_c")]
+    for start, _ in sites:
+        assert original.read(start, 4) == bytes.fromhex("f30f1efb")
+        original.write(start, bytes.fromhex(prefix))
+    original.write_to_disk(binary)
+    assert run_x86(binary) == (61 + 106 + 151) % 256
+    assert codezip.main([str(binary), str(export), "-o", str(output)]) == 0
+    assert run_x86(output) == run_x86(binary)
+    image = Binary(output)
+    isa = create_isa("x86")
+    targets = set()
+    for start, length in sites:
+        if blocked:
+            assert image.read(start, length) == original.read(start, length)
+        else:
+            assert image.read(start, 4) == original.read(start, 4)
+            call = isa.decode_flows(image, start + 4)
+            assert call.type is InstructionType.CALL
+            targets.add(call.flows_to[0])
+    if not blocked:
+        assert len(targets) == 1
+
+
+def test_raw_i386_pop_ss_trampoline_boundary(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    image, manifest, source = (tmp_path / name for name in ("image.bin", "raw.yaml", "hook.re.c"))
+    output, receipt = tmp_path / "patched", tmp_path / "receipt.yaml"
+    manifest.write_text(yaml.safe_dump({
+        "binary": image.name, "isa": "x86",
+        "regions": [dict(start_address=0x1000, file_offset=0, length=256, permissions="rx")],
+        "functions": {"fn": dict(start_address=0x1000, length=9, declaration="int fn(void);")},
+        "freed": [dict(address=0x1040, length=192, permissions="rx")],
+    }))
+    source.write_text("int @fn(void) { return fn() + 2; }")
+    args = [str(manifest), str(source), "--codezipless", "-o", str(output), "-r", str(receipt)]
+    # The five-byte entry jump ends immediately before POP SS.
+    image.write_bytes(bytes.fromhex("8cd0 50 90 90 17 89e0 c3").ljust(256, b"\0"))
+    assert recr.main(args) == 0
+    previous = output.read_bytes(), receipt.read_bytes()
+    assert previous[0][5:9] == bytes.fromhex("17 89e0 c3")
+    capsys.readouterr()
+
+    # Moving one NOP before the RET puts POP SS at the end of the trampoline.
+    original = bytes.fromhex("8cd0 50 90 17 89e0 90 c3").ljust(256, b"\0")
+    image.write_bytes(original)
+    assert recr.main(args) == 1
+    assert "cannot relocate entry instruction of 'fn' from 0x1004" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == previous
+    assert image.read_bytes() == original
+
+
 def test_elf32_recr_hook_and_patch_replay(elf32, tmp_path: Path) -> None:
     binary, export, locations = elf32
     source, output, patch = (tmp_path / name for name in ("hook.re.c", "patched", "patch"))

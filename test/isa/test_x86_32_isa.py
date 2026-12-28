@@ -353,20 +353,40 @@ def test_outlining_checks_stack_addresses_across_window(prefix: str, suffix: str
     assert uplifter.isa.contiguous_outline_limit(function, block, start, start + 6) == (start + 6 if safe else start)
 
 
-@pytest.mark.parametrize("encoding", ["8ed2", "668ed2", "8e1424"])
-def test_mov_to_ss_is_an_outline_and_reordering_barrier(isa: X86_32ISA, encoding: str) -> None:
+@pytest.mark.parametrize("encoding", ["8ed2", "668ed2", "8e1424", "17", "6617", "6717", "666717"])
+def test_ss_load_is_an_outline_and_relocation_barrier(isa: X86_32ISA, encoding: str) -> None:
     instruction = isa.disassemble(Image(bytes.fromhex(encoding)), 0x1000)
+    assert instruction.original_data == bytes.fromhex(encoding)
     assert not isa.is_outlinable(instruction)
     assert not isa.can_reorder_across(instruction)
+    assert isa.can_encode(instruction, 0x1000)
+    assert not isa.can_encode(instruction, 0x1100)
+    with pytest.raises(ValueError, match="cannot move"):
+        isa.relocate_instruction(instruction, 0x1100)
 
 
-def test_outlining_preserves_mov_to_ss_successor() -> None:
+@pytest.mark.parametrize("encoding,safe", [
+    ("8ed2", False), ("50 17", False), ("6650 6617", False), ("50 6717", False),
+    ("6a17 58", True),  # The immediate is not a POP SS opcode.
+])
+def test_outlining_preserves_ss_successor(encoding: str, safe: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     from ir import Function
     from uplifter import Uplifter
 
-    data = bytes.fromhex("8ed2") + b"\x40" * 6 + b"\xc3"
+    # Try both a region before the load and its successor in a separate block.
+    load = bytes.fromhex(encoding)
+    body = b"\x40" * 6
+    data = body + bytes([0x74, len(load)]) + load + body + b"\xc3"
     function = Function("load_ss", -1, 0x1000, len(data))
     uplifter = Uplifter("x86", Image(data))
     uplifter.uplift_function(function)
-    block, = function.basic_blocks
-    assert not uplifter.isa.can_outline_region(function, block, block.instructions, 1, 6)
+    before, _, after = function.basic_blocks
+    isa = uplifter.isa
+    # Isolate interrupt protection from the stack walk's independent rejection of segment POPs.
+    monkeypatch.setattr(isa, "_needs_outline_stack_walk", lambda fn: False)
+    for block in (before, after):
+        assert isa.can_outline_region(function, block, block.instructions, 0, 6) is safe
+        assert isa.contiguous_outline_limit(function, block, 0, 6) == (6 if safe else 0)
+    sites = [(block, block.instructions, 0, 6) for block in (before, after)]
+    assert isa._check_outline_regions({}, sites) == [safe, safe]
+    assert isa.tail_context(function) is safe

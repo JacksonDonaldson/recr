@@ -108,6 +108,8 @@ class Instruction:
     its context is preserved, as with a PowerPC call kept at its original PC.
     The outliner can also pin an otherwise relocatable instruction, as with
     a recursive ARM call or a RISC-V call whose link value is observable.
+    On x86-32, MOV to SS and POP SS stay fixed and exclude their entire
+    function from outlining to preserve the interrupt shadow.
     A direct call's target precedes its continuation in flows_to, even
     when no-return metadata permits the call to end a function. On x86-64,
     direct and indirect calls both depend on and clobber R10, which can

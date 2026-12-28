@@ -27,7 +27,7 @@ what a successful run can change, how specific the trigger is and how far the
 reproduction went. Frequency in real builds is unknown.
 
 **Addressed since the review** · #15, #23, #30, #36, both #37 findings, #67, #71,
-#74, #99, #112 and #139. The x86-64 outliner now keeps x87 instructions at their
+#74, #78, #99, #112 and #139. The x86-64 outliner now keeps x87 instructions at their
 original addresses when executable code contains FXSAVE, FXSAVE64, FNSAVE
 or FSAVE. Codezip and recr now warn about overlapping ELF file
 ranges and preserve both segments. The grep corpus
@@ -37,6 +37,8 @@ intersecting RAM overlays. Compaction preserves their fragments.
 Thumb reference recovery now recognizes MOVS followed by MOVT.
 PE pointer scans now resolve ordinary 32-bit RVAs against the preferred image base.
 The AArch64 scan now recognizes ADRP with 32-bit immediate ADD and SUB.
+On x86-32, functions containing POP SS are excluded from outlining and
+recr rejects trampolines that would relocate POP SS.
 The PPC64 scan follows both the tracked `r12` values and the possible
 ELFv2 entry address for `addis r2,r12,imm`.
 The MIPS scanner tracks addresses formed with `SLL` in both byte orders.

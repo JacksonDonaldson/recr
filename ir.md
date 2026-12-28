@@ -259,9 +259,9 @@ ISA contract:
         pushes four bytes. Rewriting rejects indexed or segmented stack
         accesses and 16-bit stack addressing when it cannot prove the slot
         dead. The proof follows later ESP adjustments even when all stack
-        accesses are at or above ESP. Functions containing MOV to SS are
-        excluded from outlining to preserve the protected successor, and
-        MOV to SS is a reordering barrier.
+        accesses are at or above ESP. MOV to SS and POP SS inhibit interrupts
+        through the next instruction. Neither can move or be reordered, and
+        their containing functions are excluded from outlining.
         Original calls keep their addresses so callees and inline code
         observe the same pushed EIP. The stack walk models an unprefixed
         CALL rel32 with zero displacement followed in the same block by a

@@ -484,9 +484,9 @@ class X86ISA(ISA):
                 data = item.original_data
                 if self._loads_ss(item):
                     return False
-                if b"\xfb" in data or b"\x17" in data or b"\x0f\xb2" in data:
+                if b"\xfb" in data or b"\x0f\xb2" in data:
                     info = self._opcode_info(data)
-                    if info and (info[-1] in (0x17, 0xfb) or data[info[-2]:].startswith(b"\x0f\xb2")):
+                    if info and (info[-1] == 0xfb or data[info[-2]:].startswith(b"\x0f\xb2")):
                         return False
         return True
 
@@ -687,12 +687,14 @@ class X86ISA(ISA):
 
     def _loads_ss(self, instruction: Instruction) -> bool:
         data = instruction.original_data
-        if b"\x8e" not in data:
+        if b"\x8e" not in data and b"\x17" not in data:
             return False
         opcode = self._opcode_info(data)
         if opcode is None:
             return False
         offset, byte = opcode[-2:]
+        if byte == 0x17:  # POP SS is invalid in 64-bit mode.
+            return self.pointer_size == 4
         return byte == 0x8E and offset + 1 < len(data) and (data[offset + 1] & 0x38) == 0x10
 
     def _needs_outline_stack_walk(self, function: "Function") -> bool:
@@ -715,8 +717,8 @@ class X86ISA(ISA):
             aliases = self._stack_alias_blocks(function)
             # None skips the walk. An empty map rejects every site.
             states = None
-            # MOV SS inhibits interrupts through its successor, even if that
-            # instruction starts a new block. Keep the entire function intact.
+            # MOV SS and POP SS inhibit interrupts through the next instruction,
+            # even if it starts a new block. Keep the entire function intact.
             if any(self._loads_ss(item) for b in function.basic_blocks for item in b.instructions):
                 states = {}
             elif aliases or self._needs_outline_stack_walk(function):
