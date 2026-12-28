@@ -209,6 +209,68 @@ def test_missing_prototype_with_system_macro(program, tmp_path: Path) -> None:
     assert _build(tmp_path, source, "--plan") == 0
 
 
+@pytest.mark.parametrize(("name", "reason"), [("switch", "C keyword"), ("NULL", "macro")])
+def test_saved_data_label_name(program, tmp_path: Path, capsys, name: str, reason: str) -> None:
+    address = program.alias - 5
+    key = (1 << 60) + address
+    program.tables["Data"][key] = {"Data Type ID": 1}
+    for index, label in enumerate((name, "switch_value"), 10):
+        program.symbols[index] = {"Name": label, "Address": key, "Symbol Type": 0, "Namespace": 0}
+
+    source = "int @body(void) { return 4; }"
+    assert _build(tmp_path, source) == 0
+    message = capsys.readouterr().err
+    assert message.count("[-Wghidra-label-name]") == 1
+    assert f"'{name}' at {address:#x}" in message and reason in message
+    out, receipt = tmp_path / "out", tmp_path / "receipt"
+    assert subprocess.run([out], timeout=5).returncode == 12
+    before = out.read_bytes(), receipt.read_bytes()
+    assert _build(tmp_path, source, "-Werror=ghidra-label-name") == 1
+    assert "[-Werror=ghidra-label-name]" in capsys.readouterr().err
+    assert (out.read_bytes(), receipt.read_bytes()) == before
+    assert _build(tmp_path, source, "--plan", "-Wno-ghidra-label-name", "-Werror") == 0
+    assert "ghidra-label-name" not in capsys.readouterr().err
+
+    inputs = [str(tmp_path / "input"), "input@saved.gpr"]
+    header = tmp_path / "api.h"
+    template = ["--template", *inputs, "-o", str(header)]
+    assert recr.main(template) == 0
+    assert capsys.readouterr().err.count("[-Wghidra-label-name]") == 1
+    contents = header.read_text()
+    assert "extern int switch_value;" in contents and f"extern int {name};" not in contents
+    assert recr.main([*template, name, "-Wno-ghidra-label-name"]) == 1
+    assert reason in capsys.readouterr().err and header.read_text() == contents
+    assert recr.main([*template, "switch_v*", "-Werror"]) == 0
+    assert "extern int switch_value;" in header.read_text() and not capsys.readouterr().err
+    assert recr.main(["--inspect", "--json", *inputs, name]) == 0
+    entry, = json.loads(capsys.readouterr().out)["entries"]
+    assert entry["address"] == address and entry["declaration"] is None
+    assert reason in entry["import_error"]
+
+
+def test_saved_label_with_raw_declaration(program, tmp_path: Path, capsys) -> None:
+    address = program.alias - 5
+    key = (1 << 60) + address
+    program.tables["Data"][key] = {"Data Type ID": 1}
+    program.symbols[10] = {"Name": "switch", "Address": key, "Symbol Type": 0, "Namespace": 0}
+    binary, manifest, snapshot = (tmp_path / name for name in ("input", "raw.yaml", "input.gbf"))
+    snapshot.touch()
+    record: dict[str, int | str] = {"address": address}
+    layout = {
+        "binary": binary.name, "symbols": {"switch": record},
+        "regions": [dict(start_address=0x400000, file_offset=0, length=binary.stat().st_size)],
+    }
+    args = ["--template", str(manifest), str(snapshot), "switch", "-Werror"]
+    manifest.write_text(json.dumps(layout))
+    assert recr.main(args) == 1
+    assert "[-Werror=ghidra-label-name]" in capsys.readouterr().err
+    declaration = 'extern int switch_value __asm__("switch");'
+    record["declaration"] = declaration
+    manifest.write_text(json.dumps(layout))
+    assert recr.main(args) == 0
+    assert declaration in (tmp_path / "input.h").read_text()
+
+
 @pytest.mark.parametrize("declaration, prototype", [
     ("enum State { off = 3, on } @body(void)", "enum State body(void)"),
     ("enum State{off = 3, on}@body(void)", "enum State body(void)"),

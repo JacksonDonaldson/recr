@@ -380,6 +380,7 @@ def read_raw_input(
     exports.filter_split_declarations()
     for name in declarations:
         exports.import_type_assumptions.pop(name, None)
+        exports.skipped_data_labels.pop(name, None)
     exports.references.update(declared_references)
     for address in entries:
         exports.reference_details.setdefault(address, []).append((None, "manifest entry"))

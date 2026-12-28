@@ -27,8 +27,9 @@ what a successful run can change, how specific the trigger is and how far the
 reproduction went. Frequency in real builds is unknown.
 
 **Addressed since the review** · #15, #20 (signed immediate), #23, #30, #36,
-both #37 findings, #67, #71, #74, #78, #91, #99, #112 and #139. The x86-64 outliner
-now keeps x87 instructions at their original addresses when executable code
+both #37 findings, #67, #71, #74, #78, #91, #99, #112, #121 (saved data label)
+and #139. The x86-64 outliner now keeps x87 instructions at their original
+addresses when executable code
 contains FXSAVE, FXSAVE64, FNSAVE or FSAVE. The x86-64 pointer scan now
 checks both zero-extended and sign-extended 32-bit values.
 Codezip and recr now warn about overlapping ELF file
@@ -49,10 +50,13 @@ The RISC-V reference scan combines GP candidates across mappings and tracks
 logical right shifts by immediate counts. The outliner only uses callee
 return summaries for RISC-V calls that write `ra`, resolving #112
 (previously marked WONTFIX).
+Recr skips declarations for saved data labels that match C keywords or
+known header macros and warns with `-Wghidra-label-name`.
 
 **WONTFIX** · #20 (direct branch), #43 (skipped raw extent), #69 (x86-64 PIE
 mapping boundary), #76 (AArch64 call movement), #92 (forced x86 hook),
-#102 (x86-32 call/pop), #115 (joined Ghidra ranges) and #159 (GCC response files).
+#102 (x86-32 call/pop), #115 (joined Ghidra ranges),
+#121 (external helper thunk) and #159 (GCC response files).
 
 Next, fix **#13** (Intel prefixed transfers).
 
@@ -93,7 +97,7 @@ first, then weighs the evidence for each affected target.
 | 22 | #13 Intel prefixed transfers | The tested Intel processor and the decoder disagree on instruction boundaries, targets and the call continuation. The probe covered decoding only. |
 | 23 | #78 x86-32 POP SS | The trampoline puts its jump in the protected slot. The emitted bytes confirm the change, while the runtime effect depends on interrupt timing. |
 | 24 | #91 nested array bounds | The generated C compiles with the wrong pointer stride. GCC measured 8 bytes where the declared type requires 32. |
-| 25 | #121 external helper thunk | A named stub bypasses the target's return-type check for both hooks and imports. The probe establishes incorrect declarations. |
+| 25 | #121 external helper thunk · WONTFIX | A named stub bypasses the target's return-type check for both hooks and imports. The probe establishes incorrect declarations. |
 
 ### P2 · Build failures, inconsistent results and scaling (5)
 
@@ -290,7 +294,7 @@ Saved data labels that match the identifier pattern become C declarations in the
 
 On #121 and main, GCC rejected the generated header followed by `int unrelated(void) { return 3; }` even though the extension never used the label. Naming the label `NULL` also failed. Changing only its name to `switch_value` compiled successfully. #121 introduced saved program imports.
 
-### #121 · `af07770` · A named thunk to an external runtime helper bypasses prototype checks
+### #121 · WONTFIX · `af07770` · A named thunk to an external runtime helper bypasses prototype checks
 
 The saved program parser takes the signature from the external target and keeps the local stub as the hook address (`parsers/ghidra_db.py:311–321,340`). The ABI check then uses the stub's name (`recompiler/database_exports.py:50–55,62`, `recompiler/database_types.py:127`). In synthetic x86-64 tables, a local thunk named `alias` at `0x401000` linked to external `__addtf3` with a committed `void(void)` prototype.
 

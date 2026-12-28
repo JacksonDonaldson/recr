@@ -82,6 +82,7 @@ class Exports:
     bodies: Sequence[Function] = ()
     split_functions: Sequence[SplitFunction] = ()
     conflicting_declarations: set[str] = field(default_factory=set)
+    skipped_data_labels: dict[str, str] = field(default_factory=dict)
     split_import_errors: dict[int, str] = field(default_factory=dict)
     thunk_edges: dict[int, int] = field(default_factory=dict)
     overlay_errors: dict[str, dict[int, str]] = field(default_factory=dict)
@@ -256,6 +257,8 @@ class Exports:
         address, = values
         if error := self._split_import_error(address):
             return error
+        if name in self.skipped_data_labels:
+            return self.skipped_data_labels[name]
         label = f"{name!r} at {address:#x}"
         if manifest:
             return f"Raw manifest has no declaration for {label}. Add a C declaration to its 'declaration' field"

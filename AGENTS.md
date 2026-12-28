@@ -243,6 +243,9 @@ Run the listed end-to-end targets with `make -C test <target>`.
   objects and `-Wreplacement-reference` for uncertain matches in reclaimed
   hook bodies. With saved programs, `-Wparameter-storage` warns by default
   about known differences between hook parameter locations and the compiler ABI.
+  Recr skips declarations for saved data labels that match C keywords or
+  known import header macros and enables `-Wghidra-label-name` by default.
+  Their addresses remain available to `--inspect`.
   When a Ghidra hook prototype is missing, recr enables `-Wmissing-prototype`
   by default and uses the source hook type to declare the original. Unsupported
   signatures remain errors. Other tool warnings are opt-in.

@@ -22,7 +22,7 @@ class _Tables:
             "Calling Conventions": {2: {"Name": "__stdcall"}, 3: {"Name": "__fastcall"}},
             "Built-in datatypes": {
                 1: {"Name": "int"}, 2: {"Name": "void"}, 3: {"Name": "char"},
-                4: {"Name": "string"}, 5: {"Name": "undefined4"},
+                4: {"Name": "string"}, 5: {"Name": "undefined4"}, 6: {"Name": "_onexit_t"},
             },
             "Pointers": {
                 10: {"Data Type ID": 3, "Length": -1},
@@ -172,6 +172,43 @@ def test_saved_import_bindings(pe: bool) -> None:
     assert result.address(name) == 0x170
     assert result.import_type_assumptions[name] == {("undefined4", "uint32_t")}
     assert ("dllimport" in result.declarations["imported"]) == pe
+
+
+def test_saved_label_names_in_import_header() -> None:
+    keywords = {"int", "return", "_Atomic", "_Static_assert", "typeof"}
+    macros = {"offsetof", "SIZE_MAX", "UINT_FAST16_MAX", "INT_LEAST8_MIN", "INTMAX_C", "UINT64_C", "WINT_MIN"}
+    valid = {"return_value", "Switch", "null", "SIZE_MAXIMUM", "UINT_FAST16_MIN", "INT_LEAST8_C", "USE___UUIDOF"}
+    saved = SavedProgram(
+        database=_Tables(), parsed=ParseResult("x86_64"), symbols={}, functions={}, signatures={}, externals={},
+        labels=[(name, 0x1100, 5) for name in sorted(keywords | macros | valid)] + [
+            ("while", 0x1100, None), ("else", 0x1100, 99), ("if", 0x1104, 5),
+            ("case", 0x1100, 5), ("case", 0x1101, 5),
+        ],
+        references=set(), local_jumps=set(), digest="",
+    )
+    exports = database_exports(
+        saved, [], [Segment(0x100, 4, 4, 4)], X86_64, bias=0x1000, split_functions=[],
+        imports={}, plt_hooks={}, dll_imports={},
+    )
+    assert set(exports.declarations) == set(exports.import_type_assumptions) == valid
+    assert set(exports.skipped_data_labels) == keywords | macros
+    for name in keywords | macros:
+        assert exports.address(name) == 0x100
+        assert ("C keyword" if name in keywords else "macro") in exports.declaration_error(name, manifest=False)
+
+
+def test_saved_callback_label_name() -> None:
+    saved = SavedProgram(
+        database=_Tables(), parsed=ParseResult("x86_64"), symbols={}, functions={}, signatures={}, externals={},
+        labels=[("switch", 0x100, 6), ("NULL", 0x100, 6), ("callback", 0x100, 6), ("USE___UUIDOF", 0x100, 1)],
+        references=set(), local_jumps=set(), digest="",
+    )
+    exports = database_exports(
+        saved, [], [Segment(0x100, 8, 8, 4)], replace(X86_64, pe_image_base=0x400000), bias=0,
+        split_functions=[], imports={}, plt_hooks={}, dll_imports={},
+    )
+    assert exports.declarations == {"callback": "extern int (* callback)(void);"}
+    assert set(exports.skipped_data_labels) == {"switch", "NULL", "USE___UUIDOF"}
 
 
 def test_saved_plt_hooks() -> None:

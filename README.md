@@ -292,9 +292,10 @@ Codezip and recr report diagnostics in GCC style. Both warn by default
 when compaction skips overlapping functions (`-Woverlapping-functions`)
 or ELF load segments that share file bytes (`-Woverlapping-segments`).
 Recr enables
-`-Wmissing-prototype`, `-Wundefined-type`, `-Wraw-pie`, `-Wreplacement-reference` and
-`-Wparameter-storage` by default. The last warns when a saved Ghidra
-parameter location differs from the hook's compiler ABI.
+`-Wmissing-prototype`, `-Wundefined-type`, `-Wraw-pie`, `-Wreplacement-reference`,
+`-Wparameter-storage` and `-Wghidra-label-name` by default. The last two
+report saved Ghidra parameter locations that differ from the hook's compiler
+ABI and data labels that clash with C keywords or known header macros.
 Use `-WNAME` to enable a warning, `-Wno-NAME` to disable it, and
 `-Wall` to enable the warning group. Individual settings override the group.
 `-Werror` makes enabled warnings fatal. See each command's `--help` for the

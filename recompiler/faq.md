@@ -744,6 +744,13 @@ Recr enables these warnings by default.
 - `-Wparameter-storage` reports a known difference between a saved
   parameter location and the compiler ABI for a hook. See
   `recr --docs project` for the checks and their limits.
+- `-Wghidra-label-name` reports a saved Ghidra data label omitted from
+  the import header because its name is a C keyword such as `switch` or
+  a known macro from `<stddef.h>` or `<stdint.h>` such as `NULL` or
+  `SIZE_MAX`. For PE targets this includes MinGW macros. Use `--inspect`
+  to check the address. To import the label,
+  rename it in Ghidra and save the program. Silencing the warning keeps
+  the declaration out of the header.
 - `-Wraw-pie` identifies load-time fixups in raw builds of x86-64,
   AArch64 or RISC-V PIEs and shared objects. Prefer direct ELF input.
 - `-Wreplacement-reference` identifies possible references into a

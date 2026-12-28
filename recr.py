@@ -75,6 +75,7 @@ from uplifter import FunctionExtentError, FunctionFallthroughError, Uplifter
 __version__ = "12"
 
 IGNORING_THUNK_FUNCTION = "ignoring-thunk-function"
+GHIDRA_LABEL_NAME = "ghidra-label-name"
 MISSING_PROTOTYPE = "missing-prototype"
 UNDEFINED_TYPE = "undefined-type"
 PARAMETER_STORAGE = "parameter-storage"
@@ -87,6 +88,7 @@ RECR_WARNINGS = {
     FUNCTION_OUTSIDE_EXECUTABLE_RANGE: "a raw function falls outside executable regions",
     SKIP_SHORT_FUNCTIONS: "a raw function is shorter than the target instruction alignment",
     IGNORING_THUNK_FUNCTION: "a short hook candidate is ignored as a presumed thunk",
+    GHIDRA_LABEL_NAME: "a saved data label clashes with a C keyword or import header macro (enabled by default)",
     MISSING_PROTOTYPE: "a missing Ghidra hook prototype is taken from source (enabled by default)",
     UNDEFINED_TYPE: "a Ghidra undefined type is treated as an unsigned integer (enabled by default)",
     PARAMETER_STORAGE: "a saved hook parameter location differs from the compiler ABI (enabled by default)",
@@ -1434,6 +1436,9 @@ def _build(
     diagnostics: Diagnostics, plan: BuildPlan | None,
 ) -> None:
     image, parsed, exports, bias, mapping = _read_image(args, raw, diagnostics)
+    for name, message in exports.skipped_data_labels.items():
+        if not args.template or not args.symbols or any(fnmatchcase(name, pattern) for pattern in args.symbols):
+            diagnostics.warn(message, GHIDRA_LABEL_NAME)
     target = exports.target
     mixed = target.arm_mixed
     if mixed:
@@ -2088,7 +2093,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--inspect does not accept compiler arguments or unknown options")
     diagnostics = Diagnostics(parser.prog, overrides={
         **CODEZIP_DEFAULTS, MISSING_PROTOTYPE: True, UNDEFINED_TYPE: True, PARAMETER_STORAGE: True,
-        RAW_PIE: True, REPLACEMENT_REFERENCE: True, NEW_SECTION: True,
+        RAW_PIE: True, REPLACEMENT_REFERENCE: True, NEW_SECTION: True, GHIDRA_LABEL_NAME: True,
     })
     compiler_flags = diagnostics.configure(interspersed, RECR_WARNINGS, forward_groups=not args.template) + flags
     if args.template and compiler_flags:
