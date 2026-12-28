@@ -339,6 +339,8 @@ ISA contract:
         target byte order at offset, and returns every Address that could be read.  A
         width whose read would cross unmapped memory is omitted, so an offset
         near the end of a mapped range can still yield a 32-bit address.
+        On x86-64 each 32-bit word yields both its zero-extended and its
+        sign-extended 64-bit address. Report identical readings only once.
         On AMD64 PE, a nonzero unsigned 32-bit value below SizeOfImage
         also yields the preferred image base plus that RVA. The exclusive
         EndAddress field of a validated RUNTIME_FUNCTION records a bound

@@ -311,8 +311,9 @@ def _format_addresses(addresses: list[Address]) -> str:
 class Reference:
     """A reference between two addresses, possibly inferred outside the CFG.
 
-    For PE table entries, both the slot and its RVA target use preferred
-    virtual addresses.
+    On x86-64 a 32-bit value can refer to both its zero-extended and
+    sign-extended 64-bit addresses. For PE table entries, both the slot
+    and its RVA target use preferred virtual addresses.
     """
 
     # ``from`` is a Python keyword, so the field is named ``from_``.

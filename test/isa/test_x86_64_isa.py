@@ -265,6 +265,20 @@ def test_try_interpret_as_pointer_falls_back_to_32_bits(
     }
 
 
+@pytest.mark.parametrize(("word", "expected"), [
+    (0x7FFFFFFF, {0x7FFFFFFF}),
+    (0x80000000, {0x80000000, 0xFFFFFFFF80000000}),
+    (0xFFFFFFFF, {0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF}),
+])
+def test_signed_immediate_readings(x86_64_isa: X86_64ISA, word: int, expected: set[int]) -> None:
+    data = word.to_bytes(4, "little")
+    binary = _BoundedBinary(data + b"\x01\x00\x00\x00" + data)
+    readings = {Address.absolute(value) for value in expected}
+    assert x86_64_isa.try_interpret_as_pointer(binary, 0) == readings | {Address.absolute(0x100000000 + word)}
+    assert x86_64_isa.try_interpret_as_pointer(binary, 8) == readings
+    assert not x86_64_isa.try_interpret_as_pointer(binary, 9)
+
+
 def test_try_interpret_as_pointer_rejects_unmapped_offsets(
     x86_64_isa: X86_64ISA,
 ) -> None:

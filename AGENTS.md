@@ -167,9 +167,11 @@ Run the listed end-to-end targets with `make -C test <target>`.
   SRLI, C.SRLI and, on RV64, SRLIW. The outliner treats calls resolved
   through those shifts as unknown. Only calls that write `ra` can use a
   callee's return summary for outlining.
-- On x86-64, escaped or indexed stack addresses block outlining in their
-  blocks and downstream blocks. Local or unresolved calls in such functions
-  exclude the entire function. Call-based matches still need a dead return slot.
+- On x86-64, pointer scans check full 64-bit addresses and both zero-extended
+  and sign-extended 32-bit values. Escaped or indexed stack addresses block
+  outlining in their blocks and downstream blocks. Local or unresolved calls
+  in such functions exclude the entire function. Call-based matches still
+  need a dead return slot.
   A leading PUSH RBP, optionally after ENDBR64, can save the caller's
   frame pointer when the prologue has no back edge. EIP-relative LEA
   must stay at its original address. If one function cannot be relocated,

@@ -224,18 +224,19 @@ def test_pe_rva_readings(tmp_path: Path, pe_bytes: bytearray, x86_64_isa) -> Non
     pack_into("<II", pe_bytes, 0x5f8, rva, rva)
     image = PE(write_image(tmp_path, pe_bytes))
     assert not image.position_independent
-    readings = {Address.absolute(rva), Address.absolute(base + rva)}
+    readings = {Address.absolute(rva), Address.absolute(base + rva), Address.absolute(0xFFFFFFFF80001050)}
     assert x86_64_isa.try_interpret_as_pointer(image, base + 0x21f8) == readings | {
         Address.absolute((rva << 32) | rva),
     }
     assert x86_64_isa.try_interpret_as_pointer(image, base + 0x21fc) == readings
     assert not x86_64_isa.try_interpret_as_pointer(image, base + 0x21fd)
-    for value in (0, image.image_size - 1, image.image_size):
+    for value, expected in (
+        (0, {0}),
+        (image.image_size - 1, {0x80001FFF, base + 0x80001FFF, 0xFFFFFFFF80001FFF}),
+        (image.image_size, {0x80002000, 0xFFFFFFFF80002000}),
+    ):
         image.write(base + 0x21fc, value.to_bytes(4, "little"))
-        expected = {Address.absolute(value)}
-        if value == image.image_size - 1:
-            expected.add(Address.absolute(base + value))
-        assert x86_64_isa.try_interpret_as_pointer(image, base + 0x21fc) == expected
+        assert x86_64_isa.try_interpret_as_pointer(image, base + 0x21fc) == {Address.absolute(v) for v in expected}
 
 
 @pytest.mark.parametrize(("offset", "fmt", "value", "message"), [

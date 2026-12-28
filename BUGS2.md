@@ -26,10 +26,12 @@ The numbers prefixed with `#` identify commits in this review. The order weighs
 what a successful run can change, how specific the trigger is and how far the
 reproduction went. Frequency in real builds is unknown.
 
-**Addressed since the review** · #15, #23, #30, #36, both #37 findings, #67, #71,
-#74, #78, #99, #112 and #139. The x86-64 outliner now keeps x87 instructions at their
-original addresses when executable code contains FXSAVE, FXSAVE64, FNSAVE
-or FSAVE. Codezip and recr now warn about overlapping ELF file
+**Addressed since the review** · #15, #20 (signed immediate), #23, #30, #36,
+both #37 findings, #67, #71, #74, #78, #99, #112 and #139. The x86-64 outliner
+now keeps x87 instructions at their original addresses when executable code
+contains FXSAVE, FXSAVE64, FNSAVE or FSAVE. The x86-64 pointer scan now
+checks both zero-extended and sign-extended 32-bit values.
+Codezip and recr now warn about overlapping ELF file
 ranges and preserve both segments. The grep corpus
 runner rejects a timed-out baseline and reports a timeout during comparison.
 Recr rejects hooks and imports for Ghidra overlay functions and functions
@@ -47,12 +49,11 @@ logical right shifts by immediate counts. The outliner only uses callee
 return summaries for RISC-V calls that write `ra`, resolving #112
 (previously marked WONTFIX).
 
-**WONTFIX** · #20 (direct branch), #43 (skipped raw extent), #76 (AArch64 call movement),
-#92 (forced x86 hook), #102 (x86-32 call/pop), #115 (joined Ghidra ranges)
-and #159 (GCC response files).
-The separate #20 signed-immediate finding remains open.
+**WONTFIX** · #20 (direct branch), #43 (skipped raw extent), #69 (x86-64 PIE
+mapping boundary), #76 (AArch64 call movement), #92 (forced x86 hook),
+#102 (x86-32 call/pop), #115 (joined Ghidra ranges) and #159 (GCC response files).
 
-Next, fix **#69** (x86-64 PIE mapping boundary).
+Next, fix **#13** (Intel prefixed transfers).
 
 ### P0 · Block release (20)
 
@@ -75,7 +76,7 @@ first, then weighs the evidence for each affected target.
 | 11 | #159 GCC response files · WONTFIX | Omitting an object at link time can bind the hook to an image function with the same name. Both builds can succeed and return different values. |
 | 12 | #37 stripped RISC-V GP | Initialization and use in separate mappings lose the destination when the symbol is absent. Codezip clears the target. |
 | 13 | #74 AArch64 narrow ADD | The scan misses the zero-extended W-register result after `ADRP`. The rewritten program faults. |
-| 14 | #69 x86-64 PIE mapping boundary | Splitting one RIP-relative instruction across adjacent executable mappings is enough to lose the target and cause a fault. |
+| 14 | #69 x86-64 PIE mapping boundary · WONTFIX | Splitting one RIP-relative instruction across adjacent executable mappings is enough to lose the target and cause a fault. |
 | 15 | #20 x86-64 signed immediate | A high-address callee is erased if the sign-extended immediate is its only reference. A full pointer elsewhere can mask the error. |
 | 16 | #99 PPC64 ADDIS | Assuming an ELFv2 entry discards a known `r12` value. Raw compaction clears the destination in both byte orders. |
 | 17 | #37 RV64 SRLI | The right shift loses a computed destination. The left-shift control works and the rewritten right-shift case faults. |
@@ -214,7 +215,7 @@ The Thumb reference scanner recognizes `MOVW` as a low-half source for `MOVT` (`
 
 Place that sequence at `0x08000000` and `movs r0,#42; bx lr` at `0x08000080`, exporting only the four-byte destination. Under Unicorn the original returns 42. Both #67 and main reclaim all four bytes, after which execution raises `UC_ERR_INSN_INVALID`. #67 introduced the Thumb scanner.
 
-### #69 · `56e342f` · A PIE reference instruction crossing adjacent mappings is missed
+### #69 · WONTFIX · `56e342f` · A PIE reference instruction crossing adjacent mappings is missed
 
 The x86-64 RIP-relative scan reads each mapping separately (`isa/x86_64/isa.py:443–444`). In a PIE, put `48 8d` at `0xffe` and `05 14 01 00 00 ff e0` at `0x1000` in the next adjacent RX mapping. Together they form `lea target(%rip),%rax; jmp *%rax`, targeting `0x1119`.
 

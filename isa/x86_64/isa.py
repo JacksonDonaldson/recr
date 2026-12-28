@@ -407,10 +407,18 @@ class X86ISA(ISA):
             )
             return
 
+        # The device compares raw words. A single word can name both a low
+        # address and a high address loaded by MOV r/m64, imm32.
         entries = frozenset(targets)
+        signed_targets = {}
+        if self.pointer_size == 8:
+            signed_targets = {
+                target & 0xFFFFFFFF: target for target in entries
+                if 0xFFFFFFFF80000000 <= target < 1 << 64
+            }
+            if signed_targets:
+                entries = entries.union(signed_targets)
         if isinstance(binary, PE):
-            # The device compares raw words. Include both encodings, then
-            # resolve hits with the same rules as the scalar scan.
             entries = entries.union(
                 target - binary.image_base for target in targets
                 if 0 < target - binary.image_base < binary.image_size
@@ -424,11 +432,14 @@ class X86ISA(ISA):
                 gpu.fail_on_fallback(exc)
                 yield from super().iter_pointer_references(binary, position, position + count, targets)
             else:
-                if isinstance(binary, PE):
+                if signed_targets or isinstance(binary, PE):
                     yield from sorted({
                         (source, target)
                         for source, value in references
-                        for target in (value, binary.rva_pointer(source, value))
+                        for target in (
+                            value, signed_targets.get(value),
+                            binary.rva_pointer(source, value) if isinstance(binary, PE) else None,
+                        )
                         if target is not None and target in targets
                     })
                 else:
@@ -1519,7 +1530,7 @@ class X86ISA(ISA):
     def try_interpret_as_pointer(
         self, binary: "Binary", offset: int
     ) -> set[Address]:
-        """Return little-endian pointer readings, including possible PE RVAs.
+        """Read full pointers, zero- and sign-extended words, and possible PE RVAs.
 
         Each width is read independently so a 32-bit value near the end of a
         mapped range is still recovered when a full pointer-sized read would
@@ -1544,6 +1555,8 @@ class X86ISA(ISA):
                 return pointers
         word = int.from_bytes(data[:4], "little")
         pointers.add(Address.absolute(word))
+        if word & 0x80000000:
+            pointers.add(Address.absolute(0xFFFFFFFF00000000 | word))
         if isinstance(binary, PE):
             target = binary.rva_pointer(offset, word)
             if target is not None:

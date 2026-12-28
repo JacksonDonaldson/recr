@@ -153,6 +153,30 @@ def test_high_virtual_address_uses_cpu_pointer_scan(gpu_backend: str) -> None:
     assert list(isa.iter_pointer_references(binary, base, base + 9, {target})) == [(base, target)]
 
 
+def test_signed_immediate_pointer_scan(gpu_backend: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A full pointer can duplicate a signed reading. The final word stands alone.
+    image = _ImageBinary(bytes.fromhex("ffffff7f 00000080 0a000081 ffffffff 00000080"))
+    isa = X86_64ISA()
+    targets = {0xFFFFFFFF7FFFFFFF, 0xFFFFFFFF80000000, 0xFFFFFFFF8100000A, 0xFFFFFFFFFFFFFFFF}
+    expected = [
+        (4, 0xFFFFFFFF80000000), (8, 0xFFFFFFFF8100000A),
+        (12, 0xFFFFFFFFFFFFFFFF), (16, 0xFFFFFFFF80000000),
+    ]
+    with gpu.require_backend(gpu_backend):
+        assert list(isa.iter_pointer_references(image, 0, 20, targets)) == expected
+        assert not list(isa.iter_pointer_references(image, 4, 5, {(1 << 64) + 0x80000000}))
+        assert list(isa.iter_pointer_references(image, 4, 5, targets | {0x80000000})) == [
+            (4, 0x80000000), (4, 0xFFFFFFFF80000000),
+        ]
+        assert not list(create_isa("x86").iter_pointer_references(image, 0, 20, targets))
+
+    def fail(*args, **kwargs):
+        raise gpu.BackendError("simulated pointer scan failure")
+
+    monkeypatch.setattr(gpu.Device, "scan_pointers", fail)
+    assert list(isa.iter_pointer_references(image, 0, 20, targets)) == expected
+
+
 def test_pe_rva_pointer_scan(
     gpu_backend: str, tmp_path: Path, pe_bytes: bytearray, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

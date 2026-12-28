@@ -14,7 +14,8 @@ from binary.binary import Binary
 from binary.permissions import PermissionRange
 from codezip import _render_receipt, build_arg_parser, main, run_pipeline
 from input_parser import parse_re_file
-from ir import Address, FreeSpace
+from ir import Address, FreeSpace, Reference
+from uplifter import Uplifter
 
 SHARED_BLOCK = bytes.fromhex("897dfc8b45fc01c083c00389c7c3")
 MIX_CALLERS = ("mix_a", "mix_b", "mix_c")
@@ -478,6 +479,43 @@ def test_elf_decoder_matches_header(tmp_path: Path, capsys, machine, isa, wrong,
         assert f"ELF{bits}" in message and wrong in message
         assert output.read_bytes() == b"prior binary"
         assert receipt.read_bytes() == b"prior receipt"
+
+
+@pytest.mark.parametrize("export_caller", [False, True])
+def test_signed_immediate_keeps_high_callee(tmp_path: Path, export_caller: bool) -> None:
+    binary, export, output, receipt = (tmp_path / name for name in ("in", "in.yaml", "out", "receipt"))
+    base = 0xFFFFFFFF81000000
+    # mov rax, sign_extended_imm32; call rax; ret. Only the caller has a
+    # full pointer in mapped memory. The ELF headers are outside the load.
+    caller = bytes.fromhex("48c7c0 0a000081 ffd0 c3")
+    callee = bytes.fromhex("b82a000000 c3")
+    payload = caller + callee + b"\xc3" + struct.pack("<Q", base)
+    ident = b"\x7fELF\x02\x01\x01" + bytes(9)
+    header = struct.pack("<HHIQQQIHHHHHH", 2, 62, 1, base, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+    segment = struct.pack("<IIQQQQQQ", 1, 5, 0x1000, base, base, len(payload), len(payload), 0x1000)
+    binary.write_bytes((ident + header + segment).ljust(0x1000, b"\0") + payload)
+    functions = {
+        "callee": dict(start_address=base + 10, file_offset=-1, length=len(callee)),
+        "spare": dict(start_address=base + 16, file_offset=-1, length=1),
+    }
+    if export_caller:
+        functions["caller"] = dict(start_address=base, file_offset=-1, length=len(caller))
+    export.write_text(yaml.safe_dump({"isa": "x86_64", "functions": functions}))
+    assert main([str(binary), str(export), "-o", str(output), "-r", str(receipt)]) == 0
+    expected = bytearray(binary.read_bytes())
+    expected[0x1010] = 0xFF
+    assert output.read_bytes() == expected
+    assert yaml.safe_load(receipt.read_text()) == {
+        "freed": [dict(address=base + 16, length=1, permissions="rx")],
+    }
+
+    lifter = Uplifter("x86_64", Binary(binary))
+    parsed = parse_re_file(str(export))
+    for function in parsed.functions:
+        lifter.uplift_function(function)
+    lifter.build_xrefs()
+    live = lifter.function_map[Address.absolute(base + 10)]
+    assert live.incoming_references == [Reference(Address.absolute(base + 3), Address.absolute(base + 10))]
 
 
 @pytest.mark.parametrize("reverse", [False, True])

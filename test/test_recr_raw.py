@@ -1560,6 +1560,31 @@ def test_raw_elf_pie_relocations(tmp_path: Path, capsys: pytest.CaptureFixture[s
     assert "raw-pie" not in capsys.readouterr().err
 
 
+def test_signed_immediate_replacement_boundary(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    image, manifest, source, output, receipt = (
+        tmp_path / name for name in ("image.bin", "image.yaml", "hook.re.c", "out", "receipt")
+    )
+    base = 0xFFFFFFFF81000000
+    body = b"\x90" * 63 + b"\xc3"
+    manifest.write_text(yaml.safe_dump({
+        "binary": image.name, "isa": "x86_64",
+        "regions": [dict(start_address=base, file_offset=0, length=68, permissions="rx")],
+        "functions": {"original": dict(start_address=base, length=64, declaration="int original(void);")},
+    }))
+    source.write_text("int @original(void) { return 17; }")
+    args = [str(manifest), str(source), "-o", str(output), "-r", str(receipt), "-Werror=replacement-reference"]
+    image.write_bytes(body + bytes.fromhex("40000081"))
+    assert main(args) == 0
+    previous = output.read_bytes(), receipt.read_bytes()
+    capsys.readouterr()
+    image.write_bytes(body + bytes.fromhex("3f000081"))
+    assert main(args) == 1
+    error = capsys.readouterr().err
+    assert "[-Werror=replacement-reference]" in error
+    assert "pointer (0xffffffff81000040 -> 0xffffffff8100003f)" in error
+    assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+
 @pytest.mark.parametrize("keep", ["none", "import", "symbol", "pointer", "branch", "address", "unaligned", "entry"])
 def test_replacement_can_use_its_own_body(tmp_path: Path, capsys: pytest.CaptureFixture[str], keep: str) -> None:
     image, manifest, source = (tmp_path / name for name in ("image.bin", "image.yaml", "hook.re.c"))
