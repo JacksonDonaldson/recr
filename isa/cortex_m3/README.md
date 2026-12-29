@@ -118,11 +118,12 @@ instructions independently of the calling convention.
   multiply, loads/stores, stack and multiple transfers, B, BL, BLX,
   BX and stack returns. A32 B uses PC + 8 and a signed 24-bit word offset.
   Relocation supports direct branches, encodable ADR, LDR/B and VLDR
-  literals. The reference scan also checks split-immediate literals,
-  MOVW low halves and rotated MOV/MVN constants. Predicated data processing
-  and calls stay fixed. Existing A32 calls and ADRs keep their PCs across
-  outlining. Windows use register-only ALU instructions or a tail branch
-  to a shared stack suffix ending in BX LR.
+  literals. The reference scan also checks split-immediate literals and
+  MOVW low halves. It treats rotated MOV and MVN immediates as both complete
+  addresses and possible low halves for MOVT, clearing the Thumb bit.
+  Predicated data processing and calls stay fixed. Existing A32 calls and
+  ADRs keep their PCs across outlining. Windows use register-only ALU
+  instructions or a tail branch to a shared stack suffix ending in BX LR.
 - ELF mapping symbols distinguish A32, Thumb and literal data. Ghidra XML
   REGISTER_VALUE_RANGE records for TMode and saved context register ranges
   can supply state when symbols are absent. Mixed raw manifests can declare
@@ -138,6 +139,15 @@ instructions independently of the calling convention.
   PC base. Cross-state direct jumps are rejected. Extension code sections
   must each contain one instruction state. Recr preserves the tails of
   replaced functions in mixed builds. ELF32 PIE is unsupported.
+
+For example, A32 `mov r3,#128` followed by `movt r3,#0x800` builds
+`0x08000080`. The scan reports the reference at the low write. It considers
+MOVT immediates across all mappings, so a branch or register copy can
+separate the two instructions. To avoid mistaking unrelated constants for
+addresses, it follows direct branches and simple arithmetic for up to 16
+instructions. An unconditional immediate write that replaces the register
+without reading it ends that path. A possible copy, call, unknown instruction
+or exhausted search budget keeps all matching high halves as candidates.
 
 Run `make -C test e2e-recr-arm` for the ARM workloads. The end-to-end tests
 use QEMU user mode for Linux-compatible code and Unicorn M-profile models

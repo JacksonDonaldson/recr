@@ -38,6 +38,30 @@ For the object state and three mapping mutations, later checks still
 rejected these fixtures. The tests detected the change in diagnostic and
 rejection stage.
 
+## A32 immediate addresses
+
+The four [execution cases](../test_recr_arm.py) for
+[finding 7](../../ISA_AUDIT.md#7-a32-address-construction) returned 27
+before compaction and hit SIGILL with the old scanner. QEMU now returns
+27 for both BLX and BX into ARM and Thumb code. Each test checks the
+whole output and receipt against removal of only the unused neighbor.
+
+The following mutations were applied separately. The
+[scanner tests](../isa/test_arm_profiles.py) also exercise paths that
+the execution cases do not take.
+
+| Regression test | Individual mutations detected |
+| --- | --- |
+| `test_codezip_preserves_a32_mov_movt_target` | Omit low halves from immediate MOV and MVN |
+| `test_a32_movt_low_half` | Drop complete constants, use all 32 bits for the low lookup, ignore the high half, keep the Thumb bit, or discard candidates on a decode failure, an unsupported operation or exhaustion of the search budget |
+| `test_a32_movt_across_mappings` | Search for MOVT only within the queried mapping |
+| `test_a32_movt_in_another_mapping_tracks_image_changes` | Ignore the image identity or revision, or drop the top four immediate bits in the MOVT index |
+| `test_a32_movt_reused_low_half` | Drop a reached MOVT, ignore its destination, skip either branch path, follow a possible copy as if it could not escape, treat predicated or register operations as definite overwrites, ignore the input or output register, or disable overwrite analysis |
+
+The scanner tests check conservative results for unknown operations and
+register shifts. They do not independently verify every decoder register
+effect or establish that an unresolved path takes a particular branch.
+
 ## Mixed-state checks
 
 All eight `test_both_hook_states` cases and the combined outlining case

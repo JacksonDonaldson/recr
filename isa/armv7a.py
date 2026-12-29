@@ -12,8 +12,8 @@ import gpu
 from ir import Address, AddressKind, Function, Instruction, InstructionType, JumpRange
 from isa.cortex_m3.encoding import sign_extend
 from isa.cortex_m3.isa import (
-    ARMv7AThumbISA, _COPROCESSOR, _EXCEPTIONS, _LR, _MEMORY, _PC, _RESERVATION, _SP, _SYSTEM,
-    _scan_chunks,
+    ARMv7AThumbISA, _COPROCESSOR, _EXCEPTIONS, _FLAGS, _LR, _MEMORY, _PC, _REGISTERS,
+    _RESERVATION, _SP, _SYSTEM, _scan_chunks,
 )
 from isa.isa import DecodedFlow
 from isa.link_liveness import TailOperation
@@ -75,6 +75,10 @@ def _constant(word: int) -> int | None:
     return (value ^ (_MASK if word & 0x400000 else 0)) & ~1
 
 
+def _imm16(word: int) -> int:
+    return ((word >> 4) & 0xF000) | (word & 0xFFF)
+
+
 def _adr(word: int) -> bool:
     return word & 0x0FFF0000 in (0x028F0000, 0x024F0000) and (word >> 12) & 15 != 15
 
@@ -122,6 +126,7 @@ class ARMv7AISA(ARMv7AThumbISA):
     name = "armv7a"
     architecture = "ARMv7-A"
     thumb = False
+    _movt_cache: tuple[Binary, int, set[int]] | None = None
 
     @staticmethod
     def _new_decoder() -> Cs:
@@ -250,9 +255,65 @@ class ARMv7AISA(ARMv7AThumbISA):
                 if flow.type is InstructionType.BRANCH:
                     yield address, (address + 4) & _MASK
 
+    def _movt_highs(self, binary: Binary, start: int, end: int) -> set[int]:
+        # A low half may reach a MOVT in another mapping via a branch or copy.
+        if not hasattr(binary, "image_revision"):
+            return {_imm16(w) for _, w in _words(binary, start, end + 4) if w & 0x0FF00000 == 0x03400000}
+        revision = binary.image_revision()
+        cached = self._movt_cache
+        if cached is None or cached[0] is not binary or cached[1] != revision:
+            highs = {
+                _imm16(word) for base, size in binary.mapped_ranges()
+                for _, word in _words(binary, base, base + size) if word & 0x0FF00000 == 0x03400000
+            }
+            self._movt_cache = cached = binary, revision, highs
+        return cached[2]
+
+    def _reachable_highs(self, binary: Binary, address: int, rd: int, highs: set[int]) -> set[int]:
+        """Narrow the possible MOVTs only while the low half stays in one register."""
+        reg = _REGISTERS[rd]
+        pending = [(address + 4) & _MASK]
+        seen = set()
+        reachable = set()
+        while pending:
+            pc = pending.pop()
+            if pc in seen:
+                continue
+            if len(seen) >= 16:
+                return highs
+            seen.add(pc)
+            try:
+                insn = self._read(binary, pc)
+            except ValueError:
+                return highs
+            word = int.from_bytes(insn.bytes, "little")
+            if insn.id == arm.ARM_INS_MOVT:
+                if (word >> 12) & 15 == rd:
+                    reachable.add(_imm16(word))
+            elif (target := _branch_target(pc, word)) is not None and not word & 0x1000000:
+                pending.append(target)
+                if word >> 28 == 14:
+                    continue
+            elif insn.id in _ALU:
+                item = self._instruction(insn)
+                # A copy can reach a MOVT even after the original is overwritten.
+                if any(state not in (reg, _FLAGS) for state in item.modifies):
+                    return highs
+                # Only prove overwrites for unconditional immediate operations.
+                # A register shift count can be absent from the decoded reads.
+                if word & 0xFE000000 == 0xE2000000 and reg in item.modifies and reg not in item.depends_on:
+                    continue
+            else:
+                return highs
+            pending.append((pc + 4) & _MASK)
+        return reachable
+
     def iter_address_references(
         self, binary: Binary, start: int, end: int, targets: AbstractSet[int],
     ) -> Iterator[tuple[int, int]]:
+        if not targets or start >= end:
+            return
+        highs = self._movt_highs(binary, start, end)
         halves = {}
         for target in targets:
             halves.setdefault(target & 0xFFFE, []).append(target)
@@ -268,11 +329,16 @@ class ARMv7AISA(ARMv7AThumbISA):
                 if target in targets:
                     yield address, target
             constant = _constant(word)
-            if constant in targets:
-                yield address, constant
-            if word & 0x0FF00000 == 0x03000000:  # MOVW may feed a nonadjacent MOVT.
-                low = ((word >> 4) & 0xF000) | (word & 0xFFE)
-                for target in halves.get(low, ()):
+            if constant is not None:
+                if constant in targets:
+                    yield address, constant
+                if highs and (candidates := halves.get(constant & 0xFFFF)):
+                    reachable = self._reachable_highs(binary, address, (word >> 12) & 15, highs)
+                    for target in candidates:
+                        if target != constant and target >> 16 in reachable:
+                            yield address, target
+            elif word & 0x0FF00000 == 0x03000000:  # MOVW may feed a nonadjacent MOVT.
+                for target in halves.get(_imm16(word) & ~1, ()):
                     yield address, target
 
     def jump_displacement_range(self) -> JumpRange:

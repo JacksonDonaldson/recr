@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from binary.raw import RawBinary, Region
 from ir import Address, InstructionType
 from isa import create_isa
 from isa.isa import ISA
@@ -195,6 +196,88 @@ def test_a32_rotated_constants_and_conditional_link(tmp_path):
         (0x1000, 0x10000), (0x1004, 0xFFFFFF00)]
     conditional = isa.disassemble(Image(code), 0x1008)
     assert conditional.context_dependent and not isa.can_encode(conditional, 0x2000)
+
+
+@pytest.mark.parametrize(("source", "value"), [
+    ("mov r3,#128", 0x80),
+    ("movs r3,#129; nop", 0x81),
+    ("movne r3,#0x8100", 0x8100),
+    ("mov r1,#0x40000020; mov r3,r1", 0x40000020),
+    ("mvn r3,#0xff", 0xffffff00),
+    ("mov r3,#0", 0),
+    ("mov r3,#128; bl .+64", 0x80),
+    ("mov r3,#128; .word 0xffffffff", 0x80),
+    ("mov r3,#0x80; .rept 16\nadd r3,r3,#0\n.endr\n", 0x80),
+])
+def test_a32_movt_low_half(tmp_path: Path, source: str, value: int) -> None:
+    isa = create_isa("armv7a")
+    data = _assemble(tmp_path, isa.name, f"{source}; movt r3,#0x800; blx r3")
+    image = Image(data)
+    target = 0x08000000 | (value & 0xfffe)
+    targets = {value & ~1, target, target + 4, target + 0x10000}
+    refs = isa.iter_address_references(image, image.base, image.base + len(data), targets)
+    assert sorted(refs) == sorted([(image.base, value & ~1), (image.base, target)])
+
+
+def test_a32_movt_across_mappings(tmp_path: Path) -> None:
+    isa = create_isa("armv7a")
+    base, target = 0x1000, 0x08000080
+    data = _assemble(tmp_path, isa.name, "mov r3,#128; movt r3,#0x800; bx r3")
+    path = tmp_path / "arm.bin"
+    path.write_bytes(data)
+    image = RawBinary(path, [Region(base, 0, 2, 5), Region(base + 2, 2, len(data) - 2, 5)])
+    assert list(isa.iter_address_references(image, base, base + 2, {target})) == [(base, target)]
+    assert not list(isa.iter_address_references(image, base + 2, base + len(data), {target}))
+    assert not list(isa.iter_address_references(Image(data[:7]), base, base + 7, {target}))
+
+
+def test_a32_movt_in_another_mapping_tracks_image_changes(tmp_path: Path) -> None:
+    isa = create_isa("armv7a")
+    base, target = 0x1000, 0x08000080
+    path = tmp_path / "split.bin"
+    path.write_bytes(_assemble(tmp_path, isa.name, "mov r3,#128; b .+0xffc; movt r3,#0x800; bx r3"))
+    regions = [Region(base, 0, 8, 5), Region(0x2000, 8, 8, 5)]
+    image = RawBinary(path, regions)
+    other = RawBinary(path, regions)
+    alternate = 0x18010080
+    targets = {target, alternate}
+    assert list(isa.iter_address_references(image, base, base + 8, targets)) == [(base, target)]
+    image.write(0x2000, _assemble(tmp_path, isa.name, "movt r3,#0x1801"))
+    assert list(isa.iter_address_references(image, base, base + 8, targets)) == [(base, alternate)]
+    other.write(0x2000, _assemble(tmp_path, isa.name, "nop"))
+    assert not list(isa.iter_address_references(other, base, base + 8, targets))
+
+
+@pytest.mark.parametrize(("taken", "fallthrough", "keep"), [
+    ("sub r3,fp,#16", "mvn r3,#33", False),
+    ("sub r3,fp,#16", "mvneq r3,#33", True),
+    ("sub r3,r3,#0", "mvn r3,#33", True),
+    ("mov r2,r3; mov r3,#0; mov r3,r2", "mvn r3,#33", True),
+    ("orr r3,r1,r2,lsl r3", "mvn r3,#33", True),
+    ("sub r3,fp,#16", "add r3,r3,#0", True),
+])
+def test_a32_movt_reused_low_half(tmp_path: Path, taken: str, fallthrough: str, keep: bool) -> None:
+    # An immediate mask can share its low half with a code address. A second
+    # MOVT can reuse it unless both paths unconditionally replace the register.
+    isa = create_isa("armv7a")
+    data = _assemble(tmp_path, isa.name, f"""
+        mov r3,#0xbf00
+        movt r3,#0x1fff
+        movt r4,#0x801
+        and r3,r3,r2
+        cmp r0,#0
+        beq 1f
+        {fallthrough}
+        b 2f
+    1:  {taken}
+    2:  movt r3,#0x801
+        bx r3
+    """)
+    mask, target = 0x1fffbf00, 0x0801bf00
+    image = Image(data)
+    refs = isa.iter_address_references(image, image.base, image.base + len(data), {mask, target})
+    expected = {mask, target} if keep else {mask}
+    assert sorted(refs) == sorted((image.base, value) for value in expected)
 
 
 def test_thumb_blx_calls_arm_and_stays_fixed(tmp_path):

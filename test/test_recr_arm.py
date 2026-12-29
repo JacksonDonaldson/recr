@@ -25,7 +25,7 @@ from recompiler.target import arm_target, executable_target
 from test.e2e.run_e2e import verify_retained_tail
 from test.isa.test_arm_profiles import _assemble
 from test.test_recr import _apply_patchstream
-from test.test_recr_cortex_m3 import _FIRMWARE, _run, _wrap, arm_firmware
+from test.test_recr_cortex_m3 import _FIRMWARE, _run, _wrap, arm_firmware, build
 
 
 PROFILES = ("cortex_m4", "cortex_m7", "cortex_m33", "armv7a", "armv7a_thumb")
@@ -119,6 +119,52 @@ def test_arm_hook_and_pointers(tmp_path, isa, raw_input):
     freed = {r["address"] for r in yaml.safe_load(receipt.read_text())["freed"]}
     assert freed == {records[name]["start_address"] for name in ("spare", "helper")}
     assert _run(output) == 16
+
+
+@pytest.mark.parametrize("transfer", ["blx r3", "adr lr, done; bx r3"])
+@pytest.mark.parametrize("thumb", [False, True])
+def test_codezip_preserves_a32_mov_movt_target(tmp_path: Path, transfer: str, thumb: bool) -> None:
+    base = 0x08000000
+    live, unused = base + 0x80, base + 0x88
+    elf = build(tmp_path, f"""
+        .syntax unified
+        .arm
+        .text
+        .global _start
+    _start:
+        mov r3,#{0x80 | thumb}
+        movt r3,#0x800
+        {transfer}
+    done:
+        mov r7,#1
+        svc #0
+        .org 0x80
+        {".thumb" if thumb else ".arm"}
+        mov r0,#27
+        bx lr
+        .org 0x88
+        .arm
+        mov r0,#28
+        bx lr
+    """, "cortex-a9", state="arm", base=base)
+    # The caller is absent from the export. No relocation or literal names live.
+    metadata, output, receipt = (tmp_path / name for name in ("functions.yaml", "out", "receipt.yaml"))
+    metadata.write_text(yaml.safe_dump({"isa": "armv7a", "functions": {
+        "live": dict(start_address=live, length=6 if thumb else 8, file_offset=-1),
+        "unused": dict(start_address=unused, length=8, file_offset=-1),
+    }}))
+    original = Binary(elf)
+    assert original.read(base, 8) == bytes([0x80 | thumb]) + bytes.fromhex("30a0e3 003840e3")
+    assert _run(elf) == 27
+    assert codezip.main([str(elf), str(metadata), "-o", str(output), "-r", str(receipt)]) == 0
+    assert _run(output) == 27
+    assert yaml.safe_load(receipt.read_text()) == {
+        "freed": [{"address": unused, "length": 8, "permissions": "rx"}],
+    }
+    expected = bytearray(elf.read_bytes())
+    offset = original.virtual_to_file(unused)
+    expected[offset:offset + 8] = b"\xff" * 8
+    assert output.read_bytes() == expected
 
 
 @pytest.mark.parametrize("isa", PROFILES)
@@ -626,8 +672,6 @@ def test_mixed_outline_groups_and_references(tmp_path, monkeypatch, capsys):
         return build_index(functions, isa, cache)
 
     monkeypatch.setattr(outliner, "_build_instruction_index", check_group)
-    from test.test_recr_cortex_m3 import build
-
     # The Thumb entry calls ARM functions and an ARM driver. Only that
     # driver calls the other Thumb functions. Each set shares an ALU body.
     names = [f"{mode}{n}" for mode in ("arm", "thumb") for n in range(3)]

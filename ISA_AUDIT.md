@@ -198,9 +198,11 @@ This sequence calls `0x08000080`. The live eight-byte function returns 27.
 Codezip freed it alongside the unused function at `0x08000088`, producing
 SIGILL on the call.
 
-**Correction.** Include low halves supplied by immediate moves in A32
-address recovery. Verify that the live function survives while the unused
-neighbor remains reclaimable.
+**Fixed.** The [A32 scanner](isa/armv7a.py) now considers immediate MOV
+and MVN values as possible low halves for MOVT. The
+[execution test](test/test_recr_arm.py) checks BLX and BX with ARM and
+Thumb destinations. Each compacted image still returns 27 and only the
+eight bytes at `0x08000088` are reclaimed.
 
 ### 8. Raw RIP-relative references
 
