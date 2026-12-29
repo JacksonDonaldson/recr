@@ -137,6 +137,10 @@ install_local_tools() {
     install_ghidra
     configure_riscv
     configure_powerpc
+    write_test_env
+}
+
+write_test_env() {
     local jdk=/usr/lib/jvm/java-25-openjdk
     if [[ $ID != fedora ]]; then jdk+=-amd64; fi
     {
@@ -145,6 +149,23 @@ install_local_tools() {
         printf 'export PATH="$JAVA_HOME/bin:$PATH"\n'
         printf 'export RISCV64_CC=%q RISCV64_SYSROOT=%q\n' "$RISCV64_CC" "$RISCV64_SYSROOT"
         printf 'export PPC64_ELFV1_CC=%q\n' "$PPC64_ELFV1_CC"
+        # Editable wheels can omit the shell data files. Use the checkout
+        # directly so regenerated scripts are available on the next activation.
+        cat <<'EOF'
+if [[ $- == *i* ]]; then
+    if [[ -n ${BASH_VERSION:-} ]]; then
+        source "$VIRTUAL_ENV/../completions/recr.bash"
+        source "$VIRTUAL_ENV/../completions/codezip.bash"
+    elif [[ -n ${ZSH_VERSION:-} ]]; then
+        fpath=("$VIRTUAL_ENV/../completions" "${fpath[@]}")
+        if (( $+functions[compdef] )); then
+            autoload -Uz _recr _codezip
+            compdef _recr recr
+            compdef _codezip codezip
+        fi
+    fi
+fi
+EOF
     } > .venv/test-env
 }
 
@@ -165,7 +186,7 @@ check_setup() {
         die "Expected JDK 25 in $JAVA_HOME"
     nasm_supported || die "NASM 2.16.02 or newer is required"
     python -m pip check
-    python -c 'import capstone, elftools, pytest, tree_sitter, tree_sitter_c, unicorn, yaml'
+    python -c 'import capstone, elftools, pytest, shtab, tree_sitter, tree_sitter_c, unicorn, yaml'
     printf 'Zig '
     zig version
     echo 'Checking native ELF, i386, RV32, Cortex-M3 and PowerPC toolchains'

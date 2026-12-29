@@ -2248,13 +2248,18 @@ def _check_project_output(project: Path, path: Path) -> None:
             raise ValueError(f"recr output must be separate from the Ghidra project. Received {path}")
 
 
-def _extract_gbf(argv: list[str]) -> int:
+def _extract_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="recr", description="Copy the latest saved Ghidra program database.")
     parser.add_argument("--extract-gbf", action="store_true", required=True)
     parser.add_argument("selector", metavar="PROGRAM@PROJECT.gpr")
     output = parser.add_mutually_exclusive_group(required=True)
     output.add_argument("destination", type=Path, nargs="?", metavar="OUTPUT.gbf")
     output.add_argument("-o", "--output", type=Path, metavar="OUTPUT.gbf")
+    return parser
+
+
+def _extract_gbf(argv: list[str]) -> int:
+    parser = _extract_parser()
     args = parser.parse_args(argv)
     destination = args.output or args.destination
     try:
@@ -2288,15 +2293,7 @@ def _is_export(path: Path, *, raw: bool) -> bool:
     return project.with_suffix(".gpr").is_file() or (project / "idata" / "~index.dat").is_file()
 
 
-def main(argv: list[str] | None = None) -> int:
-    argv = list(sys.argv[1:] if argv is None else argv)
-    original_argv = argv.copy()
-    flags: list[str] = []
-    if "--" in argv:
-        index = argv.index("--")
-        argv, flags = argv[:index], argv[index + 1:]
-    if "--extract-gbf" in argv:
-        return _extract_gbf(original_argv)
+def build_arg_parser(argv: Sequence[str] = ()) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="recr", description="Place .re.c hooks and .re.s assembly patches or helpers in a binary.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -2367,6 +2364,19 @@ def main(argv: list[str] | None = None) -> int:
         help="skip compaction and use only the raw manifest's 'freed' ranges",
     )
     parser.add_argument("-v", "--verbose", action="store_true")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    original_argv = argv.copy()
+    flags: list[str] = []
+    if "--" in argv:
+        index = argv.index("--")
+        argv, flags = argv[:index], argv[index + 1:]
+    if "--extract-gbf" in argv:
+        return _extract_gbf(original_argv)
+    parser = build_arg_parser(argv)
     args, interspersed = parser.parse_known_intermixed_args(argv)
     if args.template and not hasattr(args, "symbols"):
         parser.error("spell out --template to generate a header")

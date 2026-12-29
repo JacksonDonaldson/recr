@@ -1,0 +1,55 @@
+_@prog@_complete() {
+    local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]} word line ext i
+    COMPREPLY=()
+    for word in "${COMP_WORDS[@]:1:COMP_CWORD-1}"; do
+        if [[ $word == -- ]]; then
+            compopt -o default 2>/dev/null || :
+            return 0
+        fi
+    done
+    # Readline normally splits -Werror=name at the equals sign.
+    if [[ $cur == = && $prev == -W?(no-)error ]] ||
+       [[ $prev == = && ${COMP_WORDS[COMP_CWORD-2]} == -W?(no-)error ]]; then
+        for word in "${_shtab_@prog@__W_choices[@]}"; do
+            [[ $word == error="${cur#=}"* ]] && COMPREPLY+=("${word#error=}")
+        done
+    elif [[ $cur == -W* ]]; then
+        mapfile -t COMPREPLY < <(compgen -W "${_shtab_@prog@__W_choices[*]}" -P -W -- "${cur#-W}")
+    elif [[ @prog@ == recr && ( $cur == *@* || $prev == @ ) ]]; then
+        # Readline replaces the @ too. Quote just the path so it remains
+        # possible to descend into a directory with another press of Tab.
+        local prefix=@
+        if [[ $prev != @ ]]; then prefix="${cur%%@*}@"; fi
+        while IFS= read -r word; do
+            printf -v word %q "$word"
+            COMPREPLY+=("$prefix$word")
+        done < <(compgen -f -X '!*.gpr' -- "${cur#*@}"; compgen -d -S / -- "${cur#*@}")
+        if (( ${#COMPREPLY[@]} == 1 )) && [[ ${COMPREPLY[0]} == */ ]]; then
+            compopt -o nospace 2>/dev/null || :
+        fi
+    else
+        # Reassemble completed NAME=ADDRESS and PROGRAM@PROJECT words and
+        # omit attached warnings so shtab counts only real positionals.
+        local -a words=()
+        for ((i=0; i<COMP_CWORD; i++)); do
+            word=${COMP_WORDS[i]}
+            while (( i+1 < COMP_CWORD )) && [[ ${COMP_WORDS[i+1]} == [=@] ]]; do
+                word+=${COMP_WORDS[++i]}
+                if (( i+1 < COMP_CWORD )); then word+=${COMP_WORDS[++i]}; fi
+            done
+            case $word in
+                -W?*) continue ;;
+                --*=) words+=("${word%=}") ;;
+                --*=*) words+=("${word%%=*}" "${word#*=}") ;;
+                *) words+=("$word") ;;
+            esac
+        done
+        if [[ $cur == = && $prev == --* ]]; then cur=; fi
+        local COMP_CWORD=${#words[@]}
+        local -a COMP_WORDS=("${words[@]}" "$cur")
+        _shtab_@prog@
+    fi
+    return 0
+}
+
+complete -o bashdefault -F _@prog@_complete @prog@

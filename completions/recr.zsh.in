@@ -1,0 +1,9 @@
+# Handle the compiler's arguments and the path part of PROGRAM@PROJECT.gpr.
+if (( ${words[1,CURRENT-1][(I)--]} )); then
+  _files
+  return
+fi
+if compset -P '*@'; then
+  _files -g '*.gpr'
+  return
+fi

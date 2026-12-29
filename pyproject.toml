@@ -19,7 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8.0", "unicorn>=2,<3", "ziglang==0.17.1"]
+test = ["pytest>=8.0", "unicorn>=2,<3", "ziglang==0.17.1", "shtab==1.14.2"]
 
 [project.scripts]
 codezip = "codezip:main"
@@ -45,3 +45,8 @@ recompiler = ["faq.md", "assembly_patches.md"]
 "isa.x86_64" = ["ghidra/*.sla"]
 gpu = ["kernels.cu"]
 "gpu.vulkan" = ["*.spv", "*.slang"]
+
+[tool.setuptools.data-files]
+"share/bash-completion/completions" = ["completions/recr.bash", "completions/codezip.bash"]
+"share/zsh/site-functions" = ["completions/_recr", "completions/_codezip"]
+"share/fish/vendor_completions.d" = ["completions/recr.fish", "completions/codezip.fish"]

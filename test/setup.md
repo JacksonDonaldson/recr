@@ -38,11 +38,46 @@ The check runs `wine --version` and `podman unshare true`. Running Windows
 executables and starting containers remain part of the end-to-end and smoke
 tests, respectively.
 
+## Shell completion
+
+A regular install (`python -m pip install .`) places completion scripts under
+the same prefix as the two commands. Try typing `recr --ins` and pressing
+Tab. The shell can complete options, ISA names, warning flags, paths and
+`recr --docs` selectors without starting Python or opening an analysis database.
+For a live Ghidra project, type the program name and `@` before completing
+the path to its `.gpr` file.
+
+| Shell | Automatic discovery |
+| --- | --- |
+| Bash | With [bash-completion](https://github.com/scop/bash-completion#faq) loaded, version 2.12 or newer finds `share/bash-completion/completions` under the command's prefix, including an activated virtual environment. |
+| Zsh | [compinit](https://zsh.sourceforge.io/Doc/Release/Completion-System.html#Use-of-compinit) searches `fpath` for `_recr` and `_codezip`. For a virtual environment, put `fpath=("$VIRTUAL_ENV/share/zsh/site-functions" $fpath)` before `compinit`. |
+| Fish | [Fish](https://fishshell.com/docs/current/completions.html#where-to-put-completions) searches `fish_complete_path`. For a virtual environment, use `set -p fish_complete_path "$VIRTUAL_ENV/share/fish/vendor_completions.d"`. |
+
+Editable installs (`python -m pip install -e .`) can omit these files.
+After `./install.sh`, `source .venv/test-env` registers both commands in
+interactive Bash and Zsh sessions. For a standalone editable install, use
+the checkout's `completions` directory directly. In Bash, source
+`completions/recr.bash` and `completions/codezip.bash`. In Zsh, prepend
+`"$PWD/completions"` to `fpath` before `compinit`. In Fish, run
+`set -p fish_complete_path "$PWD/completions"` from the checkout.
+
+After changing CLI arguments, warnings, ISA names or guide pages, regenerate
+the scripts with the test extra installed and commit the updated files.
+
+```sh
+source .venv/test-env
+python -m completions.generate
+python -m pytest -q test/test_completions.py
+```
+
+The tests compare all six scripts with fresh output and exercise completion
+in the available shells. The Zsh and Fish checks require those shells on PATH.
+
 ## Dependencies by workload
 
 | Workload | Required tools |
 | --- | --- |
-| Python tests and CLIs | Python 3.10+, venv, pip, setuptools 77+ for the editable build, Capstone 6.0.0a11, pyelftools, PyYAML, tree-sitter, tree-sitter-c and pytest. The test extra also installs Unicorn 2 and Zig 0.17.1 from the ziglang wheel. See [pyproject.toml](../pyproject.toml) for version constraints. |
+| Python tests and CLIs | Python 3.10+, venv, pip, setuptools 77+ for the editable build, Capstone 6.0.0a11, pyelftools, PyYAML, tree-sitter, tree-sitter-c and pytest. The test extra also installs shtab, Unicorn 2 and Zig 0.17.1 from the ziglang wheel. See [pyproject.toml](../pyproject.toml) for version constraints. |
 | Native ELF and raw tests | GNU Make, GCC, glibc headers, GNU binutils including ELF32 support, and NASM 2.16.02 or newer. The x86-32 fixtures compile with `-m32`. The loader tests need GNU ld and glibc with RELR support. |
 | Headless exports | [Ghidra 12.2](https://github.com/NationalSecurityAgency/ghidra/releases/tag/Ghidra_12.2_build) and a full JDK 25, including `javac`. |
 | RV32 and RV64 | RISC-V GNU binutils (`binutils-riscv64-linux-gnu`) for both XLENs, cross GCC, an RV64 glibc sysroot with development files and loader, and Zig for the static RV32 musl workload. |

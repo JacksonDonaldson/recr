@@ -1,0 +1,12 @@
+function _recr_projects
+    set -l parts (string split -m 1 @ -- (commandline -ct))
+    for path in (__fish_complete_path "$parts[2]" | string split -f1 \t)
+        if string match -q -- '*.gpr' "$path"; or string match -q -- '*/' "$path"
+            echo "$parts[1]@$path"
+        end
+    end
+end
+
+complete -c recr -n 'contains -- -- (commandline -opc)' -F
+complete -c recr -n 'not contains -- -- (commandline -opc); and string match -q -- "*@*" (commandline -ct)' -a '(_recr_projects)'
+complete -c recr -n 'not contains -- -- (commandline -opc); and contains -- --docs (commandline -opc)' -a '@pages@'

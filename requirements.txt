@@ -6,3 +6,4 @@ tree-sitter-c>=0.24.2,<0.25
 pytest>=8.0
 unicorn>=2,<3
 ziglang==0.17.1
+shtab==1.14.2

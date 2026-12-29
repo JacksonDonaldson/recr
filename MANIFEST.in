@@ -1,0 +1,1 @@
+include completions/generate.py completions/*.in install.sh

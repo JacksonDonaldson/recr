@@ -86,9 +86,13 @@ addresses; the active `Binary` implementation maps them to file offsets.
 Install from the repository with Python 3.10 or newer.
 
 ```sh
-python -m pip install -e .
+python -m pip install .
 codezip ./a.out ./functions.xml -o ./a.out.codezip
 ```
+
+The wheel includes Bash, Zsh and Fish completions for both `codezip` and
+`recr`. See [shell completion](test/setup.md#shell-completion) for shell
+discovery and editable installs (`python -m pip install -e .`).
 
 Add `-v` or `--verbose` to log pipeline progress and pretty-print every
 uplifted function. The command writes the modified binary to `-o` (default:
