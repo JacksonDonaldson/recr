@@ -10,8 +10,8 @@ import shlex
 
 from ir import Function
 from parsers.ghidra_db import SavedProgram
+from recompiler.c_types import CType
 from recompiler.database_types import DatabaseTypes
-from recompiler.ghidra_types import CType
 from recompiler.target import Target
 
 
@@ -86,6 +86,8 @@ def _locations(
 
     gp = fp = 0
     for i, (_, arg) in enumerate(args):
+        if arg.record is not None:
+            return  # Aggregate register classification depends on the members.
         name = None if arg.is_pointer else arg.scalar
         if name in ("long double", "__float128", "__int128", "unsigned __int128", "_Float16"):
             return
@@ -153,6 +155,9 @@ class ParameterStorage:
         args = self.types.arguments(key)
         if not args:
             return
+        result = self.types.data(self.saved.functions[key]["Return DataType ID"])
+        if result and result.record is not None:
+            return  # Hidden return storage may shift every explicit parameter.
         target = self.types.scalars.target
         options = [*shlex.split(compiler), *target.compiler_flags, *flags]
         variadic = bool(self.saved.functions[key]["Flags"] & 1)

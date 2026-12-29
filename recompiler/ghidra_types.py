@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import replace
+from functools import partial
 import re
 import xml.etree.ElementTree as ET
 
 from recompiler.c_scalars import QUALIFIERS, canonical_scalar
+from recompiler.c_types import CType, IDENTIFIER, Layout
+from recompiler.structures import Member, Structure, Structures
 from recompiler.target import Target
 
 
-IDENTIFIER = re.compile(r"[A-Za-z_]\w*", re.ASCII)
 _TYPE_NAMES = {
     "bool": "_Bool", "byte": "unsigned char", "sbyte": "signed char",
     "uchar": "unsigned char", "ushort": "unsigned short", "uint": "unsigned int",
@@ -30,89 +32,57 @@ _UNDEFINED_TYPES = {
 }
 
 
-@dataclass(frozen=True)
-class CType:
-    pattern: str
-    tags: frozenset[str] = frozenset()
-    assumptions: frozenset[tuple[str, str]] = frozenset()
-    definitions: frozenset[str] = frozenset()
-    postfix: bool = False
-    scalar: str | None = None
-    function_base: bool = False
-    # The base type comes first, followed by one entry per pointer level.
-    qualifiers: tuple[frozenset[str], ...] = (frozenset(),)
-
-    @classmethod
-    def from_scalar(cls, name: str, *qualifiers: str) -> CType:
-        return cls(f"{name} {{}}", scalar=name, qualifiers=(frozenset(qualifiers),))
-
-    @property
-    def pointer_depth(self) -> int:
-        return len(self.qualifiers) - 1
-
-    @property
-    def is_pointer(self) -> bool:
-        return self.pointer_depth > 0
-
-    @property
-    def is_void(self) -> bool:
-        return self.scalar == "void" and not self.is_pointer
-
-    def render(self, declarator: str = "") -> str:
-        # Merge all qualifiers on this level before embedding it in another declarator.
-        text = " ".join(sorted(self.qualifiers[-1]))
-        if text and self.is_pointer:
-            declarator = f"{text} {declarator}".rstrip()
-        elif text:
-            return (text + " " + self.pattern.format(declarator)).strip()
-        return self.pattern.format(declarator).strip()
-
-    def pointer(self) -> CType:
-        declarator = "(* {})" if self.postfix else "* {}"
-        return replace(
-            self, pattern=self.render(declarator), postfix=False, qualifiers=self.qualifiers + (frozenset(),),
-        )
-
-    def array(self, bounds: str) -> CType:
-        # Bind the new bounds to the name, inside any existing pointer parentheses.
-        return replace(self, pattern=self.pattern.format("{}" + bounds), postfix=True)
-
-    def qualified(self, *words: str) -> CType | None:
-        qualifiers = frozenset("restrict" if word.startswith("__restrict") else word for word in words)
-        if "restrict" in qualifiers and (not self.is_pointer or (self.function_base and self.pointer_depth == 1)):
-            return None
-        return replace(self, qualifiers=(*self.qualifiers[:-1], self.qualifiers[-1] | qualifiers))
-
-    def function(self, arguments: list[CType], *, pointer: bool = False) -> CType:
-        args = ", ".join(argument.render() for argument in arguments) or "void"
-        tags = self.tags.union(*(argument.tags for argument in arguments))
-        assumptions = self.assumptions.union(*(argument.assumptions for argument in arguments))
-        definitions = self.definitions.union(*(argument.definitions for argument in arguments))
-        function = CType(
-            self.render(f"{{}}({args})"), tags, assumptions=assumptions, definitions=definitions,
-            postfix=True, function_base=True,
-        )
-        return function.pointer() if pointer else function
-
-
 class GhidraTypes:
     def __init__(self, program: ET.Element | None, target: Target) -> None:
         self.target = target
+        self.structures = Structures(target)
         self.nodes: dict[str, list[ET.Element]] = defaultdict(list)
         if program is None:
             return
         for node in program.findall("DATATYPES/*"):
             if node.tag in ("TYPE_DEF", "STRUCTURE", "UNION", "FUNCTION_DEF", "ENUM"):
                 self.nodes[node.get("NAME", "")].append(node)
+            if node.tag in ("STRUCTURE", "UNION", "FUNCTION_DEF"):
+                name = _CONFLICT_SUFFIX.sub("", node.get("NAME", ""))
+                load = None
+                if node.tag == "STRUCTURE" and not (name == "dd" and node.get("NAMESPACE") == "/DWARF/fmal.c"):
+                    load = partial(self._structure, node)
+                self.structures.register(name, load)
+
+    def _structure(self, node: ET.Element) -> Structure | None:
+        if node.get("VARIABLE_LENGTH", "n") != "n":
+            return None
+        members = []
+        try:
+            size = int(node.get("SIZE", ""), 16)
+            for member in node.findall("MEMBER"):
+                name = member.get("NAME", "")
+                offset = int(member.get("OFFSET", ""), 16)
+                width = int(member.get("SIZE", ""), 16)
+                text = member.get("DATATYPE", "")
+                datatype = None
+                if name or text != "undefined" or width != 1:
+                    datatype = self.resolve(text, member.get("DATATYPE_NAMESPACE"))
+                    if datatype is None:
+                        return None
+                members.append(Member(name, offset, width, datatype))
+        except ValueError:
+            return None
+        return Structure(size, members)
 
     def resolve(
         self, text: str, namespace: str | None = None, *,
         indirect: bool = False, seen: frozenset[tuple[str, str | None, bool]] = frozenset(),
     ) -> CType | None:
         key = text, namespace, indirect
-        if key in seen:
+        if key in seen or len(seen) >= 64:
             return None
         seen = seen | {key}
+        if match := _ARRAY.fullmatch(text):
+            element = self.resolve(match[1], namespace, seen=seen)
+            if element is None or element.is_void:
+                return None
+            return element.array(match[2])
         base, *pointers = (part.split() for part in _C_POINTER.split(text))
         qualifiers = [word for word in base if word in QUALIFIERS]
         name = " ".join(word for word in base if word not in QUALIFIERS)
@@ -130,6 +100,14 @@ class GhidraTypes:
     def _base(
         self, name: str, namespace: str | None, indirect: bool, seen: frozenset[tuple[str, str | None, bool]],
     ) -> CType | None:
+        candidates = self.nodes.get(name, ())
+        exact = [node for node in candidates if node.get("NAMESPACE", "/") == namespace]
+        # A struct containing a float can have the same size as a scalar
+        # alias but use a different register class when passed by value.
+        if namespace not in (None, "", "/") and any(node.tag != "TYPE_DEF" for node in exact):
+            resolved = {self._node(node, indirect, seen) for node in exact}
+            return next(iter(resolved)) if len(resolved) == 1 else None
+
         # Ghidra can export names such as size_t both from DWARF and from an archive.
         # The compiler's own ABI types apply to these built-in C spellings.
         if scalar := canonical_scalar(name):
@@ -158,11 +136,11 @@ class GhidraTypes:
             if element is not None and not element.is_void:
                 return element.array(match[2])
             return None
-        if indirect and re.fullmatch(r"(?:struct|union) [A-Za-z_]\w*", name, re.ASCII):
+        if name.startswith("struct "):
+            return self.structures.resolve(name[7:], indirect, len(seen))
+        if indirect and re.fullmatch(r"union [A-Za-z_]\w*", name, re.ASCII):
             return CType(f"{name} {{}}", frozenset({name}))
 
-        candidates = self.nodes.get(name, ())
-        exact = [node for node in candidates if node.get("NAMESPACE", "/") == namespace]
         # An exact typedef like /types/uint16 can mean 16 bits even though
         # Ghidra's root uint16 means 16 bytes.
         explicit_typedef = namespace not in (None, "", "/") and any(node.tag == "TYPE_DEF" for node in exact)
@@ -239,7 +217,7 @@ class GhidraTypes:
                 "#define __C_specific_handler __recr_sdk_C_specific_handler\n"
                 "#include <excpt.h>\n#undef __C_specific_handler"
             )
-            return CType("enum _EXCEPTION_DISPOSITION {}", definitions=frozenset({header}))
+            return CType("enum _EXCEPTION_DISPOSITION {}", definitions=(header,))
         return None
 
     def _record(self, node: ET.Element, name: str) -> CType | None:
@@ -317,8 +295,10 @@ class GhidraTypes:
         name = _CONFLICT_SUFFIX.sub("", node.get("NAME", ""))
         if node.tag == "ENUM":
             return self._enum(node, name)
-        if node.tag == "STRUCTURE" and (record := self._record(node, name)) is not None:
-            return record
+        if node.tag == "STRUCTURE":
+            if record := self._record(node, name):
+                return record
+            return self.structures.resolve(name, indirect, len(seen))
         if node.tag == "UNION" and (record := self._mingw_format_union(node, name)) is not None:
             return record
         if not indirect:
@@ -366,7 +346,7 @@ def _record(
         f"#ifndef {macro}\n#define {macro}\n{tag} {{ {fields} }};\n"
         f'_Static_assert({assertion}, "ABI layout of {tag}");\n#endif'
     )
-    return CType(f"{tag} {{}}", definitions=frozenset({definition}))
+    return CType(f"{tag} {{}}", definitions=(definition,), record=Layout(size, alignment))
 
 
 def _pair(

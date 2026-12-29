@@ -137,6 +137,35 @@ def _shadowed(stderr: str, header: Path, names: set[str], protected: set[str]) -
     return found
 
 
+def _manual_structs(stderr: str, header: Path, declarations: dict[str, str]) -> set[str]:
+    """Allow an extension or included header to supply a pointer's full definition."""
+    if "redefinition of" not in stderr:
+        return set()
+    pending = None
+    found = set()
+    for line in stderr.splitlines():
+        diagnostic = _DIAGNOSTIC.match(line)
+        if diagnostic is None:
+            continue
+        if diagnostic["kind"] == "error":
+            pending = re.match(
+                r"redefinition of (?:struct or union )?['‘](?:struct )?(\w+)['’]", diagnostic["message"],
+            )
+        elif pending and diagnostic["kind"] == "note" and diagnostic["file"] == str(header):
+            found.add(pending[1])
+            pending = None
+
+    # Keep compiler-checked definitions for every argument or result passed
+    # by value. In generated declarations, the extern always comes last.
+    for name, declaration in declarations.items():
+        if not found:
+            break
+        prototype = declaration.rsplit("\n", 1)[-1]
+        if f"{name}(" in prototype:
+            found.difference_update(re.findall(r"\bstruct (\w+)\b(?!\s*\*)", prototype))
+    return {f"__RECR_DEFINED_struct_{name}" for name in found}
+
+
 _LINK_OPTIONS_WITH_VALUE = {"-l", "-L", "-Xlinker", "-T", "-u"}
 _PREPROCESS_OPTIONS_WITH_VALUE = {
     "-I", "-D", "-U", "-include", "-include-pch", "-imacros", "-isystem", "-iquote",
@@ -210,10 +239,27 @@ def _optional_import(declaration: str) -> str:
 
 def import_header(declarations: dict[str, str]) -> str:
     """Render the same import declarations for standalone and compiler headers."""
-    return (
-        "#include <stddef.h>\n#include <stdint.h>\ntypedef __PTRDIFF_TYPE__ ssize_t;\n"
-        + "\n".join(_optional_import(declaration) for declaration in declarations.values()) + "\n"
-    )
+    seen = set()
+
+    def unique(match: re.Match[str]) -> str:
+        block = match[0]
+        if block in seen:
+            return ""
+        seen.add(block)
+        return block
+
+    lines = ["#include <stddef.h>", "#include <stdint.h>", "typedef __PTRDIFF_TYPE__ ssize_t;"]
+    for declaration in declarations.values():
+        # Each declaration must stand alone for inspection and template filters.
+        # Only unconditional definitions are available to all later imports.
+        text = _optional_import(declaration)
+        if text == declaration and "#ifndef __RECR_DEFINED_struct_" in text:
+            text = re.sub(
+                r"^struct \w+;\n|^#ifndef __RECR_DEFINED_struct_\w+\n.*?^#endif\n",
+                unique, text, flags=re.MULTILINE | re.DOTALL,
+            )
+        lines.append(text)
+    return "\n".join(lines) + "\n"
 
 
 def _driver(compiler: str, target: Target) -> list[str]:
@@ -320,9 +366,11 @@ def compile_rec(
         f"{declarations[name]}\nextern __typeof__({name}) {HOOK_PREFIX}{name};"
         for name in hooks if name in declarations
     )
+    manual = set()
     while True:
         header.write_text(
-            import_header(imported)
+            "".join(f"#define {macro}\n" for macro in sorted(manual))
+            + import_header(imported)
             + _STRICT_PROTOTYPES
             + hook_declarations + "\n#pragma GCC diagnostic pop\n",
             encoding="utf-8",
@@ -335,6 +383,9 @@ def compile_rec(
         rewritten = _prepare_hooks(rewritten, set(hooks) - declarations.keys(), visibility, arm_states or {})
         translation_unit.write_text(rewritten, encoding="utf-8")
         result = _run_compiler(command, target)
+        if result.returncode and (extra := _manual_structs(result.stderr, header, declarations) - manual):
+            manual.update(extra)
+            continue
         overridden = _shadowed(result.stderr, header, set(imported), protected) if result.returncode else set()
         if not overridden:
             result.stderr = source_diagnostics(

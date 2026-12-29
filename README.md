@@ -307,8 +307,25 @@ such as `-Wall` and `-Werror` to the compiler. A recr-level `-Werror` also
 makes linker warnings fatal. Pass compiler-only flags, object files, and
 static libraries after `--`. Calls can use
 shared-library functions through their existing PLT entries. Recr resolves
-Ghidra typedef chains and uses forward declarations for pointers to named
-structures and unions. Callback pointers use an incomplete C `struct` tag
+Ghidra typedef chains and generates C definitions for named structs from
+XML, GBF snapshots and saved projects. To see the types used by a function,
+generate a header with `recr --template ./program program.gbf get_health -o api.h`.
+Recr supplies the same definitions automatically in a hook. For example,
+if Ghidra records a `Player` with an integer field named `health`, you can write
+
+```c
+int @get_health(const struct Player *player) {
+    return player->health;
+}
+```
+
+Recr checks member widths, offsets, total size and alignment. Naturally
+laid out structs can be passed and returned by value. Packed structs and
+structs needing explicit padding arrays support field access through
+pointers or imported data. Incomplete or unsupported structs stay opaque
+behind pointers. See `recr --docs structs` for details.
+
+Callback pointers use an incomplete C `struct` tag
 named after the exported function datatype. Cast them to the callback's
 C type before calling them. Ghidra `string` data is declared as C `char[]`.
 On position-independent ELF inputs, extension references must remain valid at any

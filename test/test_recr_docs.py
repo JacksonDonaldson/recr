@@ -74,6 +74,7 @@ def test_page_lookup(words: list[str], capsys: pytest.CaptureFixture[str]) -> No
     ("pie", "ELF and PIE"),
     ("elf", "ELF and PIE"),
     ("imports", "Prototypes and imports"),
+    ("structs", "Prototypes and imports"),
     ("troubleshooting", "Troubleshooting"),
     ("tramp", "Space and trampolines"),
     ("quickstart", "Getting started"),

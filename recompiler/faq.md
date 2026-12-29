@@ -293,9 +293,8 @@ Generated declarations preserve qualifiers on the value and each pointer.
 When XML specifies a non-root datatype namespace,
 an exact typedef takes precedence over a Ghidra scalar name. For example,
 `/types/uint16` can alias `ushort` even though Ghidra's built-in `uint16`
-is 16 bytes wide. Compiler and Windows ABI types retain their usual meanings.
-Pointers to named structures or unions can use
-forward declarations. By-value aggregates require a supported layout.
+is 16 bytes wide. An exact struct record also takes precedence over a
+scalar alias. Compiler and Windows ABI typedefs retain their usual meanings.
 A Ghidra string datum is declared as a C char array. Callback pointers
 may use an incomplete struct tag named after the exported function data
 type. Cast to the correct function pointer type before calling.
@@ -309,6 +308,42 @@ For a variadic hook, read arguments with stdarg.h. To call the original,
 pass its arguments explicitly. A va_list works with a function that
 expects one. For RISC-V __thiscall, the export must place this in a0 as
 a pointer to a named structure. Make it the first C parameter.
+
+### Struct fields and layouts
+
+Use `recr --template ./program program.gbf get_health -o api.h` to see the
+declarations for a function. Recr generates the same struct definitions
+when compiling your hook, including structs reached through pointers,
+arrays, embedded structs and typedefs. Use the C tag shown in the header.
+For example, given a `Player` with an integer `health` field, a hook can use
+the field directly.
+
+```c
+int @get_health(const struct Player *p) {
+    return p->health;
+}
+```
+
+XML and saved programs supply the field names, types, offsets and sizes.
+Saved programs also supply alignment. For XML, recr infers natural alignment
+from the target ABI when the layout matches. The compiler checks the struct
+size, alignment and each member's width and offset with `_Static_assert`.
+Only natural layouts with supported members can be passed or returned
+by value. Recr can expose packed fields and explicit gaps in pointed-to
+structs and imported data using byte padding. Padding added as a C member
+can affect which registers carry a value.
+
+The saved-program parameter location check stops at the first by-value
+struct argument. It skips signatures returning a struct because hidden
+return storage can shift the arguments.
+
+If a struct has no members, conflicting tags, bit-fields, overlapping
+members or types that recr cannot translate, a pointer can still use a
+forward declaration. Supply your own definition for an opaque tag if
+you have verified the layout. Existing definitions for pointer-only
+parameters can also come from your hook or its headers. A recorded
+unsupported by-value signature stops the hook build. Pointers to unions
+normally use forward declarations.
 
 ## Space and trampolines
 
@@ -987,8 +1022,8 @@ signatures in bulk and supplying missing prototypes from a hook file.
 The reader supports local programs saved by Ghidra 11.0 through 12.2.
 It expects ordinary RAM addresses and checks table versions before use.
 Newer releases may work if they retain the same formats. Recr skips
-unsupported declarations, including custom parameter storage, by-value
-aggregates and unsupported calling conventions.
+declarations with custom parameter storage or a by-value layout or
+calling convention it cannot translate.
 Review the diagnostic and the references in Ghidra before changing a hook.
 
 For unsupported schemas, packed projects, server-only programs or missing

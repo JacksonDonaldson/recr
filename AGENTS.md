@@ -157,6 +157,11 @@ Run the listed end-to-end targets with `make -C test <target>`.
 - Ghidra hook declarations resolve typedef chains, target-specific scalars,
   Windows typedefs, Zig pointer spellings, pointers to arrays and opaque
   types, and known Zig and C aggregates whose layouts match the export.
+  XML and saved programs generate checked definitions of named structs
+  for templates, imports and hooks, including nested structs, arrays
+  and recursive pointers. Natural layouts support by-value calls and
+  returns. Explicit gaps and packed layouts support pointer and data
+  access. Unsupported layouts retain forward declarations for pointers.
   XML and saved programs normalize equivalent C scalar spellings and
   preserve qualifiers at each pointer level. Arrays of pointers to arrays
   retain both sets of bounds through typedefs. Parameter storage checks

@@ -17,6 +17,9 @@ from recompiler.x86 import PltHook
 
 
 class _Tables:
+    def has_table(self, name: str) -> bool:
+        return False
+
     def rows(self, table: str, versions: tuple[int, ...]) -> dict:
         return {
             "Calling Conventions": {2: {"Name": "__stdcall"}, 3: {"Name": "__fastcall"}},
@@ -234,3 +237,85 @@ def test_saved_plt_hooks() -> None:
     stub, = result.functions["stub"]
     assert (stub.name, stub.start_address, stub.length) == ("<EXTERNAL>::stub", 0x110, 10)
     assert result.hook_type_assumptions["stub", 0x110] == {("undefined4", "uint32_t")}
+
+
+class _StructTables(_Tables):
+    def __init__(self):
+        self.record = {
+            "Name": "Record", "Is Union": 0, "Length": 8, "Alignment": 4,
+            "Number Of Components": 2, "Pack": 0,
+        }
+        self.members = {
+            3: {"Parent": 40, "Offset": 4, "Data Type ID": 1, "Field Name": "value", "Component Size": 4, "Ordinal": 1},
+            9: {"Parent": 40, "Offset": 0, "Data Type ID": 3, "Field Name": "flag", "Component Size": 1, "Ordinal": 0},
+        }
+
+    def has_table(self, name):
+        return name == "Component Data Types"
+
+    def rows(self, table, versions):
+        if table == "Component Data Types":
+            assert versions == (0,)
+            return self.members
+        rows = super().rows(table, versions)
+        if table == "Composite Data Types":
+            rows[40] = self.record
+        return rows
+
+
+def _records(db: _StructTables, result: int = 40) -> DatabaseTypes:
+    functions = {7: {"Return DataType ID": result, "Flags": 0x30, "Calling Convention ID": 0}}
+    symbols = {1: {"Symbol Type": 6, "Namespace": 7, "Variable Offset": 0, "Datatype": 40}}
+    return DatabaseTypes(db, X86_64, symbols, functions)
+
+
+def test_saved_struct_components() -> None:
+    db = _StructTables()
+    types = _records(db)
+    assert types.function(7, "read").render("read") == "struct Record read(struct Record)"
+    definition, = types.data(13).definitions
+    assert "char flag;" in definition and "int value;" in definition
+    assert "offsetof(struct Record, value) == 4" in definition
+    assert "sizeof(((struct Record *)0)->value) == 4" in definition
+    db.record.update({"Pack": -1, "Alignment": 1, "Number Of Components": 5})
+    db.members[3]["Ordinal"] = 4
+    unpacked = _records(db)
+    assert unpacked.data(40).record.alignment == 1
+    assert unpacked.function(7, "read") is None
+    assert _records(db, result=1).function(7, "read") is None
+    assert "__recr_pad_1[3]" in unpacked.data(13).definitions[0]
+
+
+@pytest.mark.parametrize("update", [
+    {"Offset": 0}, {"Offset": 5}, {"Ordinal": 2}, {"Data Type ID": 40}, {"Data Type ID": 999},
+    {"Component Size": 2}, {"Parent": 41}, {"Field Name": "flag"}, {"Field Name": None},
+])
+def test_saved_struct_bad_component(update: dict) -> None:
+    db = _StructTables()
+    db.members[3].update(update)
+    types = _records(db)
+    assert types.data(40) is None
+    assert types.function(7, "read") is None
+    assert types.data(13).tags == {"struct Record"} and not types.data(13).definitions
+
+
+@pytest.mark.parametrize("update", [{"Number Of Components": 3}, {"Alignment": 3}, {"Length": 7}])
+def test_saved_struct_bad_record(update: dict) -> None:
+    db = _StructTables()
+    db.record.update(update)
+    types = _records(db)
+    assert types.function(7, "read") is None
+    assert not types.data(13).definitions
+
+
+def test_saved_aggregate_alignment() -> None:
+    db = _StructTables()
+    db.record["Alignment"] = 1
+    assert _records(db).function(7, "read") is None
+    db.record["Alignment"] = 4
+    types = _records(db)
+    assert types.function(7, "read").render("read") == "struct Record read(struct Record)"
+    db.record["Alignment"] = 1
+    returned = _records(db)
+    returned.parameters.clear()
+    assert returned.function(7, "read") is None

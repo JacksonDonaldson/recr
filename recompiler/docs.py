@@ -17,6 +17,7 @@ _ALIASES = {
     "Build plans": ("plan", "dry run"),
     "ARM workflow": ("raw arm", "mixed arm", "armv7a", "thumb"),
     "Template headers": ("template", "declarations"),
+    "Prototypes and imports": ("structs", "struct fields"),
     "Writing hooks": ("examples",),
     "Space and trampolines": ("placement", "compaction", "replacement"),
     "Troubleshooting": ("errors", "rejections"),

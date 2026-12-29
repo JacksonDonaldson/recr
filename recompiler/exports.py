@@ -24,7 +24,8 @@ from parsers.ghidra_db import SavedProgram
 from parsers.ghidra_xml import _address_ranges, _parse_hex, is_switch_case, read_xml_root
 from recompiler import aarch64, riscv, x86
 from recompiler.c_scalars import TYPE_KEYWORDS
-from recompiler.ghidra_types import CType, GhidraTypes, IDENTIFIER
+from recompiler.c_types import CType, IDENTIFIER
+from recompiler.ghidra_types import GhidraTypes
 from recompiler.source_owners import SourceOwners
 from recompiler.target import X86_64, X86_MACHINES, Target, executable_target
 
@@ -306,13 +307,13 @@ def _formal_type(
 
 def _declare(name: str, datatype: CType) -> str:
     forwards = "".join(f"{tag};\n" for tag in sorted(datatype.tags))
-    definitions = "".join(f"{definition}\n" for definition in sorted(datatype.definitions))
+    definitions = "".join(f"{definition}\n" for definition in datatype.definitions)
     return f"{forwards}{definitions}extern {datatype.render(name)};"
 
 
 def _riscv_receiver(
     function: ET.Element, target: Target, structures: dict[str, set[str]],
-) -> CType | None:
+) -> str | None:
     receivers = function.findall("REGISTER_VAR[@NAME='this']")
     if target.machine != "EM_RISCV" or len(receivers) != 1 or receivers[0].get("REGISTER") != "a0":
         return None
@@ -382,7 +383,7 @@ def _signature(
         if text or for_hook or result is None:
             return None
         returned = types.resolve(result.get("DATATYPE", ""), result.get("DATATYPE_NAMESPACE"))
-    if returned is None:
+    if returned is None or not returned.supported_value:
         return None
     # Auto-analysis can omit the indirect result of a compiler runtime helper.
     # A void prototype for a value-returning helper would shift its arguments.
@@ -427,8 +428,12 @@ def _signature(
         arguments[0] = CType.from_scalar("char", "const").pointer()
     if receiver is not None:
         # Ghidra omits the automatic receiver from TYPEINFO_CMT.
-        tag = f"struct {receiver}"
-        arguments.insert(0, CType(f"{tag} {{}}", frozenset({tag})).pointer())
+        record = types.structures.resolve(receiver, indirect=True)
+        if record is None:
+            return None
+        arguments.insert(0, record.pointer())
+    if any(not argument.supported_value for argument in arguments):
+        return None
     return returned.function(arguments)
 
 

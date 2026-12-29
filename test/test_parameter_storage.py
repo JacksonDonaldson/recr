@@ -15,7 +15,7 @@ from parsers.ghidra_project import locate_database
 from recompiler.database_types import DatabaseTypes
 from recompiler.parameter_storage import ParameterStorage
 from recompiler.target import AARCH64, CORTEX_M3, PPC32, PPC64, PPC64LE, X86_32, X86_64, Target, raw_target
-from test.test_database_types import _Tables
+from test.test_database_types import _StructTables
 from test.test_recr_project import project, sample_elf
 
 
@@ -25,12 +25,13 @@ _RV64 = raw_target("riscv64", {"march": "rv64gc", "abi": "lp64d"})
 _VARIABLE = 6 << 60
 
 
-class _StorageTables(_Tables):
+class _StorageTables(_StructTables):
     def __init__(self, storage: str | None):
+        super().__init__()
         self.storage = storage
 
     def has_table(self, name):
-        return name == "Variable Storage" and self.storage is not None
+        return super().has_table(name) or name == "Variable Storage" and self.storage is not None
 
     def rows(self, table, versions):
         if table == "Variable Storage":
@@ -45,6 +46,7 @@ class _StorageTables(_Tables):
 def _compare(
     target: Target, ids: list[int], storage: str | None, *, cc: str = "gcc", flags: tuple[str, ...] = (),
     address: int = _VARIABLE + 5, variadic: bool = False, language: str = "", builtin: str | None = None,
+    result: int = 1,
 ) -> list[str]:
     db = _StorageTables(storage)
     function = Function("ns::f", -1, 0x100, 8)
@@ -53,7 +55,7 @@ def _compare(
             "Address": address if i == len(ids) - 1 else _VARIABLE + 1}
         for i, type_id in reversed(list(enumerate(ids)))
     }
-    functions = {7: {"Return DataType ID": 1, "Flags": 0x38 | variadic, "Calling Convention ID": 0}}
+    functions = {7: {"Return DataType ID": result, "Flags": 0x38 | variadic, "Calling Convention ID": 0}}
     types = DatabaseTypes(db, target, symbols, functions)
     if builtin is not None:
         types.builtins[8] = {"Name": builtin}
@@ -63,6 +65,14 @@ def _compare(
         language=language,
     )
     return list(ParameterStorage(saved, types, 0x1000).mismatches(function, cc, list(flags)))
+
+
+def test_struct_storage_is_not_scalar() -> None:
+    stack = "Stack[0x8]:4"
+    assert not _compare(X86_64, [40, 1], stack)
+    assert not _compare(X86_64, [1], stack, result=40)
+    warning, = _compare(X86_64, [13, 1], stack, result=13)
+    assert "expects RSI" in warning
 
 
 @pytest.mark.parametrize("name", [
