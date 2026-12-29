@@ -57,9 +57,8 @@ from parsers.ghidra_project import locate_database, project_directory
 from parsers.yaml import EXTENSIONS as YAML_EXTENSIONS
 from recompiler import compaction_cache, pe as pe_link, powerpc
 from recompiler.arm_target import A_PROFILE, ArmMapping, application_mapping, context_mapping
-from recompiler.compiler import (
-    CompilerError, HOOK_PREFIX, compile_rec, discover_hooks, import_header, rewrite_hooks, source_prototypes,
-)
+from recompiler.c_source import HOOK_PREFIX, HookScan, scan_hooks, template_prototypes
+from recompiler.compiler import CompilerError, compile_unit, discover_unit, import_header, link_extension
 from recompiler.docs import documentation
 from recompiler.exports import IDENTIFIER, Exports, read_exports
 from recompiler.growth import Growth
@@ -1267,7 +1266,12 @@ def _read_source(path: Path) -> str:
 
 
 def _write_template(args: argparse.Namespace, exports: Exports, diagnostics: Diagnostics, raw: RawInput | None) -> None:
-    rewritten, hooks, _ = rewrite_hooks(_read_source(args.rec), template=True) if args.rec else ("", (), frozenset())
+    sources = []
+    hooks = {}
+    for path in args.sources:
+        rewritten, scan = scan_hooks(_read_source(path), template=True)
+        sources.append((path, rewritten))
+        hooks.update(dict.fromkeys(scan.names))
     # C declarations can depend on earlier imports, even when filters match in reverse order.
     available = dict.fromkeys(chain(exports.declarations, hooks))
     selected = set()
@@ -1316,7 +1320,7 @@ def _write_template(args: argparse.Namespace, exports: Exports, diagnostics: Dia
         _warn_type_assumptions(f"import {name!r}", assumptions, diagnostics)
         declarations[name] = declaration
     if missing:
-        declarations.update(source_prototypes(rewritten, missing))
+        declarations.update(template_prototypes(sources, missing))
     header = "#pragma once\n\n" + import_header(declarations)
     with TemporaryDirectory(prefix=".recr-", dir=args.output.parent) as directory:
         pending = Path(directory) / "imports.h"
@@ -1479,6 +1483,61 @@ def _inspect(args: argparse.Namespace, raw: RawInput | None, diagnostics: Diagno
     return report
 
 
+@dataclass(frozen=True)
+class _Unit:
+    path: Path
+    text: str
+    directory: Path
+    scan: HookScan
+
+
+def _merge_hooks(units: list[_Unit]) -> tuple[dict[str, Path], frozenset[str], dict[str, Path]]:
+    declared: dict[str, Path] = {}
+    defined: dict[str, Path] = {}
+    forced = set()
+    for unit in units:
+        for name in unit.scan.names:
+            if name in declared and (name in forced) != (name in unit.scan.forced):
+                raise ValueError(
+                    f"cannot mix @{name} and @@{name} in {declared[name]} and {unit.path}. "
+                    "Use the same marker for every declaration and definition"
+                )
+            declared.setdefault(name, unit.path)
+        forced.update(unit.scan.forced)
+        for name in unit.scan.definitions:
+            if name in defined:
+                marker = "@@" if name in forced else "@"
+                raise ValueError(f"multiple definitions of hook {marker}{name} in {defined[name]} and {unit.path}")
+            defined[name] = unit.path
+    return declared, frozenset(forced), defined
+
+
+def _manual_imports(
+    objects: list[Path], overrides: list[set[str]], imports: set[str], exports: Exports, target: Target,
+) -> set[str]:
+    """Suppress inferred-type warnings only for imports used with explicit declarations."""
+    if len(objects) == 1:
+        return overrides[0]
+    candidates = {
+        name for name in imports & set.union(*overrides) if exports.import_type_assumptions.get(name)
+    }
+    manual = set()
+    for obj, explicit in zip(objects, overrides, strict=True):
+        if not candidates:
+            break
+        # Linking loses the origin of each reference. Only inspect individual
+        # objects when a retained import has both a warning and an override.
+        try:
+            used = Object.read(obj, target).imports() & candidates
+        except (ELFError, ValueError):
+            # An unsupported section can have been discarded by the linker.
+            # Keep the warning when we cannot establish the source of a use.
+            return set()
+        manual.update(used & explicit)
+        candidates.difference_update(used - explicit)
+    return manual & candidates
+
+
 def _build(
     args: argparse.Namespace, flags: list[str], directory: Path, raw: RawInput | None,
     diagnostics: Diagnostics, plan: BuildPlan | None,
@@ -1497,8 +1556,15 @@ def _build(
     compiler = args.cc or (
         os.environ.get("RECR_CFG_CC", "clang --target=x86_64-w64-windows-gnu") if target.guard_cf else target.compiler
     )
-    source = _read_source(args.rec)
-    names, forced = discover_hooks(args.rec.resolve(), source, flags, compiler, directory, target)
+    units = []
+    for index, path in enumerate(args.sources):
+        work = directory / f"unit-{index}"
+        work.mkdir()
+        text = _read_source(path)
+        scan = discover_unit(path.resolve(), text, flags, compiler, work, target)
+        units.append(_Unit(path, text, work, scan))
+    declared, forced, defined = _merge_hooks(units)
+    names = tuple(declared)
     hook_entries = dict(args.hook_entry)
     if len(hook_entries) != len(args.hook_entry):
         raise ValueError("--hook-entry must specify each hook name only once")
@@ -1588,19 +1654,24 @@ def _build(
         guard = image.guard_cf
         if guard.dispatch:
             exports.addresses["__guard_dispatch_icall_fptr"] = {guard.dispatch}
-    shadowed_imports: set[str] = set()
     # Let discovery catch a trailing option with no value before adding linker flags.
     if diagnostics.warnings_as_errors:
         flags = [*flags, "-Wl,--fatal-warnings"]
-    compiled = compile_rec(
-        args.rec.resolve(), source, names, declarations, flags, compiler, directory, target, forced=forced,
-        shadowed_imports=shadowed_imports,
-        arm_states={name: current.isa for name, current in hook_targets.items()} if mixed else None,
-    )
+    arm_states = {name: current.isa for name, current in hook_targets.items()} if mixed else None
+    objects = []
+    overrides = []
+    for unit in units:
+        shadowed: set[str] = set()
+        objects.append(compile_unit(
+            unit.path.resolve(), unit.text, names, declarations, flags, compiler, unit.directory, target,
+            forced=forced, shadowed_imports=shadowed, arm_states=arm_states, expected=unit.scan,
+        ))
+        overrides.append(shadowed)
+    compiled = link_extension(objects, args.sources, names, flags, compiler, directory, target)
     try:
         extension = Object.read(compiled, target)
     except (ELFError, OSError, ValueError) as exc:
-        raise ValueError(f"cannot load compiled extension for {args.rec}. {exc}") from exc
+        raise ValueError(f"cannot load compiled extension for {', '.join(map(str, args.sources))}. {exc}") from exc
     if plan is not None:
         plan.compiled(extension, target)
     errors = []
@@ -1608,9 +1679,11 @@ def _build(
         hook = extension.symbols.get(HOOK_PREFIX + name)
         if hook is None or not extension.sections[hook.section].flags & 4 or target.machine == "EM_ARM" and hook.thumb != hook_targets[name].thumb:
             marker = "@@" if name in forced else "@"
-            errors.append(f"{args.rec} must define a function body for hook {name!r} using {marker}{name}")
+            source = defined.get(name, declared[name])
+            errors.append(f"{source} must define a function body for hook {name!r} using {marker}{name}")
 
     import_names = extension.imports()
+    shadowed_imports = _manual_imports(objects, overrides, import_names, exports, target)
     original_aliases = _thunk_imports(exports, exported_entries, import_names)
     imports = {}
     for name in sorted(import_names):
@@ -1750,6 +1823,8 @@ def _build(
                 section=extension.sections[symbol.section].name, offset=symbol.offset,
                 destination_bounds=address_bounds(decoder.jump_displacement_range().destinations(hook.start), current.bits),
             ))
+            if len(units) > 1 and hook.name in defined:
+                plan.hooks[-1]["source"] = str(defined[hook.name])
         for hook in originals:
             current = hook_targets[hook.name]
             window = _trampoline_window(hook, lifters[current.isa].isa, current)
@@ -2066,7 +2141,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="recr", description="Place compiled .re.c hooks into free space in a binary.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="Header usage: recr --template INPUT [EXPORT] [hooks.re.c] [SYMBOL ...] [-o api.h]\n"
+        epilog="Header usage: recr --template INPUT [EXPORT] [hooks.re.c ...] [SYMBOL ...] [-o api.h]\n"
         "Inspect entries: recr --inspect INPUT [EXPORT] SYMBOL ... [--json]\n"
         "Save the latest database: recr --extract-gbf PROGRAM@PROJECT.gpr OUTPUT.gbf\n\n"
         + warning_help(RECR_WARNINGS) + "\n\nPass additional GCC flags, objects, and static archives after --.",
@@ -2099,7 +2174,8 @@ def main(argv: list[str] | None = None) -> int:
     if "--template" in argv or "--inspect" in argv:
         parser.add_argument("symbols", nargs="*", metavar="SYMBOL")
     else:
-        parser.add_argument("rec", type=Path, metavar="REC", help=".re.c source file")
+        parser.add_argument("sources", nargs="+", type=Path, metavar="REC",
+                            help="one or more .re.c sources, compiled separately and linked together")
     parser.add_argument("-o", "--output", type=Path)
     parser.add_argument(
         "-p", "--patchstream", type=Path, metavar="FILE",
@@ -2148,6 +2224,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"--template does not accept compiler arguments or unknown options: {' '.join(compiler_flags)}")
     is_raw = args.input.suffix.lower() in YAML_EXTENSIONS
     try:
+        if not (args.inspect or args.template) and args.re_file is not None and args.re_file.name.endswith(".re.c"):
+            # With multiple sources argparse fills the optional export slot first.
+            args.sources.insert(0, args.re_file)
+            args.re_file = None
         if args.inspect or args.template:
             if args.inspect and (
                 args.output or args.receipt or args.patchstream or args.yolopatchstream or args.hook_entry
@@ -2163,7 +2243,9 @@ def main(argv: list[str] | None = None) -> int:
                 if not args.symbols or any(symbol.endswith(".re.c") for symbol in args.symbols):
                     raise ValueError("--inspect requires one or more symbol names, globs or addresses. Omit hook source")
             else:
-                args.rec = Path(args.symbols.pop(0)) if args.symbols and args.symbols[0].endswith(".re.c") else None
+                args.sources = []
+                while args.symbols and args.symbols[0].endswith(".re.c"):
+                    args.sources.append(Path(args.symbols.pop(0)))
         if args.codezipless and args.backend:
             raise ValueError(f"--codezipless cannot be combined with --{args.backend}")
         if args.codezipless and not is_raw:
@@ -2232,15 +2314,15 @@ def main(argv: list[str] | None = None) -> int:
             print(report.render(args.json))
             return 0
         inputs = {path.resolve() for path in (args.input, args.binary, args.re_file)}
-        if args.rec is not None:
-            inputs.add(args.rec.resolve())
+        inputs.update(path.resolve() for path in args.sources)
         output = args.output.resolve()
         receipt = args.receipt.resolve() if args.receipt is not None else None
         if output in inputs:
             raise ValueError(f"recr output must use a separate path from the inputs. {args.output} resolves to an input file")
+        # Receipt writes follow hard links in place, unlike the staged outputs.
         if receipt in inputs | {output} or (
-            receipt is not None and receipt.exists() and args.saved and args.re_file.is_file()
-            and receipt.samefile(args.re_file)
+            receipt is not None and receipt.exists()
+            and any(path.is_file() and receipt.samefile(path) for path in inputs)
         ):
             raise ValueError(f"recr receipt must use a separate path from input and output files. {args.receipt} aliases one of them")
         destinations = inputs | {output, receipt}

@@ -1,0 +1,109 @@
+# How recr builds an extension
+
+[recr.py](../recr.py) coordinates import discovery, compilation, compaction,
+placement and output. See the [offline guide](faq.md) for command examples
+and the [support matrix](../SUPPORT.md) for architecture limits.
+
+## Inputs and reports
+
+Recr can read XML or a [saved Ghidra program](faq.md#saved-projects-and-databases)
+without launching Ghidra. For `PROGRAM@PROJECT.gpr`, it reads the index and
+journal and opens the latest numbered GBF. Recr accepts local saves from
+Ghidra 11.0 through 12.2 with a matching executable SHA-256. A standalone
+`.gbf` from `--extract-gbf` supplies the same metadata as that save.
+
+| Mode | What it checks |
+| --- | --- |
+| [`--inspect`](faq.md#inspect-symbols) | Reports symbols, address translations, prototypes and individual entry checks as a table or JSON. Accepts names, addresses and bounded globs. Skips compilation and placement. |
+| [`--template`](faq.md#template-headers) | Preserves import order with or without name or glob filters. Reports unmatched filters together. Any `.re.c` files before the filters can supply missing hook prototypes. |
+| [`--requirements`](faq.md#storage-requirements) | Compiles and measures sections and trampolines before placement. |
+| [`--plan`](faq.md#build-plans) | Also checks actual placement. |
+
+The last two modes report resolved hooks as JSON without writing build
+outputs. With raw manifests, inspection and template generation recognize
+optional metadata only when the export or project exists.
+
+## Declarations and compilation
+
+Recr accepts [multiple source files](faq.md#multiple-source-files). It
+discovers hooks in each translation unit and checks names, markers and
+entry addresses across the entire build. It compiles the units separately
+and links their objects in command-line order. The linked object's imports
+determine which originals need trampolines.
+
+Builds, plans and requirements reports use target-preprocessed C. Templates
+read the source directly. Both paths use [Tree-sitter C](c_source.py)
+to find file-scope function declarators, including parenthesized names and
+inline return types. Only declarations and definitions of functions register
+hooks or select forced mode. Active hook declarations and the definition
+must agree on `@` or `@@`. Marked references to declared hooks remain valid.
+Other markers pass through unchanged. Templates use tags for named aggregates
+and enums.
+
+The [XML reader](ghidra_types.py) and [saved program reader](database_types.py)
+share scalar conversion and [struct layout checks](structures.py) for
+imports, hooks and templates.
+Resolution follows typedef chains, normalizes equivalent scalar spellings
+and handles target and Windows types, Zig pointer spellings and opaque
+pointees. It preserves qualifiers at each pointer level and both sets of
+bounds in arrays of pointers to arrays. Parameter storage checks use the
+resolved scalar type and pointer depth. XML uses the entry's formal
+signature and prefers exact non-root typedefs over Ghidra scalar names
+while retaining compiler and Windows ABI types. A function datatype
+can supply a missing import signature.
+
+Checked layouts include C and Zig aggregates, nested structs, arrays and
+recursive pointers. Natural layouts allow by-value calls and returns.
+Explicit gaps and packed layouts allow pointer and data access. Unsupported
+layouts retain forward declarations for pointers. A missing hook prototype
+can fall back to the source type with a warning. Unsupported signatures fail.
+
+[Compilation](compiler.py) and linking run separately regardless of the
+compiler executable name. [Diagnostics](compiler_diagnostics.py) restore
+source markers and map rewritten locations to matching source tokens.
+Recr forwards compiler and linker diagnostics and supports `-Werror`.
+See the [warning options and defaults](faq.md#warnings).
+
+## Entry checks
+
+After [joining verified alignment gaps](../parsers/README.md#function-ranges),
+recr combines saved and scanned references. It follows explicit local thunk
+chains to their terminal functions. A final unconditional direct call to a
+Ghidra No Return function, including through a saved thunk, can end an extent.
+Join errors identify the gap or instruction. Reference errors include known
+sources, kinds and owners.
+
+Recr can import a split function at a checked entry starting any range.
+A hook requires `@@` and a complete patch within that range. Recr preserves all
+fragments, forward gaps and earlier gaps with possible local flow. Templates
+check split entries even with source-supplied prototypes and along saved
+thunk chains. Templates, plans and builds explain invalid split entries and
+list ambiguous addresses.
+
+[Forced hooks](faq.md#understand-forced-hooks) can override fallthrough past
+the extent, unresolved local flow and heuristic pointer matches.
+`--hook-entry` selects an exact exported entry with `@@`. On x86, forced
+hooks can discard scan hits proven to start inside another instruction.
+
+## Placement and outputs
+
+Only imported originals need trampolines. Compaction can reuse a contiguous
+replacement body after the landing pad and entry jump except in mixed
+ARM/Thumb images. For whole-body replacement, recr ignores targets reached
+only by verified local direct or computed jumps. Entry checks retain those
+targets. Other confirmed interior references block reuse. Uncertain matches
+warn by default.
+
+[Placement](placement.py) checks permissions, alignment and reach. Raw
+writes and placement require file-backed ranges. Normal raw builds combine
+declared free ranges with reclaimed space and protect overlapping functions.
+`--codezipless` uses only declared ranges. When existing space runs out,
+recr can [add ELF or PE sections](faq.md#what-space-can-recr-use) for code,
+data, trampolines and PE loader tables. Raw images and builds requesting
+either patch stream stay fixed-size.
+
+Recr checks output paths for writability before building. A later I/O failure
+can still leave partial outputs. [Receipts and patch streams](faq.md#receipts-and-patch-streams)
+support ELF, PE and raw images. Receipts record freed-range permissions.
+`--patchstream` includes CRC32 checks. `--yolopatchstream` writes the
+original diff-only format. A build can produce both.

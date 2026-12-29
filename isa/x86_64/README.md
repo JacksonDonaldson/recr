@@ -89,6 +89,12 @@ ELF images, function removal checks entry addresses. Outlining also checks
 references into candidate endings. In raw images the RIP-relative scan
 protects shared endings only.
 
+Pointer scans consider full 64-bit addresses and both zero-extended and
+sign-extended 32-bit values. Call-based outlining compares RIP-relative
+operands by absolute target even above 2 GiB. An EIP-relative LEA must
+stay at its original address. If one function cannot be relocated, other
+checked sites can still share the body when profitable.
+
 ## Outlining and stack-relative operands
 
 `X86_64ISA.is_outlinable` rejects control-flow instructions, anything that
@@ -102,6 +108,16 @@ Functions that use MPX are excluded from outlining. A new transfer
 without a BND prefix can clear bounds registers. BNDMK reads its base
 register directly for the lower bound, so adjusting the displacement
 cannot preserve both bounds when RSP changes.
+
+MOV to SS excludes the function from outlining. Shadow stack instructions
+cannot enter shared bodies. An FNSTENV, FSTENV, FNSAVE, FSAVE, FXSAVE or
+FXSAVE64 in executable code can expose the last x87 instruction address,
+so x87 instructions stay fixed throughout that image.
+
+An escaped or indexed stack address blocks outlining in its block and
+downstream blocks. A local or unresolved call in such a function excludes
+the entire function. A leading PUSH RBP, optionally after ENDBR64, can
+save the caller's frame pointer when the prologue has no back edge.
 
 `uses_red_zone` walks the function's control-flow graph with symbolic RSP and
 RBP offsets.  A frame-pointer function that never subtracts from RSP keeps its

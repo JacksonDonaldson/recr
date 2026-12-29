@@ -26,6 +26,7 @@ RVC flag also permits compressed code when a local `.option rvc` left the
 file attribute unchanged. Without an architecture declaration the decoder
 uses G, C, H, V, B and Zbc.
 The raw compaction cache includes the architecture declaration.
+The C and Zc extensions permit two-byte instruction alignment.
 
 [Profile selection](profile.py) expands extension dependencies. The
 [supplemental decoder](extensions.py) checks the enabled
@@ -73,6 +74,9 @@ Relocation preserves the absolute destinations of direct jumps and branches.
 It preserves the value of an AUIPC result when the new PC leaves that value
 encodable in the original instruction width. The encoder rejects relocation
 that would require editing a separate low-immediate instruction.
+For RV64 absolute `HI20` relocations, [recr](../../recompiler/riscv.py)
+accepts high addresses reachable with a sign-extended LUI and a signed
+12-bit offset.
 
 ## Outlining
 
@@ -107,7 +111,8 @@ the original return PC. The planner charges that jump to the site. The
 patched call supplies the register for the shared return. Input JALs
 outside the conventional `ra` and `t0` pair retain their branch classification.
 
-If the retained ending moves during layout, the outliner can retry with
+The outliner emits C.J only when the matched ending contains compressed
+code. If the retained ending moves during layout, the outliner can retry with
 another copy. Each retry drops the previous target, preserves the shared
 suffix and remaining branch widths, and rechecks layout and placement.
 

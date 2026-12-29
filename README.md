@@ -13,8 +13,9 @@ every freed range with `0xff`, writes the result to the output path, and can
 write a YAML receipt of freed and rewritten ranges. The outliner finds
 profitable basic-block matches, extracts them into free space, replaces source
 sites with calls or branches to shared endings, and regenerates the affected
-functions. Verification is still
-a stub, so the written binary is unverified.
+functions. Verification is still a stub, so the written binary is
+unverified. See the [support matrix](SUPPORT.md) for supported targets,
+format restrictions and links to the ISA guides.
 
 ## Planned pipeline
 
@@ -26,15 +27,18 @@ a stub, so the written binary is unverified.
    - remove unreferenced functions and fill their bytes with `0xff`;
    - outline repeated instruction regions aggressively.
 
-The current CLI performs steps 1 and 2 and the free-space part of step 3, then
-writes the modified binary.
+The CLI runs both optimizations before writing the modified binary.
 
 ## Layout
 
 | Path | Purpose |
 | --- | --- |
 | `codezip.py` | CLI orchestrator driving parse → uplift → optimize → write |
+| `recr.py`, [`recompiler/`](recompiler/README.md) | Compile and place C extensions and function hooks |
+| `cache.py` | On-disk cache for CUDA builds and parsed SLEIGH tables |
+| `gpu/` | Optional CUDA and Vulkan range scans and outline matching |
 | `input_parser.py` | Parser selection and entry point |
+| [`parsers/`](parsers/README.md) | Parser conventions, Ghidra ranges and saved programs |
 | `parsers/yaml.py` | YAML function export parser |
 | `parsers/ghidra_xml.py` | Ghidra XML function export parser |
 | `parsers/base.py` | Shared `ParseResult` type |
@@ -57,6 +61,7 @@ writes the modified binary.
 | `binary/pe.py` | AMD64 PE32+ backend |
 | `binary/raw.py` | Explicit virtual-to-file mappings for raw images |
 | `test/` | Grouped pytest suites, sample C input, NASM fixtures, and Ghidra exports |
+| [`test/e2e/`](test/e2e/README.md#targets-by-architecture) | End-to-end targets for codezip and recr |
 
 ## Input formats
 
@@ -146,6 +151,10 @@ recr --requirements ./program program.gbf hooks.re.c
 recr --plan ./program program.gbf hooks.re.c
 recr ./program program.gbf hooks.re.c -o ./patched
 ```
+
+To build [multiple source files](recompiler/faq.md#multiple-source-files),
+list them together, as in `recr ./program program.gbf a.re.c b.re.c -o ./patched`.
+Recr compiles each file separately and links them into one extension.
 
 Use `--inspect` before writing C to check names, addresses, prototypes
 and individual hook entries. It includes untyped symbols and explains
@@ -289,13 +298,9 @@ changed bytes within a file-backed mapping. An all-`0xff` address word terminate
 each section.
 
 Codezip and recr report diagnostics in GCC style. Both warn by default
-when compaction skips overlapping functions (`-Woverlapping-functions`)
-or ELF load segments that share file bytes (`-Woverlapping-segments`).
-Recr enables
-`-Wmissing-prototype`, `-Wundefined-type`, `-Wraw-pie`, `-Wreplacement-reference`,
-`-Wparameter-storage` and `-Wghidra-label-name` by default. The last two
-report saved Ghidra parameter locations that differ from the hook's compiler
-ABI and data labels that clash with C keywords or known header macros.
+about overlapping functions, ELF load segments that share file bytes and
+Ghidra entries that do not start a body range. See the
+[warning defaults](recompiler/faq.md#warnings) or run `recr --docs warnings`.
 Use `-WNAME` to enable a warning, `-Wno-NAME` to disable it, and
 `-Wall` to enable the warning group. Individual settings override the group.
 `-Werror` makes enabled warnings fatal. See each command's `--help` for the
@@ -427,8 +432,8 @@ make -C test e2e-recr-pe-cfg
 
 ### Raw firmware images
 
-Pass a `.yaml` or `.yml` manifest and the `.re.c` file for a statically linked
-raw image. Relative binary paths are resolved from the manifest directory.
+For a statically linked raw image, pass a `.yaml` or `.yml` manifest and
+one or more `.re.c` files. Relative binary paths are resolved from the manifest directory.
 The default output is `<binary>.recr`. With a snapshot or project, omit
 `isa` and `functions` from the manifest and keep the memory mappings.
 
@@ -487,7 +492,7 @@ Mixed ARMv7-A exports need complete TMode coverage. See `recr --docs raw-arm`.
 
 `symbols` binds additional names to fixed virtual addresses.
 An optional `declaration` supplies the C declaration implicitly visible in
-the `.re.c` file. Raw RISC-V manifests must include the original architecture
+each `.re.c` file. Raw RISC-V manifests must include the original architecture
 and ABI, for example `riscv: {march: rv64gc, abi: lp64d}` with `isa: riscv64`.
 
 Pass PIE executables and shared objects directly as ELF inputs. Raw mode
@@ -571,7 +576,7 @@ remain ineligible.
 
 Use Ghidra language `ARM:LE:32:v7` for little-endian non-PIE ELF32
 executables, including Linux EABI programs. Recr can hook ARM and Thumb
-functions in one `.re.c` file. It checks ELF mapping symbols (`$a`, `$t`,
+functions in the same or separate `.re.c` files. It checks ELF mapping symbols (`$a`, `$t`,
 `$d`) against any Ghidra TMode ranges. For a stripped executable, keep
 the EABI attributes and supply complete TMode ranges in the export or saved
 program. Omit `--isa` when hooking both states.
@@ -699,9 +704,6 @@ sensitivity check after it:
 ```sh
 make -C test e2e-mutation
 ```
-
-The optimization pipeline now runs function removal and outlining before
-writing the output.
 
 ## License
 

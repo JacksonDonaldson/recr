@@ -1,4 +1,4 @@
-"""Compile a .re.c translation unit into a statically linkable object."""
+"""Compile .re.c translation units and link them into one extension object."""
 
 from __future__ import annotations
 
@@ -12,7 +12,9 @@ import shlex
 import subprocess
 import sys
 
-from recompiler.c_source import Edit, HOOK_PREFIX, apply_edits, hook_declarations, rewrite_hooks, source_prototypes
+from recompiler.c_source import (
+    Edit, HOOK_PREFIX, HookScan, apply_edits, hook_declarations, rewrite_hooks, scan_hooks, source_prototypes,
+)
 from recompiler.compiler_diagnostics import source_diagnostics
 from recompiler.target import Target
 
@@ -300,7 +302,7 @@ def _run_compiler(command: list[str], target: Target, *, linking: bool = False) 
 
 def _preprocess(
     source: Path, text: str, header: Path, flags: _DriverFlags, driver: list[str], target: Target, *, report: bool,
-) -> tuple[str, tuple[str, ...], frozenset[str]]:
+) -> tuple[str, HookScan]:
     translation_unit = header.parent / "extension.c"
     preprocessed = header.parent / "extension.i"
     translation_unit.write_text(f"#line 1 {json.dumps(str(source))}\n{text}", encoding="utf-8")
@@ -313,45 +315,50 @@ def _preprocess(
         raise CompilerError(f"failed to preprocess {source} for {target.isa} (exit status {result.returncode}).", result)
     if report:
         _report_output(result)
-    return rewrite_hooks(preprocessed.read_text(encoding="utf-8"))
+    try:
+        return scan_hooks(preprocessed.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"{source}: {exc}") from exc
+
+
+def discover_unit(
+    source: Path, text: str, flags: list[str], compiler: str, directory: Path, target: Target,
+) -> HookScan:
+    """Select hooks before their names and types can be used to generate imports."""
+    header = directory / "imports.h"
+    header.write_text(import_header({}), encoding="utf-8")
+    _, hooks = _preprocess(
+        source, text, header, _split_flags(flags), _driver(compiler, target), target, report=True,
+    )
+    return hooks
 
 
 def discover_hooks(
     source: Path, text: str, flags: list[str], compiler: str, directory: Path, target: Target,
 ) -> tuple[tuple[str, ...], frozenset[str]]:
-    """Select hooks before their names and types can be used to generate imports."""
-    header = directory / "imports.h"
-    header.write_text(import_header({}), encoding="utf-8")
-    _, hooks, forced = _preprocess(
-        source, text, header, _split_flags(flags), _driver(compiler, target), target, report=True,
-    )
-    return hooks, forced
+    """Return hook names and force selections for a standalone source."""
+    scan = discover_unit(source, text, flags, compiler, directory, target)
+    return scan.names, scan.forced
 
 
-def compile_rec(
+def compile_unit(
     source: Path, text: str, hooks: tuple[str, ...],
     declarations: dict[str, str], flags: list[str], compiler: str, directory: Path,
     target: Target, *, forced: frozenset[str] = frozenset(), shadowed_imports: set[str] | None = None,
-    arm_states: dict[str, str] | None = None,
+    arm_states: dict[str, str] | None = None, expected: HookScan | None = None,
 ) -> Path:
+    """Compile one source against the extension's complete set of selected imports."""
     header = directory / "imports.h"
     translation_unit = directory / "extension.i"
-    obj = directory / "extension.o"
-    roots = ["-Wl,--gc-sections", *(f"-Wl,-u,{HOOK_PREFIX}{name}" for name in hooks)] if hooks else []
     driver = _driver(compiler, target)
     stages = _split_flags(flags, separate_linker=target.guard_cf)
     pe = target.pe_image_base is not None
     direct_pie = target.position_independent and target.machine in ("EM_X86_64", "EM_AARCH64")
-    # Link an object, since some cross drivers delegate .i linking to the host linker.
     partial = directory / "compiled.o"
     guard = ["-Xclang", "-cfguard", "-fno-optimize-sibling-calls"] if target.guard_cf else []
     command = [
         *driver, *_compile_options(target), *stages.compile, *guard, "-fdiagnostics-color=never",
         "-c", str(translation_unit), "-o", str(partial),
-    ]
-    linker = [target.compiler] if target.guard_cf else [*driver, *target.compiler_flags, "-static"]
-    link_command = [
-        *linker, "-r", "-nostdlib", *roots, str(partial), *stages.link, "-o", str(obj),
     ]
     protected = {*hooks, *(HOOK_PREFIX + name for name in hooks)}
     # The placed object binds imports directly to this image or its PLT.
@@ -377,10 +384,15 @@ def compile_rec(
         )
         # Compile exactly the active tokens checked here. Generated imports or
         # changes to an included file must never silently alter a hook decision.
-        rewritten, active, active_forced = _preprocess(source, text, header, stages, driver, target, report=False)
-        if (active, active_forced) != (hooks, forced):
+        rewritten, active = _preprocess(source, text, header, stages, driver, target, report=False)
+        if expected is None:
+            changed = (active.names, active.forced) != (hooks, forced)
+        else:
+            changed = active != expected
+        if changed:
             raise ValueError(f"hook declarations changed during preprocessing of {source}")
-        rewritten = _prepare_hooks(rewritten, set(hooks) - declarations.keys(), visibility, arm_states or {})
+        modes = {name: arm_states[name] for name in active.definitions} if arm_states else {}
+        rewritten = _prepare_hooks(rewritten, set(active.names) - declarations.keys(), visibility, modes)
         translation_unit.write_text(rewritten, encoding="utf-8")
         result = _run_compiler(command, target)
         if result.returncode and (extra := _manual_structs(result.stderr, header, declarations) - manual):
@@ -404,11 +416,40 @@ def compile_rec(
         for name in overridden:
             del imported[name]
 
+    return partial
+
+
+def link_extension(
+    objects: list[Path], sources: list[Path], hooks: tuple[str, ...], flags: list[str],
+    compiler: str, directory: Path, target: Target,
+) -> Path:
+    """Keep hook entry points live and resolve inter-unit references before placement."""
+    obj = directory / "extension.o"
+    roots = ["-Wl,--gc-sections", *(f"-Wl,-u,{HOOK_PREFIX}{name}" for name in hooks)] if hooks else []
+    stages = _split_flags(flags, separate_linker=target.guard_cf)
+    linker = [target.compiler] if target.guard_cf else [*_driver(compiler, target), *target.compiler_flags, "-static"]
+    link_command = [
+        *linker, "-r", "-nostdlib", *roots, *map(str, objects), *stages.link, "-o", str(obj),
+    ]
     result = _run_compiler(link_command, target, linking=True)
     if result.returncode:
         raise CompilerError(
-            f"link failed for {source} using {shlex.join(linker)} (exit status {result.returncode}).",
+            f"link failed for {', '.join(map(str, sources))} using {shlex.join(linker)} (exit status {result.returncode}).",
             result,
         )
     _report_output(result)
     return obj
+
+
+def compile_rec(
+    source: Path, text: str, hooks: tuple[str, ...],
+    declarations: dict[str, str], flags: list[str], compiler: str, directory: Path,
+    target: Target, *, forced: frozenset[str] = frozenset(), shadowed_imports: set[str] | None = None,
+    arm_states: dict[str, str] | None = None,
+) -> Path:
+    """Compile and link a standalone translation unit."""
+    obj = compile_unit(
+        source, text, hooks, declarations, flags, compiler, directory, target, forced=forced,
+        shadowed_imports=shadowed_imports, arm_states=arm_states,
+    )
+    return link_extension([obj], [source], hooks, flags, compiler, directory, target)

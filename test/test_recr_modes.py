@@ -40,6 +40,81 @@ def firmware(tmp_path: Path) -> Path:
     return path
 
 
+def test_multiple_raw_units(firmware: Path, tmp_path: Path, capsys) -> None:
+    first, second, header, output = (tmp_path / name for name in ("a.re.c", "b.re.c", "api.h", "out"))
+    first.write_text("int @original(int x) { return spare(x); }")
+    second.write_text("int delta(void); int @spare(int x) { return x + delta(); }")
+    helper, obj = tmp_path / "helper.c", tmp_path / "helper.o"
+    helper.write_text("int delta(void) { return 5; }")
+    subprocess.run(["gcc", "-c", helper, "-o", obj], check=True)
+    args = [str(firmware), str(first), str(second)]
+    assert recr.main(["--template", *args, "sp*", "-o", str(header)]) == 0
+    assert "spare(" in header.read_text() and "original(" not in header.read_text()
+    args.extend(["--codezipless", "--", str(obj)])
+    assert recr.main(["--plan", *args]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert [h["name"] for h in report["hooks"]] == ["original", "spare"]
+    assert list(report["trampolines"]) == ["spare"]
+    assert recr.main(["-o", str(output), *args]) == 0
+    assert output.read_bytes()[::64][:2] == b"\xe9\xe9"
+
+
+@pytest.mark.parametrize("code, diagnostic", [
+    ("int @original(int x) { return x; }", "multiple definitions"),
+    ("int @@original(int);", "cannot mix @original and @@original"),
+    ("int @spare(int); int @@spare(int);", "cannot mix @spare and @@spare"),
+    ("long @original(int);", "conflicting types"),
+    ("int @spare(int x) { return unknown; }", "unknown"),
+    ("int @spare(int);", "must define a function body"),
+])
+def test_multiple_unit_errors(firmware: Path, tmp_path: Path, capsys, code: str, diagnostic: str) -> None:
+    first, second, output, receipt = (tmp_path / name for name in ("a.re.c", "b.re.c", "out", "receipt"))
+    first.write_text("int @original(int x) { return x; }")
+    second.write_text(code)
+    output.write_bytes(b"old binary")
+    receipt.write_bytes(b"old receipt")
+    args = [str(firmware), str(first), str(second), "--codezipless", "-o", str(output), "-r", str(receipt)]
+    assert recr.main(args) == 1
+    error = capsys.readouterr().err
+    assert diagnostic in error and str(second) in error
+    if diagnostic.startswith(("multiple", "cannot mix @original")):
+        assert str(first) in error
+    assert (output.read_bytes(), receipt.read_bytes()) == (b"old binary", b"old receipt")
+
+
+@pytest.mark.parametrize("option", ["-o", "-r", "-p", "--yolopatchstream", "receipt-link"])
+def test_multiple_unit_outputs(firmware: Path, tmp_path: Path, capsys, option: str) -> None:
+    first, second = tmp_path / "a.re.c", tmp_path / "b.re.c"
+    first.write_text("int @original(int x) { return x; }")
+    second.write_text("int extra;")
+    destination = second
+    if option == "receipt-link":
+        option, destination = "-r", tmp_path / "receipt"
+        destination.hardlink_to(second)
+    assert recr.main([str(firmware), str(first), str(second), "--codezipless", option, str(destination)]) == 1
+    assert "separate path" in capsys.readouterr().err
+    assert second.read_text() == "int extra;"
+
+
+def test_multiple_unit_definition_change(firmware: Path, tmp_path: Path, capsys, monkeypatch) -> None:
+    first, second, header = (tmp_path / name for name in ("a.re.c", "b.re.c", "body.h"))
+    first.write_text("int @original(int);")
+    second.write_text('#include "body.h"\n')
+    header.write_text("int @original(int x) { return x; }")
+    discover = recr.discover_unit
+
+    def remove_body(path, *args):
+        scan = discover(path, *args)
+        if path == second:
+            header.write_text("int @original(int);")
+        return scan
+
+    monkeypatch.setattr(recr, "discover_unit", remove_body)
+    assert recr.main([str(firmware), str(first), str(second), "--codezipless"]) == 1
+    assert f"hook declarations changed during preprocessing of {second}" in capsys.readouterr().err
+    assert not (tmp_path / "image.bin.recr").exists()
+
+
 def test_macro_hook_from_header(firmware: Path, tmp_path: Path, capsys) -> None:
     source, header = tmp_path / "hook.re.c", tmp_path / "hook.h"
     source.write_text('#include "hook.h"\nint @original(int x) { return x; }\n')
@@ -181,14 +256,14 @@ def test_hook_change_after_discovery(firmware: Path, tmp_path: Path, capsys, mon
     source, header = tmp_path / "hook.re.c", tmp_path / "hook.h"
     source.write_text('#include "hook.h"\nint HOOK(int x) { return x; }\n')
     header.write_text("#define HOOK @original\n")
-    discover = recr.discover_hooks
+    discover = recr.discover_unit
 
     def change_header(*args):
         result = discover(*args)
         header.write_text(f"#define HOOK {changed}\n")
         return result
 
-    monkeypatch.setattr(recr, "discover_hooks", change_header)
+    monkeypatch.setattr(recr, "discover_unit", change_header)
     output, receipt = tmp_path / "out", tmp_path / "receipt"
     output.write_bytes(b"old image")
     receipt.write_bytes(b"old receipt")
@@ -621,7 +696,7 @@ def test_inspect_read_only(firmware: Path, capsys, monkeypatch) -> None:
     def unexpected(*args, **kwargs):
         pytest.fail("inspection attempted compilation, compaction or placement")
 
-    for name in ("compile_rec", "_compact", "place"):
+    for name in ("discover_unit", "compile_unit", "link_extension", "_compact", "place"):
         monkeypatch.setattr(recr, name, unexpected)
     directory = firmware.parent
     (directory / "image.bin.recr").write_bytes(b"existing")

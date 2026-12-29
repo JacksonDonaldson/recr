@@ -1362,6 +1362,18 @@ def test_recr_warns_only_for_imports_using_an_undefined_type(input_image, tmp_pa
     assert "import 'subtract'" not in diagnostic
     assert subprocess.check_output([output]) == subprocess.check_output([binary])
 
+    if explicit:
+        helper = tmp_path / "helper.re.c"
+        args = [str(binary), str(export), str(source), str(helper), "-o", str(output), "-Werror=undefined-type"]
+        helper.write_text("int extra(void) { return 0; }")
+        assert main(args) == 0
+        before = output.read_bytes()
+        helper.write_text("int extra(void) { return add(0, 0); }")
+        source.write_text(declaration + "int extra(void); int @min_int(int a, int b) { return add(min_int(a,b), extra()); }")
+        assert main(args) == 1
+        assert "import 'add' treats Ghidra undefined4 as uint32_t" in capsys.readouterr().err
+        assert output.read_bytes() == before
+
 
 def test_rec_still_requires_declarations_for_other_imports(tmp_path: Path) -> None:
     source = tmp_path / "missing.re.c"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
+from pathlib import Path
 import re
 
 from tree_sitter import Language, Node, Parser
@@ -48,14 +49,21 @@ def _reference(node: Node) -> bool:
     )
 
 
-def rewrite_hooks(source: str, *, template: bool = False) -> tuple[str, tuple[str, ...], frozenset[str]]:
+@dataclass(frozen=True)
+class HookScan:
+    names: tuple[str, ...] = ()
+    forced: frozenset[str] = frozenset()
+    definitions: tuple[str, ...] = ()
+
+
+def scan_hooks(source: str, *, template: bool = False) -> tuple[str, HookScan]:
     """Discover marked functions before rewriting their declarations and uses."""
     data = source.encode()
     if b"@" not in data:
-        return source, (), frozenset()
+        return source, HookScan()
     candidates = {m.start(): m for m in _ACTIVE_TOKENS.finditer(data) if m["hook"]}
     if not candidates:
-        return source, (), frozenset()
+        return source, HookScan()
 
     # A one-byte stand-in lets the C grammar parse markers without moving
     # any tokens. An embedded @ is only part of a larger identifier.
@@ -63,8 +71,9 @@ def rewrite_hooks(source: str, *, template: bool = False) -> tuple[str, tuple[st
     masked = _parser_input(identifiers)
     root = Parser(_C).parse(masked).root_node
     hooks: dict[str, bool] = {}
+    definitions = []
     edits = []
-    for _, identifier, _ in _functions(root):
+    for declaration, identifier, _ in _functions(root):
         marker = candidates.pop(identifier.start_byte, None)
         if not marker or marker.end() != identifier.end_byte:
             continue
@@ -73,6 +82,8 @@ def rewrite_hooks(source: str, *, template: bool = False) -> tuple[str, tuple[st
         if not template and name in hooks and hooks[name] != force:
             raise ValueError(f"cannot mix @{name} and @@{name}. Use the same marker for every declaration and definition")
         hooks[name] = force or hooks.get(name, False)
+        if declaration.type == "function_definition":
+            definitions.append(name)
         edits.append(Edit(*marker.span(), (HOOK_PREFIX + name).encode()))
 
     unmasked = None
@@ -90,7 +101,12 @@ def rewrite_hooks(source: str, *, template: bool = False) -> tuple[str, tuple[st
         if node and node.byte_range == marker.span() and _reference(node):
             edits.append(Edit(*marker.span(), (HOOK_PREFIX + name).encode()))
     forced = frozenset(name for name, force in hooks.items() if force)
-    return apply_edits(data, edits), tuple(hooks), forced
+    return apply_edits(data, edits), HookScan(tuple(hooks), forced, tuple(definitions))
+
+
+def rewrite_hooks(source: str, *, template: bool = False) -> tuple[str, tuple[str, ...], frozenset[str]]:
+    rewritten, scan = scan_hooks(source, template=template)
+    return rewritten, scan.names, scan.forced
 
 
 @dataclass(frozen=True)
@@ -254,21 +270,29 @@ def hook_declarations(source: bytes, names: set[str]) -> Iterator[HookDeclaratio
             yield HookDeclaration(name, node, identifier, parameters, node.child_by_field_name("body"))
 
 
-def source_prototypes(rewritten: str, missing: set[str]) -> dict[str, str]:
+def template_prototypes(sources: list[tuple[Path, str]], missing: set[str]) -> dict[str, str]:
     """Copy marked C prototypes into a header under the originals' names."""
-    source = rewritten.encode()
     declarations = {}
-    definitions = set()
-    for hook in hook_declarations(source, missing):
-        name = hook.name
-        if hook.body:
-            if name in definitions:
-                raise ValueError(f"cannot choose between multiple definitions of @{name} before preprocessing")
-            definitions.add(name)
-        # Later definitions may depend on symbols introduced after a forward declaration.
-        if name not in declarations and (signature := hook.prototype(source)):
-            declarations[name] = signature
+    definitions = {}
+    for path, rewritten in sources:
+        source = rewritten.encode()
+        for hook in hook_declarations(source, missing):
+            name = hook.name
+            if hook.body:
+                if name in definitions:
+                    raise ValueError(
+                        f"cannot choose between multiple definitions of @{name} before preprocessing "
+                        f"in {definitions[name]} and {path}"
+                    )
+                definitions[name] = path
+            # Later definitions may depend on symbols introduced after a forward declaration.
+            if name not in declarations and (signature := hook.prototype(source)):
+                declarations[name] = signature
     if absent := missing - declarations.keys():
         name = min(absent)
         raise ValueError(f"cannot extract a C prototype for @{name}. Use a separate declaration and (void) for no parameters")
     return declarations
+
+
+def source_prototypes(rewritten: str, missing: set[str]) -> dict[str, str]:
+    return template_prototypes([(Path("<source>"), rewritten)], missing)

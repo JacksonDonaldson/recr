@@ -440,7 +440,7 @@ def test_recr_reports_invalid_hooks_before_compiling(
     def unexpected_compiler(*args, **kwargs):
         pytest.fail("hook validation should fail before compilation")
 
-    monkeypatch.setattr(recr, "compile_rec", unexpected_compiler)
+    monkeypatch.setattr(recr, "compile_unit", unexpected_compiler)
     assert main([str(manifest), str(source), "-o", str(output), "-r", str(receipt)]) == 1
     diagnostics = capsys.readouterr().err
     assert "hook 'absent' must match exactly one original function" in diagnostics

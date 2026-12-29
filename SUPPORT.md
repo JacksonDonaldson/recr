@@ -1,0 +1,55 @@
+# Supported targets
+
+The ELF targets below also accept raw images. Codezip supports function
+removal and outlining on those targets. For PE it supports function removal
+outside protected loader and unwind ranges. See the [test targets by
+architecture](test/e2e/README.md#targets-by-architecture) to exercise a backend.
+
+| Architecture and image | Codezip constraints | recr hooks and placement |
+| --- | --- | --- |
+| [x86-32](isa/x86_32.md), non-PIE ELF | Preserves call addresses. MOV to SS or POP SS excludes the function from outlining. | System V i386, contiguous sections, existing absolute PLT stubs. Entry trampolines cannot relocate MOV to SS or POP SS. |
+| [x86-64](isa/x86_64/README.md), ELF | Checks stack aliases and the return slot for outline calls. | Fixed-width entry jumps and trampolines. Dynamic calls use existing PLT entries. Verified import stubs accept `@@`. |
+| [RV32 and RV64](isa/riscv/README.md), little-endian ELF | Keeps calls fixed, including proven JALR and C.JALR targets. Each shared call body needs one dead link register across all sites. All registers are live at returns. | Fixed-width jumps must reach. Compressed entry windows can span a conditional branch and fallthrough. Raw manifests declare ISA and ABI. |
+| [Cortex-M3](isa/cortex_m3/README.md), soft-float ELF | Thumb outlining preserves live LR values. | Thumb B.W hooks need contiguous sections. Entry windows allow direct branches and returns but exclude calls, indirect branches and IT blocks. |
+| [Cortex-M4/M4F, M7 and M33](isa/cortex_m3/README.md#additional-profiles), non-PIE ELF | Thumb-2 with the same LR checks as M3. | Soft, softfp or hard float where supported. M33 excludes TrustZone transitions. |
+| [ARMv7-A](isa/cortex_m3/README.md#additional-profiles), little-endian non-PIE ELF | ARM and Thumb share reference scans and free space. Each state outlines separately. | Mixed hooks support interworking. Verify state using ELF mapping symbols, Ghidra TMode ranges or raw function states. |
+| [AArch64](isa/aarch64/README.md), little-endian LP64 ELF | A64 outlining preserves live X30 values. | B hooks need contiguous sections. Direct branches and returns can move. GNU branch protection properties and context-dependent entry instructions prevent hooking. |
+| [MIPS32 O32 and MIPS64 N64](isa/mips/README.md), either byte order, static non-PIC ELF | Classic integer, FP, privileged and coprocessor decoding. Outlining preserves link state and keeps delay slots attached. | Eight-byte J and NOP hooks, contiguous sections and direct transfers within the PC + 4 region. |
+| [PPC32](isa/powerpc/README.md) big-endian and [PPC64](isa/powerpc/README.md) either byte order, static non-PIE ELF | Calls and barriers stay fixed. Load-reserve instructions with either hint exclude the function. Supports verified ELFv2 TOC setup and protects code referenced by big-endian ELFv1 descriptors. | System V PPC32 and ELFv2 PPC64. Four-byte B hooks, contiguous sections, no new TOC. |
+| [AMD64 PE32+](README.md#windows-pe-images), EXE and DLL | Pointer scans recognize absolute addresses and 32-bit RVAs. | Unsigned native images, classic CFG and leaf IAT thunks. COFF sections and replacement tables need contiguous space. CFG extensions require Windows-targeted Clang. CLR and load configuration features outside classic CFG are unsupported. |
+
+## Image and function boundaries
+
+- x86-64, RISC-V and AArch64 support dynamic ELF executables, PIE and
+  shared objects. Extension fixups requiring new loader relocations fail.
+- Codezip checks the decoder, including an explicit `--isa`, against the ELF
+  machine, word size and byte order before joining function ranges.
+  Reference scans skip validated plain `.eh_frame` records. They still scan
+  records with personality pointers, exception data or DWARF expressions.
+  Unwind coverage independently constrains outlining.
+- Both tools reject overlapping ELF `PT_LOAD` virtual ranges, including
+  zero fill. Adjacent ranges are valid. When disjoint loads share file
+  bytes, both tools preserve every affected segment and warn by default
+  with `-Woverlapping-segments`. Recr rejects hooks and ELF header changes
+  that would modify those segments.
+- Where overlapping function ranges are accepted, both tools preserve all
+  affected functions, including during replacement body reuse. They enable
+  `-Woverlapping-functions` by default. See [Ghidra range handling](parsers/README.md#function-ranges)
+  for split bodies, invalid entries and overlays.
+- Codezip can write in place. Its receipt must be separate from the output
+  binary even when the latter defaults to `<binary>.codezip`. Verification
+  passes remain stubs. See [recr placement and outputs](recompiler/README.md#placement-and-outputs)
+  for image growth, raw ranges and patch streams.
+
+## Acceleration and instruction coverage
+
+Recr tries CUDA and falls back to the CPU on supported targets. MIPS and
+PowerPC support Vulkan and reject CUDA. Explicit `--vulkan` or `--cuda`
+requires a device scan on fresh compaction and an availability check on
+cache hits. Neither option works with `--codezipless`. See the
+[Vulkan guide](gpu/vulkan/README.md) and [test setup](test/setup.md#additional-checks).
+
+The [manual inventories](test/isa/manual/README.md) describe instruction
+coverage by ISA. See [local specification corrections](other_peoples_bugs.md)
+for x86 and RISC-V decoder changes and the [ISA guide](isa/README.md#function-outlining)
+for shared outlining behavior.

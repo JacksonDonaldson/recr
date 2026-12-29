@@ -217,6 +217,21 @@ once the backend implements the following behavior.
   [x86-64 tests](../test/optimizers/test_outliner.py) and
   [RV32/RV64 tests](../test/optimizers/test_riscv_outliner.py) as examples.
 
+### Shared match selection
+
+The outliner assigns blocks to successful full matches first. For failed
+matches it tries profitable contiguous subsets, scoring intervals with
+indexed stack or link checks, successor paths and the actual cost of
+skipping reclaimed bytes. The winning subset must pass the same ISA,
+layout and placement checks as a full match.
+
+All outlining targets can share terminal sequences in single-block and
+multi-block functions. The matcher compares disjoint subgroups with the
+common ending and with competing calls. It can retain one copy or place a
+new shared body. Non-linking branches preserve stack and link state.
+Supported exits include exact returns and direct jumps out of the function.
+x86 and RISC-V check for references into candidate endings.
+
 ## Outlining effectiveness and coverage
 
 Maximize net bytes reclaimed subject to the rewriting constraints in

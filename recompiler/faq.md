@@ -629,8 +629,7 @@ Verify that nothing uses those bytes before declaring them free.
 Select a compiler, target ABI, extra objects and compiler flags.
 
 Use `--cc` to choose a compiler command. CC can also set the default.
-Recr compiles the preprocessed source and links the resulting object in
-separate steps. Versioned compiler names such as `zig-0.17` work with `--cc`.
+Versioned compiler names such as `zig-0.17` work with `--cc`.
 Pass compiler-only flags, object files and static archives after `--`.
 Use a toolchain and libraries built for the target ABI.
 
@@ -638,6 +637,35 @@ Use a toolchain and libraries built for the target ABI.
 recr ./program program.gbf hooks.re.c -o ./patched -- -Iinclude helper.o
 recr --cc aarch64-linux-gnu-gcc ./program program.gbf hooks.re.c -o ./patched
 ```
+
+### Multiple source files
+
+Pass one or more `.re.c` files before `--`. Each file is a separate C
+translation unit with its own macros, local includes and `static` symbols.
+Files containing only helpers are fine. Recr uses the same compiler and
+flags for every file, then links their objects in command-line order,
+followed by any extra link inputs. The resulting extension shares one
+placement plan and one set of trampolines.
+
+```sh
+recr --requirements ./program program.gbf network.re.c logging.re.c
+recr --plan ./program program.gbf network.re.c logging.re.c
+recr ./program program.gbf network.re.c logging.re.c -o patched
+recr firmware.yaml src/*.re.c -o firmware.patched.bin -- -Iinclude helpers.a
+```
+
+Define each hook once. To call a replacement defined in another file,
+put a marked prototype such as `int @receive(int fd);` in a shared header
+and include it in both files. Use the same marker on every declaration
+and the definition. A call to `@receive(fd)` runs the replacement.
+A call to `receive(fd)` runs the original, even from a different file.
+Keep that plain name free of global definitions throughout the extension.
+A helper or library defining `receive` can satisfy the call at link time.
+
+Every file gets the generated imports. When Ghidra lacks a prototype,
+recr infers the original's type locally from a marked declaration or
+definition. Share the declaration and its required types across all
+files that use it. The linker cannot check C types across files.
 
 ### Target checklist
 
@@ -766,6 +794,9 @@ Control diagnostics and distinguish uncertain matches from hard errors.
 
 Recr enables these warnings by default.
 
+- `-Wghidra-entry-point-mismatch` means the exported entry starts none
+  of the function's body ranges. Codezip and recr both warn and preserve
+  the fragments. Check the entry and body ranges in Ghidra.
 - `-Woverlapping-functions` identifies intersecting function ranges that
   compaction preserves. Check the reported names and address ranges in
   Ghidra. Codezip also enables this warning by default.
@@ -1032,12 +1063,13 @@ digest metadata, export XML from the reviewed project as described in
 
 ## Template headers
 
-Generate a C header from imports and optionally supply missing hook prototypes from a .re.c file.
+Generate a C header from imports and optionally supply missing hook prototypes from .re.c files.
 
 ```sh
 recr --template ./program program.gbf -o api.h
 recr --template ./program program.gbf min_int 'global_*' -o selected.h
 recr --template ./program program.gbf hooks.re.c min_int -o selected.h
+recr --template ./program program.gbf network.re.c logging.re.c 'net_*' -o api.h
 recr --template firmware.yaml original counter -o firmware.h
 ```
 
@@ -1123,7 +1155,7 @@ recr --template ./program program.gbf hooks.re.c min_int -o selected.h
 recr --plan ./program program.gbf hooks.re.c
 ```
 
-Pass one `.re.c` file before any filters. For selected `@` and `@@` hooks,
+Pass all `.re.c` files before any filters. For selected `@` and `@@` hooks,
 recr uses the original entry's prototype when available. If it is missing,
 recr warns with `-Wmissing-prototype` and copies the hook signature under
 the original name, here `extern int min_int(int a, int b);`. Check the
@@ -1139,7 +1171,8 @@ including for each function in a saved thunk chain. If the instruction
 crosses the range boundary, check the function body in Ghidra against
 the binary, save any corrections and refresh your XML or snapshot.
 
-Template generation reads the source without running the C preprocessor.
+Template generation reads the listed files in order without running the
+C preprocessor. It cannot see declarations in included headers.
 Write each marked prototype separately and use `(void)` for no parameters.
 Recr uses the first usable declaration of each inferred hook, even if a
 later definition spells the signature differently. Keep declarations
@@ -1177,6 +1210,8 @@ Use `--requirements` first if you still need to identify free space.
 - `success` indicates that placement and the requested build checks passed.
 - `hooks` gives the resolved entries, instruction states, original
   references and jump ranges. Compare these with your function table.
+  For multi-file builds, `--plan` and `--requirements` also report
+  `source` for each hook defined in a supplied translation unit.
   A valid address can still have the wrong name in a manifest.
 - `requirements` summarizes the unplaced extension by permission.
   See `recr --docs requirements` for field definitions.

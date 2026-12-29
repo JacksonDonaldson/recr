@@ -282,7 +282,8 @@ def _tmode(xml, records):
 
 @pytest.mark.parametrize("thumb_hook", [True, False])
 @pytest.mark.parametrize("mode", ["elf", "stripped", "raw", "xml"])
-def test_both_hook_states(tmp_path, thumb_hook, mode):
+@pytest.mark.parametrize("separate", [False, True])
+def test_both_hook_states(tmp_path, thumb_hook, mode, separate):
     elf, xml, raw, manifest, records, _ = _mixed_firmware(tmp_path, thumb_hook, call_helper=True)
     _states(records, thumb_hook)
     document = yaml.safe_load(manifest.read_text())
@@ -298,13 +299,21 @@ def test_both_hook_states(tmp_path, thumb_hook, mode):
     raw_input = mode in ("raw", "xml")
     inputs = {"raw": [manifest], "xml": [manifest, xml]}.get(mode, [elf, xml])
     hook, output, patch = (tmp_path / name for name in ("hook.re.c", "out", "patch"))
-    hook.write_text("""
+    transform = "int @transform(int x) { return transform(x) + 1; }"
+    helper = """
         __attribute__((noinline)) static int adjust(int x) { return x + 7; }
-        int @transform(int x) { return transform(x) + 1; }
         int @helper(int x) { return adjust(helper(x)); }
-    """)
+    """
+    inputs.append(hook)
+    if separate:
+        hook.write_text("int @helper(int);\n" + transform)
+        other = tmp_path / "helper.re.c"
+        other.write_text(helper)
+        inputs.append(other)
+    else:
+        hook.write_text(transform + helper)
     assert _run(elf) == 20
-    assert main([*map(str, inputs), str(hook), "-o", str(output), "-p", str(patch)]) == 0
+    assert main([*map(str, inputs), "-o", str(output), "-p", str(patch)]) == 0
     image = read_raw_input(manifest, xml if mode == "xml" else None).binary if raw_input else Binary(elf)
     assert output.read_bytes() == _apply_patchstream(image, patch.read_bytes(), "I")
     patched = _wrap(elf, output, tmp_path / "wrapped") if raw_input else output

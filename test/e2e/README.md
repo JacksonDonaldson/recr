@@ -28,6 +28,32 @@ make -C test e2e-riscv32
 make -C test e2e-aarch64
 ```
 
+## Targets by architecture
+
+Run `make -C test <target>` from the repository root. See the
+[support matrix](../../SUPPORT.md) for format restrictions and
+[test setup](../setup.md#dependencies-by-workload) for toolchains.
+
+| Target | Codezip | recr |
+| --- | --- | --- |
+| x86-32 | `e2e-x86` | `e2e-recr ARCH=x86` |
+| x86-64 ELF | `e2e` | `e2e-recr ARCH=x86_64` |
+| RV32 | `e2e-riscv32` | `e2e-recr ARCH=riscv32` |
+| RV64 | `e2e-riscv` | `e2e-recr ARCH=riscv64` |
+| Cortex-M3 | `e2e-cortex-m3` | `e2e-recr ARCH=cortex_m3` |
+| [Cortex-M and ARMv7-A](#arm-pcre2-firmware) | `e2e-arm-pcre2` runs both workloads | `e2e-recr-arm` also checks hooks and outlining |
+| AArch64 | `e2e-aarch64` | `e2e-recr ARCH=aarch64` |
+| [MIPS](#mips-pcre2) | `e2e-mips-pcre2`, `e2e-mips` | `e2e-recr-mips-pcre2`, `e2e-recr-mips` |
+| [PowerPC](#powerpc-pcre2) | `e2e-powerpc-pcre2`, `e2e-powerpc` | `e2e-recr-powerpc` |
+| [AMD64 PE](#windows-pe-pcre2test) | Compaction runs as part of the hook workloads | `e2e-recr-pe`, `e2e-recr-pe-cfg` |
+
+Use [`e2e-recr`](#recr-hooks-in-upstream-pcre2test) without `ARCH` for
+the default ELF set. The [CPU outlining audit](outline_audit.md) measures
+function families across ISAs and ABIs. The [hook eligibility audit](#ghidra-hook-eligibility-audit)
+reports reasons for accepting or rejecting `@` and `@@` hooks. For raw
+firmware and QEMU serial I/O, see the
+[Zephyr shell trials](../../usability_testing/README.md#build-the-other-arm-variants).
+
 ## Compactness minima
 
 [compactness.json](compactness.json) records the minimum verified savings in

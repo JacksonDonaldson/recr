@@ -85,7 +85,11 @@ for mutable inputs. Vulkan uses scalar scans for ranges smaller than 4 KiB
 or with more targets than bytes. A build requiring a device scan still
 dispatches its first eligible range, even on a small image.
 
-Run the [Cortex-M3 pcre2 workload](../../test/e2e/README.md#cortex-m3-pcre2-firmware)
+Forced Thumb hooks can rejoin an entry halfword split by Ghidra's Thumb
+address marker. They can also cover a narrow conditional branch and its
+fallthrough within a verified entry range.
+
+Run the [Cortex-M3 pcre2 workload](../../test/e2e/README.md#arm-pcre2-firmware)
 with `make -C test e2e-cortex-m3`. It executes three calls to an outlined
 body on Unicorn and compares the original and compacted result streams.
 
@@ -104,9 +108,10 @@ instructions independently of the calling convention.
 - M33 supports ARMv8-M Mainline including the stack-limit registers. Acquire
   and release operations are system barriers. Security transitions and
   nonsecure register access remain excluded.
-- FP operations include arithmetic, transfers, scalar loads and stores,
-  multiple-register stack operations and status transfers. Each S register
-  aliases its D register. FP operations conservatively depend on FPSCR.
+- Thumb FP operations include arithmetic, VCVTB and VCVTT conversions,
+  transfers, scalar loads and stores, multiple-register stack operations
+  and status transfers. Each S register aliases its D register. FP
+  operations conservatively depend on FPSCR.
   Literal VLDR uses a signed, word-scaled offset of up to 1020 bytes.
   NEON and generic coprocessor instructions are excluded.
 - A32 handles integer data processing, register and immediate shifts,
@@ -126,7 +131,8 @@ instructions independently of the calling convention.
   alternate halfword entries. Thumb MOVW/MOVT proofs check A32 references
   too. Each outliner pass sees only candidates of its own state. Both
   passes draw from the same remaining space.
-- Mixed builds use GCC per-function target attributes and long calls.
+- A32 `R_ARM_CALL` accepts BL and immediate BLX. Mixed builds use GCC
+  per-function target attributes and long calls.
   Function pointers carry the destination state. Direct interworking
   calls require a checked BLX, including the A32 H bit and aligned Thumb
   PC base. Cross-state direct jumps are rejected. Extension code sections

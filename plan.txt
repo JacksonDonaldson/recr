@@ -38,7 +38,9 @@ Overview:
 Overall project structure:
 
 recr.py and recompiler/:
-    - compile .re.c C extensions against typed Ghidra symbols or declarations in a raw-image manifest
+    - discover hooks per preprocessed .re.c file and validate them across the extension
+    - compile separate translation units against typed Ghidra symbols or raw-manifest declarations
+      and link them into one relocatable object before resolving imports and allocating trampolines
     - report resolved hooks and unplaced section and trampoline requirements with --requirements
       or continue through placement with --plan. Both modes leave build outputs untouched.
     - invoke codezip with the original functions needed by the extension protected

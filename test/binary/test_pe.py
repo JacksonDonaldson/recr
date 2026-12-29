@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import shutil
 from struct import pack_into, unpack_from
 
 import pytest
@@ -457,6 +458,38 @@ def test_codezip_preserves_cfg_targets_and_tables(tmp_path, cfg_bytes) -> None:
     expected = bytearray(cfg_bytes)
     expected[0x270:0x276] = b"\xff" * 6
     assert output.read_bytes() == expected
+
+
+@pytest.mark.parametrize("guarded", [False, True])
+def test_multiple_pe_units(tmp_path: Path, request: pytest.FixtureRequest, guarded: bool) -> None:
+    if not shutil.which("x86_64-w64-mingw32-gcc") or guarded and not shutil.which("clang"):
+        pytest.skip("needs MinGW-w64 and Windows-targeted Clang for CFG")
+    binary = write_image(tmp_path, request.getfixturevalue("cfg_bytes" if guarded else "pe_bytes"))
+    xml, first, second, output = (tmp_path / name for name in ("api.xml", "a.re.c", "b.re.c", "out.exe"))
+    xml.write_text("""<PROGRAM IMAGE_BASE="100000">
+      <PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default:windows" />
+      <FUNCTIONS>
+        <FUNCTION NAME="target" ENTRY_POINT="101050">
+          <ADDRESS_RANGE START="101050" END="101055" />
+          <TYPEINFO_CMT>int target(void)</TYPEINFO_CMT>
+        </FUNCTION>
+      </FUNCTIONS>
+    </PROGRAM>""")
+    first.write_text("int helper(void); int @target(void) { return helper() + 1; }")
+    second.write_text("int helper(void) { return 17; }")
+    assert main([str(binary), str(xml), str(first), str(second), "-o", str(output)]) == 0
+    image = PE(output)
+    assert (image.guard_cf is not None) == guarded
+    emulator = unicorn.Uc(unicorn.UC_ARCH_X86, unicorn.UC_MODE_64)
+    emulator.mem_map(BASE, image.image_size)
+    for address, _, size, _ in image.mapped_segments():
+        emulator.mem_write(address, image.read(address, size))
+    emulator.mem_map(0x10000, 4096)
+    emulator.reg_write(UC_X86_REG_RSP, 0x10808)
+    emulator.mem_write(0x10808, (BASE + 0x1000).to_bytes(8, "little"))
+    emulator.emu_start(BASE + 0x1050, BASE + 0x1000, count=100)
+    assert emulator.reg_read(UC_X86_REG_RIP) == BASE + 0x1000
+    assert emulator.reg_read(UC_X86_REG_EAX) == 18
 
 
 @pytest.mark.parametrize(("offset", "format_", "value", "message"), [

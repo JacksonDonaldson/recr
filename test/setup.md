@@ -45,7 +45,7 @@ tests, respectively.
 | Python tests and CLIs | Python 3.10+, venv, pip, setuptools 77+ for the editable build, Capstone 6.0.0a11, pyelftools, PyYAML, tree-sitter, tree-sitter-c and pytest. The test extra also installs Unicorn 2 and Zig 0.17.1 from the ziglang wheel. See [pyproject.toml](../pyproject.toml) for version constraints. |
 | Native ELF and raw tests | GNU Make, GCC, glibc headers, GNU binutils including ELF32 support, and NASM 2.16.02 or newer. The x86-32 fixtures compile with `-m32`. The loader tests need GNU ld and glibc with RELR support. |
 | Headless exports | [Ghidra 12.2](https://github.com/NationalSecurityAgency/ghidra/releases/tag/Ghidra_12.2_build) and a full JDK 25, including `javac`. |
-| RV32 and RV64 | RISC-V GNU binutils for both XLENs, cross GCC, an RV64 glibc sysroot with development files and loader, and Zig for the static RV32 musl workload. |
+| RV32 and RV64 | RISC-V GNU binutils (`binutils-riscv64-linux-gnu`) for both XLENs, cross GCC, an RV64 glibc sysroot with development files and loader, and Zig for the static RV32 musl workload. |
 | Cortex-M and ARMv7-A | `arm-none-eabi` GCC, assembler, linker, objdump and newlib with `nosys.specs`. The [PCRE2 firmware workloads](e2e/README.md#arm-pcre2-firmware) use Unicorn 2 and require ARM-state and Thumb multilibs. |
 | AArch64, MIPS and PowerPC | Zig with cross-target support. Set `MIPS_AS=mips64-linux-gnu-as` for the full MIPS manual assembler cross-check. The Power ISA inventory uses `powerpc64-linux-gnu-as` with Power10 support. The PPC64 dispatch test needs QEMU with `-cpu power10`. ELFv1 also uses `powerpc64-linux-gnu-ld`. The ELFv1 PCRE2 workload needs a cross GCC with static glibc. |
 | Cross-execution and outlining audit | QEMU user mode for i386, x86_64, arm, aarch64, riscv32, riscv64, mips, mipsel, mips64, mips64el, ppc, ppc64 and ppc64le. The runners accept either `qemu-<cpu>-static` or `qemu-<cpu>`. |
@@ -101,6 +101,27 @@ Select one backend explicitly, or repeat the option to test both.
 python -m pytest -q test/gpu --gpu-backend=vulkan
 python -m pytest -q test/gpu --gpu-backend=cuda --gpu-backend=vulkan
 ```
+
+The [CUDA kernels](../gpu/kernels.cu) build into a shared library loaded
+through `ctypes`. The library and parsed SLEIGH tables share the
+[`codezip-cuda/` cache](../cache.py) under the system temporary directory.
+SLEIGH also reuses parsed tables within a process. Raw compaction tests
+isolate their compaction cache and share the parsed tables. Use
+`recr --cold-cache` for a fresh process that bypasses saved caches.
+
+## Sample binary and exports
+
+Build and run the sample ELF and regenerate its local Ghidra XML export.
+
+```sh
+make -C test
+./test/build/sample
+make -C test ghidra-xml
+```
+
+The last command writes `test/build/sample_ghidra.xml`. In pytest, pair
+the session fixtures [`sample_elf` and `sample_xml`](conftest.py) for the
+local build. Keep parser tests pinned to the metadata in [fixtures/](fixtures/).
 
 ## Host-dependent results
 

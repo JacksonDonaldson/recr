@@ -110,6 +110,72 @@ def _build(tmp_path: Path, text: str, *options: str) -> int:
                       "-r", str(tmp_path / "receipt"), *options])
 
 
+@pytest.mark.parametrize("missing", [False, True])
+def test_multiple_units_call_hook_and_original(program, tmp_path: Path, capsys, missing: bool) -> None:
+    if missing:
+        program.functions[4]["Flags"] = 0x20
+    first, second, helpers = tmp_path / "a/hooks.re.c", tmp_path / "b/hooks.re.c", tmp_path / "helpers.re.c"
+    for path, value in ((first, 1), (second, 2)):
+        path.parent.mkdir()
+        (path.parent / "local.h").write_text(f"#define VALUE {value}\n")
+    (tmp_path / "common.h").write_text("int @@other(void);\nextern int count;\nint next(void);\n")
+    first.write_text("""
+        #include "local.h"
+        #include "common.h"
+        __attribute__((noinline)) static int adjust(void) { return VALUE; }
+        int @body(void) {
+            count = adjust();
+            return other() + @other() + next();
+        }
+    """)
+    second.write_text("""
+        #include "local.h"
+        #include "common.h"
+        __attribute__((noinline)) static int adjust(void) { return VALUE; }
+        #if ENABLE
+        int @@other(void) { return adjust(); }
+        #else
+        int @body(void) { return 0; }
+        #endif
+    """)
+    helpers.write_text("int count; int next(void) { return count + ENABLE; }")
+    output = tmp_path / "out"
+    args = [str(tmp_path / "input"), "input@saved.gpr", str(first), str(second), str(helpers),
+            "--hook-entry", f"other={program.other:#x}", "-o", str(output), "--", "-I", str(tmp_path), "-DENABLE=1"]
+    for mode in ("--requirements", "--plan"):
+        assert recr.main([mode, *args]) == 0
+        result = capsys.readouterr()
+        assert result.err.count("[-Wmissing-prototype]") == int(missing)
+        report = json.loads(result.out)
+        assert [(h["name"], h["source"], h["calls_original"]) for h in report["hooks"]] == [
+            ("other", str(second), True), ("body", str(first), False),
+        ]
+        assert list(report["trampolines"]) == ["other"]
+        assert not output.exists()
+    assert recr.main(args) == 0
+    # Each of three calls to body returns 9 (original) + 2 (hook) + 2 (helper).
+    assert subprocess.run([output], timeout=5).returncode == 39
+
+
+def test_multiple_unit_template(program, tmp_path: Path, capsys) -> None:
+    program.functions[3]["Flags"] = program.functions[4]["Flags"] = 0x20
+    first, second, header = (tmp_path / name for name in ("a.re.c", "b.re.c", "api.h"))
+    first.write_text("int @other(void); int @body(void) { return 3; }")
+    second.write_text("int @other(void) { return 4; }")
+    args = ["--template", str(tmp_path / "input"), "input@saved.gpr", str(first), str(second),
+            "body", "oth*", "-o", str(header)]
+    assert recr.main(args) == 0
+    assert capsys.readouterr().err.count("[-Wmissing-prototype]") == 2
+    text = header.read_text()
+    assert text.count("other(") == 1 and "spare(" not in text
+    assert text.index("extern int other(void);") < text.index("extern int body(void);")
+    second.write_text("int @other(void) { return 4; } int @body(void) { return 5; }")
+    assert recr.main(args) == 1
+    error = capsys.readouterr().err
+    assert "multiple definitions" in error and str(first) in error and str(second) in error
+    assert header.read_text() == text
+
+
 @pytest.mark.parametrize(("hook", "original", "same_name"), [
     ("alias", "alias", False), ("alias", "body", False), ("body", "middle", False),
     ("body", "body", True), ("alias", None, False),
@@ -515,6 +581,11 @@ def test_thunk_refuses_duplicate_hooks_and_interior_reference(program, tmp_path:
     before = out.read_bytes(), receipt.read_bytes()
     assert _build(tmp_path, hook + "int @body(void) { return 5; }") == 1
     assert "multiple hooks alias the same function entry" in capsys.readouterr().err
+    second = tmp_path / "second.re.c"
+    second.write_text("int @body(void) { return 5; }")
+    assert _build(tmp_path, hook, str(second)) == 1
+    assert "multiple hooks alias the same function entry" in capsys.readouterr().err
+    assert (out.read_bytes(), receipt.read_bytes()) == before
     program.tables["TO REFS"][(1 << 60) + program.body + 5] = {"Ref Data": b""}
     assert _build(tmp_path, hook) == 1
     error = capsys.readouterr().err
