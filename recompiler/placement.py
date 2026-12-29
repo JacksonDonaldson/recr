@@ -656,6 +656,7 @@ def _x86_64_placement_error(
 def place(
     object_: Object, space: Space, imports: dict[str, int], isa: ISA, target: Target = X86_64,
     *, hook_entries: dict[Symbol, int] | None = None, thumb_imports: frozenset[str] = frozenset(),
+    handler_bounds: dict[Symbol, tuple[int, int]] | None = None,
 ) -> list[Fragment]:
     jump = isa.jump_displacement_range()
     entry_bounds: dict[int | str, dict[int, tuple[int, int]]] = {}
@@ -670,6 +671,13 @@ def place(
             old_lower, old_upper = sites[symbol.offset]
             lower, upper = max(lower, old_lower), min(upper, old_upper)
         sites[symbol.offset] = lower, upper
+
+    intact_sections = set()
+    for symbol, (lo, hi) in (handler_bounds or {}).items():
+        sites = entry_bounds[symbol.section]
+        lower, upper = sites[symbol.offset]
+        sites[symbol.offset] = max(lo, lower), min(hi, upper)
+        intact_sections.add(symbol.section)
 
     sections = sorted(
         object_.sections.items(),
@@ -725,6 +733,11 @@ def place(
         region = space.allocate(len(section.data), alignment, section.permissions, bounds=intact_bounds, near=near)
         if region is not None:
             section.fragments.append(Fragment(region.start, bytearray(section.data), permissions=region.flags))
+            continue
+        if index in intact_sections:
+            if space.growth is None:
+                raise ValueError(f"no contiguous placement in reach for assembly section {section.name}")
+            overflow.append((section, alignment, intact_bounds))
             continue
         if intact_bounds != bounds:
             # If the section fits under entry reach alone, the splitter could

@@ -237,6 +237,14 @@ the complete original and patched transcripts, including ordinary matches,
 captures, and misses. It also compares the full stdout from upstream
 `testdata/testinput1` before and after patching.
 
+The x86-64 ELF build also passes [a direct assembly patch](recr_pcre2.re.s)
+alongside the [C hooks](recr_pcre2.re.c). Both hooks call an interval function
+that subtracts one from the imported period of two. The handler increments
+the argument before replay, so every second tagged match fails. Without the
+handler every tagged match would fail. The runner follows all three jumps in
+the patched image and verifies the handler, replayed instructions and return
+to the original `ret`.
+
 The extension imports a function by pointer and an initialized data symbol,
 uses a read-only string, and links one standalone object and one static
 archive using GCC arguments after `--`. The test compares the receipt with

@@ -40,7 +40,7 @@ include = ["binary", "gpu", "gpu.vulkan", "isa", "isa.*", "optimizers", "parsers
 namespaces = false
 
 [tool.setuptools.package-data]
-recompiler = ["faq.md"]
+recompiler = ["faq.md", "assembly_patches.md"]
 "isa.riscv" = ["ghidra/*.sla", "reference_scan.c"]
 "isa.x86_64" = ["ghidra/*.sla"]
 gpu = ["kernels.cu"]

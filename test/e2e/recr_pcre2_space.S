@@ -78,4 +78,17 @@ recr_pcre2_period:
     .long 2
 .size recr_pcre2_period, . - recr_pcre2_period
 
+#if defined(__x86_64__)
+/* Called by both matchers. With an unpatched interval, every tag misses. */
+.text
+.balign 16
+.global recr_pcre2_interval
+.type recr_pcre2_interval, %function
+recr_pcre2_interval:
+    mov %edi, %eax
+    sub $1, %eax
+    ret
+.size recr_pcre2_interval, . - recr_pcre2_interval
+#endif
+
 .section .note.GNU-stack,"",%progbits

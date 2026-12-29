@@ -96,6 +96,37 @@ def test_multiple_unit_outputs(firmware: Path, tmp_path: Path, capsys, option: s
     assert second.read_text() == "int extra;"
 
 
+@pytest.mark.parametrize(("directive", "flags"), [(".error", []), (".warning", ["-Werror"])])
+def test_assembly_helper_diagnostics(firmware: Path, tmp_path: Path, capsys, directive: str, flags: list[str]) -> None:
+    hook, helper, output, receipt = (tmp_path / name for name in ("hook.re.c", "helper.re.s", "out", "receipt"))
+    hook.write_text("int @original(int x) { return x; }")
+    helper.write_text(f'{directive} "bad assembly helper"\n')
+    output.write_bytes(b"old binary")
+    receipt.write_bytes(b"old receipt")
+    args = [str(firmware), str(hook), str(helper), "--codezipless", "-o", str(output), "-r", str(receipt)]
+    assert recr.main([*args, *flags]) == 1
+    error = capsys.readouterr().err
+    assert f"failed to assemble {helper}" in error and "bad assembly helper" in error
+    assert (output.read_bytes(), receipt.read_bytes()) == (b"old binary", b"old receipt")
+    if directive == ".warning":
+        assert recr.main(["--plan", *args]) == 0
+        result = capsys.readouterr()
+        assert json.loads(result.out)["success"] and "bad assembly helper" in result.err
+
+
+def test_assembly_helper_in_metadata_modes(firmware: Path, tmp_path: Path, capsys) -> None:
+    hook, helper, header = (tmp_path / name for name in ("hook.re.c", "helper.re.s", "api.h"))
+    hook.write_text("int @original(int x) { return x; }")
+    helper.write_text('.error "do not assemble when generating a header"\n')
+    args = [str(firmware), str(helper), str(hook)]
+    assert recr.main(["--template", *args, "original", "-o", str(header)]) == 0
+    assert "original(int)" in header.read_text()
+    assert recr.main(["--template", *args, "-o", str(helper)]) == 1
+    assert "separate path" in capsys.readouterr().err
+    assert recr.main(["--inspect", str(firmware), str(helper)]) == 1
+    assert "Omit hook source" in capsys.readouterr().err
+
+
 def test_multiple_unit_definition_change(firmware: Path, tmp_path: Path, capsys, monkeypatch) -> None:
     first, second, header = (tmp_path / name for name in ("a.re.c", "b.re.c", "body.h"))
     first.write_text("int @original(int);")
@@ -172,6 +203,21 @@ def test_driver_options_reach_the_linker() -> None:
     assert flags.preprocess == [*shared, "-Os", "-I", "headers.o"]
     assert flags.compile == [*shared, "-Os"]
     assert flags.link == [*shared, "-fuse-ld=bfd", "-Wl,--warn-common"]
+
+
+def test_assembler_flags() -> None:
+    options = ["-target", "x86_64-w64-windows-gnu", "-m64", "-I", "inc.o", "-Iinc", "-Wa,-L", "-Xassembler", "-g"]
+    options.extend(["-fPIC", "-fno-pie"])
+    flags = _split_flags([*options, "-DVALUE=5", "-include", "header.h", "-std=gnu17", "extra.o"], separate_linker=True)
+    assert flags.assemble == options
+    assert flags.link == ["extra.o"]
+
+
+def test_missing_assembly_option_value(firmware: Path, tmp_path: Path, capsys) -> None:
+    source = tmp_path / "helper.re.s"
+    source.write_text(".text\nret\n")
+    assert recr.main(["--plan", str(firmware), str(source), "--codezipless", "-Werror", "--", "-include"]) == 1
+    assert "missing argument for -include" in capsys.readouterr().err
 
 
 def test_compile_uses_default_text_for_import_diagnostics() -> None:

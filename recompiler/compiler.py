@@ -1,4 +1,4 @@
-"""Compile .re.c translation units and link them into one extension object."""
+"""Compile .re.c files, assemble .re.s helpers and link one extension object."""
 
 from __future__ import annotations
 
@@ -186,6 +186,7 @@ _PREPROCESS_PREFIXES = ("-Wp,", "-M", *_PREPROCESS_OPTIONS_WITH_VALUE)
 class _DriverFlags:
     preprocess: list[str] = field(default_factory=list)
     compile: list[str] = field(default_factory=list)
+    assemble: list[str] = field(default_factory=list)
     link: list[str] = field(default_factory=list)
 
 
@@ -207,6 +208,17 @@ def _split_flags(flags: list[str], *, separate_linker: bool = False) -> _DriverF
         ):
             result.link.extend(option)
             continue
+        shared = (
+            flag in _DRIVER_OPTIONS_WITH_VALUE
+            or flag.startswith(("--sysroot=", "--target=", "-B", "-specs=", "--specs="))
+            or (flag.startswith("-m") and flag != "-mllvm")
+        )
+        if (
+            shared or flag.startswith(("-I", "-Wa,"))
+            or flag in ("-Xassembler", "-fintegrated-as", "-fno-integrated-as")
+            or flag.lower() in ("-fpic", "-fpie", "-fno-pic", "-fno-pie")
+        ):
+            result.assemble.extend(option)
         # Dump flags replace the C source needed for hook discovery.
         if flag not in ("-dD", "-dM", "-dN", "-dI", "-dU"):
             result.preprocess.extend(option)
@@ -218,10 +230,7 @@ def _split_flags(flags: list[str], *, separate_linker: bool = False) -> _DriverF
             continue
         result.compile.extend(option)
         # A separate MinGW linker must not receive Clang's target options.
-        if not separate_linker and (
-            flag in _DRIVER_OPTIONS_WITH_VALUE or flag.startswith(("--sysroot=", "--target=", "-B", "-specs=", "--specs="))
-            or (flag.startswith("-m") and flag != "-mllvm")
-        ):
+        if shared and not separate_linker:
             result.link.extend(option)
     return result
 
@@ -274,16 +283,20 @@ def _driver(compiler: str, target: Target) -> list[str]:
     return driver
 
 
+def _target_options(target: Target) -> list[str]:
+    """Keep the C compiler and assembler on the same ABI and addressing model."""
+    options = [flag for flag in target.compiler_flags if not flag.startswith("-Wl,")]
+    if target.pe_image_base is None:
+        # Even plain assembly can select GOT relocations for pseudo-instructions such as RISC-V la.
+        direct_pie = target.position_independent and target.machine in ("EM_X86_64", "EM_AARCH64")
+        options.extend(("-fPIE",) if direct_pie else ("-fno-pie", "-fno-pic"))
+    return options
+
+
 def _compile_options(target: Target) -> list[str]:
     pe = target.pe_image_base is not None
-    direct_pie = target.position_independent and target.machine in ("EM_X86_64", "EM_AARCH64")
-    code_model = () if pe else (
-        ("-fPIE",) if direct_pie
-        else ("-fno-pie", "-fno-pic")
-    )
     return [
-        *(flag for flag in target.compiler_flags if not flag.startswith("-Wl,")),
-        "-std=gnu17", "-Os", *code_model,
+        *_target_options(target), "-std=gnu17", "-Os",
         "-fno-builtin", "-fno-stack-protector",
         *(("-fasynchronous-unwind-tables",) if pe else ("-fno-asynchronous-unwind-tables", "-fno-unwind-tables")),
         "-fno-jump-tables", "-ffunction-sections",
@@ -419,14 +432,48 @@ def compile_unit(
     return partial
 
 
+def assemble_unit(
+    source: Path, flags: list[str], compiler: str, directory: Path, target: Target, *, fatal_warnings: bool,
+    assembly: bytes | None = None,
+) -> Path:
+    """Assemble a helper with the target driver, without C preprocessing or hook rewriting."""
+    driver = _driver(compiler, target)
+    options = _split_flags(flags).assemble
+    if fatal_warnings:
+        options.append("-Wa,--fatal-warnings")
+    obj = directory / "compiled.o"
+    unit = source
+    if assembly is not None:
+        unit = directory / "extension.s"
+        unit.write_bytes(assembly)
+    command = [
+        *driver, *_target_options(target), *options, "-x", "assembler", "-c", str(unit), "-o", str(obj),
+    ]
+    result = _run_compiler(command, target)
+    if assembly is not None:
+        result.stderr = result.stderr.replace(str(unit), str(source))
+    if result.returncode:
+        raise CompilerError(
+            f"failed to assemble {source} for {target.isa} "
+            f"using {shlex.join(driver)} (exit status {result.returncode}).",
+            result,
+        )
+    _report_output(result)
+    return obj
+
+
 def link_extension(
     objects: list[Path], sources: list[Path], hooks: tuple[str, ...], flags: list[str],
-    compiler: str, directory: Path, target: Target,
+    compiler: str, directory: Path, target: Target, *, fatal_warnings: bool = False,
+    handlers: tuple[str, ...] = (),
 ) -> Path:
     """Keep hook entry points live and resolve inter-unit references before placement."""
     obj = directory / "extension.o"
-    roots = ["-Wl,--gc-sections", *(f"-Wl,-u,{HOOK_PREFIX}{name}" for name in hooks)] if hooks else []
+    names = [*(HOOK_PREFIX + name for name in hooks), *handlers]
+    roots = ["-Wl,--gc-sections", *(f"-Wl,-u,{name}" for name in names)] if names else []
     stages = _split_flags(flags, separate_linker=target.guard_cf)
+    if fatal_warnings:
+        stages.link.append("-Wl,--fatal-warnings")
     linker = [target.compiler] if target.guard_cf else [*_driver(compiler, target), *target.compiler_flags, "-static"]
     link_command = [
         *linker, "-r", "-nostdlib", *roots, *map(str, objects), *stages.link, "-o", str(obj),

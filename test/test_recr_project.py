@@ -167,6 +167,33 @@ def test_snapshot_build(project, sample_elf: Path, tmp_path: Path, capsys) -> No
     assert snapshot.read_bytes() == original
 
 
+def test_snapshot_assembly_helper(project, sample_elf: Path, tmp_path: Path, capsys) -> None:
+    selector, _ = project
+    snapshot = copyfile(locate_database(selector), tmp_path / "program.gbf")
+    hook, helper, output = (tmp_path / name for name in ("hooks.re.c", "helper.re.s", "patched"))
+    hook.write_text("extern int add_five(int);\nint @min_int(int a, int b) { return add_five(min_int(a, b)); }")
+    helper.write_text("""
+        .section .text.add_five,"ax",@progbits
+        .globl add_five
+        .type add_five, @function
+    add_five:
+        lea 5(%rdi), %eax
+        ret
+        .size add_five, .-add_five
+        .section .note.GNU-stack,"",@progbits
+    """)
+    args = [str(sample_elf), str(snapshot), str(hook), str(helper), "-o", str(output)]
+    for mode in ("--requirements", "--plan"):
+        assert recr.main([mode, *args]) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert [(h["name"], h["source"]) for h in report["hooks"]] == [("min_int", str(hook))]
+        assert list(report["trampolines"]) == ["min_int"]
+        assert any(s["name"] == ".text.add_five" and s["permissions"] == "rx" for s in report["sections"])
+        assert not output.exists()
+    assert recr.main(args) == 0
+    assert subprocess.check_output([output], timeout=5) == _expected_output(sample_elf, 5)
+
+
 def test_invalid_snapshot(tmp_path: Path, capsys) -> None:
     snapshot = tmp_path / "bad.gbf"
     output = tmp_path / "api.h"

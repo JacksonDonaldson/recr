@@ -480,11 +480,12 @@ def test_codezip_preserves_cfg_targets_and_tables(tmp_path, cfg_bytes) -> None:
 
 
 @pytest.mark.parametrize("guarded", [False, True])
-def test_multiple_pe_units(tmp_path: Path, request: pytest.FixtureRequest, guarded: bool) -> None:
+@pytest.mark.parametrize("helper", ["b.re.c", "b.re.s"])
+def test_multiple_pe_units(tmp_path: Path, request: pytest.FixtureRequest, guarded: bool, helper: str) -> None:
     if not shutil.which("x86_64-w64-mingw32-gcc") or guarded and not shutil.which("clang"):
         pytest.skip("needs MinGW-w64 and Windows-targeted Clang for CFG")
     binary = write_image(tmp_path, request.getfixturevalue("cfg_bytes" if guarded else "pe_bytes"))
-    xml, first, second, output = (tmp_path / name for name in ("api.xml", "a.re.c", "b.re.c", "out.exe"))
+    xml, first, second, output = (tmp_path / name for name in ("api.xml", "a.re.c", helper, "out.exe"))
     xml.write_text("""<PROGRAM IMAGE_BASE="100000">
       <PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default:windows" />
       <FUNCTIONS>
@@ -495,7 +496,10 @@ def test_multiple_pe_units(tmp_path: Path, request: pytest.FixtureRequest, guard
       </FUNCTIONS>
     </PROGRAM>""")
     first.write_text("int helper(void); int @target(void) { return helper() + 1; }")
-    second.write_text("int helper(void) { return 17; }")
+    if second.suffix == ".s":
+        second.write_text(".text\n.globl helper\nhelper:\nmov $17, %eax\nret\n")
+    else:
+        second.write_text("int helper(void) { return 17; }")
     assert main([str(binary), str(xml), str(first), str(second), "-o", str(output)]) == 0
     image = PE(output)
     assert (image.guard_cf is not None) == guarded

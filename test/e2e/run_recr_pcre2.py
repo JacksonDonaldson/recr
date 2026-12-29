@@ -65,6 +65,7 @@ SPARES = (
 )
 OVECTOR_COUNT = "pcre2_get_ovector_count_8"
 PERIOD = "recr_pcre2_period"
+INTERVAL = "recr_pcre2_interval"
 
 
 def _case_lines(patched: bool | None) -> bytes:
@@ -313,6 +314,8 @@ def _typed_export(layout: Layout, binary: Path, arch: str, compiler: list[str],
         root = ET.parse(export).getroot()
         # The spare functions' exact extents include the entire NOP run.
         symbol_extents = SPARES
+        if arch == "x86_64":
+            symbol_extents += (INTERVAL,)
     functions = root.find("FUNCTIONS")
 
     def xml_address(value: str) -> int:
@@ -475,6 +478,27 @@ def _check_output(binary: Path, arch: str, *, patched: bool) -> None:
               f"Expected stdout:\n{expected.decode()}Actual stdout:\n{actual.decode(errors='replace')}")
 
 
+def _check_interval_patch(binary: Path, output: Path) -> None:
+    """Follow the three rel32 jumps in the x86-64 image independently of recr."""
+    patched = Binary(output)
+    entry = _symbols(binary)[INTERVAL][0]
+
+    def destination(address: int) -> int:
+        opcode, displacement = unpack_from("<Bi", patched.read(address, 5))
+        if opcode != 0xe9:
+            _fail(f"missing interval jump at {address:#x} in {output}")
+        return address + 5 + displacement
+
+    handler = destination(entry)
+    if patched.read(handler, 3) != bytes.fromhex("8d 7f 01"):
+        _fail(f"interval jump did not reach adjust_interval in {output}")
+    trampoline = destination(handler + 3)
+    if patched.read(trampoline, 5) != Binary(binary).read(entry, 5):
+        _fail(f"interval trampoline did not replay the displaced instructions in {output}")
+    if destination(trampoline + 5) != entry + 5 or patched.read(entry + 5, 1) != b"\xc3":
+        _fail(f"interval trampoline did not return to the original ret in {output}")
+
+
 def _replay(binary: Path, patched: Path, stream: Path, receipt: Path, bits: int) -> None:
     image = Binary(binary)
     data = stream.read_bytes()
@@ -582,6 +606,8 @@ def _check(layout: Layout, arch: str, *, backend: str | None) -> None:
         if _execute(compacted, arch, control) != expected:
             _fail(f"{compacted} changed the upstream control output")
     extension = _extension_inputs(layout, compiler, flags)
+    if arch == "x86_64":
+        extension.append("-DRECR_TEST_INTERVAL")
     if arch in PE_ARCHES:
         extension.append("-DRECR_TEST_PE")
     if arch == PE_CFG:
@@ -591,6 +617,7 @@ def _check(layout: Layout, arch: str, *, backend: str | None) -> None:
     patch = layout.results / "pcre2test.patch"
     inputs = [
         str(binary), str(export), str(HERE / "recr_pcre2.re.c"),
+        *([str(HERE / "recr_pcre2.re.s")] if arch == "x86_64" else []),
         *(["--cc", shlex.join(compiler)] if arch != PE_CFG else []),
     ]
     if arch in PE_ARCHES:
@@ -606,6 +633,8 @@ def _check(layout: Layout, arch: str, *, backend: str | None) -> None:
     _verify_codezipped(binary, output, receipt)
     bits = 32 if arch in ("x86", "riscv32", *PROFILES, "mips32", "mips32le") else 64
     _replay(binary, output, patch, receipt, bits)
+    if arch == "x86_64":
+        _check_interval_patch(binary, output)
     if arch in PE_ARCHES:
         original, hooked = PE(binary), PE(output)
         relocatable = arch != "pe-x86_64"

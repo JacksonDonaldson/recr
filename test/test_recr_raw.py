@@ -112,6 +112,31 @@ def test_built_static_raw_fixture_runs(firmware: Firmware, tmp_path: Path) -> No
     assert firmware.run(firmware.binary, tmp_path / "original") == 14
 
 
+def test_raw_assembly_helper_first(firmware: Firmware, tmp_path: Path) -> None:
+    hook, helper, output = (tmp_path / name for name in ("hook.re.c", "helper.re.s", "patched"))
+    hook.write_text("extern int delta(void);\nint @transform(int x) { return transform(x) + delta(); }")
+    load = {
+        "riscv64": "la a0, amount\n lw a0, 0(a0)",
+        "x86_64": "mov amount(%rip), %eax",
+        "x86": "mov amount, %eax",
+    }[firmware.isa]
+    (tmp_path / "delta.inc").write_text(".section .rodata\n.balign 4\namount: .long 5\n")
+    helper.write_text(f"""
+        .include "delta.inc"
+        .text
+        .globl delta
+    delta:
+        {load}
+        ret
+        .section .note.GNU-stack,"",@progbits
+    """)
+    assert main([
+        str(firmware.manifest), str(helper), str(hook), "--cc", shlex.join(firmware.compiler),
+        "-o", str(output), "--", "-I", str(tmp_path),
+    ]) == 0
+    assert firmware.run(output, tmp_path / "runner") == 19
+
+
 @pytest.mark.parametrize("firmware", ["x86_64"], indirect=True)
 @pytest.mark.parametrize(("name", "driver"), [("CUDA", cuda_backend), ("Vulkan", vulkan)])
 def test_required_backend_checks_availability_even_with_saved_compaction(

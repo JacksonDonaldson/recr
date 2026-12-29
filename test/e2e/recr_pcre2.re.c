@@ -2,6 +2,9 @@
 extern int recr_pcre2_subject(const uint8_t *, size_t, const char *);
 extern unsigned recr_pcre2_next(unsigned, unsigned);
 extern uint32_t pcre2_get_ovector_count_8(void *);
+#ifdef RECR_TEST_INTERVAL
+extern unsigned recr_pcre2_interval(unsigned);
+#endif
 
 static unsigned countdown = 1;
 static const char trigger[] = "recr-tag";
@@ -18,7 +21,11 @@ static int make_miss(const uint8_t *subject, size_t length, void *match_data, in
     /* Exercise the original IAT without depending on the thread's last error. */
     (void)GetLastError();
 #endif
-    countdown = recr_pcre2_next(countdown, recr_pcre2_period);
+    unsigned period = recr_pcre2_period;
+#ifdef RECR_TEST_INTERVAL
+    period = recr_pcre2_interval(period);
+#endif
+    countdown = recr_pcre2_next(countdown, period);
     return countdown == 1;
 }
 

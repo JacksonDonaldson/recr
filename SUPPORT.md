@@ -18,6 +18,16 @@ architecture](test/e2e/README.md#targets-by-architecture) to exercise a backend.
 | [PPC32](isa/powerpc/README.md) big-endian and [PPC64](isa/powerpc/README.md) either byte order, static non-PIE ELF | Calls and barriers stay fixed. Load-reserve instructions with either hint exclude the function. Supports verified ELFv2 TOC setup and protects code referenced by big-endian ELFv1 descriptors. | System V PPC32 and ELFv2 PPC64. Four-byte B hooks, contiguous sections, no new TOC. |
 | [AMD64 PE32+](README.md#windows-pe-images), EXE and DLL | Pointer scans recognize absolute addresses and 32-bit RVAs. | Unsigned native images, classic CFG and leaf IAT thunks. COFF sections and replacement tables need contiguous space. CFG extensions require Windows-targeted Clang. CLR and load configuration features outside classic CFG are unsupported. |
 
+## Direct assembly patches
+
+All ELF and raw ISAs above support [direct assembly patches](recompiler/assembly_patches.md)
+at verified function entries and interior instruction boundaries. Assembly
+patches require straight-line code, an unambiguous owner, a reachable
+successor and a private replay trampoline. The checks are stricter than
+for C entry hooks. ELF unwind coverage must be known and clear of the
+window. ARM EHABI unwind recipes exclude the image. PE supports assembly
+helpers called by C hooks only. See the [execution tests](test/assembly_patches.md).
+
 ## Image and function boundaries
 
 - x86-64, RISC-V and AArch64 support dynamic ELF executables, PIE and

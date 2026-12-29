@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Compile .re.c hooks and place them in free regions of a binary."""
+"""Compile C hooks and assembly patches or helpers and place them in a binary."""
 
 from __future__ import annotations
 
 import argparse
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence, Set
 from contextlib import ExitStack, redirect_stdout
+from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from itertools import chain
@@ -55,16 +56,16 @@ from parsers.base import SplitFunction
 from parsers.ghidra_db import read_program
 from parsers.ghidra_project import locate_database, project_directory
 from parsers.yaml import EXTENSIONS as YAML_EXTENSIONS
-from recompiler import compaction_cache, pe as pe_link, powerpc
+from recompiler import assembly_patches as assembly, compaction_cache, patch_sites, patch_x86, pe as pe_link, powerpc
 from recompiler.arm_target import A_PROFILE, ArmMapping, application_mapping, context_mapping
 from recompiler.c_source import HOOK_PREFIX, HookScan, scan_hooks, template_prototypes
-from recompiler.compiler import CompilerError, compile_unit, discover_unit, import_header, link_extension
+from recompiler.compiler import CompilerError, assemble_unit, compile_unit, discover_unit, import_header, link_extension
 from recompiler.docs import documentation
 from recompiler.exports import IDENTIFIER, Exports, read_exports
 from recompiler.growth import Growth
 from recompiler.inspection import Entry, Inspection, Rejection, select_entries
 from recompiler.patchstream import build_patch_output, select_patch_ranges
-from recompiler.placement import Fragment, Object, Space, place, validate_relocations
+from recompiler.placement import Fragment, Object, Space, Symbol, place, validate_relocations
 from recompiler.plan import BuildPlan, address_bounds
 from recompiler.raw import FUNCTION_OUTSIDE_EXECUTABLE_RANGE, SKIP_SHORT_FUNCTIONS, RawInput, RawManifest, read_raw_input
 from recompiler.target import PPC_MACHINES, Target, X86_MACHINES
@@ -72,6 +73,9 @@ from uplifter import FunctionExtentError, FunctionFallthroughError, Uplifter
 
 
 __version__ = "13"
+
+_ASSEMBLY_SUFFIX = ".re.s"
+_SOURCE_SUFFIXES = (".re.c", _ASSEMBLY_SUFFIX)
 
 IGNORING_THUNK_FUNCTION = "ignoring-thunk-function"
 GHIDRA_LABEL_NAME = "ghidra-label-name"
@@ -106,6 +110,7 @@ class Hook:
     body_ranges: tuple[tuple[int, int], ...] = ()
     plt_slot: int | None = None
     preserved_ranges: tuple[tuple[int, int], ...] = ()
+    direct: bool = False
 
     @property
     def resume(self) -> int:
@@ -804,6 +809,9 @@ def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow
         base = hook.plt_slot - return_offset
         lower = max(lower, base - ((1 << 31) - 1))
         upper = min(upper, base + (1 << 31))
+    elif hook.direct and target.machine in X86_MACHINES:
+        lo, hi = patch_x86.rip_bounds(hook.instructions, target)
+        lower, upper = max(lower, lo), min(upper, hi)
     elif target.machine == "EM_RISCV":
         if hook.landing_pad:
             alignment = 4
@@ -896,7 +904,9 @@ def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow
     return TrampolineWindow(size, return_bounds, (lower, upper), alignment, residue)
 
 
-def _trampoline(hook: Hook, space: Space, isa: ISA, target: Target) -> Fragment:
+def _trampoline(
+    hook: Hook, space: Space, isa: ISA, target: Target, excluded: Set[int] = frozenset(),
+) -> Fragment:
     window = _trampoline_window(hook, isa, target)
     failure = None
     candidates = space.candidates(
@@ -909,6 +919,8 @@ def _trampoline(hook: Hook, space: Space, isa: ISA, target: Target) -> Fragment:
         # eight-byte-aligned start avoids the forbidden prefix position.
         candidates = chain(candidates, space.candidates(window.size, 8, 5, bounds=window.bounds, near=hook.start))
     for index, address in candidates:
+        if address in excluded:
+            continue
         try:
             fragment = _trampoline_at(hook, address, isa, target)
         except ValueError as exc:
@@ -923,7 +935,7 @@ def _trampoline(hook: Hook, space: Space, isa: ISA, target: Target) -> Fragment:
         candidate = next(space.candidates(
             window.size, target.alignment, 5, bounds=window.return_bounds, near=hook.start,
         ), None)
-        if candidate is not None:
+        if candidate is not None and candidate[1] not in excluded:
             index, address = candidate
             try:
                 fragment = _trampoline_at(hook, address, isa, target)
@@ -937,6 +949,8 @@ def _trampoline(hook: Hook, space: Space, isa: ISA, target: Target) -> Fragment:
             region = space.growth.allocate(
                 window.size, 8 if prefixed else window.alignment, 5, bounds=window.bounds, residue=window.residue,
             )
+            if region.start in excluded:
+                raise ValueError("no more growth placements")
             fragment = _trampoline_at(hook, region.start, isa, target)
             fragment.permissions = region.flags
             return fragment
@@ -952,6 +966,55 @@ def _trampoline(hook: Hook, space: Space, isa: ISA, target: Target) -> Fragment:
         f"within jump range of its return to {hook.resume:#x}. "
         f"The trampoline {space.describe_capacity(target.alignment, 5, window.return_bounds)}"
     )
+
+
+def _place_assembly(
+    extension: Object, space: Space, imports: dict[str, int], isa: ISA, target: Target,
+    entries: dict[Symbol, int], thumb_imports: frozenset[str], lifters: dict[str, Uplifter],
+    handlers: list[assembly.Handler], replays: list[Hook],
+) -> tuple[Object, list[Fragment], list[Fragment]]:
+    """Retry trampoline choices when a handler cannot reach its continuation."""
+    failure = None
+    # Try existing space first. A failed attempt may have split sections or
+    # allocated overflow pages, so only commit a fully relocated layout.
+    for growth in ([None, space.growth] if space.growth is not None else [None]):
+        excluded: list[set[int]] = [set() for _ in handlers]
+        # Bound the combinatorial search on fragmented images.
+        for _ in range(128):
+            trial = Space(space.ranges, copy(growth))
+            if growth is not None:
+                trial.growth.sections = deepcopy(growth.sections)
+            trampolines = []
+            bounds = {}
+            addresses = {}
+            try:
+                for handler, replay in zip(handlers, replays, strict=True):
+                    decoder = lifters[handler.target.isa].isa
+                    fragment = _trampoline(replay, trial, decoder, handler.target, excluded[len(trampolines)])
+                    trampolines.append(fragment)
+                    addresses[replay.name] = fragment.address
+                    bounds[handler.symbol] = handler.bounds(decoder, fragment.address)
+                candidate = deepcopy(extension)
+                placed = place(candidate, trial, imports | addresses, isa, target, hook_entries=entries,
+                               thumb_imports=thumb_imports, handler_bounds=bounds)
+                for handler, fragment in zip(handlers, trampolines, strict=True):
+                    handler.validate(candidate, fragment.address)
+            except ValueError as exc:
+                if failure is None or len(trampolines) == len(handlers):
+                    failure = exc
+                if not trampolines:
+                    break
+                index = len(trampolines) - 1
+                excluded[index].add(trampolines[index].address)
+                if index + 1 < len(handlers):
+                    excluded[index + 1].clear()
+                continue
+            space.ranges = trial.ranges
+            if growth is not None:
+                growth.sections = trial.growth.sections
+            imports.update(addresses)
+            return candidate, placed, trampolines
+    raise ValueError(f"cannot place assembly patches. {failure}") from failure
 
 
 def _imported_splits(
@@ -1269,6 +1332,8 @@ def _write_template(args: argparse.Namespace, exports: Exports, diagnostics: Dia
     sources = []
     hooks = {}
     for path in args.sources:
+        if path.name.endswith(_ASSEMBLY_SUFFIX):
+            continue
         rewritten, scan = scan_hooks(_read_source(path), template=True)
         sources.append((path, rewritten))
         hooks.update(dict.fromkeys(scan.names))
@@ -1485,10 +1550,14 @@ def _inspect(args: argparse.Namespace, raw: RawInput | None, diagnostics: Diagno
 
 @dataclass(frozen=True)
 class _Unit:
+    """Assembly inputs go straight to the driver and have no C source text or hooks."""
+
     path: Path
-    text: str
     directory: Path
-    scan: HookScan
+    text: str | None = None
+    scan: HookScan = HookScan()
+    bindings: tuple[assembly.Binding, ...] = ()
+    body: bytes | None = None
 
 
 def _merge_hooks(units: list[_Unit]) -> tuple[dict[str, Path], frozenset[str], dict[str, Path]]:
@@ -1560,9 +1629,13 @@ def _build(
     for index, path in enumerate(args.sources):
         work = directory / f"unit-{index}"
         work.mkdir()
+        if path.name.endswith(_ASSEMBLY_SUFFIX):
+            bindings, body = assembly.read_bindings(path)
+            units.append(_Unit(path, work, bindings=bindings, body=body))
+            continue
         text = _read_source(path)
         scan = discover_unit(path.resolve(), text, flags, compiler, work, target)
-        units.append(_Unit(path, text, work, scan))
+        units.append(_Unit(path, work, text, scan))
     declared, forced, defined = _merge_hooks(units)
     names = tuple(declared)
     hook_entries = dict(args.hook_entry)
@@ -1649,25 +1722,38 @@ def _build(
     reference_error = next(_resolved_hook_errors(image, hooks, lifters, selected, forced, parsed, exports), None)
     if reference_error is not None:
         raise reference_error[1]
+    bindings = tuple(binding for unit in units for binding in unit.bindings)
+    sites = patch_sites.resolve(bindings, image, parsed, exports, lifters, {f.start_address for f in selected.values()})
+    site_targets = {s.binding.handler: s.target for s in sites}
+    replays = [Hook(s.binding.continuation, s.start, s.instructions, b"", direct=True) for s in sites]
 
     if isinstance(image, PE) and image.guard_cf is not None:
         guard = image.guard_cf
         if guard.dispatch:
             exports.addresses["__guard_dispatch_icall_fptr"] = {guard.dispatch}
-    # Let discovery catch a trailing option with no value before adding linker flags.
-    if diagnostics.warnings_as_errors:
-        flags = [*flags, "-Wl,--fatal-warnings"]
     arm_states = {name: current.isa for name, current in hook_targets.items()} if mixed else None
     objects = []
     overrides = []
     for unit in units:
         shadowed: set[str] = set()
-        objects.append(compile_unit(
-            unit.path.resolve(), unit.text, names, declarations, flags, compiler, unit.directory, target,
-            forced=forced, shadowed_imports=shadowed, arm_states=arm_states, expected=unit.scan,
-        ))
+        if unit.text is None:
+            obj = assemble_unit(
+                unit.path.resolve(), flags, compiler, unit.directory, target,
+                fatal_warnings=diagnostics.warnings_as_errors, assembly=unit.body,
+            )
+            if unit.bindings:
+                assembly.definitions(obj, unit.bindings, target)
+        else:
+            obj = compile_unit(
+                unit.path.resolve(), unit.text, names, declarations, flags, compiler, unit.directory, target,
+                forced=forced, shadowed_imports=shadowed, arm_states=arm_states, expected=unit.scan,
+            )
+        objects.append(obj)
         overrides.append(shadowed)
-    compiled = link_extension(objects, args.sources, names, flags, compiler, directory, target)
+    compiled = link_extension(
+        objects, args.sources, names, flags, compiler, directory, target, fatal_warnings=diagnostics.warnings_as_errors,
+        handlers=tuple(site_targets),
+    )
     try:
         extension = Object.read(compiled, target)
     except (ELFError, OSError, ValueError) as exc:
@@ -1682,7 +1768,8 @@ def _build(
             source = defined.get(name, declared[name])
             errors.append(f"{source} must define a function body for hook {name!r} using {marker}{name}")
 
-    import_names = extension.imports()
+    handlers = assembly.check_handlers(compiled, extension, bindings, site_targets) if bindings else []
+    import_names = extension.imports() - {b.continuation for b in bindings}
     shadowed_imports = _manual_imports(objects, overrides, import_names, exports, target)
     original_aliases = _thunk_imports(exports, exported_entries, import_names)
     imports = {}
@@ -1733,7 +1820,7 @@ def _build(
     fixed_imports = {
         name: address for name, address in imports.items() if name not in selected and name not in original_aliases
     }
-    thumb_imports = set()
+    thumb_imports = {s.binding.continuation for s in sites if s.target.thumb}
     if target.machine == "EM_ARM":
         for name in imports.keys() & exports.functions.keys():
             state = target.isa
@@ -1760,7 +1847,7 @@ def _build(
     protected = frozenset((
         *imports.values(), *(f.start_address for name in names for f in exports.functions[name]),
         *(f.start_address for f in exported_entries.values()),
-        *(f.start_address for f in selected.values()),
+        *(f.start_address for f in selected.values()), *(s.owner.start_address for s in sites),
     ))
     if raw is not None:
         protected |= raw.protected_entries
@@ -1768,7 +1855,13 @@ def _build(
         protected |= args.saved.seed_references(parsed.functions, bias)
     splits = [split_functions[id(function)] for function in selected.values() if id(function) in split_functions]
     split_spans = [span for hook in hooks for span in hook.preserved_ranges]
+    split_spans.extend((s.owner.start_address, s.owner.start_address + s.owner.length) for s in sites)
+    owner_reads = patch_x86.referenced_ranges(sites) if sites and target.machine in X86_MACHINES else set()
+    split_spans.extend(owner_reads)
     free = list(raw.freed or ()) if raw is not None else []
+    for lo, hi in owner_reads:
+        if any(region.start < hi and lo < region.end for region in free):
+            raise ValueError(f"freed range overlaps data referenced by an assembly patch owner at {lo:#x}")
     for hook in hooks:
         for lo, hi in hook.preserved_ranges:
             for region in free:
@@ -1832,6 +1925,22 @@ def _build(
                 size=window.size, alignment=window.alignment, residue=window.residue,
                 bounds=address_bounds(window.bounds, current.bits, window.size),
             )
+        for site, replay, handler in zip(sites, replays, handlers, strict=True):
+            window = _trampoline_window(replay, lifters[site.target.isa].isa, site.target)
+            binding = site.binding
+            plan.assembly_patches.append(dict(
+                source=str(binding.path), line=binding.line, selector=binding.selector, owner=site.owner.name,
+                requested_address=site.requested, patch_address=site.start, state=site.target.isa,
+                handler=binding.handler, continuation=binding.continuation,
+                section=extension.sections[handler.symbol.section].name, offset=handler.symbol.offset,
+                size=replay.size, displaced_bytes=site.original.hex(" "), resume_address=site.end,
+                instruction_lengths=[insn.length for insn in site.instructions],
+                destination_bounds=address_bounds(
+                    lifters[site.target.isa].isa.jump_displacement_range().destinations(site.start), site.target.bits,
+                ),
+                trampoline_size=window.size, trampoline_alignment=window.alignment, trampoline_residue=window.residue,
+                trampoline_bounds=address_bounds(window.bounds, site.target.bits, window.size),
+            ))
         if args.requirements:
             plan.success = True
             return
@@ -1842,6 +1951,9 @@ def _build(
     if not args.codezipless:
         if not mixed:
             tails = _replacement_tails(hooks, selected, imports, parsed, exports, image, isa, diagnostics, verbose=args.verbose)
+        if owner_reads:
+            tails = {name: (a, b) for name, (a, b) in tails.items()
+                     if not any(a < hi and lo < b for lo, hi in owner_reads)}
         if plan is not None:
             plan.replacements = {name: dict(address=lo, size=hi - lo) for name, (lo, hi) in tails.items()}
         reclaimed = image.permissions_for(tails.values())
@@ -1901,11 +2013,28 @@ def _build(
     for alias, hook_name in original_aliases.items():
         imports[alias] = imports[hook_name]
     entries = {extension.symbols[HOOK_PREFIX + hook.name]: hook.start for hook in hooks}
-    placed = place(
-        extension, space, imports, isa, target, hook_entries=entries,
-        thumb_imports=frozenset(thumb_imports),
-    )
+    for site, replay, handler in zip(sites, replays, handlers, strict=True):
+        if image.read(site.start, replay.size) != site.original:
+            raise ValueError(f"{site.binding.label}: original bytes changed during compaction")
+        entries[handler.symbol] = site.start
+    if handlers:
+        extension, placed, fragments = _place_assembly(
+            extension, space, imports, isa, target, entries, frozenset(thumb_imports), lifters, handlers, replays,
+        )
+        trampolines.extend(fragments)
+    else:
+        placed = place(
+            extension, space, imports, isa, target, hook_entries=entries, thumb_imports=frozenset(thumb_imports),
+        )
     patches = []
+    for index, (site, handler) in enumerate(zip(sites, handlers, strict=True)):
+        continuation = imports[site.binding.continuation]
+        destination = extension.sections[handler.symbol.section].address(handler.symbol.offset)
+        branch = site.target.jump(site.start, destination)
+        padding = site.target.padding(site.end - site.start - site.target.jump_size)
+        patches.append(Fragment(site.start, bytearray(branch + padding)))
+        if plan is not None:
+            plan.assembly_patches[index].update(handler_address=destination, trampoline_address=continuation)
     for hook in hooks:
         symbol = extension.symbols[HOOK_PREFIX + hook.name]
         destination = extension.sections[symbol.section].address(symbol.offset)
@@ -2139,9 +2268,9 @@ def main(argv: list[str] | None = None) -> int:
     if "--extract-gbf" in argv:
         return _extract_gbf(original_argv)
     parser = argparse.ArgumentParser(
-        prog="recr", description="Place compiled .re.c hooks into free space in a binary.",
+        prog="recr", description="Place .re.c hooks and .re.s assembly patches or helpers in a binary.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="Header usage: recr --template INPUT [EXPORT] [hooks.re.c ...] [SYMBOL ...] [-o api.h]\n"
+        epilog="Header usage: recr --template INPUT [EXPORT] [REC ...] [SYMBOL ...] [-o api.h]\n"
         "Inspect entries: recr --inspect INPUT [EXPORT] SYMBOL ... [--json]\n"
         "Save the latest database: recr --extract-gbf PROGRAM@PROJECT.gpr OUTPUT.gbf\n\n"
         + warning_help(RECR_WARNINGS) + "\n\nPass additional GCC flags, objects, and static archives after --.",
@@ -2175,7 +2304,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument("symbols", nargs="*", metavar="SYMBOL")
     else:
         parser.add_argument("sources", nargs="+", type=Path, metavar="REC",
-                            help="one or more .re.c sources, compiled separately and linked together")
+                            help=".re.c sources and .re.s assembly patches or helpers, linked in command-line order")
     parser.add_argument("-o", "--output", type=Path)
     parser.add_argument(
         "-p", "--patchstream", type=Path, metavar="FILE",
@@ -2224,7 +2353,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"--template does not accept compiler arguments or unknown options: {' '.join(compiler_flags)}")
     is_raw = args.input.suffix.lower() in YAML_EXTENSIONS
     try:
-        if not (args.inspect or args.template) and args.re_file is not None and args.re_file.name.endswith(".re.c"):
+        if (not (args.inspect or args.template) and args.re_file is not None
+                and args.re_file.name.endswith(_SOURCE_SUFFIXES)):
             # With multiple sources argparse fills the optional export slot first.
             args.sources.insert(0, args.re_file)
             args.re_file = None
@@ -2240,11 +2370,11 @@ def main(argv: list[str] | None = None) -> int:
                 args.symbols.insert(0, str(args.re_file))
                 args.re_file = None
             if args.inspect:
-                if not args.symbols or any(symbol.endswith(".re.c") for symbol in args.symbols):
+                if not args.symbols or any(symbol.endswith(_SOURCE_SUFFIXES) for symbol in args.symbols):
                     raise ValueError("--inspect requires one or more symbol names, globs or addresses. Omit hook source")
             else:
                 args.sources = []
-                while args.symbols and args.symbols[0].endswith(".re.c"):
+                while args.symbols and args.symbols[0].endswith(_SOURCE_SUFFIXES):
                     args.sources.append(Path(args.symbols.pop(0)))
         if args.codezipless and args.backend:
             raise ValueError(f"--codezipless cannot be combined with --{args.backend}")

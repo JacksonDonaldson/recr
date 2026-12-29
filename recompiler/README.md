@@ -26,10 +26,18 @@ optional metadata only when the export or project exists.
 ## Declarations and compilation
 
 Recr accepts [multiple source files](faq.md#multiple-source-files). It
-discovers hooks in each translation unit and checks names, markers and
-entry addresses across the entire build. It compiles the units separately
-and links their objects in command-line order. The linked object's imports
-determine which originals need trampolines.
+discovers hooks in each `.re.c` translation unit and checks names, markers
+and entry addresses across the entire build. The target compiler driver
+assembles [`.re.s` helpers](faq.md#assembly-helpers) directly, skipping C
+preprocessing, generated headers and hook discovery. Recr links the C and
+assembly objects in command-line order. The linked object's imports determine
+which originals need trampolines.
+
+For [direct assembly patches](assembly_patches.md), `assembly_patches.py`
+reads bindings before the assembler runs and validates the linked handlers.
+`patch_sites.py` checks each site against the original program. The
+`patch_*.py` backends check the instruction windows and transfers for each
+ISA. Every direct patch retains its owner and gets a replay trampoline.
 
 Builds, plans and requirements reports use target-preprocessed C. Templates
 read the source directly. Both paths use [Tree-sitter C](c_source.py)

@@ -19,6 +19,7 @@ def address_bounds(bounds: tuple[int, int], bits: int, size: int = 1) -> tuple[i
 class BuildPlan:
     success: bool = False
     hooks: list[dict] = field(default_factory=list)
+    assembly_patches: list[dict] = field(default_factory=list)
     sections: list[dict] = field(default_factory=list)
     space: dict[str, dict[str, int]] = field(default_factory=dict)
     trampolines: dict[str, dict] = field(default_factory=dict)
@@ -45,6 +46,8 @@ class BuildPlan:
             include(section["permissions"], section["size"], section["placement_alignment"])
         for trampoline in self.trampolines.values():
             include("rx", trampoline["size"], trampoline["alignment"])
+        for patch in self.assembly_patches:
+            include("rx", patch["trampoline_size"], patch["trampoline_alignment"])
         return totals
 
     def available(self, free: list[PermissionRange]) -> None:
@@ -69,6 +72,8 @@ class BuildPlan:
 
     def render(self, *, requirements_only: bool = False) -> str:
         report = asdict(self)
+        if not self.assembly_patches:
+            del report["assembly_patches"]
         report["requirements"] = self.requirements()
         if requirements_only:
             del report["space"], report["replacements"]

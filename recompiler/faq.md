@@ -626,7 +626,7 @@ Verify that nothing uses those bytes before declaring them free.
 
 ## Compilers and targets
 
-Select a compiler, target ABI, extra objects and compiler flags.
+Select a compiler and target ABI, add .re.s assembly patches or helpers, or link extra objects.
 
 Use `--cc` to choose a compiler command. CC can also set the default.
 Versioned compiler names such as `zig-0.17` work with `--cc`.
@@ -638,14 +638,17 @@ recr ./program program.gbf hooks.re.c -o ./patched -- -Iinclude helper.o
 recr --cc aarch64-linux-gnu-gcc ./program program.gbf hooks.re.c -o ./patched
 ```
 
+If the ELF linker adds an unsupported `.note.gnu.build-id` section to
+the extension, pass `-- -Wl,--build-id=none` to disable it for that link.
+
 ### Multiple source files
 
-Pass one or more `.re.c` files before `--`. Each file is a separate C
-translation unit with its own macros, local includes and `static` symbols.
-Files containing only helpers are fine. Recr uses the same compiler and
-flags for every file, then links their objects in command-line order,
-followed by any extra link inputs. The resulting extension shares one
-placement plan and one set of trampolines.
+Pass `.re.c` files and any `.re.s` assembly helpers before `--`. Each C file
+is a separate translation unit with its own macros, local includes and
+`static` symbols. Files containing only helpers are fine. Recr uses the
+same compiler driver for every file and links their objects in command-line
+order, followed by any extra link inputs. The resulting extension shares
+one placement plan and one set of trampolines.
 
 ```sh
 recr --requirements ./program program.gbf network.re.c logging.re.c
@@ -662,10 +665,87 @@ A call to `receive(fd)` runs the original, even from a different file.
 Keep that plain name free of global definitions throughout the extension.
 A helper or library defining `receive` can satisfy the call at link time.
 
-Every file gets the generated imports. When Ghidra lacks a prototype,
+Every C file gets the generated imports. When Ghidra lacks a prototype,
 recr infers the original's type locally from a marked declaration or
 definition. Share the declaration and its required types across all
 files that use it. The linker cannot check C types across files.
+
+### Assembly helpers
+
+Export a global symbol in `helper.re.s` and declare its C prototype in
+`hooks.re.c`. Match the target's calling convention. This x86-64 System V
+example adds five to the original result.
+
+```asm
+.text
+.globl add_five
+.type add_five, @function
+add_five:
+    lea 5(%rdi), %eax
+    ret
+.size add_five, .-add_five
+.section .note.GNU-stack,"",@progbits
+```
+
+```c
+extern int add_five(int);
+
+int @min_int(int a, int b) {
+    return add_five(min_int(a, b));
+}
+```
+
+```sh
+recr program program.gbf hooks.re.c helper.re.s -o patched
+```
+
+Builds, `--requirements` and `--plan` assemble lowercase `.re.s` files with
+the selected target driver. Use its assembler syntax and relocations that
+recr supports for the target. Pass assembler options after `--`, for example
+`-I include` for an assembler `.include` directive or `-Wa,OPTION`.
+Recr skips C preprocessing and generated imports for these files. Keep
+`@` and `@@` hook declarations in C. You can pass the same source list
+to `--template`, which reads only the C files.
+
+### Direct assembly patches
+
+In an ELF or raw build, put bindings at the top of a `.re.s` file to run
+assembly **before** the instructions at a function entry or interior site.
+For example, this x86-64 handler increments the first integer argument.
+
+```asm
+@{min_int} -> adjust_min
+
+.section .text.adjust_min,"ax",@progbits
+.globl adjust_min
+.type adjust_min,@function
+adjust_min:
+    lea 1(%rdi), %edi
+    jmp __recr_resume_adjust_min
+.size adjust_min, .-adjust_min
+.section .note.GNU-stack,"",@progbits
+```
+
+```sh
+recr --plan program program.gbf patches.re.s
+recr program program.gbf hooks.re.c patches.re.s -o patched
+```
+
+The left side can also use a mapped virtual address. For example,
+`@{0x401230} -> adjust_min expect "48 89 43 08 85 c0"` checks the entire
+displaced window. Use `--plan` to see `assembly_patches`, including the
+actual site, displaced bytes, handler, trampoline and successor.
+
+Use a separate executable section for each handler. Preserve all live state
+except the intended change. A handler runs without a call frame and ends
+with one direct jump to `__recr_resume_<handler>`. That jump runs the
+displaced instructions once and resumes at the next untouched instruction.
+Use `jmp` on x86, `j` on RISC-V, `b.w` in Thumb, `b` in ARM, AArch64 and
+PowerPC, or `j` followed by `nop` in MIPS noreorder mode. Recr checks the
+assembled body, instruction boundaries, references, unwind coverage and
+placement. A C hook and a direct patch cannot share a function. Direct
+patches are unavailable for PE. See the [full guide](assembly_patches.md)
+for the instruction and metadata restrictions.
 
 ### Target checklist
 
@@ -843,8 +923,8 @@ recr -v -Werror=replacement-reference ./program program.gbf hooks.re.c -o ./patc
 
 `-Wall` enables the warning group. Recr forwards group flags such as
 `-Wall` and `-Werror` to the compiler. A recr-level `-Werror` also makes
-linker warnings fatal. Put compiler-only flags after `--`. Silencing a
-warning changes the report, leaving any underlying uncertainty in place.
+assembler and linker warnings fatal. Put compiler-only flags after `--`.
+Silencing a warning changes the report, leaving any underlying uncertainty in place.
 Confirmed references into reclaimed bytes still stop the build.
 
 ## Receipts and patch streams

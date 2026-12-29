@@ -153,8 +153,12 @@ recr ./program program.gbf hooks.re.c -o ./patched
 ```
 
 To build [multiple source files](recompiler/faq.md#multiple-source-files),
-list them together, as in `recr ./program program.gbf a.re.c b.re.c -o ./patched`.
-Recr compiles each file separately and links them into one extension.
+list C and assembly files together, as in
+`recr program program.gbf hooks.re.c helper.re.s -o patched`.
+Recr builds each file separately and links them into one extension.
+On ELF and raw images, a `.re.s` file can also install a
+[direct assembly patch](recompiler/assembly_patches.md) at a symbol or
+instruction address without a C hook.
 
 Use `--inspect` before writing C to check names, addresses, prototypes
 and individual hook entries. It includes untyped symbols and explains

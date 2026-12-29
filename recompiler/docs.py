@@ -15,6 +15,7 @@ _ALIASES = {
         "gbf", "extract gbf", "snapshot", "repository", "gpr", "ghidra project", "ghidra database",
     ),
     "Build plans": ("plan", "dry run"),
+    "Compilers and targets": ("assembly", "asm", "assembly patches", "direct assembly patches"),
     "ARM workflow": ("raw arm", "mixed arm", "armv7a", "thumb"),
     "Template headers": ("template", "declarations"),
     "Prototypes and imports": ("structs", "struct fields"),
