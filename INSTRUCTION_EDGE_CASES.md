@@ -51,6 +51,25 @@ pattern for [sample.c](test/sample.c) at `-O0`, `-O1`, `-O2`, `-O3`,
 volatile local at `-O2`. That ordinary red-zone usage already triggers
 the walk.
 
+## Alternate Thumb entries
+
+**Cortex-M3, M4, M7, M33 and ARMv7-A Thumb · [ISA audit #4](ISA_AUDIT.md#4-alternate-thumb-entries) · Exit 7 → SIGILL**
+
+In a Thumb-only image, place `40 f2 07 20 70 47` at `0x0800100c`. The
+declared entry decodes as `movw r0, #0x207` followed by `bx lr`. A `bl`
+at `0x08001000` calls `0x0800100e`, where the second halfword of the
+`movw` decodes on its own as `movs r0, #7`. Both paths share the same
+`bx lr`. Only the alternate entry runs in this example.
+
+In the audit, Codezip decoded the call target but only registered such
+halfwords as possible entries in mixed ARM/Thumb images. It reclaimed
+all six bytes on all five targets.
+
+At `58c108e`, Codezip followed the direct call from the ELF entry point,
+warned about the interior target and preserved all six bytes. On all five
+targets, the receipt listed only an unused two-byte function at
+`0x08001020`, and QEMU returned 7 before and after compaction.
+
 ## Code read as data
 
 **Arm, Thumb, AArch64 and MIPS · [ISA audit #5](ISA_AUDIT.md#5-code-read-as-data)**
@@ -153,14 +172,14 @@ Neither carries a WONTFIX label.
 
 ## Proposed moves from the ISA audit
 
-This tracker includes the [stack slot](#live-stack-slot-after-adjusting-rsp)
-and [instruction byte reads](#code-read-as-data) from the audit. The
+This tracker includes the [stack slot](#live-stack-slot-after-adjusting-rsp),
+[alternate Thumb entries](#alternate-thumb-entries) and
+[instruction byte reads](#code-read-as-data) from the audit. The
 general issue of protecting every instruction overlapped by a data read
 remains open in [#5](ISA_AUDIT.md#5-code-read-as-data).
 
 | Finding | Recommendation | Reason |
 | --- | --- | --- |
-| [#4 Alternate Thumb entries](ISA_AUDIT.md#4-alternate-thumb-entries) | Move | The branch enters the second halfword of a 32-bit instruction and executes it as a separate 16-bit instruction. This requires overlapping instruction streams, like BUGS2 #92. |
 | [#3 Calls into function interiors](ISA_AUDIT.md#3-calls-into-function-interiors) | Keep as a regression | The original call skips four bytes of entry padding. A call to a joined fragment can have the same effect, as in BUGS2 #115. Codezip now protects confirmed external transfers. |
 | [#1 Overlapping memory operations](ISA_AUDIT.md#1-overlapping-memory-operations) | Keep | GCC 16.2 at `-O2` emitted a 32-bit store and a byte load through the same address for volatile C accesses. |
 | [#6 PowerPC branch joins](ISA_AUDIT.md#6-powerpc-branch-joins) | Keep | Clang 23.1 at `-O2` emitted two paths loading different high halves with LIS and a shared ORI before an indirect call. The audit also loses a branch destination independently of reading code as data. |
