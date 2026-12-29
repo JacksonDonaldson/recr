@@ -51,6 +51,36 @@ pattern for [sample.c](test/sample.c) at `-O0`, `-O1`, `-O2`, `-O3`,
 volatile local at `-O2`. That ordinary red-zone usage already triggers
 the walk.
 
+## Code read as data
+
+**Arm, Thumb, AArch64 and MIPS · [ISA audit #5](ISA_AUDIT.md#5-code-read-as-data)**
+
+Like [BUGS2 #102](#a-local-pointer-reads-a-moved-instruction), these
+synthetic probes depend on the original instruction bytes. A branch to a
+shared tail can preserve the function's return value while changing the
+word a load reads at its entry.
+
+- **Arm, Thumb and AArch64.** Three identical leaf functions add 2 through 10 to
+  R0 and return. PC-relative `ldr` instructions read their entry words.
+  Tail sharing replaced two entries with branches. The low byte of the
+  first word changed from 2 to 8 on all six 32-bit targets. The AArch64
+  version using X0 changed from 0 to 10.
+- **MIPS word reads.** Two identical functions at `0x800120` and `0x800180`
+  each contain eight `addiu` instructions, `jr $ra` and a delay-slot `nop`.
+  The XOR of their entry words gave exit 0 before compaction and 73
+  afterward on MIPS32 and MIPS64 in both byte orders.
+- **MIPS byte read.** With `$8 = 0x800000`, `lbu $4,0x121($8)` reads the
+  byte at `entry + 1`. The scanner matched only instruction starts,
+  so Codezip reclaimed the whole function. The byte changed from 66
+  (big-endian) or 0 (little-endian) to 255.
+
+Clang 23.1.8 with `--target=mips-linux-gnu -O2` emitted `lbu $2, 1($4)`
+when C explicitly read `((const unsigned char *)f)[1]` through a function
+pointer. [GCC 15.2's Arm FDPIC unwinder](https://github.com/gcc-mirror/gcc/blob/releases/gcc-15.2.0/libgcc/unwind-arm-common.inc#L212-L224)
+reads the handler's first instruction to identify the signal frame layout.
+These examples show where instruction reads occur. Only the audit probes
+demonstrated a change after compaction.
+
 ## WONTFIX instruction cases
 
 ### A jump enters another function at its final instruction
@@ -123,14 +153,15 @@ Neither carries a WONTFIX label.
 
 ## Proposed moves from the ISA audit
 
-Only [#2](ISA_AUDIT.md#2-live-stack-slot) has been copied here from the
-audit. The following recommendations concern where to track the examples.
+This tracker includes the [stack slot](#live-stack-slot-after-adjusting-rsp)
+and [instruction byte reads](#code-read-as-data) from the audit. The
+general issue of protecting every instruction overlapped by a data read
+remains open in [#5](ISA_AUDIT.md#5-code-read-as-data).
 
 | Finding | Recommendation | Reason |
 | --- | --- | --- |
 | [#4 Alternate Thumb entries](ISA_AUDIT.md#4-alternate-thumb-entries) | Move | The branch enters the second halfword of a 32-bit instruction and executes it as a separate 16-bit instruction. This requires overlapping instruction streams, like BUGS2 #92. |
 | [#3 Calls into function interiors](ISA_AUDIT.md#3-calls-into-function-interiors) | Keep as a regression | The original call skips four bytes of entry padding. A call to a joined fragment can have the same effect, as in BUGS2 #115. Codezip now protects confirmed external transfers. |
-| [#5 Code read as data](ISA_AUDIT.md#5-code-read-as-data) | Consider moving the probes that compare opcode bytes | These examples depend on the original instruction encoding, like BUGS2 #102. Keep the general issue of reads overlapping live code in the audit. Clang 23.1 for MIPS32 emitted `lbu` at offset one for an explicit byte read through a function pointer in C. |
 | [#1 Overlapping memory operations](ISA_AUDIT.md#1-overlapping-memory-operations) | Keep | GCC 16.2 at `-O2` emitted a 32-bit store and a byte load through the same address for volatile C accesses. |
 | [#6 PowerPC branch joins](ISA_AUDIT.md#6-powerpc-branch-joins) | Keep | Clang 23.1 at `-O2` emitted two paths loading different high halves with LIS and a shared ORI before an indirect call. The audit also loses a branch destination independently of reading code as data. |
 | [#7 A32 address construction](ISA_AUDIT.md#7-a32-address-construction) | Keep | Arm GCC 15.2 at `-march=armv7-a -marm -O2` emitted the exact `mov r3,#128`, `movt r3,#2048`, `blx r3` sequence for a C call to `0x08000080` followed by adding one to the result. |
