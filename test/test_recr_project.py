@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import shlex
 from shutil import copyfile, copytree
 import subprocess
 
@@ -18,6 +19,7 @@ from parsers import ghidra_xml
 from parsers.gbf import Database
 from parsers.ghidra_db import read_program
 from parsers.ghidra_project import locate_database
+from recompiler.docs import documentation
 from recompiler.exports import read_exports
 
 
@@ -98,6 +100,22 @@ def test_saved_build(project, sample_elf: Path, tmp_path: Path, monkeypatch, cap
     expected = _expected_output(sample_elf, 9 - 4)
     assert subprocess.check_output([patched], timeout=5) == subprocess.check_output([reference], timeout=5) == expected
     assert sha256(db.read_bytes()).hexdigest() == before
+
+
+def test_documented_headless_import(sample_elf: Path, tmp_path: Path, monkeypatch, capsys) -> None:
+    guide = documentation(["headless"])
+    commands = guide.split("```sh\n", 1)[1].split("```", 1)[0]
+    mkdir, analyze, extract, inspect = commands.splitlines()
+    monkeypatch.chdir(tmp_path)
+    copyfile(sample_elf, "program")
+    support = Path(os.environ.get("GHIDRA_HOME", "~/opt/ghidra")).expanduser() / "support"
+    monkeypatch.setenv("PATH", f"{support}:{os.environ['PATH']}")
+    subprocess.run(["sh", "-ec", f"{mkdir}\n{analyze}"], check=True)
+    for command in (extract, inspect):
+        executable, *args = shlex.split(command)
+        assert executable == "recr" and recr.main(args) == 0
+    assert Path("program.gbf").read_bytes() == locate_database("program@analysis/project.gpr").read_bytes()
+    assert any(line.startswith("min_int ") and "function" in line for line in capsys.readouterr().out.splitlines())
 
 
 def test_inspect_saved_and_snapshot(project, sample_elf: Path, tmp_path: Path, capsys) -> None:

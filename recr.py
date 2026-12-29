@@ -63,7 +63,7 @@ from recompiler.compiler import CompilerError, assemble_unit, compile_unit, disc
 from recompiler.docs import documentation
 from recompiler.exports import IDENTIFIER, Exports, read_exports
 from recompiler.growth import Growth
-from recompiler.inspection import Entry, Inspection, Rejection, select_entries
+from recompiler.inspection import Entry, Inspection, Rejection, inspect_interiors, select_entries
 from recompiler.patchstream import build_patch_output, select_patch_ranges
 from recompiler.placement import Fragment, Object, Space, Symbol, place, validate_relocations
 from recompiler.plan import BuildPlan, address_bounds
@@ -76,6 +76,11 @@ __version__ = "13"
 
 _ASSEMBLY_SUFFIX = ".re.s"
 _SOURCE_SUFFIXES = (".re.c", _ASSEMBLY_SUFFIX)
+_INSPECT_USAGE = "recr --inspect INPUT EXPORT SYMBOL ... [--json]"
+_EXPORT_HELP = (
+    "See recr --docs headless to import a binary, recr --docs project for saved programs "
+    "or recr --docs ghidra for XML exports."
+)
 
 IGNORING_THUNK_FUNCTION = "ignoring-thunk-function"
 GHIDRA_LABEL_NAME = "ghidra-label-name"
@@ -1451,7 +1456,7 @@ def _inspect(args: argparse.Namespace, raw: RawInput | None, diagnostics: Diagno
     image, parsed, exports, bias, _ = _read_image(args, raw, diagnostics)
     manifest = args.re_file.suffix.lower() in YAML_EXTENSIONS
     report = Inspection(str(args.binary), str(args.re_file))
-    select_entries(
+    interiors = select_entries(
         report, exports, args.symbols, bias=None if manifest else bias,
         manifest_symbols=frozenset(raw.symbols) if raw else frozenset(),
     )
@@ -1497,12 +1502,15 @@ def _inspect(args: argparse.Namespace, raw: RawInput | None, diagnostics: Diagno
             row.normal_error = row.normal_error or rejection
             row.forced_error = rejection
 
-    if not candidates:
+    if not candidates and not interiors:
         return report
     lifters = {
         state: Uplifter(state, image, noreturn_entries=parsed.noreturn_entries)
         for state in (A_PROFILE if target.arm_mixed else (target.isa,))
     }
+    inspect_interiors(interiors, exports, splits, lifters)
+    if not candidates:
+        return report
     # Batch image-wide reference scans. Recheck only rejected candidates
     # with the forced rules, including the forced entry window and PLT checks.
     for force in (False, True):
@@ -2243,13 +2251,15 @@ def _extract_gbf(argv: list[str]) -> int:
     return 0
 
 
-def _is_raw_export(path: Path) -> bool:
-    """Distinguish optional metadata from the first raw symbol query or filter."""
+def _is_export(path: Path, *, raw: bool) -> bool:
+    """Only raw manifests allow a missing export path to name a symbol instead."""
     if path.suffix.lower() in (".xml", ".gbf"):
-        return path.is_file()
+        return not raw or path.is_file()
     program, _, location = str(path).partition("@")
     if not program or not location:
         return False
+    if not raw:
+        return True
     try:
         project = project_directory(location)
     except ParseError:
@@ -2271,13 +2281,14 @@ def main(argv: list[str] | None = None) -> int:
         prog="recr", description="Place .re.c hooks and .re.s assembly patches or helpers in a binary.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="Header usage: recr --template INPUT [EXPORT] [REC ...] [SYMBOL ...] [-o api.h]\n"
-        "Inspect entries: recr --inspect INPUT [EXPORT] SYMBOL ... [--json]\n"
+        f"Inspect ELF or PE: {_INSPECT_USAGE}\n"
+        "Inspect raw images: recr --inspect MANIFEST.yaml [EXPORT] SYMBOL ... [--json]\n"
         "Save the latest database: recr --extract-gbf PROGRAM@PROJECT.gpr OUTPUT.gbf\n\n"
         + warning_help(RECR_WARNINGS) + "\n\nPass additional GCC flags, objects, and static archives after --.",
     )
     parser.add_argument(
         "--docs", action=_ShowDocs, nargs="*", metavar="PAGE",
-        help="list offline pages, or show a page by number, fuzzy name or 'all'",
+        help="list offline pages, show one or more by number or fuzzy name, or use 'all' for the full guide",
     )
     parser.add_argument("input", type=Path, metavar="INPUT", help="ELF or PE image, or raw-image YAML manifest")
     modes = parser.add_mutually_exclusive_group()
@@ -2288,7 +2299,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     modes.add_argument(
         "--inspect", action="store_true",
-        help="report symbols and hook entry checks by name, glob or address without hook source. See recr --docs inspect",
+        help="check symbols, hook entries and interior instruction boundaries by name, glob or address. "
+             "See recr --docs inspect",
     )
     parser.add_argument("--json", action="store_true", help="print --inspect results as JSON")
     modes.add_argument(
@@ -2297,7 +2309,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "re_file", type=Path, nargs="?", metavar="EXPORT",
-        help="Use .gbf for reproducible builds, PROGRAM@PROJECT.gpr for the latest save, "
+        help="Required for ELF and PE. Use .gbf for reproducible builds, PROGRAM@PROJECT.gpr for the latest save, "
              "or Ghidra XML. See recr --docs project",
     )
     if "--template" in argv or "--inspect" in argv:
@@ -2366,10 +2378,18 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("--inspect is read-only. Omit output, hook entry and compaction options")
             if args.receipt or args.patchstream or args.yolopatchstream or args.hook_entry:
                 raise ValueError("--template only writes a C header. Omit receipt, patch stream and hook entry options")
-            if is_raw and args.re_file is not None and not _is_raw_export(args.re_file):
+            if is_raw and args.re_file is not None and not _is_export(args.re_file, raw=True):
                 args.symbols.insert(0, str(args.re_file))
                 args.re_file = None
             if args.inspect:
+                if not is_raw and (args.re_file is None or not _is_export(args.re_file, raw=False)):
+                    raise ValueError(
+                        "--inspect requires analysis metadata for ELF and PE inputs. "
+                        "Supply a .gbf snapshot, PROGRAM@PROJECT.gpr or Ghidra XML before the first symbol.\n"
+                        f"  {_INSPECT_USAGE}\n"
+                        "  recr --inspect ./program program.gbf main\n"
+                        + _EXPORT_HELP
+                    )
                 if not args.symbols or any(symbol.endswith(_SOURCE_SUFFIXES) for symbol in args.symbols):
                     raise ValueError("--inspect requires one or more symbol names, globs or addresses. Omit hook source")
             else:
@@ -2433,7 +2453,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.re_file is None:
                 raise ValueError(
                     "an ELF or PE input requires a .gbf snapshot, PROGRAM@PROJECT.gpr or a typed Ghidra XML export. "
-                    "See recr --docs project for saved programs or recr --docs ghidra for XML export instructions."
+                    + _EXPORT_HELP
                 )
             args.binary = args.input
             if args.saved:

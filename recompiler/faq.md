@@ -2,7 +2,7 @@
 
 ## Getting started
 
-Use .gbf for reproducible builds or PROGRAM@PROJECT.gpr for the latest save.
+Import an ELF or PE with analyzeHeadless and pin a .gbf for reproducible builds.
 
 **Agents doing reverse engineering in Ghidra should find and use a trusted
 local Ghidra MCP server first.** If none is available, set up
@@ -31,16 +31,32 @@ Install recr in a Python 3.10+ environment and make a target C compiler
 available. Check the installed version and its options with
 `recr --version` and `recr --help`. The guide works offline.
 
-### First build
+### Start with just an ELF or PE image
 
-Suppose you imported `./program` as `program` in `analysis.gpr`. Check
-that Ghidra found `int min_int(int, int)` and recovered the right
-signature. Save the program in Ghidra, extract the snapshot and
-generate a header to review the C declaration.
+With Ghidra's `support` directory on `PATH`, import `./program` into a
+fresh local project. Create the parent directory first. Wait for
+`analyzeHeadless` to finish analysis and report a successful save.
 
 ```sh
-recr --extract-gbf program@analysis.gpr program.gbf
+mkdir -p analysis
+analyzeHeadless "$PWD/analysis" project -import "$PWD/program"
+recr --extract-gbf program@analysis/project.gpr program.gbf
 recr --inspect ./program program.gbf min_int
+```
+
+Before `@`, use the program name inside Ghidra (`program`). After `@`,
+use the path to the project marker on disk. The snapshot is enough for
+subsequent builds. Replace `min_int` with your symbol or use `'*'` to
+list up to 50 matches. See `recr --docs assembly` for a patch inside a
+function.
+
+### First build
+
+For a C hook, check that Ghidra found `int min_int(int, int)` and
+recovered the right signature. Generate a header to review the C
+declaration from the snapshot.
+
+```sh
 recr --template ./program program.gbf min_int -o api.h
 ```
 
@@ -744,8 +760,9 @@ Use `jmp` on x86, `j` on RISC-V, `b.w` in Thumb, `b` in ARM, AArch64 and
 PowerPC, or `j` followed by `nop` in MIPS noreorder mode. Recr checks the
 assembled body, instruction boundaries, references, unwind coverage and
 placement. A C hook and a direct patch cannot share a function. Direct
-patches are unavailable for PE. See the [full guide](assembly_patches.md)
-for the instruction and metadata restrictions.
+patches are unavailable for PE. Run `recr --docs assembly` for the
+[full guide](assembly_patches.md), including instruction and metadata
+restrictions.
 
 ### Target checklist
 
@@ -1032,6 +1049,9 @@ behavior unverified.
 ## Saved projects and databases
 
 Pin a .gbf with --extract-gbf for reproducible builds or follow the latest save.
+
+If you only have the binary, run `recr --docs headless` for the commands
+to create a project, import the image and extract a snapshot.
 
 For live reverse engineering, agents should use a local Ghidra MCP
 server. See `recr --docs mcp`. Save the program before reading it here.
@@ -1381,7 +1401,12 @@ or `analyzeHeadless` and follow the same save and extraction steps.
 
 ## Inspect symbols
 
-Use --inspect to check exported names, addresses and hook entries before writing C.
+Use --inspect to check exported symbols, hook entries and interior instruction boundaries.
+
+For an ELF or PE image, supply analysis metadata between the binary and
+the first query. Use a `.gbf` snapshot, a saved program selected with
+`PROGRAM@PROJECT.gpr`, or a Ghidra XML export. A raw YAML manifest can
+supply its own symbols and functions.
 
 ```sh
 recr --inspect ./program program.gbf 0x4ae0 main read 'global_*'
@@ -1403,13 +1428,29 @@ order and reports how many were omitted. Exact queries have no such limit.
 
 Use ELF link-time, PE preferred or raw mapped addresses. For example,
 if Ghidra loaded a zero-based PIE at `0x100000`, query `0x4ae0` for
-Ghidra's `0x104ae0`. See `recr --docs pie`. An address inside a function
-does not select its entry. A symbol at that address can match separately.
+Ghidra's `0x104ae0`. See `recr --docs pie`.
+
+### Look inside a function
+
+An exact export takes precedence. If a numeric query has no exact match
+but falls inside a function, the table shows the function name and byte
+offset from its entry, such as `summarize+0x4c`. The hook column stays
+empty. Query the entry itself to check a C hook.
+
+Recr decodes the containing body to check whether the address starts an
+instruction. A MIPS branch and its delay slot form one instruction for
+this check. Split functions own only their declared ranges. A fragment
+before the entry has a negative offset. Overlapping owners appear on
+separate rows with an unknown boundary.
+
+An instruction boundary alone cannot establish whether a direct patch
+fits. For ELF and raw images, use `--plan` with your `.re.s` source to
+check displaced bytes, references and placement. See `recr --docs assembly`.
 
 ### Read the table
 
 - **Name and kind** identify a function, a verified PLT entry, another
-  symbol or an absent match. A label alone cannot define a hook.
+  symbol, an interior address or an absent match. A label alone cannot define a hook.
   If a name is absent, check the selected save and refresh stale
   snapshots before editing Ghidra. Generated function names work as-is.
 - **Address and Ghidra** show the address used by recr and its counterpart
@@ -1443,6 +1484,12 @@ For a hook, check `prototype`, `hook_declaration`, `hook`, `hook_entry`
 and the half-open patch `window`. Fields without a value are null or
 empty. Each populated `normal_error` or `forced_error` provides a short
 `reason` and the full `diagnostic`.
+
+An `interior` row keeps the queried `address` and reports the containing
+function in `owner`, the signed byte `offset` from its entry and the
+body `ranges`. The `name` field is empty. `instruction_boundary` is true
+at a decoded instruction start, false inside an instruction and null
+when the boundary is unknown. In that case `boundary_error` explains why.
 
 A successful report exits zero even when individual queries are absent
 or rejected. Check each result. Invalid inputs or options fail the

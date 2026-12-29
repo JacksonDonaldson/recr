@@ -96,9 +96,12 @@ class Exports:
     def _split_entries(self) -> set[int]:
         return {s.function.start_address for s in self.split_functions}
 
+    def functions_at(self, address: int) -> list[Function]:
+        """Find all containing bodies without claiming gaps in split functions."""
+        return self._source_owners.functions_at(address)
+
     def source_owner(self, source: int) -> str:
-        """Identify the containing body without claiming gaps in split functions."""
-        names = self._source_owners.names_at(source)
+        names = [f.name for f in self.functions_at(source)]
         return " in " + ", ".join(map(repr, names)) if names else ""
 
     def reference_description(self, target: int, *, loader: bool = False) -> str:

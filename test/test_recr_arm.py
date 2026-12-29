@@ -54,6 +54,10 @@ def test_documented_mixed_arm_workflow(
     assert [(e["name"], e["hook"], e["window"]) for e in entries] == [
         ("adjust", "@", [0x8000000, 0x8000004]), ("scale", "@", [0x8000010, 0x8000014]),
     ]
+    assert main(["--inspect", str(path), "0x8000002", "0x8000012", "--json"]) == 0
+    arm, thumb = json.loads(capsys.readouterr().out)["entries"]
+    assert arm["owner"] == "adjust" and arm["instruction_boundary"] is False
+    assert thumb["owner"] == "scale" and thumb["instruction_boundary"] is True
     assert main(measure) == 0
     sizes = json.loads(capsys.readouterr().out)
     assert sizes["success"] and set(sizes["requirements"]) == {"rx"}

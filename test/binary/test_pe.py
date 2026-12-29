@@ -131,11 +131,14 @@ def test_inspect_preferred_addresses(tmp_path: Path, pe_bytes: bytearray, capsys
         </FUNCTION>
       </FUNCTIONS>
     </PROGRAM>""")
-    assert main(["--inspect", str(binary), str(xml), hex(BASE + 0x1050), "second", "--json"]) == 0
-    first, second = json.loads(capsys.readouterr().out)["entries"]
+    assert main(["--inspect", str(binary), str(xml), hex(BASE + 0x1050), "second", hex(BASE + 0x1051), "--json"]) == 0
+    first, second, interior = json.loads(capsys.readouterr().out)["entries"]
     assert first["ghidra_address"] == 0x101050 and first["address"] == BASE + 0x1050
     assert first["hook"] == "@"
     assert second["forced_error"]["reason"] == "entry-reference" and second["hook"] is None
+    assert interior["address"] == BASE + 0x1051 and interior["ghidra_address"] == 0x101051
+    assert interior["owner"] == "first" and interior["instruction_boundary"] is True
+    assert interior["hook"] is None
     assert binary.read_bytes() == pe_bytes
 
 

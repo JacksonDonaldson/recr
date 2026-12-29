@@ -142,6 +142,31 @@ def _raw(tmp_path: Path, *, entry: int = 0x1040, end: int = 0x1045, permissions:
     return manifest, xml, source
 
 
+def test_inspect_split_interiors(tmp_path: Path, capsys) -> None:
+    manifest, xml, _ = _raw(tmp_path)
+    queries = ["0x1011", "0x1016", "0x103f", "0x1041", "0x1045", "0x1046"]
+    assert main(["--inspect", str(manifest), str(xml), *queries, "--json"]) == 0
+    early, gap, before, middle, last, after = json.loads(capsys.readouterr().out)["entries"]
+    assert early["owner"] == "app::helper" and early["offset"] == -0x2f
+    assert early["instruction_boundary"] is True and early["hook"] is None
+    assert gap["kind"] == before["kind"] == after["kind"] == "absent"
+    assert middle["instruction_boundary"] is False and last["instruction_boundary"] is True
+
+
+def test_inspect_ambiguous_interiors(tmp_path: Path, capsys) -> None:
+    manifest, xml, _ = _raw(tmp_path, permissions="r")
+    tree = ET.parse(xml)
+    other = ET.SubElement(tree.find("FUNCTIONS"), "FUNCTION", NAME="inner", ENTRY_POINT="1011")
+    ET.SubElement(other, "ADDRESS_RANGE", START="1011", END="1014")
+    tree.write(xml)
+    assert main(["--inspect", str(manifest), str(xml), "0x1012", "0x1041", "--json"]) == 0
+    inner, split, unmapped = json.loads(capsys.readouterr().out)["entries"]
+    assert [inner["owner"], split["owner"]] == ["inner", "app::helper"]
+    assert all(row["instruction_boundary"] is None for row in (inner, split, unmapped))
+    assert inner["boundary_error"] == split["boundary_error"] == "overlapping function bodies"
+    assert "executable memory" in unmapped["boundary_error"]
+
+
 def test_split_size_in_hook_selection(tmp_path: Path, capsys) -> None:
     manifest, xml, source = _raw(tmp_path)
     tree = ET.parse(xml)

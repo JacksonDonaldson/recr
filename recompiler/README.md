@@ -14,7 +14,7 @@ Ghidra 11.0 through 12.2 with a matching executable SHA-256. A standalone
 
 | Mode | What it checks |
 | --- | --- |
-| [`--inspect`](faq.md#inspect-symbols) | Reports symbols, address translations, prototypes and individual entry checks as a table or JSON. Accepts names, addresses and bounded globs. Skips compilation and placement. |
+| [`--inspect`](faq.md#inspect-symbols) | Reports symbols, address translations, prototypes and individual entry checks as a table or JSON. Unmatched interior addresses show the containing function, offset and decoded instruction boundary. Skips compilation and placement. |
 | [`--template`](faq.md#template-headers) | Preserves import order with or without name or glob filters. Reports unmatched filters together. Any `.re.c` files before the filters can supply missing hook prototypes. |
 | [`--requirements`](faq.md#storage-requirements) | Compiles and measures sections and trampolines before placement. |
 | [`--plan`](faq.md#build-plans) | Also checks actual placement. |

@@ -738,6 +738,31 @@ def test_inspect_exact_names_skip_glob_matching(monkeypatch) -> None:
     assert [row.name for row in report.entries] == [*addresses, ""]
 
 
+@pytest.mark.parametrize(("binary", "queries"), [
+    ("trail", []),
+    ("trail", ["*"]),
+    ("trail", ["0x120000444"]),
+    ("trail", ["summarize", "format", "run", "spare"]),
+    ("program.exe", ["main"]),
+])
+def test_inspect_missing_export(binary: str, queries: list[str], capsys) -> None:
+    assert recr.main(["--inspect", binary, *queries, "--json"]) == 1
+    result = capsys.readouterr()
+    assert not result.out
+    assert "--inspect requires analysis metadata for ELF and PE inputs" in result.err
+    assert "recr --inspect INPUT EXPORT SYMBOL ..." in result.err
+    assert "recr --inspect ./program program.gbf main" in result.err
+    assert "recr --docs headless" in result.err and "recr --docs project" in result.err
+
+
+@pytest.mark.parametrize("export", [
+    "program.gbf", "program.xml", "program@saved.gpr", "program@saved.rep", "program@saved",
+])
+def test_inspect_export_needs_query(export: str, capsys) -> None:
+    assert recr.main(["--inspect", "program", export]) == 1
+    assert "--inspect requires one or more symbol names" in capsys.readouterr().err
+
+
 def test_inspect_read_only(firmware: Path, capsys, monkeypatch) -> None:
     def unexpected(*args, **kwargs):
         pytest.fail("inspection attempted compilation, compaction or placement")
@@ -757,10 +782,72 @@ def test_inspect_read_only(firmware: Path, capsys, monkeypatch) -> None:
     first, interior, counter, missing, last = report["entries"]
     assert first["name"] == "original" and first["hook"] == "@" and first["ghidra_address"] is None
     assert first["window"] == [0x400000, 0x400005] and first["ranges"] == [[0x400000, 0x400040]]
-    assert interior["kind"] == missing["kind"] == "absent" and interior["query"] == "0x400001"
+    assert interior["kind"] == "interior" and interior["query"] == "0x400001"
+    assert interior["owner"] == "original" and interior["offset"] == 1
+    assert interior["instruction_boundary"] is True and interior["hook"] is None
+    assert missing["kind"] == "absent"
     assert counter["kind"] == "symbol" and counter["hook"] is None
     assert last["name"] == "spare" and last["hook"] == "@"
     assert {p: p.read_bytes() for p in directory.iterdir()} == before
+
+
+def test_inspect_instruction_boundaries(firmware: Path, capsys, monkeypatch) -> None:
+    image = firmware.with_name("image.bin")
+    # The immediate of mov eax, 0x90909090 also decodes as four standalone NOPs.
+    image.write_bytes(b"\x90\xb8" + image.read_bytes()[2:])
+    args = ["--inspect", str(firmware), "0x400001", str(0x400002), "0x400006", "0x40003f", "0x400080"]
+    assert recr.main(args) == 0
+    text = capsys.readouterr().out
+    assert "original+0x1" in text and "not an instruction boundary" in text and "--plan" in text
+
+    lifted = []
+    uplift = recr.Uplifter.uplift_function
+
+    def track(self, function, **kwargs):
+        lifted.append(function.name)
+        uplift(self, function, **kwargs)
+
+    monkeypatch.setattr(recr.Uplifter, "uplift_function", track)
+    assert recr.main([*args, "--json"]) == 0
+    first, middle, next_start, label, end = json.loads(capsys.readouterr().out)["entries"]
+    assert lifted == ["original"]
+    for row, offset, boundary in ((first, 1, True), (middle, 2, False), (next_start, 6, True)):
+        assert row["kind"] == "interior" and row["owner"] == "original"
+        assert row["offset"] == offset and row["address"] == 0x400000 + offset
+        assert row["ghidra_address"] is None and row["instruction_boundary"] is boundary
+        assert row["hook"] is row["window"] is row["target"] is None
+    assert label["kind"] == "symbol" and label["name"] == "counter"
+    assert end["kind"] == "absent"
+
+
+def test_inspect_incomplete_instruction(firmware: Path, capsys) -> None:
+    image = firmware.with_name("image.bin")
+    image.write_bytes(b"\x90" * 63 + b"\xb8" + image.read_bytes()[64:])
+    assert recr.main(["--inspect", str(firmware), "0x400001", "0x400041", "--json"]) == 0
+    bad, good = json.loads(capsys.readouterr().out)["entries"]
+    assert bad["owner"] == "original" and bad["instruction_boundary"] is None
+    assert "extends past" in bad["boundary_error"]
+    assert good["owner"] == "spare" and good["instruction_boundary"] is True
+
+
+def test_inspect_boundaries_before_fallthrough(firmware: Path, capsys) -> None:
+    image = firmware.with_name("image.bin")
+    image.write_bytes(b"\x90\xb8" + b"\x90" * 62 + image.read_bytes()[64:])
+    assert recr.main(["--inspect", str(firmware), "0x400001", "0x400002", "0x400006", "--json"]) == 0
+    rows = json.loads(capsys.readouterr().out)["entries"]
+    assert [row["instruction_boundary"] for row in rows] == [True, False, True]
+    assert all(row["hook"] is None for row in rows)
+    patch = firmware.with_name("check.re.s")
+    patch.write_text("""@{0x400001} -> check
+.section .text.check,"ax",@progbits
+.global check
+.type check, @function
+check:
+    jmp __recr_resume_check
+.size check, .-check
+""")
+    assert recr.main(["--plan", str(firmware), str(patch), "--codezipless"]) == 1
+    assert "falls through" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("name", ["calc@8", "read.xml", "state.gbf", "folder.xml", "entry@~no_such_recr_user"])

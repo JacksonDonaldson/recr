@@ -129,11 +129,17 @@ See [MCP for agents](recompiler/faq.md#mcp-for-agents) or run
 ### Offline documentation
 
 Run `recr --docs` for a numbered overview of the [offline guide](recompiler/faq.md).
-Select a page by number or approximate name, or print the entire guide.
+Select one or more pages by number or approximate name. Pages appear in
+the order requested. Quote multiword names when combining pages. If two
+names form a recognized phrase, use numbers to request them separately.
+For example, `raw arm` selects the ARM workflow and `8 20` shows both the
+raw firmware and ARM workflow pages.
 
 ```sh
 recr --docs 1
 recr --docs project
+recr --docs 3 6 9 21
+recr --docs headless "Inspect symbols" assembly
 recr --docs all
 ```
 

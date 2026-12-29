@@ -42,16 +42,16 @@ def _build(ranges: list[_Range]) -> _Node | None:
 
 class SourceOwners:
     def __init__(self, bodies: Sequence[Function], splits: Sequence[SplitFunction]) -> None:
-        self._names = [f.name for f in bodies]
+        self._functions = list(bodies)
         ranges = [(f.start_address, f.start_address + f.length, i) for i, f in enumerate(bodies) if f.length > 0]
         for split in splits:
-            owner = len(self._names)
-            self._names.append(split.function.name)
+            owner = len(self._functions)
+            self._functions.append(split.function)
             ranges.extend((lo, hi, owner) for lo, hi in split.ranges if lo < hi)
         ranges.sort()
         self._root = _build(ranges)
 
-    def names_at(self, source: int) -> list[str]:
+    def functions_at(self, source: int) -> list[Function]:
         owners = set()
         node = self._root
         while node is not None:
@@ -70,4 +70,4 @@ class SourceOwners:
                     owners.add(owner)
                 node = node.right
         # Coalesce fragments of one owner, preserving distinct same-named bodies.
-        return [self._names[i] for i in sorted(owners)]
+        return [self._functions[i] for i in sorted(owners)]

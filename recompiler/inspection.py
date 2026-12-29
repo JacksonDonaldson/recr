@@ -1,13 +1,16 @@
-"""Select exported symbols and format read-only entry checks for recr --inspect."""
+"""Report exported symbols, hook checks and interior instruction boundaries for recr --inspect."""
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from fnmatch import fnmatchcase
 import json
 import re
 
+from ir import Function
+from parsers.base import SplitFunction
 from recompiler.exports import Exports
+from uplifter import Uplifter
 
 
 GLOB_LIMIT = 50
@@ -44,11 +47,20 @@ class Entry:
     window: tuple[int, int] | None = None
     normal_error: Rejection | None = None
     forced_error: Rejection | None = None
+    owner: str | None = None
+    offset: int | None = None
+    instruction_boundary: bool | None = None
+    boundary_error: str | None = None
 
     def summary(self) -> str:
         if self.kind == "absent":
             return "No matching export"
         parts = []
+        if self.kind == "interior":
+            if self.instruction_boundary is None:
+                parts.append(f"instruction boundary unknown ({self.boundary_error})")
+            else:
+                parts.append("instruction boundary" if self.instruction_boundary else "not an instruction boundary")
         if self.target is not None and self.target != self.address:
             parts.append(f"target {self.target:#x}")
         if self.ranges:
@@ -82,7 +94,7 @@ class Inspection:
         rows = [("Name", "Address", "Ghidra", "Kind", "Hook", "Finding")]
         for entry in self.entries:
             rows.append((
-                entry.name or entry.query,
+                f"{entry.owner}{entry.offset:+#x}" if entry.kind == "interior" else entry.name or entry.query,
                 "-" if entry.address is None else hex(entry.address),
                 "-" if entry.ghidra_address is None else hex(entry.ghidra_address),
                 entry.kind, entry.hook or "-", entry.summary(),
@@ -92,6 +104,8 @@ class Inspection:
         lines = [f"{self.binary}  {self.metadata}"]
         lines.extend("  ".join(s.ljust(w) for s, w in zip(row, widths)).rstrip() for row in rows)
         lines.extend(f"{query!r} omitted {count} matches. Narrow the glob." for query, count in self.omitted.items())
+        if any(entry.kind == "interior" for entry in self.entries):
+            lines.append("Interior addresses do not select C hooks. Use --plan to check direct patches on ELF or raw images.")
         if any(entry.hook for entry in self.entries):
             lines.append("Entry checks only. Review @@ overrides and run --plan with your source to check placement.")
         return "\n".join(lines)
@@ -99,8 +113,9 @@ class Inspection:
 
 def select_entries(
     report: Inspection, exports: Exports, queries: list[str], *, bias: int | None, manifest_symbols: frozenset[str],
-) -> None:
-    """Match exact exported addresses only. Never infer an entry from an interior address."""
+) -> list[tuple[Function, Entry]]:
+    """Prefer exact exports and return unmatched interior addresses for decoding."""
+    interiors = []
     unique_queries = dict.fromkeys(queries)
     numeric = {
         query: int(query, 16 if query.lower().startswith("0x") else 10)
@@ -125,6 +140,19 @@ def select_entries(
         if query in numeric:
             address = numeric[query]
             matches = sorted((name, address) for name in by_address[address])
+            if not matches:
+                owners = [f for f in exports.functions_at(address) if f.start_address != address]
+                for owner in owners:
+                    row = Entry(
+                        query, "", address, address + bias if bias is not None else None, "interior",
+                        owner=owner.name, offset=address - owner.start_address,
+                    )
+                    if len(owners) > 1:
+                        row.boundary_error = "overlapping function bodies"
+                    report.entries.append(row)
+                    interiors.append((owner, row))
+                if owners:
+                    continue
         elif any(c in query for c in "*?["):
             matches = sorted(
                 (name, address) for name in names if fnmatchcase(name, query) for address in addresses[name]
@@ -152,3 +180,45 @@ def select_entries(
             if kind == "PLT" and not function and address not in exports.overlay_errors.get(name, {}):
                 entry.normal_error = Rejection("unmatched-name", "No exported hook entry for this PLT stub")
             report.entries.append(entry)
+    return interiors
+
+
+def _instruction_starts(
+    owner: Function, ranges: tuple[tuple[int, int], ...], split: SplitFunction | None,
+    exports: Exports, lifter: Uplifter,
+) -> set[int]:
+    if any(hi > lo for (_, hi), (lo, _) in zip(ranges, ranges[1:])):
+        raise ValueError("overlapping body ranges")
+    for lo, hi in ranges:
+        if not any(s.flags & 1 and s.start <= lo < hi <= s.start + s.size for s in exports.segments):
+            raise ValueError("body outside file-backed executable memory")
+    function = replace(owner)
+    # A final fallthrough can rule out a patch without obscuring decoded boundaries.
+    lifter.uplift_function(function, body_ranges=ranges if split else ())
+    return {insn.address for block in function.basic_blocks for insn in block.instructions}
+
+
+def inspect_interiors(
+    interiors: list[tuple[Function, Entry]], exports: Exports, splits: dict[int, SplitFunction],
+    lifters: dict[str, Uplifter],
+) -> None:
+    """Decode each owner once from its declared entry, never from the requested byte."""
+    decoded: dict[int, set[int] | str] = {}
+    for owner, row in interiors:
+        key = id(owner)
+        split = splits.get(key)
+        start = owner.start_address
+        row.ranges = split.hook_ranges if split else ((start, start + owner.length),)
+        if row.boundary_error:
+            continue
+        if key not in decoded:
+            lifter = lifters[owner.arm_state or exports.target.isa]
+            try:
+                decoded[key] = _instruction_starts(owner, row.ranges, split, exports, lifter)
+            except (ValueError, NotImplementedError) as exc:
+                decoded[key] = str(exc) or "instruction decoding is unsupported"
+        starts = decoded[key]
+        if isinstance(starts, str):
+            row.boundary_error = starts
+        else:
+            row.instruction_boundary = row.address in starts

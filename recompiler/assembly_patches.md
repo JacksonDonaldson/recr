@@ -1,7 +1,8 @@
 # Direct assembly patches
 
-Use a `.re.s` file to redirect execution at an exported symbol or a verified
-instruction address. The handler runs **before** the displaced instructions.
+Use a .re.s file to redirect execution at a symbol or instruction address.
+
+The handler runs **before** the displaced instructions.
 A jump to its private continuation executes those instructions once and
 returns to the first untouched instruction. No C wrapper is required.
 
@@ -48,8 +49,12 @@ Compare that build with the original before adding the intended change.
 
 ### A patch inside a function
 
-Suppose `0x401230` is a verified instruction boundary where `%rax` holds a
-value about to be stored. This patch increments it, leaving flags unchanged
+Run `recr --inspect program program.gbf 0x401230` to locate the address
+in its function. Use `--plan` with the assembly source to check the
+displaced instructions and placement.
+
+Suppose `0x401230` is an instruction boundary where `%rax` holds a value
+about to be stored. This patch increments it, leaving flags unchanged
 until the original code sets them.
 
 ```asm
@@ -183,8 +188,9 @@ space. Raw images and patch-stream builds stay fixed-size.
 the source line, owner, requested and effective addresses, instruction
 lengths, displaced bytes, successor and placement bounds. It counts each
 replay trampoline once. `--plan` adds the placed `handler_address` and
-`trampoline_address`. Neither mode writes build outputs. `--inspect`
-continues to describe C hook eligibility. Use `--plan` for direct sites.
+`trampoline_address`. Neither mode writes build outputs. For an interior
+address, `--inspect` can identify a decoded instruction boundary. Only a
+plan or build checks placement for a direct patch.
 
 See the [execution and safety tests](../test/assembly_patches.md) for
 runnable examples across all ISAs, including mixed C and assembly with

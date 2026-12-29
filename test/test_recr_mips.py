@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import shlex
 import xml.etree.ElementTree as ET
@@ -110,6 +111,18 @@ def _firmware(tmp_path, isa, extra="", *, program=_PROGRAM):
         "regions": [{"start_address": base, "file_offset": 0, "length": raw.stat().st_size}],
     }))
     return isa, elf, xml, manifest, records, offset
+
+
+def test_inspect_mips_interior(firmware, capsys) -> None:
+    _, elf, xml, _, records, _ = firmware
+    start = records["transform"]["start_address"]
+    addresses = [hex(start + offset) for offset in (4, 8, 12)]
+    assert main(["--inspect", str(elf), str(xml), *addresses, "--json"]) == 0
+    shift, jump, slot = json.loads(capsys.readouterr().out)["entries"]
+    assert shift["owner"] == "transform" and shift["offset"] == 4
+    assert shift["instruction_boundary"] is jump["instruction_boundary"] is True
+    # Recr keeps the delay slot together with the transfer.
+    assert slot["instruction_boundary"] is False
 
 
 def test_codezip_mips(firmware, tmp_path):
