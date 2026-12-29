@@ -22,6 +22,7 @@ from urllib.request import urlretrieve
 import uuid
 
 import firmware
+import trail
 from gateway import RequestUsage, gateway
 
 ROOT = Path(__file__).resolve().parent
@@ -70,7 +71,7 @@ def podman(*args: str) -> str:
 def trial_image() -> str:
     """Reuse cached tool layers and pin this trial to the resulting image ID."""
     return podman(
-        "build", "--quiet", "--layers", "--pull=missing", "--tag", "localhost/recr-usability",
+        "build", "--quiet", "--layers", "--pull=missing", "--target", "trial", "--tag", "localhost/recr-usability",
         str(ROOT / "image"),
     )
 
@@ -106,10 +107,24 @@ def install_recr(container: str, wheel: Path) -> str:
     return podman("exec", container, "recr", "--version")
 
 
-def build(task: Path, arch: str = firmware.DEFAULT) -> list[Path]:
+def default_arch(task: Path) -> str:
+    return trail.DEFAULT if task.name == "trail" else firmware.DEFAULT
+
+
+def build(task: Path, arch: str | None = None, *, builder: str | None = None) -> list[Path]:
+    arch = arch or default_arch(task)
     arm = task.name in firmware.TASKS
-    staging = firmware.staging(task, arch) if arm else task / "build"
-    options = [f"ARCH={arch}"] if arm else []
+    options = []
+    if arm:
+        staging = firmware.staging(task, arch)
+        options.append(f"ARCH={arch}")
+    elif task.name == "trail":
+        staging = trail.staging(arch)
+        options.append(f"ARCH={arch}")
+        if builder:
+            options.append(f"IMAGE={builder}")
+    else:
+        staging = task / "build"
     subprocess.run(["make", "-C", str(task), *options], check=True)
     inputs = sorted(staging.iterdir())
     filename = "firmware.bin" if arm else task.name
@@ -213,22 +228,26 @@ def trial_prompt(task: Path, arch: str) -> str:
     prompt = (task / "prompt.txt").read_text().strip()
     if task.name in firmware.TASKS:
         prompt = prompt.format(cpu=firmware.TARGETS[arch][0], qemu=shlex.join(firmware.qemu(arch)))
+    elif task.name == "trail":
+        prompt = prompt.format(arch=arch, command=shlex.join(trail.TARGETS[arch].command("trail")))
     return prompt + "\n" + HANDOFF
 
 
-def trial(agent: str, task: Path, timeout: int, key: str, *, arch: str = firmware.DEFAULT) -> Path:
+def trial(agent: str, task: Path, timeout: int, key: str, *, arch: str | None = None) -> Path:
     if podman("info", "--format", "{{.Host.Security.Rootless}}") != "true":
         raise RuntimeError("Use rootless Podman")
     model = AGENTS[agent]
+    arch = arch or default_arch(task)
     prompt = trial_prompt(task, arch)
     # Parallel trials share the staged executables, client download and image tag.
     cache = ROOT / ".cache"
     cache.mkdir(exist_ok=True)
     with (cache / "setup.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        staged = build(task, arch)
+        builder = trail.image() if task.name == "trail" else None
+        staged = build(task, arch, builder=builder)
         executable = client()
-        image = trial_image()
+        image = builder or trial_image()
         now = datetime.now(timezone.utc)
         started = monotonic()
         name = f"{now:%Y%m%dT%H%M%SZ}-{agent}-{task.name}-{uuid.uuid4().hex[:8]}"
@@ -244,7 +263,7 @@ def trial(agent: str, task: Path, timeout: int, key: str, *, arch: str = firmwar
         "inputs": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs},
         "status": "setup_error",
     }
-    if task.name in firmware.TASKS:
+    if task.name in firmware.TASKS or task.name == "trail":
         record["arch"] = arch
     manifest = run / "run.json"
     manifest.write_text(json.dumps(record, indent=2))
@@ -304,11 +323,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--agent", choices=AGENTS, default="deepseek-flash")
     parser.add_argument("--test", choices=sorted(p.parent.name for p in TESTS.glob("*/prompt.txt")), required=True)
-    parser.add_argument("--arch", choices=firmware.TARGETS, help="Zephyr firmware target (default cortex_m3)")
+    parser.add_argument("--arch", choices=sorted(firmware.TARGETS.keys() | trail.TARGETS.keys()),
+                        help="trail (default x86_64) or Zephyr firmware (default cortex_m3) target")
     parser.add_argument("--timeout", type=int, default=1800, metavar="SECONDS")
     args = parser.parse_args()
-    if args.arch and args.test not in firmware.TASKS:
-        parser.error("--arch only applies to the Zephyr firmware trials")
+    if args.arch and args.test in firmware.TASKS and args.arch not in firmware.TARGETS:
+        parser.error(f"{args.arch} is not a Zephyr firmware target")
+    if args.arch and args.test not in firmware.TASKS and args.test != "trail":
+        parser.error("--arch only applies to trail and the Zephyr firmware trials")
     if args.timeout < 1:
         parser.error("--timeout must be positive")
     try:
@@ -317,7 +339,7 @@ def main() -> int:
         parser.error(f"Invalid usability_testing/.env: {exc}")
     if not key:
         parser.error("set OPENROUTER_API_KEY in usability_testing/.env or the host environment")
-    run = trial(args.agent, TESTS / args.test, args.timeout, key, arch=args.arch or firmware.DEFAULT)
+    run = trial(args.agent, TESTS / args.test, args.timeout, key, arch=args.arch)
     return int(json.loads((run / "run.json").read_text())["status"] != "finished")
 
 

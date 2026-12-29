@@ -11,7 +11,8 @@ REGION = 1 << 28
 class JumpRegion(JumpRange):
     def __init__(self, bits: int):
         super().__init__(4 - REGION, REGION)
-        self.mask = (1 << bits) - 1
+        # The frozen JumpRange setter fails on subclass fields on Python 3.13.
+        object.__setattr__(self, "mask", (1 << bits) - 1)
 
     def destinations(self, source: int) -> tuple[int, int]:
         start = (source + 4) & self.mask & -REGION

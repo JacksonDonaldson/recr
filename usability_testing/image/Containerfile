@@ -1,4 +1,4 @@
-FROM docker.io/library/debian@sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d
+FROM docker.io/library/debian@sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d AS trial
 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         binutils ca-certificates curl gcc gdb libc6-dev make openjdk-25-jdk-headless \
@@ -22,3 +22,13 @@ RUN if [ -f /mnt/ghidra.zip ]; then cp /mnt/ghidra.zip /tmp/ghidra.zip; \
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         binutils-arm-none-eabi gcc-arm-none-eabi gcc-aarch64-linux-gnu libnewlib-arm-none-eabi qemu-system-arm \
     && rm -rf /var/lib/apt/lists/*
+
+# Build and run the freestanding route analyzer with the same tools the agent gets.
+FROM trial AS trail
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        gcc-mips-linux-gnu gcc-mipsel-linux-gnu gcc-mips64-linux-gnuabi64 gcc-mips64el-linux-gnuabi64 \
+        gcc-powerpc-linux-gnu gcc-powerpc64-linux-gnu gcc-powerpc64le-linux-gnu \
+        gcc-riscv64-linux-gnu qemu-user \
+    && rm -rf /var/lib/apt/lists/*
+
+FROM trial AS default

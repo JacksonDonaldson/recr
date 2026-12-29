@@ -1,0 +1,3 @@
+Use recr to extend trail's preview from the first four compass moves to the first eight. Change the loop bound inside the existing route calculation. Keep the full report, formatting, case handling and skipped separators unchanged.
+
+Test the {arch} ELF with printf 'NE-sw NNEEWW\n' | {command}

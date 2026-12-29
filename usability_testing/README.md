@@ -21,6 +21,7 @@ file or key is missing or blank. Live runs incur OpenRouter charges.
 ```sh
 cd usability_testing
 python run.py --test temperature
+python run.py --test trail --arch riscv64
 python run.py --test cortex-m3
 python run.py --test cortex-m3-counts --arch armv7a_mixed
 python run.py --agent mistral-nano --test scoreboard
@@ -47,8 +48,8 @@ Make target. Each pair runs once, even when targets overlap.
 
 ```sh
 make wordcount      # All seven models on wordcount
-make mistral-nano   # Mistral Nano on all five tests
-make all            # All 35 trials
+make mistral-nano   # Mistral Nano on all six tests
+make all            # All 42 trials
 make -j2 all        # Limit concurrency to two trials
 make -n all         # Preview the commands without running trials
 ```
@@ -99,17 +100,18 @@ and copies only those files into the guest's working directory, `/work`.
 | [temperature](tests/temperature/prompt.txt) | One ELF with symbols and DWARF | Add Fahrenheit to Celsius readings |
 | [scoreboard](tests/scoreboard/prompt.txt) | One stripped ELF | Sort tied names in both display and CSV modes |
 | [wordcount](tests/wordcount/prompt.txt) | Empty | Count nonblank lines using a new option |
+| [trail](tests/trail/prompt.txt) | One ELF with symbols | Extend the route preview to eight moves while preserving the full report |
 | [cortex-m3](tests/cortex-m3/prompt.txt) | One raw flash image, `firmware.bin` | Personalize `demo ping NAME` on the serial console |
 | [cortex-m3-counts](tests/cortex-m3-counts/prompt.txt) | One raw image, `firmware.bin` | Coordinate four hooks to track executions per dynamic command |
 
 Wordcount relies on GNU coreutils `wc` in the base image. The prompt leaves
 the target discovery to the agent. GNU `wc` already implements `--chars`, so
-this test asks for `--nonblank`. The two custom programs include unused code
+this test asks for `--nonblank`. The custom programs include unused code
 to give recr room for extensions.
 
 [OpenCode](https://opencode.ai/docs/cli/) runs outside the workspace at
 `/opencode`. The agent gets the contents of `prompt.txt` and two shared lines.
-For the firmware trials the runner fills in the CPU and QEMU command.
+For trail and the firmware trials the runner fills in the target and run command.
 
 > Use the local build of recr already on PATH.
 >
@@ -135,6 +137,47 @@ trial token. The OpenRouter key stays on the host. Each guest gets two CPUs,
 appropriate egress controls and a spending-limited key. The runner allows
 unattended tool execution, does not restrict outbound downloads to a list of
 sites, and does not enforce a disk or dollar budget.
+
+## Extend the trail preview
+
+The trial starts with just `./trail`. The agent must find the loop and
+obtain its own analysis metadata. One routine walks the same route twice,
+first for a four-move preview and then for the full report. A direct
+[`.re.s` patch](../recompiler/assembly_patches.md) can change the preview
+limit without duplicating the direction, turn and distance calculations.
+The prompt leaves the implementation up to the agent.
+
+For example, `printf 'NE-sw NNEEWW\n' | ./trail` on x86-64 should change
+only the first line.
+
+```diff
+-preview steps=4 x=0 y=0 turns=3 farthest=2
++preview steps=8 x=2 y=2 turns=5 farthest=4
+ full steps=10 x=0 y=2 turns=6 farthest=4
+```
+
+The default is `x86_64`. Use `--arch` for `x86`, `riscv32`, `riscv64`,
+`mips32`, `mips32le`, `mips64`, `mips64le`, `ppc32`, `ppc64`, `ppc64le`
+or any of the [nine ARM variants](#build-the-other-arm-variants).
+The trail image adds cross compilers and QEMU user mode. Cortex-M builds
+use their target CPU and float ABI, then execute the shared Thumb-2
+instructions and Linux system calls under `qemu-arm -cpu cortex-a15`.
+The separate Zephyr trials exercise board emulation.
+
+From `usability_testing/`, build and check the task without an API key.
+
+```sh
+make -C tests/trail                    # tests/trail/build/trail
+make -C tests/trail ARCH=ppc64le       # .cache/trail/ppc64le/trail
+make -C tests/trail variants           # All 20 builds
+python -m pytest -q test_trail.py
+```
+
+The [test](test_trail.py) imports the executables into a fresh headless
+Ghidra project in a separate container, locates the limit in the disassembly
+and applies a reference assembly patch. It checks both reports against an
+independent calculation. Cases include closed stdin, empty input,
+separators, both preview limits and a 128-move route.
 
 ## Try the Cortex-M3 serial console
 

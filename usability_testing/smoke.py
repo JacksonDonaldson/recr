@@ -20,6 +20,7 @@ import check_counts
 import firmware
 import gateway
 import run
+import trail
 
 DEEPSEEK = "deepseek/deepseek-v4.1-flash-1214"
 
@@ -109,7 +110,7 @@ def test_gateway_usage(monkeypatch: pytest.MonkeyPatch, newline: bytes) -> None:
 
 
 @pytest.mark.parametrize("goals", [
-    ["temperature"], ["cortex-m3"], ["cortex-m3-counts"], ["mistral-nano"], ["all"], ["wordcount", "hy-flash"],
+    ["temperature"], ["trail"], ["cortex-m3"], ["cortex-m3-counts"], ["mistral-nano"], ["all"], ["wordcount", "hy-flash"],
 ])
 def test_make_selection(goals: list[str]) -> None:
     commands = subprocess.check_output(
@@ -228,11 +229,27 @@ def test_counts_saved_input(tmp_path: Path) -> None:
         check_counts.original_image(binary, None)
 
 
-def test_arch_requires_firmware(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_arch_requires_supported_task(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr(sys, "argv", ["run.py", "--test", "temperature", "--arch", "cortex_m7"])
     with pytest.raises(SystemExit, match="2"):
         run.main()
     assert "--arch only applies" in capsys.readouterr().err
+    monkeypatch.setattr(sys, "argv", ["run.py", "--test", "cortex-m3", "--arch", "ppc64"])
+    with pytest.raises(SystemExit):
+        run.main()
+    assert "not a Zephyr firmware target" in capsys.readouterr().err
+
+
+def test_trail_stages_only_the_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(trail, "TASK", tmp_path / "trail")
+    trail.TASK.mkdir()
+    (trail.TASK / "Makefile").write_text(
+        'all:\n\ttest "$(ARCH)" = x86_64\n\tmkdir -p build\n\ttouch build/trail\n'
+    )
+    assert run.build(trail.TASK) == [trail.TASK / "build/trail"]
+    (trail.TASK / "build/trail.xml").touch()
+    with pytest.raises(ValueError, match="Unexpected build contents"):
+        run.build(trail.TASK)
 
 
 def test_bundle_uses_working_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -302,6 +319,7 @@ def test_activity_includes_display_events(tmp_path: Path) -> None:
     ("wordcount", "deepseek-flash", DEEPSEEK),
     ("temperature", "deepseek-flash", DEEPSEEK),
     ("scoreboard", "deepseek-flash", DEEPSEEK),
+    ("trail", "deepseek-flash", DEEPSEEK),
     ("cortex-m3", "deepseek-flash", DEEPSEEK),
     ("cortex-m3-counts", "deepseek-flash", DEEPSEEK),
     ("wordcount", "hy-flash", "tencent/hy4.1-flash"),
@@ -316,7 +334,7 @@ def test_sandbox(task: str, agent: str, model: str, tmp_path: Path, monkeypatch:
     monkeypatch.setattr(run, "RUNS", tmp_path)
     monkeypatch.setattr(run, "api_key", lambda: "test-only")
     args = ["run.py", "--test", task, "--timeout", "60"]
-    arch = "armv7a_mixed" if task == "cortex-m3-counts" else firmware.DEFAULT
+    arch = {"cortex-m3-counts": "armv7a_mixed", "trail": "riscv32"}.get(task, firmware.DEFAULT)
     if arch != firmware.DEFAULT:
         args.extend(["--arch", arch])
     if agent != "deepseek-flash" or task != "wordcount":
@@ -341,6 +359,11 @@ def test_sandbox(task: str, agent: str, model: str, tmp_path: Path, monkeypatch:
         assert " ".join(firmware.qemu(arch)) in record["prompt"]
         expected = ["firmware.bin"]
         staging = firmware.staging(run.TESTS / task, arch)
+    elif task == "trail":
+        assert record["arch"] == arch
+        assert "qemu-riscv32 ./trail" in record["prompt"]
+        assert ".xml" not in record["prompt"]
+        staging = trail.staging(arch)
     assert sorted(p.name for p in inputs.iterdir()) == expected
     assert record["inputs"] == {name: hashlib.sha256((inputs / name).read_bytes()).hexdigest() for name in expected}
     for name in expected:

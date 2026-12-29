@@ -85,6 +85,7 @@ make -C test e2e
 make -C test e2e-mutation
 make -C test e2e-recr
 (cd usability_testing && python -m pytest -q smoke.py)
+(cd usability_testing && python -m pytest -q test_trail.py)
 ```
 
 See the [end-to-end guide](e2e/README.md) for the architecture-specific targets,
