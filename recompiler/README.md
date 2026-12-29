@@ -110,6 +110,15 @@ recr can [add ELF or PE sections](faq.md#what-space-can-recr-use) for code,
 data, trampolines and PE loader tables. Raw images and builds requesting
 either patch stream stay fixed-size.
 
+For ELF growth, recr places each permission group on fresh virtual pages.
+It chooses the start address to match the next usable file offset modulo
+the load alignment. The larger program header table gets a separate
+read-only mapping using the same rule. This keeps the file compact even
+on targets with 64 KiB pages. Recr preserves zero-filled tails on read-only
+file pages and accounts for over-aligned sections when placing trampolines.
+If a later relocation fails, recr retries placement from the original free
+ranges with page-aligned section starts.
+
 Recr checks output paths for writability before building. A later I/O failure
 can still leave partial outputs. [Receipts and patch streams](faq.md#receipts-and-patch-streams)
 support ELF, PE and raw images. Receipts record freed-range permissions.

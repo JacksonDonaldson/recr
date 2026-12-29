@@ -644,8 +644,12 @@ def test_elf_growth_runs_hook(firmware, tmp_path, capsys):
     assert main([str(elf), str(xml), str(source), "--cc", shlex.join(compiler(isa)), "-o", str(output)]) == 0
     assert ".text2" in capsys.readouterr().err
     with output.open("rb") as stream:
-        text = ELFFile(stream).get_section_by_name(".text2")
-        assert text["sh_addr"] % 65536 == text["sh_offset"] % 65536 == 0
+        grown = ELFFile(stream)
+        text = grown.get_section_by_name(".text2")
+        segment, = [s for s in grown.iter_segments(type="PT_LOAD") if s.section_in_segment(text)]
+        assert segment["p_align"] == 65536
+        assert text["sh_addr"] % 65536 == text["sh_offset"] % 65536
+        assert len(data) <= text["sh_offset"] < len(data) + 64
     assert run(isa, output) == 10
 
 

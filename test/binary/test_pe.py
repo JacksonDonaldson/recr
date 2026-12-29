@@ -623,6 +623,7 @@ def test_grow_pe_headers(tmp_path, pe_bytes):
     for field in (0x80 + 12, image.virtual_to_file(BASE + 0x20C0) + 24):
         assert unpack_from("<I", data, field) == (len(data) - 9,)
     assert [s.offset for s in image.sections[-3:]] == [0xC00, 0xE00, 0x1200]
+    assert [s.address - BASE for s in image.sections[-3:]] == [0x4000, 0x5000, 0x6000]
     assert [s.flags for s in image.sections[-3:]] == [5, 6, 4]
 
 

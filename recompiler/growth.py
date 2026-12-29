@@ -21,6 +21,21 @@ def _align(value: int, alignment: int) -> int:
     return (value + alignment - 1) // alignment * alignment
 
 
+def _compact_address(base: int, cursor: int, modulus: int, align: int, residue: int = 0) -> int:
+    """Match the first usable file offset on a fresh virtual page."""
+    offset = _align(cursor - residue, align) + residue
+    return base + (offset - base) % max(modulus, align)
+
+
+@dataclass(frozen=True)
+class _Layout:
+    end: int
+    page: int
+    limit: int
+    names: set[str]
+    file_end: int
+
+
 @dataclass
 class Addition:
     name: str
@@ -34,53 +49,82 @@ class Addition:
     def size(self) -> int:
         return self.end - self.start
 
+    def file_offset(self, cursor: int, page: int) -> int:
+        # A later allocation in the same group can raise its load alignment.
+        return cursor + (self.start - cursor) % max(page, self.alignment)
+
 
 class Growth:
     """Append allocations in permission order, keeping each group contiguous."""
 
-    def __init__(self, image: ELF | PE):
+    def __init__(self, image: ELF | PE, *, compact: bool = True):
         self.image = image
+        self.compact = compact and isinstance(image, ELF)
         self.sections: dict[int, Addition] = {}
+        self._alignments: dict[int, int] = {}
+
+    def anticipate_alignment(self, flags: int, align: int) -> None:
+        """Account for over-aligned sections that may follow a trampoline."""
+        self._alignments[flags] = max(self._alignments.get(flags, 1), align)
 
     @cached_property
-    def _layout(self) -> tuple[int, int, int, set[str]]:
+    def _layout(self) -> _Layout:
         image = self.image
+        data = image.image_bytes()
         if isinstance(image, PE):
-            data = image.image_bytes()
             pe, = unpack_from("<I", data, 60)
             alignment, file_align = unpack_from("<II", data, pe + 24 + 32)
             if (alignment < 4096 or alignment & (alignment - 1) or file_align & (file_align - 1)
                     or not 512 <= file_align <= min(alignment, 65536) or image.image_size % alignment):
                 raise ValueError("cannot add PE sections with invalid or unsupported image alignment")
-            return (image.image_base + image.image_size, alignment,
-                    min(1 << 64, image.image_base + (1 << 32)), {s.name for s in image.sections})
+            return _Layout(image.image_base + image.image_size, alignment,
+                           min(1 << 64, image.image_base + (1 << 32)), {s.name for s in image.sections}, len(data))
 
-        elf = ELFFile(BytesIO(image.image_bytes()))
+        elf = ELFFile(BytesIO(data))
         end = max(address + size for address, size in image.mapped_ranges())
-        alignment = max(4096, *(s["p_align"] for s in elf.iter_segments(type="PT_LOAD")))
+        loads = list(elf.iter_segments(type="PT_LOAD"))
+        alignment = max(4096, *(s["p_align"] for s in loads))
         if alignment & (alignment - 1):
             raise ValueError("cannot add ELF sections with invalid segment alignment")
         # Keep distinct permission groups on distinct loader pages, even
         # when a single original load advertised only 4 KiB alignment.
         page = 65536 if image.machine in ("EM_AARCH64", "EM_PPC", "EM_PPC64") else min(alignment, 65536)
-        return end, page, 1 << elf.elfclass, {s.name for s in elf.iter_sections()}
+        # The loader cannot clear the tail of a read-only file page. Keep
+        # any zero-filled bytes there intact when extending a stripped ELF.
+        cursor = len(data)
+        for load in loads:
+            if load["p_filesz"] and not load["p_flags"] & 2:
+                last = load["p_offset"] + load["p_filesz"]
+                cursor = max(cursor, min(load["p_offset"] + load["p_memsz"], _align(last, page)))
+        return _Layout(end, page, 1 << elf.elfclass, {s.name for s in elf.iter_sections()}, cursor)
 
     def allocate(
         self, size: int, align: int, flags: int, *, bounds: tuple[int, int] | None = None, residue: int = 0,
     ) -> PermissionRange:
-        end, alignment, limit, names = self._layout
+        layout = self._layout
+        end, alignment, limit = layout.end, layout.page, layout.limit
         last = next(reversed(self.sections.values()), None)
         if last is not None:
             end = last.end
         if flags not in self.sections:
             prefix = {4: ".rodata", 5: ".text", 6: ".data", 7: ".wx"}[flags]
             number = 2
-            while f"{prefix}{number}" in names:
+            while f"{prefix}{number}" in layout.names:
                 number += 1
             name = f"{prefix}{number}"
             if isinstance(self.image, PE) and len(name) > 8:
                 raise ValueError(f"new PE section name {name} exceeds eight bytes")
             end = _align(end, alignment)
+            if self.compact:
+                cursor = layout.file_end
+                for previous in self.sections.values():
+                    cursor = previous.file_offset(cursor, alignment) + previous.size
+                # Match the whole group's alignment without forcing the
+                # first allocation to start at an over-aligned boundary.
+                modulus = max(alignment, self._alignments.get(flags, 1))
+                address = _compact_address(end, cursor, modulus, align, residue)
+                if address + size <= limit and (bounds is None or bounds[0] <= address <= bounds[1]):
+                    end = address
             self.sections[flags] = Addition(name, end, end, flags)
         section = self.sections[flags]
         assert section.end == end
@@ -102,7 +146,8 @@ class Growth:
             _extend_pe(data, self.image, sections)
         else:
             protected = tuple((s.file_offset, s.file_offset + s.file_size) for s in self.image.overlapping_loads)
-            _extend_elf(data, sections, self._layout[1], protected=protected)
+            data.extend(bytes(self._layout.file_end - len(data)))
+            _extend_elf(data, sections, self._layout.page, protected=protected)
         path.write_bytes(data)
         shutil.copymode(self.image.path, path)
         return type(self.image)(path)
@@ -156,11 +201,12 @@ def _extend_elf(
         # For PIEs and DSOs the load bias must preserve the alignment of
         # every allocation, including over-aligned objects within a section.
         segment_align = max(alignment, item.alignment)
-        data.extend(bytes((item.start - len(data)) % segment_align))
-        offset = len(data)
+        offset = item.file_offset(len(data), alignment)
+        data.extend(bytes(offset - len(data)))
         programs.append(load(item.start, offset, item.size, item.flags, align=segment_align))
         flags = 2 | (1 if item.flags & 2 else 0) | (4 if item.flags & 1 else 0)
-        headers.append(section(len(strings), "SHT_PROGBITS", flags, item.start, offset, item.size, alignment))
+        section_align = min(segment_align, item.start & -item.start)
+        headers.append(section(len(strings), "SHT_PROGBITS", flags, item.start, offset, item.size, section_align))
         strings.extend(item.name.encode() + b"\0")
         data.extend(bytes(item.size))
 
@@ -168,10 +214,13 @@ def _extend_elf(
     programs = [p for p in programs if ph.parse(p).p_type != "PT_PHDR"]
     count = len(programs) + 2
     size = count * ph.sizeof()
-    address = _align(sections[-1].end, alignment)
+    base = _align(sections[-1].end, alignment)
+    address = _compact_address(base, len(data), alignment, word)
+    if address + size > 1 << elf.elfclass:
+        address = base
     if count >= 65535 or size > 65536 or len(headers) >= 0xff00 or address + size > 1 << elf.elfclass:
         raise ValueError("new ELF header tables exceed loader limits")
-    data.extend(bytes(-len(data) % alignment))
+    data.extend(bytes((address - len(data)) % alignment))
     hdr.e_phoff = len(data)
     hdr.e_phnum = count
     programs.insert(0, load(address, len(data), size, 4, "PT_PHDR", word))

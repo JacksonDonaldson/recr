@@ -381,6 +381,11 @@ overflow by permission, starting with `.text2` for rx, `.rodata2` for r and
 original virtual addresses stay fixed. Branch reach, relocation and
 loader limits can still prevent placement.
 
+ELF growth keeps different permissions on separate virtual pages. To
+reduce file padding, recr matches each new mapping's offset within its
+page to the next usable file offset. Section alignment and branch reach
+can still require padding. The output also includes updated ELF tables.
+
 Raw images and builds with `--patchstream` or `--yolopatchstream` stay
 fixed-size. The streams only address existing mappings. Omit both stream
 options to let recr add sections.

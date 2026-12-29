@@ -2001,72 +2001,92 @@ def _build(
             image.write(region.start, b"\xff" * region.size)
     if plan is not None:
         plan.available(free)
-    growth = Growth(image) if isinstance(image, (PE, ELF)) and original_bytes is None else None
-    space = Space(free, growth)
-    trampolines = []
-    trampoline_errors: list[str] = []
-    for hook in originals:
-        try:
-            current = hook_targets[hook.name]
-            trampoline = _trampoline(hook, space, lifters[current.isa].isa, current)
-        except ValueError as exc:
-            trampoline_errors.append(str(exc))
-            continue
-        if plan is not None:
-            plan.trampolines[hook.name]["address"] = trampoline.address
-        imports[hook.name] = trampoline.address
-        trampolines.append(trampoline)
-    if trampoline_errors:
-        raise ValueError("\n  ".join(trampoline_errors))
-    for alias, hook_name in original_aliases.items():
-        imports[alias] = imports[hook_name]
     entries = {extension.symbols[HOOK_PREFIX + hook.name]: hook.start for hook in hooks}
     for site, replay, handler in zip(sites, replays, handlers, strict=True):
         if image.read(site.start, replay.size) != site.original:
             raise ValueError(f"{site.binding.label}: original bytes changed during compaction")
         entries[handler.symbol] = site.start
-    if handlers:
-        extension, placed, fragments = _place_assembly(
-            extension, space, imports, isa, target, entries, frozenset(thumb_imports), lifters, handlers, replays,
-        )
-        trampolines.extend(fragments)
-    else:
-        placed = place(
-            extension, space, imports, isa, target, hook_entries=entries, thumb_imports=frozenset(thumb_imports),
-        )
-    patches = []
-    for index, (site, handler) in enumerate(zip(sites, handlers, strict=True)):
-        continuation = imports[site.binding.continuation]
-        destination = extension.sections[handler.symbol.section].address(handler.symbol.offset)
-        branch = site.target.jump(site.start, destination)
-        padding = site.target.padding(site.end - site.start - site.target.jump_size)
-        patches.append(Fragment(site.start, bytearray(branch + padding)))
-        if plan is not None:
-            plan.assembly_patches[index].update(handler_address=destination, trampoline_address=continuation)
-    for hook in hooks:
-        symbol = extension.symbols[HOOK_PREFIX + hook.name]
-        destination = extension.sections[symbol.section].address(symbol.offset)
-        try:
-            current = hook_targets[hook.name]
-            entry_jump = current.jump(hook.start, destination)
-            padding = b"" if hook.name in tails else current.padding(hook.size - current.jump_size)
-        except ValueError as exc:
-            raise ValueError(f"entry jump for hook {hook.name!r} failed. {exc}") from exc
-        patches.append(Fragment(hook.start, bytearray(entry_jump + padding)))
 
-    if isinstance(image, PE):
-        cfg_targets, cfg_imports = pe_link.cfg_references(image, extension, trampolines)
-        tables, headers = pe_link.metadata_fragments(
-            image, extension, space, [
-                (fragment, hook.unwind) for hook, fragment in zip(originals, trampolines, strict=True)
-            ],
-            cfg_targets, cfg_imports,
-        )
-        placed.extend(tables)
-        patches.extend(headers)
+    def layout(
+        space: Space, extension: Object, imports: dict[str, int],
+    ) -> tuple[Binary, Object, list[Fragment], list[Fragment], list[Fragment]]:
+        trampolines = []
+        trampoline_errors: list[str] = []
+        for hook in originals:
+            try:
+                current = hook_targets[hook.name]
+                trampoline = _trampoline(hook, space, lifters[current.isa].isa, current)
+            except ValueError as exc:
+                trampoline_errors.append(str(exc))
+                continue
+            if plan is not None:
+                plan.trampolines[hook.name]["address"] = trampoline.address
+            imports[hook.name] = trampoline.address
+            trampolines.append(trampoline)
+        if trampoline_errors:
+            raise ValueError("\n  ".join(trampoline_errors))
+        for alias, hook_name in original_aliases.items():
+            imports[alias] = imports[hook_name]
+        if handlers:
+            extension, placed, fragments = _place_assembly(
+                extension, space, imports, isa, target, entries, frozenset(thumb_imports), lifters, handlers, replays,
+            )
+            trampolines.extend(fragments)
+        else:
+            placed = place(
+                extension, space, imports, isa, target, hook_entries=entries, thumb_imports=frozenset(thumb_imports),
+            )
+        patches = []
+        for index, (site, handler) in enumerate(zip(sites, handlers, strict=True)):
+            continuation = imports[site.binding.continuation]
+            destination = extension.sections[handler.symbol.section].address(handler.symbol.offset)
+            branch = site.target.jump(site.start, destination)
+            padding = site.target.padding(site.end - site.start - site.target.jump_size)
+            patches.append(Fragment(site.start, bytearray(branch + padding)))
+            if plan is not None:
+                plan.assembly_patches[index].update(handler_address=destination, trampoline_address=continuation)
+        for hook in hooks:
+            symbol = extension.symbols[HOOK_PREFIX + hook.name]
+            destination = extension.sections[symbol.section].address(symbol.offset)
+            try:
+                current = hook_targets[hook.name]
+                entry_jump = current.jump(hook.start, destination)
+                padding = b"" if hook.name in tails else current.padding(hook.size - current.jump_size)
+            except ValueError as exc:
+                raise ValueError(f"entry jump for hook {hook.name!r} failed. {exc}") from exc
+            patches.append(Fragment(hook.start, bytearray(entry_jump + padding)))
 
-    if growth is not None and growth.sections:
-        image = growth.materialize(directory / "expanded")
+        if isinstance(image, PE):
+            cfg_targets, cfg_imports = pe_link.cfg_references(image, extension, trampolines)
+            tables, headers = pe_link.metadata_fragments(
+                image, extension, space, [
+                    (fragment, hook.unwind) for hook, fragment in zip(originals, trampolines, strict=True)
+                ],
+                cfg_targets, cfg_imports,
+            )
+            placed.extend(tables)
+            patches.extend(headers)
+
+        growth = space.growth
+        result = growth.materialize(directory / "expanded") if growth and growth.sections else image
+        return result, extension, trampolines, placed, patches
+
+    growth = Growth(image) if isinstance(image, (PE, ELF)) and original_bytes is None else None
+    if growth is not None and growth.compact:
+        for section in extension.sections.values():
+            growth.anticipate_alignment(section.permissions, section.placement_alignment(target))
+    space = Space(free, growth)
+    try:
+        image, extension, trampolines, placed, patches = layout(space, extension, imports.copy())
+    except ValueError:
+        if growth is None or not growth.compact or not (growth.sections or handlers):
+            raise
+        # A later relocation can rule out an otherwise reachable compact
+        # start. Retry from the unplaced object and the original free ranges.
+        growth = Growth(image, compact=False)
+        space = Space(free, growth)
+        image, extension, trampolines, placed, patches = layout(space, Object.read(compiled, target), imports)
+    if growth is not None:
         for section in growth.sections.values():
             diagnostics.warn(
                 f"insufficient cleared space, adding {section.name} with {format_permissions(section.flags)} "

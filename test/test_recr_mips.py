@@ -113,6 +113,29 @@ def _firmware(tmp_path, isa, extra="", *, program=_PROGRAM):
     return isa, elf, xml, manifest, records, offset
 
 
+def test_compact_mips_growth(firmware, tmp_path: Path, capsys) -> None:
+    isa, binary, xml, _, _, _ = firmware
+    tree = ET.parse(xml)
+    functions = tree.find("FUNCTIONS")
+    functions.remove(functions.find("FUNCTION[@NAME='spare']"))
+    tree.write(xml)
+    hook, output = tmp_path / "hook.re.c", tmp_path / "out"
+    hook.write_text("int @transform(int value) { return transform(value) + 7; }")
+    args = [str(binary), str(xml), str(hook), "--cc", shlex.join(compiler(isa)), "-o", str(output)]
+    assert main(["--plan", *args]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert main(args) == 0
+    size = binary.stat().st_size
+    with output.open("rb") as stream:
+        elf = ELFFile(stream)
+        text = elf.get_section_by_name(".text2")
+        assert text["sh_addr"] == plan["trampolines"]["transform"]["address"]
+        assert text["sh_offset"] == (size + 3) & -4
+        assert elf.header.e_phoff < text["sh_offset"] + text["sh_size"] + 8
+    assert output.stat().st_size < size + 4096
+    assert run(isa, output) == 26
+
+
 def test_inspect_mips_interior(firmware, capsys) -> None:
     _, elf, xml, _, records, _ = firmware
     start = records["transform"]["start_address"]

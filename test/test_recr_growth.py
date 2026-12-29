@@ -112,6 +112,19 @@ def test_growth(small_image, tmp_path, capsys):
             phdr, = elf.iter_segments(type="PT_PHDR")
             assert image.virtual_to_file(phdr["p_vaddr"]) == elf.header.e_phoff
             assert phdr["p_filesz"] == elf.num_segments() * elf.header.e_phentsize
+            loads = list(elf.iter_segments(type="PT_LOAD"))
+            cursor = len(original)
+            previous = loads[-5]
+            for segment in loads[-4:]:
+                addr, offset = segment["p_vaddr"], segment["p_offset"]
+                assert addr // 4096 > (previous["p_vaddr"] + previous["p_memsz"] - 1) // 4096
+                assert (addr - offset) % segment["p_align"] == 0
+                assert cursor <= offset < cursor + 64
+                cursor = offset + segment["p_filesz"]
+                previous = segment
+            assert loads[-1]["p_offset"] == elf.header.e_phoff
+            assert loads[-1]["p_flags"] == 4
+            assert elf.header.e_phoff % 8 == 0
         assert subprocess.run([output]).returncode == 15
     for name, flags, permissions in ((".text2", 5, "rx"), (".rodata2", 4, "r"), (".data2", 6, "rw")):
         assert name in stderr
@@ -128,6 +141,38 @@ def test_growth(small_image, tmp_path, capsys):
     assert main(["-Werror=new-section", *args]) == 1
     assert "[-Werror=new-section]" in capsys.readouterr().err
     assert saved == (output.read_bytes(), receipt.read_bytes())
+
+
+@pytest.mark.parametrize("small_image", ["exec", "pie"], indirect=True)
+def test_overaligned_hook_after_trampoline(small_image, tmp_path: Path, capsys) -> None:
+    binary, xml, source = small_image
+    # The later hook raises the RX alignment above the 4 KiB loader page.
+    # Choose an EOF that disagrees with that page's offset modulo 64 KiB.
+    end = max(a + n for a, n in ELF(binary).mapped_ranges())
+    page = (end + 4095) & -4096
+    original = binary.read_bytes()
+    binary.write_bytes(original + bytes((page + 0x1800 - len(original)) % 65536))
+    size = binary.stat().st_size
+    source.write_text("""
+        __attribute__((aligned(65536))) int @transform(int n) { return transform(n) + 1; }
+    """)
+    output = tmp_path / "out"
+    args = [str(binary), str(xml), str(source), "-o", str(output)]
+    assert main(["--plan", *args]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert main(args) == 0
+    image = ELF(output)
+    trampoline = plan["trampolines"]["transform"]["address"]
+    section, = plan["sections"]
+    handler = section["placements"][0]["address"]
+    assert image.virtual_to_file(trampoline) == size
+    assert image.virtual_to_file(handler) == (size + 65535) & -65536
+    assert handler % 65536 == 0
+    with output.open("rb") as stream:
+        load, = [s for s in ELFFile(stream).iter_segments(type="PT_LOAD") if s["p_vaddr"] == trampoline]
+        assert load["p_align"] == 65536
+        assert (load["p_vaddr"] - load["p_offset"]) % 65536 == 0
+    assert subprocess.run([output]).returncode == 8
 
 
 def test_growth_reach_boundary(tmp_path, capsys):
@@ -166,6 +211,108 @@ def test_growth_reach_boundary(tmp_path, capsys):
             assert saved == (output.read_bytes(), receipt.read_bytes())
 
 
+def test_growth_retry_for_import(tmp_path: Path, capsys) -> None:
+    # A jump from target reaches either layout. The hook's call back to
+    # remote reaches from the page start but not from the compact offset.
+    binary, xml, hook, output = (tmp_path / name for name in ("in", "in.xml", "hook.re.c", "out"))
+    subprocess.run([
+        "gcc", "-nostdlib", "-no-pie", "-Wl,-Ttext=0x401000,--section-start=.far=0x80400000",
+        "-x", "assembler", "-", "-o", binary,
+    ], input=b"""
+        .text
+        .org 0x100
+        mov $7, %eax
+        ret
+        .org 0x800
+        .global _start
+        _start:
+        .fill 5,1,0x90
+        ret
+        .section .far,"a"
+        .byte 1
+    """, check=True)
+    original = binary.read_bytes()
+    binary.write_bytes(original + bytes((0x600 - len(original)) % 4096))
+    xml.write_text("""
+        <PROGRAM><PROCESSOR LANGUAGE_PROVIDER="x86:LE:64:default"/><FUNCTIONS>
+          <FUNCTION NAME="remote" ENTRY_POINT="401100">
+            <ADDRESS_RANGE START="401100" END="401105"/>
+            <TYPEINFO_CMT>int remote(void)</TYPEINFO_CMT>
+          </FUNCTION>
+          <FUNCTION NAME="target" ENTRY_POINT="401800">
+            <ADDRESS_RANGE START="401800" END="401805"/>
+            <TYPEINFO_CMT>int target(void)</TYPEINFO_CMT>
+          </FUNCTION>
+        </FUNCTIONS></PROGRAM>
+    """)
+    hook.write_text("extern int remote(void); int @target(void) { return remote() + 1; }")
+    args = [str(binary), str(xml), str(hook), "-o", str(output)]
+    assert main(["--plan", *args]) == 0
+    section, = json.loads(capsys.readouterr().out)["sections"]
+    fragment, = section["placements"]
+    assert fragment["address"] == 0x80401000
+    assert main(args) == 0
+    image = ELF(output)
+    data = image.read(fragment["address"], fragment["size"])
+    call = data.index(b"\xe8")
+    displacement = int.from_bytes(data[call + 1:call + 5], "little", signed=True)
+    assert fragment["address"] + call + 5 + displacement == 0x401100
+
+
+@pytest.mark.parametrize("tail", [0xf11, 0xffd1, 0xfffc])
+def test_compact_elf_growth(tmp_path: Path, tail: int) -> None:
+    binary = tmp_path / "small"
+    subprocess.run([
+        "gcc", "-nostdlib", "-no-pie", "-Wl,--build-id=none,-z,max-page-size=65536,-z,noseparate-code",
+        "-x", "assembler", "-", "-o", binary,
+    ], input=b".global _start\n_start: ret\n", check=True)
+    binary.write_bytes(binary.read_bytes().ljust(tail, b"\0"))
+    original = ELF(binary)
+    end = max(a + size for a, size in original.mapped_ranges())
+    growth = Growth(original)
+    # The trampoline needs a nonzero residue. The next allocation increases
+    # the segment alignment without imposing that alignment on its start.
+    trampoline = growth.allocate(16, 16, 5, residue=4)
+    handler = growth.allocate(12, 32, 5)
+    data = growth.allocate(9, 8, 6)
+    output = tmp_path / "out"
+    image = growth.materialize(output)
+    assert output.stat().st_size < tail + 2048
+    assert trampoline.start % 16 == 4 and handler.start % 32 == 0
+    assert data.start % 8 == 0
+    assert image.virtual_to_file(trampoline.start) == tail + (4 - tail) % 16
+    assert image.virtual_to_file(handler.start) - image.virtual_to_file(trampoline.start) == handler.start - trampoline.start
+    with output.open("rb") as stream:
+        elf = ELFFile(stream)
+        text, writable, table = list(elf.iter_segments(type="PT_LOAD"))[-3:]
+        for load, flags in zip((text, writable, table), (5, 6, 4), strict=True):
+            assert load["p_flags"] == flags
+            assert load["p_align"] == 65536
+            assert load["p_vaddr"] // 65536 > (end - 1) // 65536
+            assert (load["p_vaddr"] - load["p_offset"]) % 65536 == 0
+            end = load["p_vaddr"] + load["p_memsz"]
+        assert writable["p_offset"] == (text["p_offset"] + text["p_filesz"] + 7) & -8
+        assert table["p_offset"] == elf.header.e_phoff == (writable["p_offset"] + 9 + 7) & -8
+        for name in (".text2", ".data2"):
+            section = elf.get_section_by_name(name)
+            assert section["sh_addr"] % section["sh_addralign"] == 0
+            assert section["sh_offset"] % section["sh_addralign"] == 0
+
+
+def test_compact_growth_reach_limit(sample_elf: Path, tmp_path: Path) -> None:
+    path = tmp_path / "in"
+    data = sample_elf.read_bytes()
+    path.write_bytes(data + bytes((512 - len(data)) % 4096))
+    image = ELF(path)
+    base = (max(a + n for a, n in image.mapped_ranges()) + 4095) & -4096
+    for limit, expected in ((512, base + 512), (511, base)):
+        growth = Growth(image)
+        region = growth.allocate(8, 4, 5, bounds=(base, base + limit))
+        assert region.start == expected
+    with pytest.raises(ValueError, match="outside jump range"):
+        Growth(image).allocate(8, 4, 5, bounds=(base - 8, base - 1))
+
+
 def test_growth_without_section_table(sample_elf, tmp_path):
     data = bytearray(sample_elf.read_bytes())
     pack_into("<Q", data, 40, 0)
@@ -181,6 +328,51 @@ def test_growth_without_section_table(sample_elf, tmp_path):
             elf = ELFFile(stream)
             assert elf.get_section_by_name(f".data{suffix}")["sh_addr"] == region.start
         assert image.read(region.start, 12) == bytes(12)
+
+
+@pytest.mark.parametrize("zero_fill", [0, 64, 8192])
+def test_growth_preserves_readonly_tail(tmp_path: Path, zero_fill: int) -> None:
+    # The loader cannot clear appended bytes through a read-only mapping.
+    script, binary, output = (tmp_path / name for name in ("link.ld", "in", "out"))
+    script.write_text("""
+        PHDRS { text PT_LOAD FILEHDR PHDRS FLAGS(5); }
+        SECTIONS {
+            . = 0x400000 + SIZEOF_HEADERS;
+            .text : { *(.text) } :text
+            .bss : { *(.bss) } :text
+            /DISCARD/ : { *(.note*) }
+        }
+    """)
+    source = """
+        .text
+        .global _start
+        _start:
+        movzbl first(%rip), %edi
+        mov $60, %eax
+        syscall
+        .balign 8
+        .bss
+        first:
+    """ + (f".space {zero_fill}\n" if zero_fill else "")
+    subprocess.run(["gcc", "-nostdlib", "-no-pie", f"-Wl,--build-id=none,-T,{script}",
+                    "-x", "assembler", "-", "-o", binary], input=source, text=True, check=True)
+    with binary.open("rb") as stream:
+        load, = ELFFile(stream).iter_segments(type="PT_LOAD")
+        end = load["p_filesz"]
+        assert load["p_memsz"] == end + zero_fill
+    raw = bytearray(binary.read_bytes()[:end])
+    pack_into("<Q", raw, 40, 0)
+    pack_into("<HHH", raw, 58, 0, 0, 0)
+    binary.write_bytes(raw)
+    growth = Growth(ELF(binary))
+    region = growth.allocate(1, 1, 4)
+    image = growth.materialize(tmp_path / "expanded")
+    image.write(region.start, bytes([42]))
+    image.write_to_disk(output)
+    if zero_fill:
+        assert subprocess.run([binary]).returncode == 0
+        assert subprocess.run([output]).returncode == 0
+    assert image.virtual_to_file(region.start) == min(4096, end + zero_fill)
 
 
 def test_elf_growth_limits(sample_elf, tmp_path):
@@ -204,6 +396,15 @@ def test_elf_growth_limits(sample_elf, tmp_path):
     growth.allocate(4096, 1, 4)
     with pytest.raises(ValueError, match="header tables exceed loader limits"):
         growth.materialize(tmp_path / "out")
+
+    # Only the start of the final virtual page can hold the program table.
+    pack_into("<Q", data, entry + 16, (1 << 64) - 3 * 4096)
+    data.extend(bytes((0xfe0 - len(data)) % 4096))
+    path.write_bytes(data)
+    growth = Growth(ELF(path))
+    assert growth.allocate(8, 8, 4).start == (1 << 64) - 4096 - 32
+    grown = growth.materialize(tmp_path / "out")
+    assert grown.mapped_ranges()[-1][0] == (1 << 64) - 4096
 
 
 @pytest.mark.parametrize(("field", "value", "diagnostic"), [
