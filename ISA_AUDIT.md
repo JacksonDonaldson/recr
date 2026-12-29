@@ -158,10 +158,9 @@ instruction boundaries.
 
 ### 6. PowerPC branch joins
 
-At a [forward branch target](isa/powerpc/__init__.py#L379), the scanner
-restores candidates saved for register loads. A bypassed second LIS
-[replaces the previous value](isa/powerpc/__init__.py#L487) without
-preserving the taken path.
+At a forward branch target, the original scanner restored candidates
+saved for register loads. A second LIS replaced the previous value even
+when the taken branch bypassed that instruction.
 
 ```asm
 li    3,0
@@ -179,9 +178,11 @@ changed from 42 to 255 on all three PowerPC targets. A raw variant using
 MTCTR and BCTR also lost the taken destination, `0x12345678`, while
 preserving `0x12355678`.
 
-**Correction.** Merge possible register values from both paths before
-evaluating the consumer. Exercise both branch outcomes with data loads
-and indirect transfers.
+**Fixed.** The [PowerPC scanner](isa/powerpc/__init__.py#L401) merges
+tracked register values at forward branch targets before evaluating the
+consumer. The [execution tests](test/test_recr_powerpc.py#L131) exercise both
+outcomes with LWZ and MTCTR/BCTR on all three targets. They check that
+both destinations stay intact and only the spare function is reclaimed.
 
 ### 7. A32 address construction
 

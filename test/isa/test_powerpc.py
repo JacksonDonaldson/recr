@@ -339,6 +339,155 @@ def test_reference_recovery(isa, tmp_path):
         ]
 
 
+@pytest.mark.parametrize("branch", ["beq .+8", "b .+8", "bca 12,2,0x100c", "nop"])
+def test_branch_join_bases(isa, tmp_path, branch):
+    data = assemble(tmp_path, isa.name, f"""
+        li 7,0x1000
+        {branch}
+        lwzu 8,32(7)
+        lbz 3,4(7)
+        li 7,0x1040
+        lbz 3,4(7)
+    """)
+    targets = {0x1004, 0x1024, 0x1044}
+    expected = [] if branch == "nop" else [(0x100C, 0x1004, True)]
+    expected.extend([(0x100C, 0x1024, True), (0x1014, 0x1044, True)])
+    hits = isa.iter_data_references(Image(data, 0x1000), 0x1000, 0x1018, targets)
+    assert list(hits) == expected
+
+
+def test_branch_join_indirect_targets(isa, tmp_path):
+    # Two branches and the fallthrough reach ORI. MTCTR drops the low bits.
+    data = assemble(tmp_path, isa.name, """
+        lis 12,0x1234
+        beq .+16
+        lis 12,0x1235
+        bne .+8
+        lis 12,0x1236
+        ori 12,12,0x5679
+        mtctr 12
+        bctr
+    """)
+    targets = {0x12345678, 0x12355678, 0x12365678}
+    hits = isa.iter_data_references(Image(data), BASE, BASE + len(data), targets)
+    assert list(hits) == [(BASE + 24, target, False) for target in sorted(targets)]
+
+
+def test_branch_join_links(isa, tmp_path):
+    # Use a fresh GPR for the second MFLR so a value retained by the
+    # conservative linear scan cannot supply the second load's base.
+    data = assemble(tmp_path, isa.name, """
+        bl .+4
+        beq .+8
+        bl .+4
+        mflr 12
+        lwz 3,64(12)
+        bl .+8
+        mtlr 0
+        mflr 11
+        lwz 3,64(11)
+    """)
+    targets = {BASE + 68, BASE + 76, BASE + 88}
+    hits = isa.iter_data_references(Image(data), BASE, BASE + len(data), targets)
+    assert list(hits) == [
+        (BASE + 16, BASE + 68, True), (BASE + 16, BASE + 76, True),
+        (BASE + 32, BASE + 88, True),
+    ]
+    # The first MFLR can start the next contiguous mapping.
+    hits = isa.iter_data_references(Image(data), BASE, BASE + 12, {BASE + 4, BASE + 12})
+    assert list(hits) == [(BASE + 8, BASE + 4, False), (BASE + 8, BASE + 12, False)]
+
+
+@pytest.mark.parametrize("replace_link", ["mtlr 11", "bctrl"])
+def test_branch_join_saved_return(isa, tmp_path, replace_link):
+    # Both calls supply return addresses to the prologue. Only the indexed
+    # read observes code at those addresses. Saving LR and a NOP do not.
+    data = assemble(tmp_path, isa.name, f"""
+        bl .+20
+        bl .+16
+        mtlr 11
+        blr
+        nop
+        mflr 0
+        stw 0,8(1)
+        nop
+        lwzx 3,0,0
+        {replace_link}
+        mflr 9
+        lwz 3,0(9)
+    """)
+    hits = isa.iter_data_references(Image(data), BASE, BASE + len(data), {BASE + 4, BASE + 8})
+    assert list(hits) == [(BASE + 32, BASE + 4, True), (BASE + 32, BASE + 8, True)]
+
+
+def test_branch_join_return_dispatch(isa, tmp_path):
+    # The saved link can outlive LR itself. MTCTR consumes an aligned
+    # destination that saving the return address alone did not report.
+    data = assemble(tmp_path, isa.name, """
+        bl .+16
+        li 3,42
+        mtlr 11
+        blr
+        mflr 12
+        mtlr 11
+        mtctr 12
+        bctr
+    """)
+    hits = isa.iter_data_references(Image(data), BASE, BASE + len(data), {BASE + 4})
+    assert list(hits) == [(BASE + 24, BASE + 4, False)]
+
+
+@pytest.mark.parametrize("name", ["ppc64", "ppc64le"])
+@pytest.mark.parametrize("dest", [0, 9])
+def test_branch_join_counter_overwrite(name, tmp_path, dest):
+    # A loop can reuse r0 for a count after saving the link in the prologue.
+    isa = create_isa(name)
+    data = assemble(tmp_path, name, f"""
+        bl .+12
+        mtlr 11
+        blr
+        mflr 0
+        srdi {dest},7,5
+        mtctr 0
+    """)
+    hits = isa.iter_data_references(Image(data), BASE, BASE + len(data), {BASE + 4})
+    assert list(hits) == ([(BASE + 20, BASE + 4, False)] if dest else [])
+
+
+@pytest.mark.parametrize("name,consumer,targets", [
+    *((name, "addis 12,12,0x81", {0x810120, 0x810140}) for name in TARGETS),
+    *((name, "sldi 12,12,32", {0x120 << 32, 0x140 << 32}) for name in ("ppc64", "ppc64le")),
+])
+def test_branch_join_adjacent_arithmetic(name, tmp_path, consumer, targets):
+    isa = create_isa(name)
+    data = assemble(tmp_path, isa.name, f"""
+        li 12,0x120
+        beq .+8
+        li 12,0x140
+        {consumer}
+    """)
+    hits = isa.iter_data_references(Image(data), BASE, BASE + 12, targets)
+    assert list(hits) == [(BASE + 8, target, False) for target in sorted(targets)]
+
+
+@pytest.mark.parametrize("following,live", [
+    ("beqlr", True), ("bctrl", True), ("blr", False), ("bctr", False), ("b .+8", False),
+    ("mr 7,9", False), ("ori 7,9,1", False), ("addi 7,9,4", False), ("lwz 7,0(9)", False),
+])
+def test_branch_join_lifetime(isa, tmp_path, following, live):
+    # Only the taken branch supplies 64. Its value should reach LBZ only
+    # if there is a continuation and r7 has not been replaced.
+    data = assemble(tmp_path, isa.name, f"""
+        li 7,64
+        beq .+8
+        li 7,80
+        {following}
+        lbz 3,4(7)
+    """)
+    hits = isa.iter_data_references(Image(data), BASE, BASE + len(data), {68})
+    assert list(hits) == ([(BASE + 16, 68, True)] if live else [])
+
+
 @pytest.mark.parametrize("reg", [2, 9])
 def test_addis_bases(isa, reg, tmp_path):
     data = assemble(tmp_path, isa.name, f"""

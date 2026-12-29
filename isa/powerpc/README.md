@@ -68,17 +68,28 @@ and stores. These use the next instruction address for ADDPCIS and the
 prefix address for PC-relative prefixed forms. For PPC64
 `addis r2,r12,imm`, it considers both the tracked values
 of r12 and the instruction address supplied in r12 on entry to an ELFv2
-function. It follows the latest constant construction in each register
-across unrelated instructions within a scanned range. Scalar integer
-displacement loads replace the destination register on a straight-line
-path. At a direct branch target or control transfer the scan also
-considers earlier values from paths that could have bypassed the load.
+function.
+
+At each forward direct branch target the scan merges general register and
+link register values from the incoming branches and fallthrough before
+processing the target instruction. For example, a branch that skips a
+second LIS leaves both possible bases for a following ADDI and LWZ or
+indirect jump. Unconditional jumps and returns end the fallthrough path.
+The scan follows incoming return addresses through MFLR for later address
+calculations and memory accesses. Saving the return address in a callee
+does not by itself create a separate entry into the caller.
+A separate linear scan keeps conservative references for unresolved control
+flow. It can restore earlier values after scalar displacement loads at a
+branch target or control transfer. Neither scan carries values across
+unmapped gaps. The scan does not revisit backward branch targets.
+
 The scan checks indexed accesses from tracked base and index values and
 follows base updates. It uses the maximum span for string and variable-length
 vector transfers with unknown counts. For PADDI, PNOP and update-form
-suffixes it retains both the prefixed and standalone results. A prefix
-merge or indexed calculation with more than 4,096 combinations stops the
-scan with an error. Repeatedly feeding r2 back into r12 can grow the set
+suffixes it retains both the prefixed and standalone results. The scan
+stops with an error if a branch or prefix merge produces more than 4,096
+candidates or an indexed access exceeds 4,096 combinations.
+Repeatedly feeding r2 back into r12 can grow the set
 by one address per ADDIS without a prefix merge. Long chains of these
 can take quadratic time. A scan can complete a split prefix and read one
 adjacent consumer across a mapping boundary.

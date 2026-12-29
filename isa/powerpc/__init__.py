@@ -17,7 +17,22 @@ from isa.powerpc.state import Form, State, classify
 from isa.word_scan import WordScanISA
 
 
-_MAX_PREFIX_COMBINATIONS = 4096
+_MAX_ADDRESS_COMBINATIONS = 4096
+_LR = 32  # Register slots 0 through 31 hold GPRs.
+_CALL_LR = 33  # Implicit return addresses arriving on taken call edges.
+
+
+def _merge_values(values: dict[int, set[int]], incoming: dict[int, set[int]], address: int) -> None:
+    """Union branch paths without mutating sets shared by copies or pending branches."""
+    for reg, candidates in incoming.items():
+        current = values.get(reg)
+        if current is None:
+            values[reg] = candidates
+        elif current is not candidates:
+            combined = current | candidates
+            if len(combined) > _MAX_ADDRESS_COMBINATIONS:
+                raise ValueError(f"too many possible PowerPC base addresses at {address:#x}")
+            values[reg] = combined
 
 
 class PPC32ISA(WordScanISA, LinkRegisterISA):
@@ -360,139 +375,201 @@ class PPC32ISA(WordScanISA, LinkRegisterISA):
     def _constructions(
         self, words: Iterable[tuple[int, int]], targets: AbstractSet[int], after: int | None = None,
     ) -> Iterator[tuple[int, int, bool]]:
-        # Track constant-building instructions through register copies. Keep
-        # potential bases across unrelated instructions, never across holes.
-        values: dict[int, set[int]] = {}
+        # Keep the conservative linear sweep for unknown control flow. Its
+        # speculative restores must not feed back into every forward branch.
+        linear: dict[int, set[int]] = {}
         overwritten: dict[int, set[int]] = {}
-        joins: set[int] = set()
-        link = previous = prefix = None
+        paths: dict[int, set[int]] = {}
+        saved_links: set[int] = set()
+        joins: dict[int, dict[int, set[int]]] = {}
+        previous = prefix = None
         consumer = after
         for address, word in words:
             if previous != address - 4:
-                values.clear()
+                linear.clear()
                 overwritten.clear()
+                paths.clear()
+                saved_links.clear()
                 joins.clear()
-                link = prefix = None
+                prefix = None
             previous = address
-            op, t, a, b = word >> 26, word >> 21 & 31, word >> 16 & 31, word >> 11 & 31
-            low = word & 0xFFFF
-            # A branch can bypass a register load. Restore the conservative
-            # candidates at a known join or the end of a straight-line path.
-            if address in joins or op in (16, 18, 19):
-                joins.discard(address)
-                values.update(overwritten)
-                overwritten.clear()
-            if op in (16, 18):
-                target = enc.destination(word, address, self.bits)
-                if target > address:
-                    joins.add(target)
             if address == after and prefix is not None:
                 consumer = address + 4
-            if consumer is not None and address > consumer:
-                if address != consumer + 4 or prefix is None or not a or a not in values:
-                    break
-            # A prefixed D-form can use the CIA of the prefix. Its suffix
-            # can also be entered independently as a word instruction.
-            # PNOP allows a suffix that would overwrite a register if
-            # entered separately. The prefixed path keeps its old value.
-            suffix = prefix is not None
-            pnop = prefix == 0x07000000
-            prefixed: set[int] = set()
-            if prefix is not None and not pnop:
-                addresses, width = extended.prefixed_addresses(prefix, word, address - 4, self.mask, values)
-                if width:
-                    addresses = self._access_words(addresses, width)
-                else:
-                    prefixed = addresses
-                for result in sorted(addresses & targets):
-                    source = after - 4 if after is not None and address > after else address - 4
-                    yield source, result, bool(width)
-            if consumer is not None and address > consumer:
+            if consumer is not None and address > consumer + 4:
                 break
-            prefix = word if op == 1 else None
-            if address == consumer:
-                if not (op == 1 or op in (24, 25) and t in values or op == 31 and (b in values or a in values)
-                        or a and a in values and (op in (6, 14, 61, 62) or 32 <= op <= 58)):
-                    break
+            op = word >> 26
+            incoming = joins.pop(address, None)
+            if incoming is not None or op in (16, 18, 19):
+                linear.update(overwritten)
+                overwritten.clear()
+            if incoming is not None:
+                _merge_values(paths, incoming, address)
+            # A linking branch writes LR on both paths, including the edge
+            # to a forward target that may itself start with MFLR.
             if enc.is_link_branch(word):
-                link = address + 4
-                continue
-            if word & 0xFC0007FF == 0x7C0003A6 and a + 32 * b in (8, 9, 815):
-                # Branches via LR, CTR and TAR discard the low two bits.
-                for target in sorted({v & ~3 for v in values.get(t, ()) if v & 3} & targets):
-                    yield address, target, False
-                if a == 8 and not pnop:  # MTLR replaces the previous link
-                    link = None
-                continue
-            if word & 0xFC1FFFBF == 0x7C0802A6 and link is not None:  # MFLR or MFTB with SPR=LR
-                dest, results = t, {link & self.mask}
-            elif op == 31 and word >> 1 & 1023 == 444 and t == b and t in values:  # mr
-                dest, results = a, values[t]
-            elif op in (24, 25) and t in values:  # ori / oris
-                immediate = low << (16 if op == 25 else 0)
-                dest, results = a, {value | immediate for value in values[t]}
-            elif self.bits == 64 and word & 0xFC00FFFF == 0x780007C6 and t in values:  # sldi 32
-                dest, results = a, {(value << 32) & self.mask for value in values[t]}
-            elif op == 19 and word & 62 == 4:  # addpcis
-                dest, results = t, {(address + 4 + enc.data_offset(word)) & self.mask}
-            elif op == 31 and (not a or a in values):
-                transfer = extended.x_access(word, self.bits == 64)
-                if transfer is None:
-                    continue
-                width, update = transfer.width, transfer.update
-                bases = values[a] if a else {0}
-                indexes = values.get(b, set()) if transfer.offset is None else {transfer.offset}
-                if len(bases) * len(indexes) > _MAX_PREFIX_COMBINATIONS:
-                    raise ValueError(f"too many possible PowerPC index addresses at {address:#x}")
-                results = {(base + index) & self.mask & -transfer.alignment for base in bases for index in indexes}
-                if not results:
-                    continue
-                dest = None
-            elif op in (6, 14, 15) or 32 <= op <= 58 or op in (61, 62):
-                bases = {0} if a == 0 else values.get(a, set())
-                # Capture the old base before a load such as LD r7,0(r7).
-                # A suffix can execute differently on the prefixed path.
-                if not suffix and t in values and (32 <= op <= 35 or 40 <= op <= 43 or op == 58 and word & 3 != 3):
-                    overwritten[t] = values.pop(t)
-                if self.bits == 64 and op == 15 and t == 2 and a == 12:
-                    # ADDIS r2,r12 can use the preceding r12 or be entered
-                    # directly with r12 equal to the ELFv2 global entry.
-                    bases = bases | {address}
-                if not bases:
-                    continue
-                if op in (6, 56) or op == 61 and word & 3 == 1:
-                    low &= ~15  # DQ
-                elif op in (57, 58, 61, 62):
-                    low &= ~3  # DS
-                offset = enc.signed(low, 16)
-                if op == 15:
-                    offset <<= 16
-                results = {(base + offset) & self.mask for base in bases} if offset else bases
-                dest = t if op in (14, 15) else None
-                if dest is None:
-                    width = extended.access_size(word)
-                    update = (32 <= op <= 55 and op % 2 == 1 and op != 47
-                              or op in (58, 62) and word & 3 == 1)
+                linear[_LR] = paths[_LR] = {(address + 4) & self.mask}
+                paths.pop(_CALL_LR, None)
+            if op in (16, 18):
+                target = enc.destination(word, address, self.bits)
+                if target > address and (consumer is None or target <= consumer + 4):
+                    outgoing = paths.copy()
+                    if word & 1:
+                        outgoing[_CALL_LR] = outgoing.pop(_LR)
+                    if target in joins:
+                        _merge_values(joins[target], outgoing, target)
+                    else:
+                        joins[target] = outgoing
+            # Do not invent fallthrough from unconditional jumps or returns.
+            indirect = op == 19 and word >> 1 & 1023 in (16, 528, 560)
+            if not word & 1 and (op == 18 or (op == 16 or indirect) and word >> 21 & 20 == 20):
+                paths.clear()
+
+            hits = set(self._word_references(address, word, prefix, after, consumer, targets,
+                                             linear, overwritten=overwritten))
+            hits.update(self._word_references(address, word, prefix, after, consumer, targets,
+                                              paths, saved_links=saved_links))
+            yield from sorted(hits)
+            prefix = word if op == 1 else None
+
+    def _word_references(
+        self, address: int, word: int, prefix: int | None, after: int | None, consumer: int | None,
+        targets: AbstractSet[int], values: dict[int, set[int]], *,
+        overwritten: dict[int, set[int]] | None = None, saved_links: set[int] | None = None,
+    ) -> Iterator[tuple[int, int, bool]]:
+        op, t, a, b = word >> 26, word >> 21 & 31, word >> 16 & 31, word >> 11 & 31
+        low = word & 0xFFFF
+        if consumer is not None and address > consumer:
+            if address != consumer + 4 or prefix is None or not a or a not in values:
+                return
+        # A prefixed D-form can use the CIA of the prefix. Its suffix
+        # can also be entered independently as a word instruction.
+        # PNOP allows a suffix that would overwrite a register if
+        # entered separately. The prefixed path keeps its old value.
+        suffix = prefix is not None
+        pnop = prefix == 0x07000000
+        alternatives: set[int] = set()
+        if prefix is not None and not pnop:
+            addresses, width = extended.prefixed_addresses(prefix, word, address - 4, self.mask, values)
+            if width:
+                addresses = self._access_words(addresses, width)
             else:
-                continue
+                alternatives = addresses
+            for result in addresses & targets:
+                source = after - 4 if after is not None and address > after else address - 4
+                yield source, result, bool(width)
+        if consumer is not None and address > consumer:
+            return
+        source = after - 4 if after is not None and address >= after else address
+        if word & 0xFC0007FF == 0x7C0003A6 and a + 32 * b in (8, 9, 815):
+            # Branches via LR, CTR and TAR discard the low two bits.
+            # An aligned saved return PC may not have been reported yet.
+            candidates = values.get(t, set())
+            destinations = {v & ~3 for v in candidates if v & 3}
+            if saved_links:
+                destinations.update(candidates & saved_links)
+            for target in destinations & targets:
+                yield source, target, False
+            if a == 8 and not pnop:  # MTLR replaces the previous link
+                values.pop(_LR, None)
+                values.pop(_CALL_LR, None)
+            return
+        read_lr = word & 0xFC1FFFBF == 0x7C0802A6  # MFLR or MFTB with SPR=LR
+        shift = self.bits == 64 and word & 0xFC00FFFF == 0x780007C6  # SLDI 32
+        if address == consumer:
+            if not (op == 1 or read_lr or (op in (24, 25) or shift) and t in values
+                    or op == 31 and (b in values or a in values)
+                    or a and a in values and (op in (6, 14, 15, 61, 62) or 32 <= op <= 58)):
+                return
+        move = op == 31 and word >> 1 & 1023 == 444 and t == b
+        if saved_links is not None and not suffix:
+            # Even with an unknown source these forms replace their destination.
+            if (24 <= op <= 29 or move) and t not in values:
+                values.pop(a, None)
+            if op in (14, 15) and a and a not in values:
+                values.pop(t, None)
+            # RLDICL (including SRDI) writes all of RA from RS. A shift
+            # into a different register can replace a saved PC with a count.
+            if self.bits == 64 and word & 0xFC00001C == 0x78000000 and a != t:
+                values.pop(a, None)
+        if word == enc.NOP and saved_links is not None:
+            return
+        if read_lr and (_LR in values or _CALL_LR in values):
+            # Saving an incoming return PC does not create an independent
+            # entry into the caller. Keep it for arithmetic and data accesses.
+            dest, results = t, values.get(_LR, set())
+            alternatives = values.get(_CALL_LR, set())
+            if saved_links is not None:
+                saved_links.update(alternatives & targets)
+        elif move and t in values:  # mr
+            dest, results = a, values[t]
+        elif op in (24, 25) and t in values:  # ori / oris
+            immediate = low << (16 if op == 25 else 0)
+            dest, results = a, {value | immediate for value in values[t]}
+        elif shift and t in values:
+            dest, results = a, {(value << 32) & self.mask for value in values[t]}
+        elif op == 19 and word & 62 == 4:  # addpcis
+            dest, results = t, {(address + 4 + enc.data_offset(word)) & self.mask}
+        elif op == 31 and (not a or a in values):
+            transfer = extended.x_access(word, self.bits == 64)
+            if transfer is None:
+                return
+            width, update = transfer.width, transfer.update
+            bases = values[a] if a else {0}
+            indexes = values.get(b, set()) if transfer.offset is None else {transfer.offset}
+            if len(bases) * len(indexes) > _MAX_ADDRESS_COMBINATIONS:
+                raise ValueError(f"too many possible PowerPC index addresses at {address:#x}")
+            results = {(base + index) & self.mask & -transfer.alignment for base in bases for index in indexes}
+            if not results:
+                return
+            dest = None
+        elif op in (6, 14, 15) or 32 <= op <= 58 or op in (61, 62):
+            bases = {0} if a == 0 else values.get(a, set())
+            # Capture the old base before a load such as LD r7,0(r7).
+            # A suffix can execute differently on the prefixed path.
+            if not suffix and t in values and (32 <= op <= 35 or 40 <= op <= 43 or op == 58 and word & 3 != 3):
+                old = values.pop(t)
+                if overwritten is not None:
+                    overwritten[t] = old
+            if self.bits == 64 and op == 15 and t == 2 and a == 12:
+                # ADDIS r2,r12 can use the preceding r12 or be entered
+                # directly with r12 equal to the ELFv2 global entry.
+                bases = bases | {address}
+            if not bases:
+                return
+            if op in (6, 56) or op == 61 and word & 3 == 1:
+                low &= ~15  # DQ
+            elif op in (57, 58, 61, 62):
+                low &= ~3  # DS
+            offset = enc.signed(low, 16)
+            if op == 15:
+                offset <<= 16
+            results = {(base + offset) & self.mask for base in bases} if offset else bases
+            dest = t if op in (14, 15) else None
             if dest is None:
-                if update and a:
-                    # PLWA, for example, leaves RA unchanged even though
-                    # entering its suffix separately executes LHZU.
-                    values[a] = results | bases if suffix else results
-                    if suffix and len(values[a]) > _MAX_PREFIX_COMBINATIONS:
-                        raise ValueError(f"too many possible PowerPC base addresses at {address:#x}")
-                results = self._access_words(results, width)
-            else:
-                overwritten.pop(dest, None)
-                if pnop:
-                    prefixed = values.get(dest, set())
-                values[dest] = results | prefixed if prefixed else results
-                # Each independently executable suffix can double the set.
-                if prefixed and len(values[dest]) > _MAX_PREFIX_COMBINATIONS:
+                width = extended.access_size(word)
+                update = (32 <= op <= 55 and op % 2 == 1 and op != 47
+                          or op in (58, 62) and word & 3 == 1)
+        else:
+            return
+        if dest is None:
+            if update and a:
+                # PLWA, for example, leaves RA unchanged even though
+                # entering its suffix separately executes LHZU.
+                values[a] = results | bases if suffix else results
+                if suffix and len(values[a]) > _MAX_ADDRESS_COMBINATIONS:
                     raise ValueError(f"too many possible PowerPC base addresses at {address:#x}")
-            for result in sorted(results & targets):
-                yield (after - 4 if after is not None and address >= after else address), result, dest is None
+            results = self._access_words(results, width)
+        else:
+            if overwritten is not None:
+                overwritten.pop(dest, None)
+            if pnop:
+                alternatives = alternatives | values.get(dest, set())
+            values[dest] = results | alternatives if alternatives else results
+            # Each independently executable suffix can double the set.
+            if alternatives and len(values[dest]) > _MAX_ADDRESS_COMBINATIONS:
+                raise ValueError(f"too many possible PowerPC base addresses at {address:#x}")
+        for result in results & targets:
+            yield source, result, dest is None
 
 
 class PPC64ISA(PPC32ISA):

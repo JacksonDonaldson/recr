@@ -617,6 +617,55 @@ def test_load_into_own_base(word: int) -> None:
     assert hits == [(BASE, BASE + 64, False), (BASE + 8, BASE + 64, True)]
 
 
+def test_branch_join_across_load_and_gap() -> None:
+    isa = create_isa("ppc64")
+    # LI r7,64 / BEQ to second BEQ / LI r7,80 / BEQ to LBZ / LD r7,0(r6).
+    data = _words(isa, 0x38E00040, 0x41820008, 0x38E00050, 0x41820008, 0xE8E60000, 0x88670004)
+    for end in (BASE + 20, BASE + 24):
+        hits = isa.iter_data_references(Image(data, BASE), BASE, end, {68, 84})
+        assert list(hits) == [(end - 4, 68, True), (end - 4, 84, True)]
+    # No pending branch state can cross an unmapped word.
+    words = [(BASE, 0x38E00040), (BASE + 4, 0x41820008), (BASE + 12, 0x88670004)]
+    assert not list(isa._constructions(words, {68}))
+
+
+@pytest.mark.parametrize("name", ["ppc32", "ppc64", "ppc64le"])
+@pytest.mark.parametrize("spr", [8, 9, 815])
+def test_branch_join_adjacent_consumer(name: str, spr: int) -> None:
+    isa = create_isa(name)
+    mtspr = 0x7D8003A6 | ((spr & 31) << 16) | ((spr >> 5) << 11)
+    # LI r12,0x5679 / BEQ to MTSPR / LI r12,0x6789 / MTSPR spr,r12
+    data = _words(isa, 0x39805679, 0x41820008, 0x39806789, mtspr)
+    for end in (BASE + 12, BASE + 16):
+        hits = isa.iter_data_references(Image(data, BASE), BASE, end, {0x5678, 0x6788})
+        assert list(hits) == [(end - 4, 0x5678, False), (end - 4, 0x6788, False)]
+
+
+def test_branch_join_register_copy() -> None:
+    isa = create_isa("ppc64")
+    # LI r7,64 / MR r8,r7 / BEQ / LI r7,80 / BNE to the same join.
+    # The PNOP suffix, entered separately, would copy an unknown r9 to r7.
+    data = _words(isa, 0x38E00040, 0x7CE83B78, 0x4182000C, 0x38E00050, 0x40820004,
+                  0x07000000, 0x61270000, 0x88670004, 0x88680004)
+    hits = isa.iter_data_references(Image(data, BASE), BASE, BASE + len(data), {68, 84})
+    assert list(hits) == [(BASE + 28, 68, True), (BASE + 28, 84, True), (BASE + 32, 68, True)]
+
+
+def test_branch_join_limit() -> None:
+    isa = create_isa("ppc64")
+    # Each branch can independently bypass an ADDI, doubling the set.
+    words = [0x38E00000]
+    for i in range(12):
+        words.extend((0x41820008, 0x38E70000 | (1 << i)))
+    data = _words(isa, *words, 0x88672000)  # LBZ r3,8192(r7)
+    targets = {8192, 8193, 12287}
+    hits = isa.iter_data_references(Image(data, BASE), BASE, BASE + len(data), targets)
+    assert list(hits) == [(BASE + 100, target, True) for target in sorted(targets)]
+    data = _words(isa, *words, 0x41820008, 0x38E71000, 0x88672000)
+    with pytest.raises(ValueError, match="too many possible PowerPC base addresses"):
+        list(isa.iter_data_references(Image(data, BASE), BASE, BASE + len(data), {8192}))
+
+
 def test_base_restore_only_for_ambiguous_paths() -> None:
     isa = create_isa("ppc64")
     for replacement in (0x60000000, 0x38E00001):

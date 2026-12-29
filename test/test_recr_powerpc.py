@@ -125,6 +125,51 @@ def test_codezip_powerpc(firmware, tmp_path):
     ]
 
 
+@pytest.mark.parametrize("name", TARGETS)
+@pytest.mark.parametrize("taken", [True, False])
+@pytest.mark.parametrize("indirect", [False, True], ids=["load", "bctr"])
+def test_branch_join_execution(name, taken, indirect, tmp_path):
+    script = tmp_path / "fixture.ld"
+    script.write_text("SECTIONS { .text 0x800000 : { *(.text) } }")
+    exit_code = "li 0,1\nsc\nb ."
+    consumer = "mtctr 12\nbctr" if indirect else f"lwz 3,0(12)\n{exit_code}"
+    elf = build(tmp_path, name, f"""
+        .global _start
+    _start:
+        li 3,{0 if taken else 1}
+        cmpwi 3,0
+        lis 12,0x81
+        beq .+8
+        lis 12,0x82
+        addi 12,12,0x120
+        {consumer}
+        .org 0x10120
+        li 3,42
+        {exit_code}
+        .org 0x20120
+        li 3,73
+        {exit_code}
+        blr
+    """, "join.elf", "-Wl,-e,_start", f"-Wl,-T,{script}")
+    manifest, output, receipt = (tmp_path / part for part in ("functions.yaml", "out", "receipt.yaml"))
+    manifest.write_text(f"""isa: {name}
+functions:
+  taken: {{start_address: 0x810120, file_offset: -1, length: 16}}
+  fallthrough: {{start_address: 0x820120, file_offset: -1, length: 16}}
+  spare: {{start_address: 0x820130, file_offset: -1, length: 4}}
+""")
+    expected = 42 if taken else 73
+    assert run(name, elf) == expected
+    assert codezip.main([str(elf), str(manifest), "-o", str(output), "-r", str(receipt)]) == 0
+    assert run(name, output) == expected
+    assert yaml.safe_load(receipt.read_text())["freed"] == [
+        {"address": 0x820130, "length": 4, "permissions": "rx"}
+    ]
+    original, compacted = Binary(elf), Binary(output)
+    for address in (0x810120, 0x820120):
+        assert compacted.read(address, 16) == original.read(address, 16)
+
+
 @pytest.mark.parametrize("name", ["ppc64", "ppc64le"])
 def test_raw_addis_indirect_destination(name, tmp_path):
     raw, manifest, source, output, receipt = (
