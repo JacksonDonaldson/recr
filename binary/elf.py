@@ -195,7 +195,7 @@ class ELF(Binary):
     def loader_metadata(self) -> LoaderMetadata:
         """Find entry addresses and bytes used by the ELF runtime loader."""
         metadata, plt = self._loader_metadata_parts
-        return LoaderMetadata(metadata.targets, plt + metadata.ranges)
+        return replace(metadata, ranges=plt + metadata.ranges)
 
     @property
     def loader_fixup_metadata(self) -> LoaderMetadata:
@@ -224,13 +224,14 @@ class ELF(Binary):
             )
             ranges = []
             dynamic = next((s for s in elf.iter_segments() if isinstance(s, DynamicSegment)), None)
+            entries = set(targets)
             if dynamic is not None:
-                self._dynamic_metadata(elf, dynamic, executable, targets, ranges)
-            return LoaderMetadata(frozenset(targets), tuple(ranges)), plt
+                self._dynamic_metadata(elf, dynamic, executable, targets, ranges, entries)
+            return LoaderMetadata(frozenset(targets), tuple(ranges), frozenset(entries)), plt
 
     def _dynamic_metadata(
         self, elf: ELFFile, dynamic: DynamicSegment, executable: list[tuple[int, int]],
-        targets: set[int], ranges: list[tuple[int, int]],
+        targets: set[int], ranges: list[tuple[int, int]], entries: set[int],
     ) -> None:
         machine = elf.header.e_machine
         # RELATIVE, IRELATIVE, and x86-64 RELATIVE64 carry an image address.
@@ -256,6 +257,9 @@ class ELF(Binary):
                 data = self.read(tags[tag], tags[tag + "SZ"])
                 for offset in range(0, len(data), width):
                     preserve(int.from_bytes(data[offset:offset + width], byteorder))
+        # Only the startup and teardown routines above are execution roots.
+        # Symbols and relocations below can also name data in executable pages.
+        entries.update(targets)
         if "DT_SYMTAB" in tags:
             for symbol in dynamic.iter_symbols():
                 if symbol["st_shndx"] != "SHN_UNDEF" and symbol["st_info"]["type"] != "STT_TLS":

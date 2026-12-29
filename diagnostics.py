@@ -10,11 +10,16 @@ from typing import NamedTuple
 GHIDRA_ENTRY_POINT_MISMATCH = "ghidra-entry-point-mismatch"
 GHIDRA_OVERLAY = "ghidra-overlay"
 INVALID_FUNCTION_EXTENT = "invalid-function-extent"
+INTERIOR_CONTROL_FLOW = "interior-control-flow"
 OVERLAPPING_FUNCTIONS = "overlapping-functions"
 OVERLAPPING_SEGMENTS = "overlapping-segments"
 OUTLINING_UNSUPPORTED = "outlining-unsupported"
-CODEZIP_DEFAULTS = {OVERLAPPING_FUNCTIONS: True, OVERLAPPING_SEGMENTS: True, GHIDRA_ENTRY_POINT_MISMATCH: True}
+CODEZIP_DEFAULTS = {
+    OVERLAPPING_FUNCTIONS: True, OVERLAPPING_SEGMENTS: True, GHIDRA_ENTRY_POINT_MISMATCH: True,
+    INTERIOR_CONTROL_FLOW: True,
+}
 CODEZIP_WARNINGS = {
+    INTERIOR_CONTROL_FLOW: "external control flow enters a function interior (enabled by default)",
     INVALID_FUNCTION_EXTENT: "a function extent cannot be safely compacted",
     OVERLAPPING_FUNCTIONS: "overlapping functions are excluded from compaction (enabled by default)",
     OVERLAPPING_SEGMENTS: "ELF loads sharing file bytes are excluded from rewriting (enabled by default)",

@@ -298,8 +298,11 @@ changed bytes within a file-backed mapping. An all-`0xff` address word terminate
 each section.
 
 Codezip and recr report diagnostics in GCC style. Both warn by default
-about overlapping functions, ELF load segments that share file bytes and
-Ghidra entries that do not start a body range. See the
+about overlapping functions, ELF load segments that share file bytes,
+Ghidra entries that do not start a body range and confirmed external
+calls or branches into function interiors (`-Winterior-control-flow`).
+Silencing the warning leaves the whole function protected from removal
+and outlining. See the
 [warning defaults](recompiler/faq.md#warnings) or run `recr --docs warnings`.
 Use `-WNAME` to enable a warning, `-Wno-NAME` to disable it, and
 `-Wall` to enable the warning group. Individual settings override the group.
@@ -475,7 +478,11 @@ order and must be disjoint in virtual memory and, where backed, in the file.
 Permissions default to `rx`. Include file-backed data regions containing
 pointers so codezip can scan them for live functions. List reset, interrupt,
 and other entry addresses that firmware can reach from outside the mapped
-image under `entry_points` so codezip preserves their functions.
+image under `entry_points` so codezip preserves their functions. Codezip
+also follows direct control flow from those addresses to find calls and
+branches into other functions, even when the caller has no function record.
+In mixed ARM/Thumb images this check requires a lifted caller with a
+verified instruction state.
 
 Use `functions` to identify hooks and give codezip the extents it can analyze
 for reclaimable space. Give every hooked function its original C prototype in

@@ -154,6 +154,20 @@ Every new ISA backend must recover references through the regular
   address construction remains live and that the optimizer still reclaims an
   unreferenced function.
 
+The uplifter checks external control flow independently of the pointer and
+address scans. It uses lifted control-flow edges and follows executable
+instructions from known entry points through callers missing from the export.
+These starting points include the ELF entry and initialization and termination
+routines, the PE entry and TLS callbacks, and raw manifest `entry_points`.
+Mixed ARM/Thumb images require a lifted caller with a verified state.
+
+An external transfer into a function's interior triggers one
+`-Winterior-control-flow` warning per function and excludes the whole
+function from removal and outlining. The verified PowerPC ELFv2 local entry
+remains eligible. A pointer or a possible branch decoded inside another
+instruction cannot trigger this warning. Existing conservative scans can
+still protect a function without a warning.
+
 ## Vulkan coverage
 
 Every new ISA backend must support Vulkan-accelerated pointer and direct

@@ -371,6 +371,7 @@ class PE(Binary):
     def patch_metadata(self) -> LoaderMetadata:
         base = self.image_base
         targets = {base + self.entry_rva} if self.entry_rva else set()
+        entries = set(targets)
         ranges = [(base + rva, base + rva + size)
                   for index, (rva, size) in enumerate(self._directories) if rva and size and index != SECURITY]
         ranges.extend(self.imports[1])
@@ -433,8 +434,9 @@ class PE(Binary):
                     if not target:
                         break
                     targets.add(target)
+                    entries.add(target)
                 ranges.append((callbacks, slot))
-        return LoaderMetadata(frozenset(targets), tuple(sorted(set(ranges))))
+        return LoaderMetadata(frozenset(targets), tuple(sorted(set(ranges))), frozenset(entries))
 
     @cached_property
     def loader_metadata(self) -> LoaderMetadata:
@@ -446,7 +448,7 @@ class PE(Binary):
             (self.image_base + (rva & ~15), self.image_base + (rva & ~15) + 16)
             for rva in guard.function_entries
         )
-        return LoaderMetadata(metadata.targets, metadata.ranges + runtime_ranges + slots)
+        return replace(metadata, ranges=metadata.ranges + runtime_ranges + slots)
 
     def export_bias(self, image_base: int | None) -> int:
         return 0 if image_base is None else image_base - self.image_base

@@ -6,10 +6,12 @@ from bisect import bisect_left, bisect_right
 from collections import deque
 from collections.abc import Sequence
 from functools import partial
-from itertools import chain
-from typing import TYPE_CHECKING, AbstractSet
+from itertools import chain, pairwise
+from typing import AbstractSet
 
-from binary.elf import reference_ranges
+from binary.binary import Binary
+from binary.elf import ELF, reference_ranges
+from binary.pe import PE
 from binary.raw import RawBinary
 from ir import (
     Address,
@@ -21,10 +23,7 @@ from ir import (
     Reference,
 )
 from isa import ISA, ArmISA, MIPS32ISA, PPC32ISA, RISCV32ISA, RISCV64ISA, X86_32ISA, X86_64ISA, create_isa
-from isa.riscv.call_targets import indirect_targets
-
-if TYPE_CHECKING:
-    from binary.binary import Binary
+from isa.riscv.call_targets import adjacent_jump_target, indirect_targets
 
 
 _BLOCK_ENDING_TYPES = frozenset(
@@ -74,6 +73,7 @@ class Uplifter:
         self.binary = binary
         self.function_map: dict[Address, Function] = {}
         self.accessed_code: set[int] = set()
+        self.interior_control_flow: set[Reference] = set()
 
     def extent_fallthrough(self, last: Instruction) -> int | None:
         """Check a final call against Ghidra without changing decoded flows."""
@@ -224,6 +224,138 @@ class Uplifter:
                 )
         return frozenset(protected)
 
+    def _record_interior_control_flow(self, endings: dict[int, BasicBlock], *, mixed_arm: bool) -> None:
+        """Record external transfers separately from speculative whole-image scans.
+
+        The sliding scan can decode operands as branches. Use the lifted CFGs
+        and follow known entry points through callers missing from the export.
+        """
+        functions = sorted(self.function_map.values(), key=lambda f: f.start_address)
+        starts = [f.start_address for f in functions]
+
+        def owner(pc: int) -> Function | None:
+            i = bisect_right(starts, pc) - 1
+            if i >= 0 and pc < starts[i] + functions[i].length:
+                return functions[i]
+            return None
+
+        if isinstance(self.binary, Binary):
+            executable: list[tuple[int, int]] = []
+            for region in sorted(self.binary.file_backed_permissions(), key=lambda r: r.start):
+                if region.flags & 1:
+                    if executable and executable[-1][1] == region.start:
+                        executable[-1] = executable[-1][0], region.end
+                    else:
+                        executable.append((region.start, region.end))
+        else:
+            executable = sorted((base, base + size) for base, size in self.binary.mapped_ranges())
+
+        def in_code(pc: int, length: int = 1) -> bool:
+            i = bisect_right(executable, pc, key=lambda span: span[0]) - 1
+            return i >= 0 and pc + length <= executable[i][1]
+
+        pending: list[int] = []
+        if isinstance(self.binary, (ELF, PE)):
+            pending.extend(sorted(self.binary.loader_metadata.entry_points))
+        elif isinstance(self.binary, RawBinary):
+            pending.extend(sorted(self.binary.entry_points))
+
+        def follow(source: int, target: int) -> None:
+            callee = owner(target)
+            if callee is None:
+                pending.append(target)
+                return
+            start = callee.start_address
+            if target == start or start <= source < start + callee.length:
+                return
+            ref = Reference(Address.absolute(source), Address.absolute(target))
+            self.interior_control_flow.add(ref)
+            _append_unique(callee.incoming_references, ref)
+            if target in endings:
+                endings[target].tail_referenced = True
+
+        for function in functions:
+            if function.arm_state and function.arm_state != self.isa.name:
+                continue
+            for ref in function.outgoing_references:
+                if ref.to.kind is not AddressKind.ABSOLUTE or not in_code(ref.from_.value):
+                    continue
+                # The CFG retains the continuation even for a final call to
+                # a known non-returning function. It need not lead to code.
+                if self.noreturn_entries and ref.to.value == function.start_address + function.length:
+                    last = function.basic_blocks[-1].instructions[-1]
+                    if (ref.from_.value == last.address and last.type is InstructionType.CALL
+                            and last.flows_to[0] != ref.to and self.extent_fallthrough(last) is None):
+                        continue
+                follow(ref.from_.value, ref.to.value)
+
+        if isinstance(self.isa, (RISCV32ISA, RISCV64ISA)):
+            # A tail JALR is an unresolved local branch in the lifted CFG.
+            # The adjacent pair still proves a transfer on one path.
+            for function in functions:
+                instructions = chain.from_iterable(b.instructions for b in function.basic_blocks)
+                for previous, item in pairwise(instructions):
+                    if (item.type in (InstructionType.CALL_INDIRECT, InstructionType.BRANCH)
+                            and previous.length == 4 and previous.address + 4 == item.address
+                            and in_code(previous.address, 4 + item.length)):
+                        resolved = adjacent_jump_target(self.binary, item.address, item.length, self.isa.xlen)
+                        if resolved is not None:
+                            follow(item.address, resolved)
+            # A branch can separate AUIPC from its consumer in file order.
+            for call, target in indirect_targets(functions, self.isa.xlen):
+                callee = self.function_map.get(Address.absolute(target))
+                if callee is None and target in endings:
+                    endings[target].tail_referenced = True
+                    callee = endings[target].containing_function
+                if callee is not None:
+                    _append_unique(callee.incoming_references, Reference(
+                        Address.absolute(call.address), Address.absolute(target),
+                    ))
+                if in_code(call.address, call.length):
+                    follow(call.address, target)
+
+        # An unlisted ARM caller can switch states. Only the lifted functions
+        # have verified decoder assignments in mixed images.
+        if mixed_arm:
+            return
+        visited: dict[int, int] = {}
+        jumps: set[int] = set()
+        while pending:
+            pc = pending.pop()
+            if pc in visited or owner(pc) is not None or not in_code(pc):
+                continue
+            try:
+                flow = self.isa.decode_flows(self.binary, pc)
+            except ValueError:
+                continue
+            if not in_code(pc, flow.length):
+                continue
+            visited[pc] = flow.length
+            if isinstance(self.isa, (RISCV32ISA, RISCV64ISA)):
+                # Both instructions must be known starts. A second path can
+                # reach JALR before the path through its base instruction.
+                if flow.type in (InstructionType.CALL_INDIRECT, InstructionType.BRANCH):
+                    jumps.add(pc)
+                for jump in (pc, pc + 4):
+                    if jump in jumps and visited.get(jump - 4) == 4:
+                        resolved = adjacent_jump_target(self.binary, jump, visited[jump], self.isa.xlen)
+                        if resolved is not None:
+                            follow(jump, resolved)
+            for index, target in enumerate(flow.flows_to):
+                if target.kind is not AddressKind.ABSOLUTE:
+                    continue
+                if (index and flow.type is InstructionType.CALL
+                        and flow.flows_to[0].value in self.noreturn_entries):
+                    call = Instruction(self.binary.read(pc, flow.length), flow.type, flow.length, pc)
+                    if isinstance(self.isa, ArmISA):
+                        call.context_dependent = self.isa.predicated_call(self.binary, pc, visited)
+                    if not self.isa.call_may_be_skipped(call):
+                        continue
+                if target.value == pc + flow.length:
+                    pending.append(target.value)
+                else:
+                    follow(pc, target.value)
+
     def build_xrefs(
         self, *, include_interior: bool = False, include_interior_pointers: bool = False,
         thumb_entries: AbstractSet[int] = frozenset(), arm_decoder: ISA | None = None,
@@ -326,20 +458,7 @@ class Uplifter:
                         known.add(reference)
                         references.append(reference)
 
-        if isinstance(self.isa, (RISCV32ISA, RISCV64ISA)):
-            # A branch can separate AUIPC from its consumer in file order.
-            # Keep these callees alive before the outliner analyzes calls.
-            for call, target in indirect_targets(self.function_map.values(), self.isa.xlen):
-                callee = self.function_map.get(Address.absolute(target))
-                if callee is None and target in endings:
-                    # A proven indirect call may bypass the new jump, even
-                    # when the linear reference scan missed the calculation.
-                    endings[target].tail_referenced = True
-                    callee = endings[target].containing_function
-                if callee is not None:
-                    _append_unique(callee.incoming_references, Reference(
-                        Address.absolute(call.address), Address.absolute(target),
-                    ))
+        self._record_interior_control_flow(endings, mixed_arm=arm_decoder is not None)
 
     def _decode_linear(
         self, function: Function, start: int, end: int

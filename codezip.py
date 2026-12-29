@@ -29,8 +29,8 @@ from binary.elf import ELF
 from binary.pe import PE
 from binary.permissions import PermissionRange, format_permissions
 from diagnostics import (
-    CODEZIP_DEFAULTS, CODEZIP_WARNINGS, INVALID_FUNCTION_EXTENT, OUTLINING_UNSUPPORTED, OVERLAPPING_FUNCTIONS,
-    OVERLAPPING_SEGMENTS, Diagnostics, WarningError, warning_help,
+    CODEZIP_DEFAULTS, CODEZIP_WARNINGS, INTERIOR_CONTROL_FLOW, INVALID_FUNCTION_EXTENT, OUTLINING_UNSUPPORTED,
+    OVERLAPPING_FUNCTIONS, OVERLAPPING_SEGMENTS, Diagnostics, WarningError, warning_help,
 )
 from gpu import BackendError, fail_on_fallback, prepare as prepare_cuda
 from input_parser import ParseError, parse_re_file
@@ -73,12 +73,16 @@ def overlapping_entries(parsed: ParseResult, warn: Callable[[str, str], None] | 
     return protected
 
 
-def _protected_interiors(uplifter: Uplifter, local_entries: dict[int, int]) -> set[int]:
-    """Allow only ELFv2 local entries immediately after a fixed TOC setup."""
+def _protected_interiors(
+    uplifter: Uplifter, local_entries: dict[int, int], warn: Callable[[str, str], None] | None = None,
+    *, include_interior: bool = False,
+) -> set[int]:
+    """Exclude functions with interior references and warn on confirmed transfers."""
     protected = set()
     isa = uplifter.isa
     for function in uplifter.function_map.values():
         start = function.start_address
+        local = start
         if start in local_entries:
             # Both instructions use r2, so neither can be extracted or
             # reordered. The first operation of the body stays at start+8.
@@ -86,11 +90,24 @@ def _protected_interiors(uplifter: Uplifter, local_entries: dict[int, int]) -> s
                     or start % 4 or function.length < 12
                     or not toc_prologue(uplifter.binary.read(start, 8), isa.byteorder)):
                 protected.add(start)
-                continue
-        local = start + local_entries.get(start, 0)
-        if (start in uplifter.accessed_code or local in uplifter.accessed_code
-                or any(ref.to.value not in (start, local) for ref in function.incoming_references)):
+            else:
+                local = start + 8
+        if start in uplifter.accessed_code or local in uplifter.accessed_code:
             protected.add(start)
+        for ref in function.incoming_references:
+            if ref.to.value in (start, local):
+                continue
+            confirmed = ref in uplifter.interior_control_flow
+            if not (confirmed or include_interior or isa.track_interior_references):
+                continue
+            protected.add(start)
+            if warn is not None and confirmed:
+                warn(
+                    f"external control flow from {ref.from_.value:#x} to {ref.to.value:#x} enters the interior "
+                    f"of function {function.name!r} at {start:#x}. Excluding it from compaction",
+                    INTERIOR_CONTROL_FLOW,
+                )
+                break
     return protected
 
 
@@ -410,6 +427,7 @@ def run_pipeline(
         # Both scans must see every destination, including opposite-state interiors.
         for decoder in lifters.values():
             decoder.function_map = uplifter.function_map
+            decoder.interior_control_flow = uplifter.interior_control_flow
     except (OSError, ValueError) as exc:
         diagnostics.error("cannot initialize ISA %r for %s (export %s). %s", isa_name, args.binary, args.re_file, exc)
         return 1
@@ -511,8 +529,7 @@ def run_pipeline(
             fail_on_fallback(exc)
         diagnostics.error("failed to recover cross-references in %s using %s. %s", args.binary, isa_name, exc)
         return 1
-    if scan_interior or uplifter.isa.track_interior_references:
-        protected_entries |= _protected_interiors(uplifter, local_entries)
+    protected_entries |= _protected_interiors(uplifter, local_entries, warn, include_interior=scan_interior)
     ranges_to_preserve.extend(rejected_ranges)
     # Neither switch labels nor skipped bodies have a verified terminator.
     opaque_ranges = parsed.switch_case_ranges + [(lo, hi) for lo, hi, _ in parsed.skipped_ranges]

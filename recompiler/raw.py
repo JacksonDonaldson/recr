@@ -328,6 +328,7 @@ def read_raw_input(
         parsed = join_alignment_gaps(parsed, binary)
     points = document.get("entry_points", [])
     entries = _entry_points(binary, points, thumb=target.thumb or parsed.arm_mixed)
+    binary.entry_points = frozenset(entries)
     if mapping:
         for index, point in enumerate(points):
             try:

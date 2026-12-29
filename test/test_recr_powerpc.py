@@ -331,7 +331,7 @@ def test_raw_hook_reach_boundary(firmware, tmp_path, capsys):
 
 
 @pytest.mark.parametrize("name", ["ppc64", "ppc64le"])
-def test_outline_elfv2_global_and_local_entries(name, tmp_path):
+def test_outline_elfv2_global_and_local_entries(name, tmp_path, capsys):
     # Enter once with r12 naming the global entry, then directly with
     # a different r2. Both paths must see the caller's expected TOC.
     source = _PROGRAM.split("begin _start")[0] + """
@@ -395,6 +395,9 @@ def test_outline_elfv2_global_and_local_entries(name, tmp_path):
     manifest, output = tmp_path / "input.yaml", tmp_path / "out"
     manifest.write_text(yaml.safe_dump({"isa": name, "functions": records}))
     assert codezip.main([str(elf), str(manifest), "-o", str(output)]) == 0
+    warnings = [line for line in capsys.readouterr().err.splitlines() if "[-Winterior-control-flow]" in line]
+    assert len(warnings) == 2
+    assert all(any(f"'{site}'" in line for line in warnings) for site in ("bad_prefix", "bad_offset"))
     after = Binary(output)
     assert after.ppc64_local_entries == before.ppc64_local_entries
     for site in sites:

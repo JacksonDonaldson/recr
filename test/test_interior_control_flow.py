@@ -1,0 +1,394 @@
+"""External control transfers must keep their destination functions intact."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import subprocess
+
+import pytest
+import yaml
+
+import recr
+from binary.binary import Binary
+from binary.raw import RawBinary, Region
+from codezip import _protected_interiors, main
+from ir import Address, Function, Reference
+from isa import create_isa
+from recompiler import compaction_cache
+from recompiler.raw import read_raw_input
+from test.test_recr_riscv import _qemu_command
+from uplifter import Uplifter
+
+
+@pytest.mark.parametrize("isa,transfer", [
+    (isa, transfer) for isa in ("x86_64", "riscv32", "riscv64")
+    for transfer in ("entry", "call", "jump", "non-tail", "lifted")
+] + [(isa, kind) for isa in ("riscv32", "riscv64") for kind in ("jalr", "lui", "auipc", "tail")])
+def test_external_control_flow(tmp_path: Path, capsys, isa: str, transfer: str) -> None:
+    binary, export, output, receipt = (tmp_path / p for p in ("input", "in.yaml", "out", "receipt"))
+    # Omit _start from the export for direct calls. The non-tail target precedes a
+    # branch and cannot be discovered by scanning shared endings.
+    target = "live" if transfer == "entry" else "live+4"
+    jump = transfer in ("jump", "lifted", "tail")
+    branch = transfer in ("non-tail", "jalr", "lui", "auipc")
+    if isa == "x86_64":
+        cc = ["gcc"]
+        start = f"call {'bridge' if jump else target}\nmov %eax,%edi\nmov $60,%eax\nsyscall"
+        bridge = f"jmp {target}" if jump else ""
+        body = ".fill 4,1,0x90\nmov $42,%eax\n" + ("jmp done\n" if branch else "")
+        length, spare = 10 + 2 * branch, 1
+    else:
+        bits = int(isa[-2:])
+        cc = ["riscv64-linux-gnu-gcc", f"-march=rv{bits}i", "-mabi=ilp32" if bits == 32 else "-mabi=lp64",
+              "-mno-relax"]
+        start = f"jal ra,{'bridge' if jump else target}\nli a7,93\necall"
+        if transfer == "jalr":
+            start = "lui t0,0x410\nnop\njalr ra,0x124(t0)\nli a7,93\necall\nj ."
+        if transfer == "lui":
+            start = "lui t0,0x410\njalr ra,0x124(t0)\nli a7,93\necall\nj ."
+        if transfer == "auipc":
+            start = "call live+4\nli a7,93\necall"
+        bridge = f"j {target}" if jump else ""
+        if transfer == "tail":
+            bridge = f"tail {target}"
+        body = "nop\nli a0,42\n" + ("j done\n" if branch else "")
+        length, spare = 12 + 4 * branch, 4
+    source = f"""
+        .global _start
+        _start: {start}
+        .org 0x40
+        bridge: {bridge}
+        .org 0x120
+        live: {body}
+        done: ret
+        .org 0x150
+        spare: ret
+    """
+    subprocess.run([*cc, "-nostdlib", "-static", "-no-pie", "-Wl,-Ttext=0x410000,--build-id=none,-s",
+                    "-x", "assembler", "-", "-o", binary], input=source, text=True, check=True)
+    functions = dict(live=dict(start_address=0x410120, length=length, file_offset=-1),
+                     spare=dict(start_address=0x410150, length=spare, file_offset=-1))
+    if transfer == "jalr":
+        functions["caller"] = dict(start_address=0x410000, length=24, file_offset=-1)
+    if transfer == "lifted":
+        functions["bridge"] = dict(start_address=0x410040, length=5 if isa == "x86_64" else 4, file_offset=-1)
+    if transfer == "tail":
+        functions["bridge"] = dict(start_address=0x410040, length=8, file_offset=-1)
+    export.write_text(yaml.safe_dump(dict(isa=isa, functions=functions)))
+    args = [str(binary), str(export), "-o", str(output), "-r", str(receipt)]
+    assert main(args) == 0
+    message = capsys.readouterr().err
+    assert yaml.safe_load(receipt.read_text()) == {
+        "freed": [dict(address=0x410150, length=spare, permissions="rx")],
+    }
+    assert Binary(output).read(0x410120, length) == Binary(binary).read(0x410120, length)
+    for path in (binary, output):
+        command = [path] if isa == "x86_64" else _qemu_command(path, bits)
+        assert subprocess.run(command, timeout=5).returncode == 42
+    if transfer == "entry":
+        assert "interior-control-flow" not in message
+    else:
+        assert message.count("[-Winterior-control-flow]") == 1
+        assert "'live'" in message and "0x410120" in message and "0x410124" in message
+        source_address = {
+            "jump": 0x410040, "lifted": 0x410040, "tail": 0x410044,
+            "jalr": 0x410008, "lui": 0x410004, "auipc": 0x410004,
+        }.get(transfer, 0x410000)
+        assert f"from {source_address:#x}" in message
+
+
+def test_omitted_elf_constructor_calls_interior(tmp_path: Path, capsys) -> None:
+    binary, export, output = (tmp_path / p for p in ("input", "in.yaml", "out"))
+    source = """
+        .section .init_array,"aw"
+        .quad boot
+        .data
+        result: .long 0
+        .text
+        .global main
+        main: mov result(%rip),%eax
+              ret
+        .section .example,"ax"
+        boot: call live+1
+              mov %eax,result(%rip)
+              ret
+        .org 0x20
+        live: nop
+              mov $42,%eax
+              ret
+        .section .note.GNU-stack,"",@progbits
+    """
+    subprocess.run(["gcc", "-no-pie", "-Wl,--section-start=.example=0x410000,-s", "-x", "assembler", "-", "-o", binary],
+                   input=source, text=True, check=True)
+    export.write_text(yaml.safe_dump(dict(isa="x86_64", functions={
+        "live": dict(start_address=0x410020, length=7, file_offset=-1),
+    })))
+    assert 0x410000 in Binary(binary).loader_metadata.entry_points
+    assert main([str(binary), str(export), "-o", str(output)]) == 0
+    message = capsys.readouterr().err
+    assert "from 0x410000 to 0x410021" in message and "[-Winterior-control-flow]" in message
+    assert binary.read_bytes() == output.read_bytes()
+    for path in (binary, output):
+        assert subprocess.run([path], timeout=5).returncode == 42
+
+
+@pytest.mark.parametrize("interior", [True, False])
+def test_call_excludes_whole_function_from_outlining(tmp_path: Path, capsys, interior: bool) -> None:
+    binary, export, output, receipt = (tmp_path / p for p in ("input", "in.yaml", "out", "receipt"))
+    # The entry is independently live. A jump separates the target from the
+    # repeated arithmetic so a tail-only veto would still allow extraction.
+    source = f"""
+        .global _start
+        _start:
+            call f0
+            call f1
+            call f2
+            call {'inside' if interior else 'f0'}
+            call {'inside' if interior else 'f0'}
+            mov %eax,%edi
+            mov $60,%eax
+            syscall
+    """
+    for i in range(3):
+        source += f"""
+        f{i}:
+            mov ${i},%eax
+            .irp n,1,2,3,4,5,6,7,8,9,10
+            add $\\n,%eax
+            .endr
+            jmp done{i}
+        {'inside:' if i == 0 else ''}
+        done{i}:
+            mov ${42+i},%eax
+            ret
+        end{i}:
+        """
+    source += "spare: .fill 127,1,0x90\nret\n"
+    subprocess.run(["gcc", "-nostdlib", "-static", "-no-pie", "-x", "assembler", "-", "-o", binary],
+                   input=source, text=True, check=True)
+    image = Binary(binary)
+    sites = [image.symbol_address(f"f{i}") for i in range(3)]
+    functions = {f"f{i}": dict(start_address=start, file_offset=-1, length=image.symbol_address(f"end{i}") - start)
+                 for i, start in enumerate(sites)}
+    functions["spare"] = dict(start_address=image.symbol_address("spare"), length=128, file_offset=-1)
+    export.write_text(yaml.safe_dump(dict(isa="x86_64", functions=functions)))
+    args = [str(binary), str(export), "-o", str(output), "-r", str(receipt)]
+    assert main(args) == 0
+    message = capsys.readouterr().err
+    modified = {r["address"] for r in yaml.safe_load(receipt.read_text())["modified"]}
+    assert modified == {*sites[int(interior):], image.symbol_address("spare")}
+    assert message.count("[-Winterior-control-flow]") == int(interior)
+    for path in (binary, output):
+        assert subprocess.run([path], timeout=5).returncode == 42
+    if interior:
+        size = functions["f0"]["length"]
+        assert Binary(output).read(sites[0], size) == image.read(sites[0], size)
+        expected = output.read_bytes(), receipt.read_bytes()
+        assert main([*args, "-Werror", "-Wno-interior-control-flow"]) == 0
+        assert "interior-control-flow" not in capsys.readouterr().err
+        assert (output.read_bytes(), receipt.read_bytes()) == expected
+        output.write_bytes(b"previous")
+        receipt.write_bytes(b"previous receipt")
+        assert main([*args, "-Werror=interior-control-flow"]) == 1
+        assert "[-Werror=interior-control-flow]" in capsys.readouterr().err
+        assert (output.read_bytes(), receipt.read_bytes()) == (b"previous", b"previous receipt")
+
+
+@pytest.mark.parametrize("kind", [
+    "call", "entry", "local", "pointer", "lea", "immediate", "unlisted-immediate", "data", "lifted-data", "split", "split-rx",
+])
+def test_only_external_transfers_add_interior_edges(tmp_path: Path, kind: str) -> None:
+    path = tmp_path / "raw"
+    # The short jump inside live reaches its own RET.
+    body = bytes.fromhex("90 eb00 c3")
+    target = 0x1003
+    call = bytes.fromhex("e8 faffffff")
+    source = {
+        "call": call + b"\xc3",
+        "entry": bytes.fromhex("e8 f7ffffff c3"),
+        "local": b"\xc3",
+        "pointer": target.to_bytes(8, "little"),
+        "lea": bytes.fromhex("488d05 f8ffffff c3"),
+        "immediate": bytes.fromhex("48b8 e8 f8ffffff 000000 c3"),
+        "unlisted-immediate": bytes.fromhex("48b8 e8 f8ffffff 000000 c3"),
+        "data": call,
+        "lifted-data": call + b"\xc3",
+        "split": call,
+        "split-rx": call,
+    }[kind]
+    path.write_bytes(body + source)
+    regions = [Region(0x1000, 0, 4, 5)]
+    if kind.startswith("split"):
+        regions.extend([Region(0x1004, 4, 1, 5), Region(0x1005, 5, 4, 5 if kind == "split-rx" else 4)])
+    else:
+        regions.append(Region(0x1004, 4, len(source), 4 if kind.endswith("data") else 5))
+    image = RawBinary(path, regions)
+    image.entry_points = frozenset({0x1004})
+    up = Uplifter("x86_64", image)
+    live = Function("live", -1, 0x1000, len(body))
+    up.uplift_function(live)
+    if kind in ("call", "immediate", "lea", "lifted-data"):
+        up.uplift_function(Function("caller", -1, 0x1004, len(source)))
+    for _ in range(2):
+        up.build_xrefs()
+        destination = 0x1000 if kind == "entry" else target
+        edge = Reference(Address.absolute(0x1004), Address.absolute(destination))
+        expected = [edge] if kind in ("call", "entry", "split-rx") else []
+        assert live.incoming_references == expected
+        assert up.interior_control_flow == (set() if kind == "entry" else set(expected))
+
+
+@pytest.mark.parametrize("isa", ["riscv32", "riscv64"])
+@pytest.mark.parametrize("ending", [False, True])
+def test_local_jalr_is_not_an_external_entry(tmp_path: Path, isa: str, ending: bool) -> None:
+    # LUI t0,1 / JALR ra,offset(t0) / J +4 / ADDI / RET.
+    jump = "e780c200" if ending else "e7808200"
+    data = bytes.fromhex("b7120000" + jump + "6f004000 13051500 67800000")
+    path = tmp_path / "raw"
+    path.write_bytes(data)
+    up = Uplifter(isa, RawBinary(path, [Region(0x1000, 0, len(data), 5)]))
+    function = Function("caller", -1, 0x1000, len(data))
+    up.uplift_function(function)
+    up.build_xrefs()
+    assert not up.interior_control_flow
+    assert not _protected_interiors(up, {})
+    assert [r.to.value for r in function.incoming_references if r.from_.value == 0x1004] == ([0x100c] if ending else [])
+
+
+@pytest.mark.parametrize("isa", ["riscv32", "riscv64"])
+@pytest.mark.parametrize("compressed", [False, True])
+def test_unlisted_riscv_branch_boundary(tmp_path: Path, isa: str, compressed: bool) -> None:
+    # The high half of a BNE in the RV32 outlining audit also decodes as
+    # C.BEQZ with an unrelated target. With a 16-bit NOP it is a real branch.
+    prefix = bytes.fromhex("0100" if compressed else "6390")
+    caller = prefix + bytes.fromhex("49c7")
+    body = bytes.fromhex("13000000 13051500 67800000")
+    path = tmp_path / "raw"
+    path.write_bytes(caller + body)
+    image = RawBinary(path, [Region(0x11f98, 0, 4, 5), Region(0x12020, 4, len(body), 5)])
+    image.entry_points = frozenset({0x11f98})
+    up = Uplifter(isa, image)
+    live = Function("live", -1, 0x12020, len(body))
+    up.uplift_function(live)
+    up.build_xrefs()
+    edge = Reference(Address.absolute(0x11f9a), Address.absolute(0x12024))
+    assert live.incoming_references == ([edge] if compressed else [])
+
+
+@pytest.mark.parametrize("isa", ["riscv32", "riscv64"])
+@pytest.mark.parametrize("kind", ["pair", "wrong-register", "zero", "shift", "unknown-base"])
+def test_unlisted_jalr_needs_matching_base(tmp_path: Path, isa: str, kind: str) -> None:
+    # Both paths can reach JALR. Only a path through LUI t0,1 followed by
+    # JALR ra,0x25(t0) proves the masked destination 0x1024.
+    upper = {"zero": "37100000", "shift": "93120000"}.get(kind, "b7120000")
+    jump = {"zero": "e7005002", "wrong-register": "e7005302"}.get(kind, "e7805202")
+    data = bytes.fromhex(upper + jump + "13000000 67800000")
+    path = tmp_path / "raw"
+    path.write_bytes(data)
+    binary = RawBinary(path, [Region(0x1000, 0, 8, 5), Region(0x1020, 8, 8, 5)])
+    binary.entry_points = frozenset({0x1004} if kind == "unknown-base" else {0x1000, 0x1004})
+    up = Uplifter(isa, binary)
+    live = Function("live", -1, 0x1020, 8)
+    up.uplift_function(live)
+    up.build_xrefs()
+    edge = Reference(Address.absolute(0x1004), Address.absolute(0x1024))
+    assert up.interior_control_flow == ({edge} if kind == "pair" else set())
+
+
+@pytest.mark.parametrize("lifted", [False, True])
+def test_mixed_arm_requires_known_caller_state(tmp_path: Path, lifted: bool) -> None:
+    path = tmp_path / "raw"
+    path.write_bytes(bytes.fromhex("00e0 00bf 7047"))  # B live+2 / NOP / BX LR
+    binary = RawBinary(path, [Region(0x1000, 0, 6, 5)])
+    binary.entry_points = frozenset({0x1000})
+    up = Uplifter("armv7a_thumb", binary)
+    if lifted:
+        up.uplift_function(Function("caller", -1, 0x1000, 2, arm_state="armv7a_thumb"))
+    up.uplift_function(Function("live", -1, 0x1002, 4, arm_state="armv7a_thumb"))
+    up.build_xrefs(arm_decoder=create_isa("armv7a"))
+    edge = Reference(Address.absolute(0x1000), Address.absolute(0x1004))
+    assert up.interior_control_flow == ({edge} if lifted else set())
+
+
+@pytest.mark.parametrize("lifted", [False, True])
+def test_noreturn_call_does_not_seed_inline_data(tmp_path: Path, lifted: bool) -> None:
+    path = tmp_path / "raw"
+    # The first call goes to a non-returning loop. The bytes immediately
+    # after the call would otherwise decode as a call to live+1.
+    data = bytes.fromhex("e8 06000000 e8 04000000 c3 ebfe 90c3")
+    path.write_bytes(data)
+    binary = RawBinary(path, [Region(0x1000, 0, len(data), 5)])
+    binary.entry_points = frozenset({0x1000})
+    up = Uplifter("x86_64", binary, noreturn_entries=frozenset({0x100b}))
+    if lifted:
+        up.uplift_function(Function("caller", -1, 0x1000, 5), require_terminator=True)
+    live = Function("live", -1, 0x100d, 2)
+    up.uplift_function(live)
+    up.build_xrefs()
+    assert not live.incoming_references
+
+
+@pytest.mark.parametrize("conditional", [False, True])
+@pytest.mark.parametrize("isa", ["ppc32", "armv7a", "cortex_m3"])
+def test_noreturn_conditional_call_can_fall_through(tmp_path: Path, isa: str, conditional: bool) -> None:
+    path = tmp_path / "raw"
+    # A conditional BL can skip the call to a non-returning loop and
+    # branch to the return within live. An unconditional BL cannot.
+    if isa == "ppc32":
+        call = "41820011" if conditional else "48000011"
+        data = bytes.fromhex(call + "48000008 60000000 4e800020 48000000")
+    elif isa == "armv7a":
+        call = "0200000b" if conditional else "020000eb"
+        data = bytes.fromhex(call + "000000ea 00f020e3 1eff2fe1 feffffea")
+    else:
+        predicate = "08bf" if conditional else "00bf"
+        data = bytes.fromhex(predicate + "00f005f8 00e0 00bf7047 00000000 fee7")
+    path.write_bytes(data)
+    binary = RawBinary(path, [Region(0x1000, 0, len(data), 5)])
+    binary.entry_points = frozenset({0x1000})
+    up = Uplifter(isa, binary, noreturn_entries=frozenset({0x1010}))
+    up.uplift_function(Function("live", -1, 0x1008, 4 if isa == "cortex_m3" else 8))
+    up.build_xrefs()
+    assert bool(up.interior_control_flow) == conditional
+
+
+@pytest.mark.parametrize("mask", ["04bf", "08bf"])
+def test_only_active_thumb_it_can_skip_noreturn_call(tmp_path: Path, mask: str) -> None:
+    # ITT EQ covers both the NOP and BL. IT EQ ends before the BL.
+    path = tmp_path / "raw"
+    data = bytes.fromhex(mask + "00bf 00f004f8 00e0 00bf7047 0000 fee7")
+    path.write_bytes(data)
+    binary = RawBinary(path, [Region(0x1000, 0, len(data), 5)])
+    binary.entry_points = frozenset({0x1000})
+    up = Uplifter("cortex_m3", binary, noreturn_entries=frozenset({0x1010}))
+    up.uplift_function(Function("live", -1, 0x100a, 4))
+    up.build_xrefs()
+    assert bool(up.interior_control_flow) == (mask == "04bf")
+
+
+def test_raw_execution_roots_and_cached_warning(tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setattr(compaction_cache, "_directory", lambda uid: tmp_path / "cache")
+    path, manifest, rec, output, receipt = (tmp_path / name for name in ("raw", "raw.yaml", "empty.re.c", "out", "receipt"))
+    rec.write_text("")
+    # An executable mapping alone doesn't identify where an omitted caller starts.
+    data = bytes.fromhex("c3 e8 02000000 c3 90 c3")
+    path.write_bytes(data)
+    doc = dict(binary=path.name, isa="x86_64",
+               regions=[dict(start_address=0x1000, length=len(data), file_offset=0, permissions="rx")],
+               functions=dict(live=dict(start_address=0x1007, length=2)))
+    args = [str(manifest), str(rec), "-o", str(output), "-r", str(receipt)]
+    manifest.write_text(yaml.safe_dump(doc))
+    assert recr.main(args) == 0
+    assert "interior-control-flow" not in capsys.readouterr().err
+    assert output.read_bytes() == data[:-2] + b"\xff\xff"
+    manifest.write_text(yaml.safe_dump(dict(doc, entry_points=[0x1001])))
+    raw = read_raw_input(manifest)
+    assert raw.binary.entry_points == {0x1001}
+    assert raw.parsed.isa == "x86_64"
+    assert recr.main(args) == 0
+    assert "[-Winterior-control-flow]" in capsys.readouterr().err
+    assert output.read_bytes() == data
+    saved = output.read_bytes(), receipt.read_bytes()
+    assert recr.main([*args, "-Werror=interior-control-flow"]) == 1
+    assert "[-Werror=interior-control-flow]" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == saved

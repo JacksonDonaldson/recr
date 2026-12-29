@@ -6,12 +6,28 @@ from collections import deque
 from collections.abc import Collection, Iterator, Set
 from itertools import chain
 
+from binary.binary import Binary
 from ir import AddressKind, Function, Instruction, InstructionType
+from isa.riscv.encoding import UPPER
 from isa.riscv.references import address_operation, arithmetic_value
 from isa.riscv.sleigher import _GPRS
 
 _LIVENESS_ARITHMETIC = frozenset({"add", "addw", "sub", "subw", "shift", "shiftw", "and", "or", "xor"})
 _REFERENCE_ARITHMETIC = _LIVENESS_ARITHMETIC | {"srli", "srliw", "shadd", "shadd_uw"}
+
+
+def adjacent_jump_target(binary: Binary, pc: int, length: int, xlen: int) -> int | None:
+    """Resolve a decoded JALR immediately following a decoded AUIPC or LUI."""
+    upper = int.from_bytes(binary.read(pc - 4, 4), "little")
+    opcode, rd = upper & 0x7f, (upper >> 7) & 31
+    if opcode not in (0x17, 0x37) or not rd:
+        return None
+    word = int.from_bytes(binary.read(pc, length), "little")
+    operation = address_operation(word, length, xlen)
+    if operation is None or operation[0] != "jump" or operation[2] != rd:
+        return None
+    base = (pc - 4 if opcode == 0x17 else 0) + UPPER.decode(upper)
+    return (base + operation[4]) & ((1 << xlen) - 2)
 
 
 def _after(item: Instruction, before: dict[str, int], xlen: int, arithmetic: Set[str]) -> dict[str, int]:

@@ -31,6 +31,8 @@ class Region:
 class RawBinary(Binary):
     """Map explicit regions of a file while preserving its full byte image."""
 
+    entry_points: frozenset[int] = frozenset()
+
     def __init__(
         self, path: str | Path, regions: Sequence[Region], symbols: Mapping[str, int] | None = None,
     ) -> None:

@@ -148,6 +148,16 @@ with unknown registers. Loads invalidate their destination, and calls
 discard prior constants. An unresolved local jump prevents proofs that
 depend on an earlier register write.
 
+An external branch, direct call or resolved JALR transfer into a function's
+interior excludes the entire function from removal and outlining. This check
+also applies to fixed-address ELF images. For callers missing from an ELF
+export, the uplifter follows direct control flow from the ELF entry point
+and lifted code. It also recognizes a decoded AUIPC or LUI immediately
+followed by a JALR using the same nonzero base register. This covers
+unrelaxed calls and tail calls in both lifted and omitted callers. Requiring known
+instruction starts keeps the upper half of a 32-bit instruction from
+being mistaken for a compressed branch.
+
 The uplifter keeps call references from the normal entry even when another
 call can enter partway through an address calculation. This includes cases
 where a branch places the low half of a calculation earlier in the file.

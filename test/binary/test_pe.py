@@ -336,6 +336,25 @@ def test_codezip_preserves_pe_rva_target(
     assert live.incoming_references == [Reference(Address.absolute(BASE + slot), Address.absolute(BASE + target))]
 
 
+@pytest.mark.parametrize("source", [0x1000, 0x1040, 0x1031], ids=["entry", "tls", "relocated-data"])
+def test_pe_interior_warning_requires_control_flow(tmp_path, pe_bytes, source, capsys):
+    # A relocated data pointer names RVA 0x1031. All three encodings match
+    # the PE reference scan. Only the entry and TLS callback are known callers.
+    offset = 0x200 + source - 0x1000
+    pack_into("<BiB", pe_bytes, offset, 0xe8, 0x1051 - source - 5, 0xc3)
+    original = write_image(tmp_path, pe_bytes)
+    image = PE(original)
+    assert image.loader_metadata.entry_points == {BASE + 0x1000, BASE + 0x1040}
+    assert BASE + source in image.loader_metadata.targets
+    live = Function("live", -1, BASE + 0x1050, 6)
+    parsed = ParseResult("x86_64", [live], image_base=BASE)
+    output = tmp_path / "out.exe"
+    args = codezip.build_arg_parser().parse_args([str(original), "unused.xml", "-o", str(output)])
+    assert codezip.run_pipeline(args, parsed=parsed, binary=image) == 0
+    assert output.read_bytes() == pe_bytes
+    assert capsys.readouterr().err.count("[-Winterior-control-flow]") == int(source != 0x1031)
+
+
 def test_codezip_outline_report_pe(tmp_path: Path, pe_bytes: bytearray, capsys) -> None:
     original = write_image(tmp_path, pe_bytes)
     export = tmp_path / "input.yaml"

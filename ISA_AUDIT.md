@@ -108,9 +108,10 @@ reported the correct target `0x410124`. The receipt nevertheless freed
 both functions, including all 10 bytes of `live` on x86-64 or all 12 bytes
 on RISC-V. Calling `live` directly preserved 42 and freed only `unused`.
 
-**Correction.** Record external references to interior instructions before
-removal, independently of tail sharing. Protect the referenced instructions
-from later layout changes as well.
+**Resolved for confirmed control flow.** Codezip now warns and preserves
+the whole function before removal and outlining. The [regression tests](test/test_interior_control_flow.py)
+exercise the stripped executables above, external jumps, resolved RISC-V
+calls and a live function with an otherwise profitable outline.
 
 ### 4. Alternate Thumb entries
 

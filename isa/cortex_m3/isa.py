@@ -507,6 +507,29 @@ class ArmISA(LinkRegisterISA):
             return start, start + size
         return None
 
+    def predicated_call(self, binary: Binary, pc: int, decoded: Mapping[int, int]) -> bool:
+        """Check a direct call on a flow-only walk outside lifted functions."""
+        if not self.thumb:
+            return int.from_bytes(binary.read(pc, 4), "little") >> 28 < 14
+        # A call can be the last of up to four instructions under IT.
+        # Use only decoded starts so a wide instruction's upper half cannot
+        # supply a spurious predicate.
+        for start in range(pc - 2, pc - 15, -2):
+            if decoded.get(start) != 2:
+                continue
+            mask = it_mask(int.from_bytes(binary.read(start, 2), "little"), 2)
+            if not mask:
+                continue
+            address = start + 2
+            for _ in range(4 - (mask & -mask).bit_length()):
+                if address not in decoded:
+                    break
+                address += decoded[address]
+            else:
+                if address == pc:
+                    return True
+        return False
+
     def apply_decode_context(self, instructions: Sequence[Instruction]) -> None:
         remaining = 0
         for instruction in instructions:

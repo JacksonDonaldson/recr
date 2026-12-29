@@ -44,6 +44,8 @@ def _select_backend(path: Path) -> type["Binary"]:
 class LoaderMetadata:
     targets: frozenset[int]
     ranges: tuple[tuple[int, int], ...]
+    # The loader executes these addresses. Other targets can point to data.
+    entry_points: frozenset[int] = frozenset()
 
     @cached_property
     def _sorted_targets(self) -> tuple[int, ...]:

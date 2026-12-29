@@ -85,9 +85,14 @@ indirect. The decoder checks the displacement against the end of the
 whole instruction, including any trailing immediate.
 
 The instruction must fit in one file-backed executable mapping. In fixed-address
-ELF images, function removal checks entry addresses. Outlining also checks
-references into candidate endings. In raw images the RIP-relative scan
-protects shared endings only.
+ELF images, the RIP-relative scan checks function entries for removal and
+candidate endings for outlining. In raw images it protects shared endings only.
+
+Direct calls and branches have a separate check. An external transfer into a
+function's interior preserves the entire function, even in fixed-address ELF
+images. The uplifter uses the lifted control-flow graph and follows the
+image entry point through omitted callers. This avoids mistaking a call opcode
+inside an immediate for a separate instruction.
 
 Pointer scans consider full 64-bit addresses and both zero-extended and
 sign-extended 32-bit values. Call-based outlining compares RIP-relative

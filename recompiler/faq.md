@@ -797,6 +797,10 @@ Recr enables these warnings by default.
 - `-Wghidra-entry-point-mismatch` means the exported entry starts none
   of the function's body ranges. Codezip and recr both warn and preserve
   the fragments. Check the entry and body ranges in Ghidra.
+- `-Winterior-control-flow` identifies a confirmed call or branch from
+  outside a function to an address inside its body. Codezip and recr report
+  the source, target and function. Both preserve the entire function during
+  compaction even with `-Wno-interior-control-flow`.
 - `-Woverlapping-functions` identifies intersecting function ranges that
   compaction preserves. Check the reported names and address ranges in
   Ghidra. Codezip also enables this warning by default.
