@@ -362,29 +362,80 @@ def test_powerpc_pcre2_targets(arch: str, cpu: str, compiler: str, monkeypatch: 
     if arch != "ppc32":
         assert ("-mabi=elfv1" if arch == "ppc64_elfv1" else "-mabi=elfv2") in target.cflags
     if arch == "ppc64_elfv1":
-        assert arch not in run_recr_pcre2.ARCHES
         assert "-all-static" in target.make_flags[0]
         assert target.configure_host == "powerpc64-linux-gnu"
         monkeypatch.setenv("PPC64_ELFV1_CC", "sdk-gcc -m64")
         assert run_e2e._target(arch).compiler == "sdk-gcc -m64"
-        return
+        monkeypatch.delenv("PPC64_ELFV1_CC")
     assert arch in run_recr_pcre2.ARCHES and arch not in run_recr_pcre2.ELF_ARCHES
     assert run_recr_pcre2._runner(arch) == target.runner
     commands = []
     monkeypatch.setattr(run_recr_pcre2, "_run", lambda command, **kwargs: commands.append(command))
     _, driver, flags = run_recr_pcre2._build(run_e2e._layout(arch), arch)
     assert driver == shlex.split(compiler)
-    assert flags == (() if arch == "ppc32" else ("-mabi=elfv2",))
+    if arch == powerpc_toolchain.ELFV1:
+        assert flags == ("-mabi=elfv1", "-mcpu=powerpc64", "-mtraceback=no",
+                         "-fno-unwind-tables", "-fno-asynchronous-unwind-tables")
+        monkeypatch.setenv("PPC64_ELFV1_QEMU", "custom-ppc64")
+        assert run_recr_pcre2._runner(arch) == "custom-ppc64"
+    else:
+        assert flags == (() if arch == "ppc32" else ("-mabi=elfv2",))
     assert f"-DCMAKE_C_COMPILER={';'.join(driver)}" in commands[0]
     config = next(arg for arg in commands[0] if arg.startswith("-DCMAKE_C_FLAGS="))
     required = {"-fno-pic", "-fno-pie", "-fno-jump-tables", "-fno-stack-protector", "-fno-sanitize=all", *flags}
     assert required <= set(shlex.split(config.split("=", 1)[1]))
     assert required | {"-static", "-no-pie"} <= set(commands[-1])
     assert ("-Wl,--image-base=0x1000000" in commands[-1]) == (arch == "ppc32")
-    if arch != "ppc32":
+    if arch in ("ppc64", "ppc64le"):
         monkeypatch.setenv(f"{arch.upper()}_CC", f"{powerpc_toolchain.TARGETS[arch]}-linux-gnu-gcc")
         assert "-mtraceback=no" in run_e2e._target(arch).cflags
         assert "-mtraceback=no" in run_recr_pcre2._build(run_e2e._layout(arch), arch)[2]
+
+
+def test_little_endian_elfv1_pcre2_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    arch = powerpc_toolchain.ELFV1_LE
+    assert arch in run_recr_pcre2.ARCHES and arch not in run_recr_pcre2.ELF_ARCHES
+    monkeypatch.delenv("PPC64LE_ELFV1_CC", raising=False)
+    monkeypatch.delenv("PPC64LE_ELFV1_QEMU", raising=False)
+    monkeypatch.setenv("PPC64_ELFV1_CC", "sdk-gcc -m64")
+    monkeypatch.setenv("PPC64LE_QEMU", "qemu-le")
+    assert powerpc_toolchain.compiler(arch) == ["sdk-gcc", "-m64"]
+    assert run_recr_pcre2._runner(arch) == powerpc_toolchain.emulator(arch) == "qemu-le"
+    monkeypatch.setenv("PPC64LE_ELFV1_CC", "le-gcc")
+    monkeypatch.setenv("PPC64LE_ELFV1_QEMU", "custom-le")
+    assert run_recr_pcre2._runner(arch) == powerpc_toolchain.emulator(arch) == "custom-le"
+    layout = run_e2e.Layout(tmp_path, tmp_path, tmp_path, tmp_path, tmp_path)
+    commands = []
+    monkeypatch.setattr(run_recr_pcre2, "_run", lambda command, **kwargs: commands.append(command))
+    monkeypatch.setattr(run_recr_pcre2.elfv1_musl, "build", lambda *args: tmp_path)
+    _, driver, flags = run_recr_pcre2._build(layout, arch)
+    assert driver == ["le-gcc"]
+    assert {"-mabi=elfv1", "-mlittle-endian", "-mlong-double-64"} <= set(flags)
+    link = commands[-1]
+    assert {*flags, "-static", "-no-pie", "-nostdlib", "-nostdinc", str(tmp_path / "include")} <= set(link)
+    assert link.index(str(tmp_path / "crt1.o")) < link.index(str(tmp_path / "build/libpcre2-8.a")) < link.index(
+        str(tmp_path / "libc.a")
+    )
+
+
+@pytest.mark.parametrize("cached", [True, False])
+def test_elfv1_musl_checksum(
+    cached: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    layout = run_e2e.Layout(tmp_path, tmp_path, tmp_path, tmp_path, tmp_path)
+    archive = tmp_path / "musl-1.2.5.tar.gz"
+    if cached:
+        archive.write_bytes(b"not the pinned archive")
+
+    def download(command: list[str], **kwargs: object) -> None:
+        assert command[0] == "curl" and not cached
+        Path(command[-1]).write_bytes(b"incomplete download")
+
+    monkeypatch.setattr(run_recr_pcre2.elfv1_musl, "_run", download)
+    with pytest.raises(SystemExit):
+        run_recr_pcre2.elfv1_musl.build(layout, ["gcc"], ())
+    assert "unexpected SHA-256" in capsys.readouterr().err
+    assert archive.exists() == cached
 
 
 def test_powerpc_recr_versioned_zig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -410,7 +461,7 @@ def test_powerpc_make_targets() -> None:
         [str(run_e2e.TEST_DIR / "e2e/run_e2e.py"), "--arch", arch, "--vulkan", "--raise-minima"]
         for arch in ("ppc32", "ppc64", "ppc64le", "ppc64_elfv1")
     ] + [[str(run_e2e.TEST_DIR / "e2e/run_recr_pcre2.py"), "--arch", "ppc32", "--arch", "ppc64",
-          "--arch", "ppc64le", "--vulkan"]]
+          "--arch", "ppc64le", "--arch", "ppc64_elfv1", "--arch", "ppc64le_elfv1", "--vulkan"]]
 
 
 @pytest.mark.parametrize("arch", ["ppc32", "ppc64", "ppc64le"])
@@ -489,6 +540,46 @@ def test_powerpc_matcher_export_and_hooks(
     monkeypatch.setattr(run_recr_pcre2, "_build", lambda *_: (binary, compiler, flags))
     with pytest.raises(ValueError, match="expected PowerPC target"):
         run_recr_pcre2._check(layout, "ppc32" if wide else "ppc64", backend=None)
+
+
+@pytest.mark.parametrize("arch", powerpc_toolchain.ELFV1_TARGETS)
+def test_elfv1_matcher_export_and_hooks(arch: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    order = "little" if arch == powerpc_toolchain.ELFV1_LE else "big"
+    compiler = powerpc_toolchain.compiler(arch)
+    flags = run_e2e.powerpc_flags(arch, compiler)
+    layout = run_e2e.Layout(tmp_path, tmp_path, tmp_path, tmp_path, tmp_path)
+    source, binary, output = (tmp_path / name for name in ("match.c", "input", "patched"))
+    names = (*run_recr_pcre2.HOOKS, run_recr_pcre2.OVECTOR_COUNT)
+    source.write_text("void _start(void) {}\n" + "".join(f"int {name}(void) {{ return 1; }}\n" for name in names))
+    subprocess.run([*compiler, *flags, "-nostdlib", "-no-pie", "-static", source,
+                    run_recr_pcre2.HERE / "recr_pcre2_space.S", "-o", binary], check=True)
+    xml = run_recr_pcre2._typed_export(layout, binary, arch, compiler, flags)
+    parsed = run_e2e.parse_re_file(str(xml))
+    assert parsed.isa == arch.removesuffix("_elfv1")
+    extents = {f.name: (f.start_address, f.length) for f in parsed.functions}
+    image = Binary(binary)
+    with binary.open("rb") as stream:
+        elf = ELFFile(stream)
+        powerpc_toolchain.verify_abi(elf, arch)
+        for wrong in set(powerpc_toolchain.RECR_PCRE2_TARGETS) - {arch}:
+            with pytest.raises(ValueError, match="expected PowerPC target"):
+                powerpc_toolchain.verify_abi(elf, wrong)
+        symbols = elf.get_section_by_name(".symtab")
+        for name in (*names, *run_recr_pcre2.SPARES):
+            symbol, = symbols.get_symbol_by_name(name)
+            address = symbol["st_value"]
+            if name in names:
+                address = int.from_bytes(image.read(address, 8), order)
+            assert extents[name] == (address, symbol["st_size"])
+    for name in run_recr_pcre2.HOOKS:
+        image.write(extents[name][0], (0x48000004).to_bytes(4, order))
+    image.write_to_disk(output)
+    run_recr_pcre2._check_powerpc_hooks(binary, output)
+    image.write(image.symbol_address(names[0]) + 8, bytes(8))
+    image.write_to_disk(output)
+    with pytest.raises(SystemExit):
+        run_recr_pcre2._check_powerpc_hooks(binary, output)
+    assert "changed the ELFv1 descriptors" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("empty", ["plain", "utf"])

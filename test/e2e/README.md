@@ -136,9 +136,9 @@ ELF when Ghidra omits spare space. Add `VULKAN=1` to require Vulkan.
 
 ## PowerPC PCRE2
 
-Run the compaction benchmark on all four targets and the
-[recr hook checks](#recr-hooks-in-upstream-pcre2test) on PPC32 and both
-PPC64 ELFv2 targets. ELFv1 function descriptors are supported only by codezip.
+Run the compaction benchmark on four targets and the
+[recr hook checks](#recr-hooks-in-upstream-pcre2test) on all five.
+Little-endian ELFv1 has a recr workload only.
 
 ```sh
 make -C test e2e-powerpc-pcre2
@@ -146,7 +146,8 @@ make -C test e2e-recr-powerpc-pcre2
 ```
 
 Add `VULKAN=1` to either command to require Vulkan scans. For one hook
-build use `make -C test e2e-recr ARCH=ppc64le` or set `ARCH` to `ppc32` or `ppc64`.
+build use `make -C test e2e-recr ARCH=ppc64le_elfv1` or set `ARCH` to
+`ppc32`, `ppc64`, `ppc64le` or `ppc64_elfv1`.
 
 | Make target | Linked ABI | Default compiler and libc | QEMU |
 | --- | --- | --- | --- |
@@ -154,12 +155,25 @@ build use `make -C test e2e-recr ARCH=ppc64le` or set `ARCH` to `ppc32` or `ppc6
 | `e2e-ppc64` | Big-endian PPC64 ELFv2 | Zig, musl | ppc64 |
 | `e2e-ppc64le` | Little-endian PPC64 ELFv2 | Zig, musl | ppc64le |
 | `e2e-ppc64-elfv1` | Big-endian PPC64 ELFv1 | GCC, glibc | ppc64 |
+| `e2e-recr ARCH=ppc64le_elfv1` | Little-endian PPC64 ELFv1 | GCC, static musl fixture | ppc64le |
 
 Both runners verify the static executable, byte order, ABI flags and
 descriptor section before running under QEMU. The compiler and
 emulator overrides below also apply here. For ELFv1 set `PPC64_ELFV1_CC`
-and optionally `PPC64_ELFV1_QEMU` (defaults to the PPC64 emulator). See
-[tool setup](../setup.md). The GNU builds use libtool's `-all-static`.
+and optionally `PPC64_ELFV1_QEMU` (defaults to the PPC64 emulator).
+The little-endian fixture defaults to the same GCC with `-mlittle-endian`
+and the PPC64LE emulator. Override these with `PPC64LE_ELFV1_CC` and
+`PPC64LE_ELFV1_QEMU`. See [tool setup](../setup.md).
+
+The little-endian ELFv1 runner [builds a static test runtime](elfv1_musl.py)
+from [musl 1.2.5](https://musl.libc.org/releases/musl-1.2.5.tar.gz).
+It verifies the archive checksum, compiles libc with the same byte order
+and ABI as PCRE2 and supplies a [descriptor-based entry](ppc64le_elfv1/crt_arch.h)
+for musl's crt1. The archive and runtime are cached under
+`test/build/e2e/recr-pcre2/ppc64le_elfv1/`. For an offline run place the
+pinned archive there as `musl-1.2.5.tar.gz` and cache the PCRE2 source.
+
+The big-endian ELFv1 compaction build uses libtool's `-all-static`.
 The ELFv1 grep corpus uses the C locale because static glibc cannot load
 the host locale archive. The upstream tests retain their locale selection.
 
@@ -189,8 +203,15 @@ base of `0x1000000` to avoid low constants that look like pointers into
 the spares. On PPC64, the XML excludes LLVM's 12-byte traceback records.
 The runner checks that both matcher hooks use a relative B and that the
 ELFv2 global entry instructions remain intact before the hook at +8.
-A [PPC64 assembly helper](recr_pcre2_ppc64.re.s) loads the address of the
+On ELFv2 a [PPC64 assembly helper](recr_pcre2_ppc64.re.s) loads the address of the
 shared countdown and import pointers without changing the program's TOC.
+
+On ELFv1 the runner follows the matcher symbols through `.opd` to generate
+the code ranges. It checks both branches at the code entries and compares
+the entire input descriptor table byte for byte. The normal matcher calls
+its original through a function pointer, while the DFA matcher calls its
+original directly. Both use the imported ovector count function by pointer
+and share TOC-relative countdown state.
 
 ## PowerPC shortest paths
 
@@ -226,7 +247,7 @@ for every timed build, including driver startup and hook compilation.
 Install Zig and QEMU user mode for ppc, ppc64 and ppc64le. Override `ZIG`
 or set `PPC32_CC`, `PPC64_CC` and `PPC64LE_CC` to compatible compiler
 commands. Use `PPC32_QEMU`, `PPC64_QEMU` and `PPC64LE_QEMU` for emulator
-paths. The separate ELFv1 pytest fixture uses GNU PowerPC64 binutils.
+paths. The ELFv1 pytest fixtures use GNU PowerPC64 binutils and the configured cross GCC.
 
 ## Recr hooks in upstream pcre2test
 

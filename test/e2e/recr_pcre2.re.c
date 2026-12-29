@@ -8,7 +8,7 @@ extern unsigned recr_pcre2_interval(unsigned);
 
 static const char trigger[] = "recr-tag";
 
-#if defined(__powerpc64__)
+#if defined(__powerpc64__) && _CALL_ELF == 2
 /* Use absolute pointers in data so the extension needs no TOC of its own. */
 struct hook_state {
     unsigned countdown;
@@ -26,7 +26,7 @@ static unsigned countdown = 1;
 
 static int make_miss(const uint8_t *subject, size_t length, void *match_data, int result)
 {
-#if defined(__powerpc64__)
+#if defined(__powerpc64__) && _CALL_ELF == 2
     struct hook_state *state = recr_pcre2_get_state();
     unsigned *remaining = &state->countdown;
     const char *tag = state->tag;
@@ -59,7 +59,7 @@ static int make_miss(const uint8_t *subject, size_t length, void *match_data, in
 int @pcre2_match_8(void *code, const uint8_t *subject, size_t length, size_t offset,
                    uint32_t options, void *match_data, void *context)
 {
-#ifdef RECR_TEST_CFG
+#if defined(RECR_TEST_CFG) || (defined(__powerpc64__) && _CALL_ELF == 1)
     __typeof__(pcre2_match_8) *volatile original = pcre2_match_8;
     int result = original(code, subject, length, offset, options, match_data, context);
 #else

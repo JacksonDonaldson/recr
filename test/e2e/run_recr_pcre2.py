@@ -25,6 +25,7 @@ from run_e2e import (
 )
 from arm_pcre2 import PROFILES, arm_compiler, join_thumb_aliases
 import cache
+import elfv1_musl
 from binary.binary import Binary
 from binary.pe import GUARD_CF, GUARD_FUNCTION_TABLE, LOAD_CONFIG, GuardCF, PE
 from binary.permissions import format_permissions
@@ -36,11 +37,13 @@ PE_CFG = "pe-x86_64-cfg"
 PE_DLLS = ("pe-x86_64-dll", PE_CFG)
 PE_ARCHES = ("pe-x86_64", "pe-x86_64-aslr", *PE_DLLS)
 ELF_ARCHES = ("x86_64", "x86", "riscv32", "riscv64", *PROFILES, "aarch64")
-ARCHES = (*ELF_ARCHES, *mips_toolchain.TARGETS, *powerpc_toolchain.TARGETS, *PE_ARCHES)
+ARCHES = (*ELF_ARCHES, *mips_toolchain.TARGETS, *powerpc_toolchain.RECR_PCRE2_TARGETS, *PE_ARCHES)
 RV32_FLAGS = ("-march=rv32imafdc", "-mabi=ilp32d")
 QEMU_RUNNERS = {
     **{arch: (f"{arch.upper()}_QEMU", f"qemu-{cpu}") for arch, cpu in mips_toolchain.TARGETS.items()},
     "ppc32": ("PPC32_QEMU", "qemu-ppc"),
+    powerpc_toolchain.ELFV1: ("PPC64_ELFV1_QEMU", "qemu-ppc64"),
+    powerpc_toolchain.ELFV1_LE: ("PPC64LE_ELFV1_QEMU", "qemu-ppc64le"),
     "ppc64": ("PPC64_QEMU", "qemu-ppc64"),
     "ppc64le": ("PPC64LE_QEMU", "qemu-ppc64le"),
     "x86": ("X86_QEMU", "qemu-i386"),
@@ -53,6 +56,8 @@ SYMBOL_LANGUAGES = {
     "riscv32": "RISCV:LE:32:default:gcc",
     "aarch64": "AARCH64:LE:64:v8A:default",
     "ppc32": "PowerPC:BE:32:default:default",
+    powerpc_toolchain.ELFV1: "PowerPC:BE:64:default:default",
+    powerpc_toolchain.ELFV1_LE: "PowerPC:LE:64:default:default",
     "ppc64": "PowerPC:BE:64:default:default",
     "ppc64le": "PowerPC:LE:64:default:default",
     **{arch: f"MIPS:{'LE' if arch.endswith('le') else 'BE'}:{arch[4:6]}:default:gcc"
@@ -103,6 +108,8 @@ def _case_lines(patched: bool | None) -> bytes:
 
 def _runner(arch: str) -> str:
     variable, name = QEMU_RUNNERS[arch]
+    if arch in powerpc_toolchain.ELFV1_TARGETS and not os.environ.get(variable):
+        return _runner(arch.removesuffix("_elfv1"))
     command = os.environ.get(variable) or shutil.which(name + "-static") or shutil.which(name)
     if not command:
         _fail(f"set {variable} to a {name} executable")
@@ -125,7 +132,7 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
     rv64 = arch == "riscv64"
     aarch64 = arch == "aarch64"
     mips = arch in mips_toolchain.TARGETS
-    powerpc = arch in powerpc_toolchain.TARGETS
+    powerpc = arch in powerpc_toolchain.RECR_PCRE2_TARGETS
     pe = arch in PE_ARCHES
     if pe:
         compiler = shlex.split(os.environ.get("MINGW64_CC", "x86_64-w64-mingw32-gcc"))
@@ -157,6 +164,10 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
     # Hook entry validation requires every local branch to have a known target.
     flags = ("-O0", "-g", "-fno-inline", "-fno-pie", "-fno-pic", "-fno-jump-tables")
     build_flags = (*flags, *target_flags)
+    runtime = None
+    if arch == powerpc_toolchain.ELFV1_LE:
+        runtime = elfv1_musl.build(layout, compiler, target_flags)
+        build_flags += ("-nostdinc", "-isystem", str(runtime / "include"))
     if rv32:
         # Zig's debug instrumentation adds a final non-returning call to some
         # functions and pushes the matchers outside a single JAL's reach.
@@ -239,12 +250,14 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
             link += ["-Wl,--image-base=0x1000000"]
     elif rv64:
         link += ["-Wl,--no-relax"]
+    if runtime:
+        link += ["-nostdlib", str(runtime / "crt1.o")]
     _run([
         *cmake_compiler, *build_flags, *link, "-DHAVE_CONFIG_H", *(["-DPCRE2_STATIC"] if pe else []),
         "-I", str(build / "interface"), "-I", str(build / "src"),
         str(layout.source / "src/pcre2test.c"), str(spare),
         str(build / "libpcre2-posix.a"), str(build / "libpcre2-8.a"),
-        "-o", str(output),
+        *([str(runtime / "libc.a")] if runtime else []), "-o", str(output),
     ], cwd=layout.root, log_name="link.log", logs=layout.logs)
     if arch == PE_CFG:
         _enable_cfg(output, compiler)
@@ -295,11 +308,20 @@ def _pe_symbols(binary: Path, compiler: list[str]) -> dict[str, tuple[int, int]]
 def _symbols(binary: Path) -> dict[str, tuple[int, int]]:
     with binary.open("rb") as stream:
         elf = ELFFile(stream)
-        return {
-            symbol.name: (symbol["st_value"], symbol["st_size"])
-            for symbol in elf.get_section_by_name(".symtab").iter_symbols()
-            if symbol.name and symbol["st_shndx"] != "SHN_UNDEF"
-        }
+        opd = elf.get_section_index(".opd")
+        descriptors = elf.get_section(opd) if opd is not None else None
+        data = descriptors.data() if descriptors else b""
+        symbols = {}
+        for symbol in elf.get_section_by_name(".symtab").iter_symbols():
+            if not symbol.name or symbol["st_shndx"] == "SHN_UNDEF":
+                continue
+            start = symbol["st_value"]
+            if descriptors and symbol["st_shndx"] == opd and symbol["st_info"]["type"] == "STT_FUNC":
+                # Ghidra exports code addresses. GNU ELFv1 symbols name the descriptor.
+                offset = start - descriptors["sh_addr"]
+                start, = unpack_from("<Q" if elf.little_endian else ">Q", data, offset)
+            symbols[symbol.name] = start, symbol["st_size"]
+        return symbols
 
 
 def _typed_export(layout: Layout, binary: Path, arch: str, compiler: list[str],
@@ -501,17 +523,24 @@ def _check_output(binary: Path, arch: str, *, patched: bool) -> None:
 
 
 def _check_powerpc_hooks(binary: Path, output: Path) -> None:
-    """Local calls can skip the global entry, so check its TOC setup separately."""
+    """Verify the code patch separately from the ABI-specific entry metadata."""
     original, patched = Binary(binary), Binary(output)
     with binary.open("rb") as stream:
         elf = ELFFile(stream)
         order = "little" if elf.little_endian else "big"
         symbols = elf.get_section_by_name(".symtab")
+        opd = elf.get_section_by_name(".opd")
+        if opd and patched.read(opd["sh_addr"], opd["sh_size"]) != opd.data():
+            _fail(f"{output} changed the ELFv1 descriptors")
         for name in HOOKS:
             symbol, = symbols.get_symbol_by_name(name)
             start = symbol["st_value"]
             local = 0
-            if elf.elfclass == 64:
+            if opd:
+                if symbol["st_shndx"] != elf.get_section_index(".opd"):
+                    _fail(f"{binary} lacks the ELFv1 descriptor for {name}")
+                start = int.from_bytes(original.read(start, 8), order)
+            elif elf.elfclass == 64:
                 if symbol["st_other"]["local"] != 3:
                     _fail(f"{binary} lacks the expected +8 ELFv2 local entry for {name}")
                 local = 8
@@ -632,7 +661,7 @@ def _check(layout: Layout, arch: str, *, backend: str | None) -> None:
     binary, compiler, flags = _build(layout, arch)
     if arch in PROFILES:
         PROFILES[arch].verify(binary)
-    if arch in powerpc_toolchain.TARGETS:
+    if arch in powerpc_toolchain.RECR_PCRE2_TARGETS:
         with binary.open("rb") as stream:
             powerpc_toolchain.verify_abi(ELFFile(stream), arch)
     _check_output(binary, arch, patched=False)
@@ -683,7 +712,7 @@ def _check(layout: Layout, arch: str, *, backend: str | None) -> None:
     _replay(binary, output, patch, receipt, bits)
     if arch == "x86_64":
         _check_interval_patch(binary, output)
-    if arch in powerpc_toolchain.TARGETS:
+    if arch in powerpc_toolchain.RECR_PCRE2_TARGETS:
         _check_powerpc_hooks(binary, output)
     if arch in PE_ARCHES:
         original, hooked = PE(binary), PE(output)

@@ -15,12 +15,15 @@ from recompiler.target import powerpc_target
 
 TARGETS = {"ppc32": "powerpc", "ppc64": "powerpc64", "ppc64le": "powerpc64le"}
 ELFV1 = "ppc64_elfv1"
+ELFV1_LE = "ppc64le_elfv1"
+ELFV1_TARGETS = (ELFV1, ELFV1_LE)
 PCRE2_TARGETS = (*TARGETS, ELFV1)
+RECR_PCRE2_TARGETS = (*PCRE2_TARGETS, ELFV1_LE)
 
 
 def verify_abi(elf: ELFFile, name: str) -> None:
     target = powerpc_target(elf, compaction=True)
-    actual = ELFV1 if elf.get_section_by_name(".opd") is not None else target.isa
+    actual = target.isa + ("_elfv1" if elf.get_section_by_name(".opd") is not None else "")
     if actual != name:
         raise ValueError(f"expected PowerPC target {name}, got {actual}")
 
@@ -28,6 +31,8 @@ def verify_abi(elf: ELFFile, name: str) -> None:
 def compiler(isa: str) -> list[str]:
     if command := os.environ.get(isa.upper() + "_CC"):
         return shlex.split(command)
+    if isa == ELFV1_LE:
+        return compiler(ELFV1)
     if isa == ELFV1:
         return ["powerpc64-linux-gnu-gcc"]
     abi = "musleabihf" if isa == "ppc32" else "musl"
@@ -49,8 +54,8 @@ def assemble(directory: Path, isa: str, source: str) -> bytes:
 
 
 def emulator(isa: str) -> str:
-    if isa == ELFV1:
-        return os.environ.get("PPC64_ELFV1_QEMU") or emulator("ppc64")
+    if isa in ELFV1_TARGETS:
+        return os.environ.get(isa.upper() + "_QEMU") or emulator(isa.removesuffix("_elfv1"))
     cpu = "ppc" if isa == "ppc32" else isa
     return os.environ.get(isa.upper() + "_QEMU") or shutil.which(f"qemu-{cpu}-static") or f"qemu-{cpu}"
 

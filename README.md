@@ -664,9 +664,9 @@ Use `ppc32` for big-endian PowerPC, `ppc64` for big-endian PowerPC64,
 or `ppc64le` for little-endian PowerPC64. All three support raw images
 and static non-PIE ELF. Use `recr --vulkan` to accelerate scans and outline
 matching. PowerPC defaults to CPU scans and rejects `--cuda`.
-Recr supports System V PPC32 and ELFv2
-PPC64 hooks with callable originals. Codezip also handles big-endian ELFv1
-function descriptors. See the [PowerPC inventory and ABI limits](isa/powerpc/README.md).
+Recr supports callable originals on System V PPC32 and both byte orders
+of PPC64 ELFv2 and ELFv1. ELFv1 requires a shared TOC. See the
+[PowerPC inventory and ABI limits](isa/powerpc/README.md).
 Run `make -C test e2e-powerpc` to check all three targets under QEMU.
 
 ## Development

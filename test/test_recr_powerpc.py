@@ -25,7 +25,7 @@ from recompiler.raw import read_raw_input
 from recompiler.target import PPC_TARGETS
 from test.e2e.run_e2e import verify_retained_tail
 from test.isa.manual_cases import Image
-from test.powerpc_toolchain import TARGETS, assemble, build, compiler, emulator, run
+from test.powerpc_toolchain import ELFV1_LE, ELFV1_TARGETS, TARGETS, assemble, build, compiler, emulator, run
 from test.test_recr import _apply_patchstream
 
 
@@ -529,7 +529,9 @@ def test_context_dependent_entry_rejected(firmware, tmp_path, capsys):
     assert not (tmp_path / "out").exists()
 
 
-def test_elfv1_descriptors_preserve_code_and_reject_hooks(tmp_path, capsys):
+@pytest.mark.parametrize("arch", ELFV1_TARGETS)
+def test_elfv1_descriptors_preserve_code_and_reject_undescribed_hook(arch, tmp_path, capsys):
+    little = arch == ELFV1_LE
     asm, obj, elf = (tmp_path / name for name in ("descriptors.s", "descriptors.o", "descriptors"))
     asm.write_text("""
         .abiversion 1
@@ -550,24 +552,31 @@ def test_elfv1_descriptors_preserve_code_and_reject_hooks(tmp_path, capsys):
     spare: nop
         blr
     """)
-    subprocess.run(["powerpc64-linux-gnu-as", "-a64", "-o", obj, asm], check=True)
-    subprocess.run(["powerpc64-linux-gnu-ld", "-melf64ppc", "-o", elf, obj], check=True)
+    subprocess.run(["powerpc64-linux-gnu-as", "-a64", "-mlittle" if little else "-mbig", "-o", obj, asm], check=True)
+    subprocess.run(["powerpc64-linux-gnu-ld", "-melf64lppc" if little else "-melf64ppc", "-o", elf, obj], check=True)
     image = Binary(elf)
     records = {name: {"start_address": image.symbol_address(name), "length": size, "file_offset": -1}
                for name, size in [("entry", 16), ("retained", 4), ("spare", 8)]}
     manifest, output, receipt = (tmp_path / name for name in ("functions.yaml", "out", "receipt.yaml"))
-    manifest.write_text(yaml.safe_dump({"isa": "ppc64", "functions": records}))
+    manifest.write_text(yaml.safe_dump({"isa": arch.removesuffix("_elfv1"), "functions": records}))
     assert codezip.main([str(elf), str(manifest), "-o", str(output), "-r", str(receipt)]) == 0
-    assert run("ppc64", elf) == run("ppc64", output) == 42
+    assert run(arch, elf) == run(arch, output) == 42
     freed, = yaml.safe_load(receipt.read_text())["freed"]
     assert (freed["address"], freed["length"]) == (image.symbol_address("spare"), 8)
     previous = (output.read_bytes(), receipt.read_bytes())
     hook = tmp_path / "hook.re.c"
-    hook.write_text("int @entry(void) { return 1; }")
+    hook.write_text("int @spare(void) { return 1; }")
     xml = tmp_path / "functions.xml"
-    xml.write_text('<PROGRAM><PROCESSOR LANGUAGE_PROVIDER="PowerPC:BE:64:default"/></PROGRAM>')
-    assert main([str(elf), str(xml), str(hook), "-o", str(output), "-r", str(receipt)]) == 1
-    assert "requires ELFv2" in capsys.readouterr().err
+    start = image.symbol_address("spare")
+    xml.write_text(f"""
+        <PROGRAM><PROCESSOR LANGUAGE_PROVIDER="PowerPC:{'LE' if little else 'BE'}:64:default"/>
+        <FUNCTIONS><FUNCTION NAME="spare" ENTRY_POINT="{start:x}">
+        <ADDRESS_RANGE START="{start:x}" END="{start + 7:x}"/>
+        <TYPEINFO_CMT>int spare(void)</TYPEINFO_CMT></FUNCTION></FUNCTIONS></PROGRAM>
+    """)
+    assert main([str(elf), str(xml), str(hook), "--cc", shlex.join(compiler(arch)),
+                 "-o", str(output), "-r", str(receipt)]) == 1
+    assert "lacks an ELFv1 function descriptor" in capsys.readouterr().err
     assert (output.read_bytes(), receipt.read_bytes()) == previous
 
 

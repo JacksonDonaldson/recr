@@ -16,7 +16,7 @@ from ir import Address, Instruction, InstructionType, JumpRange
 from isa.isa import ISA
 from isa.riscv.encoding import UPPER, relative_immediate
 from isa.x86_64 import X86ISA
-from recompiler import aarch64, arm, coff, mips, powerpc, riscv
+from recompiler import aarch64, arm, coff, mips, powerpc, powerpc_elfv1, riscv
 from recompiler.growth import Growth
 from recompiler.target import PPC_MACHINES, X86_64, LoadTimeRelocationError, Target
 
@@ -179,9 +179,9 @@ class Object:
             for entry in symtab.iter_symbols():
                 if target.machine == "EM_PPC64" and entry["st_shndx"] in sections and entry["st_info"]["type"] == "STT_FUNC":
                     local = entry["st_other"]["local"]
-                    if local == 3:
+                    if local == 3 and target.elfv2:
                         local_entries.setdefault(entry["st_shndx"], set()).add(entry["st_value"])
-                    elif local > 1:
+                    elif local > 1 or local and target.elfv1:
                         raise ValueError(f"unsupported PowerPC64 local entry for {entry.name!r}")
                 if target.machine == "EM_ARM" and entry["st_shndx"] in sections:
                     code = sections[entry["st_shndx"]]
@@ -229,7 +229,10 @@ class Object:
                     mips.implicit_addends(destination, target)
             for index, entries in local_entries.items():
                 powerpc.use_local_entries(sections[index], entries, target)
-        return cls(sections, symbols)
+        obj = cls(sections, symbols)
+        if target.elfv1:
+            powerpc_elfv1.resolve_entries(obj, target.elfv1)
+        return obj
 
     def imports(self) -> set[str]:
         return {

@@ -75,7 +75,7 @@ def _entry_start(image: Binary, function: Function, target: Target, lifter: Upli
     if target.machine == "EM_RISCV" and "zicfilp" in lifter.isa.extensions.names:
         if int.from_bytes(prefix[:4], "little") & 0xfff == 0x17:
             return entry + 4
-    if target.machine == "EM_PPC64":
+    if target.elfv2:
         local = image.ppc64_local_entries.get(entry, 0) if isinstance(image, ELF) else 0
         if powerpc.toc_prologue(prefix, target.byteorder) and local in (0, 8):
             return entry + 8

@@ -56,7 +56,8 @@ from parsers.base import SplitFunction
 from parsers.ghidra_db import read_program
 from parsers.ghidra_project import locate_database, project_directory
 from parsers.yaml import EXTENSIONS as YAML_EXTENSIONS
-from recompiler import assembly_patches as assembly, compaction_cache, patch_sites, patch_x86, pe as pe_link, powerpc
+from recompiler import assembly_patches as assembly, compaction_cache, patch_sites, patch_x86, pe as pe_link
+from recompiler import powerpc, powerpc_elfv1
 from recompiler.arm_target import A_PROFILE, ArmMapping, application_mapping, context_mapping
 from recompiler.c_source import HOOK_PREFIX, HookScan, scan_hooks, template_prototypes
 from recompiler.compiler import CompilerError, assemble_unit, compile_unit, discover_unit, import_header, link_extension
@@ -389,7 +390,9 @@ def _hook(
         if int.from_bytes(first, "little") & 0xfff == 0x17:
             pad = first
     start = entry + len(pad)
-    if target.machine == "EM_PPC64":
+    if target.elfv1 and entry not in target.elfv1.by_entry:
+        raise HookError("entry-control-flow", f"{label} lacks an ELFv1 function descriptor")
+    if target.elfv2:
         # Global callers establish r2 from r12. Local callers already have
         # r2 and bypass those instructions. Both enter the same hook here.
         local = binary.ppc64_local_entries.get(entry, 0) if isinstance(binary, ELF) else 0
@@ -1481,7 +1484,7 @@ def _inspect(args: argparse.Namespace, raw: RawInput | None, diagnostics: Diagno
                 row.hook_entry = f"{name}={row.address:#x}"
             split = splits.get(id(function))
             prototype_entry = function
-            if target.machine == "EM_PPC64" and split is None:
+            if target.elfv2 and split is None:
                 function = powerpc.hook_body(image, function, parsed.functions, target.byteorder)
             row.target = function.start_address
             row.ranges = split.hook_ranges if split else ((row.target, row.target + function.length),)
@@ -1682,7 +1685,7 @@ def _build(
             # Ghidra's aliases refer to the global entry even when the
             # PowerPC64 hook must be installed at a separate local entry.
             exported_entries[name] = function
-            if target.machine == "EM_PPC64" and id(function) not in split_functions:
+            if target.elfv2 and id(function) not in split_functions:
                 function = powerpc.hook_body(image, function, parsed.functions, target.byteorder)
         except ValueError as exc:
             hook_errors[name] = str(exc)
@@ -1766,8 +1769,6 @@ def _build(
         extension = Object.read(compiled, target)
     except (ELFError, OSError, ValueError) as exc:
         raise ValueError(f"cannot load compiled extension for {', '.join(map(str, args.sources))}. {exc}") from exc
-    if plan is not None:
-        plan.compiled(extension, target)
     errors = []
     for name in names:
         hook = extension.symbols.get(HOOK_PREFIX + name)
@@ -1811,7 +1812,7 @@ def _build(
             for function in exports.functions.get(original_aliases.get(name, name), ()):
                 if function.start_address == address and isa.requires_t9(image, function):
                     errors.append(f"MIPS import {name!r} requires the original entry address in $t9")
-    if target.machine == "EM_PPC64":
+    if target.elfv2:
         for name, address in imports.items():
             if name in selected or name in original_aliases:
                 continue
@@ -1825,6 +1826,14 @@ def _build(
     # Imports of hooked functions resolve to trampolines placed after compaction.
     for hook_name in original_aliases.values():
         imports[hook_name] = selected[hook_name].start_address
+
+    def bind_descriptors(obj: Object) -> None:
+        if target.elfv1:
+            powerpc_elfv1.bind_imports(obj, target.elfv1, imports, set(exports.functions), set(selected), original_aliases)
+
+    bind_descriptors(extension)
+    if plan is not None:
+        plan.compiled(extension, target)
     fixed_imports = {
         name: address for name, address in imports.items() if name not in selected and name not in original_aliases
     }
@@ -2085,7 +2094,9 @@ def _build(
         # start. Retry from the unplaced object and the original free ranges.
         growth = Growth(image, compact=False)
         space = Space(free, growth)
-        image, extension, trampolines, placed, patches = layout(space, Object.read(compiled, target), imports)
+        extension = Object.read(compiled, target)
+        bind_descriptors(extension)
+        image, extension, trampolines, placed, patches = layout(space, extension, imports)
     if growth is not None:
         for section in growth.sections.values():
             diagnostics.warn(

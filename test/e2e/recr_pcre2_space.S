@@ -5,7 +5,7 @@
 #elif defined(__mips__)
 .set noreorder
 #elif defined(__powerpc64__)
-.abiversion 2
+.abiversion _CALL_ELF
 #endif
 
 .macro spare name, section, flags, count

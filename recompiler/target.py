@@ -16,6 +16,7 @@ from isa.powerpc import encoding as ppc
 from isa.riscv.encoding import JUMP
 from isa.riscv.profile import extensions
 from recompiler.arm_target import ARM_ISAS, ArmABI, elf_arm_abi, matches_arm_object, raw_arm_abi
+from recompiler.powerpc_elfv1 import Descriptors, read_descriptors
 
 
 PPC_MACHINES = ("EM_PPC", "EM_PPC64")
@@ -39,6 +40,11 @@ class Target:
     guard_cf: bool = False
     arm: ArmABI = ArmABI()
     arm_mixed: bool = False
+    elfv1: Descriptors | None = None
+
+    @property
+    def elfv2(self) -> bool:
+        return self.machine == "EM_PPC64" and self.elfv1 is None
 
     @property
     def thumb(self) -> bool:
@@ -96,6 +102,9 @@ class Target:
             return (f"-march={self.march}", f"-mabi={self.bits}", "-mno-abicalls", "-G0", "-ffreestanding")
         if self.machine == "EM_PPC":
             return ("-m32", "-ffreestanding")
+        if self.elfv1:
+            endian = "-mlittle-endian" if self.byteorder == "little" else "-mbig-endian"
+            return ("-m64", endian, "-mabi=elfv1", "-mtraceback=no", "-ffreestanding")
         if self.machine == "EM_PPC64":
             return ("-m64", "-mabi=elfv2", "-ffreestanding")
         float_abi = ("", "f", "d")[(self.flags & 6) >> 1]
@@ -114,7 +123,11 @@ class Target:
             return False
         if self.machine == "EM_MIPS":
             return _mips_abi(elf) and elf.header.e_flags >> 28 <= self.flags >> 28
-        if self.machine in PPC_MACHINES:
+        if self.elfv1:
+            return elf.header.e_flags in (0, 1)
+        if self.elfv2:
+            return elf.header.e_flags == self.flags and elf.get_section_by_name(".opd") is None
+        if self.machine == "EM_PPC":
             return elf.header.e_flags == self.flags
         if self.machine in X86_MACHINES:
             return True
@@ -243,11 +256,12 @@ def powerpc_target(elf: ELFFile, *, compaction: bool = False) -> Target:
         return PPC32
     if machine == "EM_PPC64" and elf.elfclass == 64:
         descriptors = elf.get_section_by_name(".opd") is not None
+        target = PPC64LE if elf.little_endian else PPC64
         if flags == 2 and not descriptors:
-            return PPC64LE if elf.little_endian else PPC64
-        if compaction and not elf.little_endian and flags in (0, 1) and descriptors:
-            return PPC64
-        raise ValueError(f"PowerPC64 requires ELFv2 (flags 0x2) without function descriptors. Received flags {flags:#x}")
+            return target
+        if flags in (0, 1) and descriptors:
+            return target if compaction else replace(target, flags=1, elfv1=read_descriptors(elf))
+        raise ValueError(f"PowerPC64 requires ELFv2 without .opd or ELFv1 with .opd. Received flags {flags:#x}")
     raise ValueError(f"unsupported PowerPC ELF class, byte order or ABI flags ({flags:#x})")
 
 

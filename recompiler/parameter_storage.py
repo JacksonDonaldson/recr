@@ -103,10 +103,10 @@ def _locations(
         if windows:
             gp = fp = i
         elif target.machine == "EM_PPC64":
-            # ELFv2 assigns a doubleword slot even when the argument is
+            # PPC64 assigns a doubleword slot even when the argument is
             # passed in a floating-point register beyond the eight GPRs.
             gp = i
-            stack = 32 + i * word
+            stack = (48 if target.elfv1 else 32) + i * word
         if is_float and fp < len(floating):
             yield floating[fp]
             fp += 1

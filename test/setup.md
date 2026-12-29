@@ -82,7 +82,7 @@ in the available shells. The Zsh and Fish checks require those shells on PATH.
 | Headless exports | [Ghidra 12.2](https://github.com/NationalSecurityAgency/ghidra/releases/tag/Ghidra_12.2_build) and a full JDK 25, including `javac`. |
 | RV32 and RV64 | RISC-V GNU binutils (`binutils-riscv64-linux-gnu`) for both XLENs, cross GCC, an RV64 glibc sysroot with development files and loader, and Zig for the static RV32 musl workload. |
 | Cortex-M and ARMv7-A | `arm-none-eabi` GCC, assembler, linker, objdump and newlib with `nosys.specs`. The [PCRE2 firmware workloads](e2e/README.md#arm-pcre2-firmware) use Unicorn 2 and require ARM-state and Thumb multilibs. |
-| AArch64, MIPS and PowerPC | Zig with cross-target support. Set `MIPS_AS=mips64-linux-gnu-as` for the full MIPS manual assembler cross-check. The Power ISA inventory uses `powerpc64-linux-gnu-as` with Power10 support. The PPC64 dispatch test needs QEMU with `-cpu power10`. ELFv1 also uses `powerpc64-linux-gnu-ld`. The ELFv1 PCRE2 workload needs a cross GCC with static glibc. |
+| AArch64, MIPS and PowerPC | Zig with cross-target support. Set `MIPS_AS=mips64-linux-gnu-as` for the full MIPS manual assembler cross-check. The Power ISA inventory uses `powerpc64-linux-gnu-as` with Power10 support. The PPC64 dispatch test needs QEMU with `-cpu power10`. ELFv1 also uses `powerpc64-linux-gnu-ld`. The ELFv1 hook tests use cross GCC. Big-endian ELFv1 PCRE2 needs static glibc. The little-endian recr test builds its own static musl runtime. |
 | Cross-execution and outlining audit | QEMU user mode for i386, x86_64, arm, aarch64, riscv32, riscv64, mips, mipsel, mips64, mips64el, ppc, ppc64 and ppc64le. The runners accept either `qemu-<cpu>-static` or `qemu-<cpu>`. |
 | PCRE2 end-to-end tests and audits | Git, Autoconf, Automake, Libtool, Perl, pkg-config and CMake. The first build fetches the pinned upstream source. |
 | Windows PE end-to-end tests | MinGW-w64 GCC and binutils for x86-64, Wine with 64-bit support, and Windows-targeted Clang for Control Flow Guard. |
@@ -105,7 +105,9 @@ in the available shells. The Zsh and Fish checks require those shells on PATH.
 - For [PowerPC PCRE2](e2e/README.md#powerpc-pcre2), the installer uses
   `PPC64_ELFV1_CC` when set. By default it tries a static libc link with
   `powerpc64-linux-gnu-gcc`. If that fails, it installs the pinned Bootlin
-  powerpc64-power8 glibc SDK under `~/opt`. The freestanding ELFv1 audit
+  powerpc64-power8 glibc SDK under `~/opt`. The same GCC also builds
+  little-endian ELFv1 tests. Set `PPC64LE_ELFV1_CC` to use another GCC
+  for that byte order. The freestanding ELFv1 audit
   uses Zig to emit assembly and GNU binutils to assemble and link it.
 - The installer puts `zig` in `.venv/bin`. If the distribution NASM is too old,
   it builds NASM 3.02 there. NASM 2.16.01 emits an incorrect PTWRITE encoding.

@@ -295,8 +295,9 @@ def _target_options(target: Target) -> list[str]:
 
 def _compile_options(target: Target) -> list[str]:
     pe = target.pe_image_base is not None
+    # GCC -Os can emit calls to out-of-line ELFv1 register restore helpers.
     return [
-        *_target_options(target), "-std=gnu17", "-Os",
+        *_target_options(target), "-std=gnu17", "-O2" if target.elfv1 else "-Os",
         "-fno-builtin", "-fno-stack-protector",
         *(("-fasynchronous-unwind-tables",) if pe else ("-fno-asynchronous-unwind-tables", "-fno-unwind-tables")),
         "-fno-jump-tables", "-ffunction-sections",

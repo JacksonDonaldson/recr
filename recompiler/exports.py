@@ -111,6 +111,8 @@ class Exports:
                 descriptions.append(kind)
             else:
                 descriptions.append(f"{kind} from {source:#x}{self.source_owner(source)}")
+        if self.target.elfv1 and target in self.target.elfv1.by_entry:
+            descriptions.append(f"ELFv1 descriptor at {self.target.elfv1.by_entry[target]:#x}")
         if loader:
             descriptions.append("loader reference")
         if target in self._split_entries:
@@ -481,10 +483,14 @@ def read_exports(
                 segments.append(Segment(start, segment["p_filesz"], segment["p_memsz"], segment["p_flags"]))
     if split_functions and image is None:
         image = Binary(binary)
-    return read_ghidra_exports(
+    exports = read_ghidra_exports(
         xml, functions, segments, target, imports=imports, bias=bias, image=image,
         split_functions=split_functions, plt_hooks=plt_hooks, saved=saved, rejected_entries=rejected_entries,
     )
+    if target.elfv1:
+        # A descriptor is a confirmed entry even if Ghidra omitted the function.
+        exports.references.update(target.elfv1.by_entry)
+    return exports
 
 
 def read_ghidra_exports(

@@ -12,10 +12,10 @@ and ABI limits apply. In particular, SPE-specific opcodes are unsupported.
 
 Use aligned, contiguous code ranges. Exclude inline data, alignment gaps
 and PPC64 traceback tables from function extents. Both tools accept raw
-images and static, non-PIE executables. Codezip also accepts big-endian
-ELFv1 executables with an `.opd` section. Export the instruction addresses
-of those functions. The descriptor words supply references to their code.
-Recr requires PPC32 System V or PPC64 ELFv2. PowerPC scans default to the CPU.
+images and static, non-PIE executables. PPC64 ELFv1 in either byte order requires
+an `.opd` section and ELF flags 0 or 1. Export function instruction
+addresses. Descriptor words supply references to their code. Raw images
+use PPC32 System V or PPC64 ELFv2. PowerPC scans default to the CPU.
 
 Use `recr --vulkan` for [Vulkan acceleration](../../gpu/vulkan/README.md).
 The device scans pointers in target byte order, classifies aligned words
@@ -174,14 +174,41 @@ separately, recr uses the declaration from `name` and patches `.name`.
 
 Supported fixups are ADDR16, ADDR32, REL14, REL24 and REL32, plus
 ADDR16_LO/HI/HA on PPC32 and ADDR64/REL64 on PPC64. PPC64 extension
-code must be independent of a new TOC. Recr recognizes the paired
+code must work with the existing TOC. On ELFv2, recr recognizes paired
 REL16_HA/LO fixups for the standard eight-byte global entry and preserves
-the image's r2. Other TOC fixups and direct calls to imports requiring
+the image's r2. Other ELFv2 TOC fixups and direct calls to imports requiring
 global entry setup are rejected.
+
+### ELFv1 extensions
+
+Use a PPC64 GCC with ELFv1 support, for example `--cc powerpc64-linux-gnu-gcc`.
+Recr selects `-mbig-endian` or `-mlittle-endian` from the executable,
+passes `-mabi=elfv1 -mtraceback=no` and defaults to `-O2` to avoid
+out-of-line register restore helpers. For each hook and function import, the input
+must contain one [ELFv1 descriptor](https://refspecs.linuxfoundation.org/ELF/ppc64/PPC-elf64abi.pdf#page=24)
+for the exported code address. Recr requires aligned 24-byte records
+with a single shared TOC base and zero environment words. Overlapping
+descriptors, multiple TOCs and static chains are unsupported. Data imports
+must point into allocated non-executable sections because GCC can emit
+the same relocation for a data pointer and a function pointer.
+
+Recr patches the first instruction and leaves the input descriptors intact.
+A second descriptor pointing inside the displaced instructions or the body
+of a full replacement prevents reclaiming those bytes, even if the export
+omits that entry.
+
+Direct branches target code. A pointer to an unhooked import uses its existing
+descriptor. Taking the address of an original creates a descriptor for its
+trampoline. The extension's own `.opd` entries use ADDR64 for code and TOC
+for the existing r2 value. TOC16_HA, TOC16_LO and TOC16_LO_DS resolve
+relative to that same base. The extension's TOC slots and data must be
+reachable with those instructions.
+
+## End-to-end checks
 
 Run `make -C test e2e-powerpc-pcre2` for [PCRE2 on all four ELF targets](../../test/e2e/README.md#powerpc-pcre2).
 Run `make -C test e2e-recr-powerpc-pcre2` to hook both matchers and verify
-patch replay on PPC32 and both PPC64 ELFv2 targets.
+patch replay on all four targets plus little-endian PPC64 ELFv1.
 Use `make -C test e2e-powerpc` for the graph workload and
 `make -C test e2e-recr-powerpc` to include a Ghidra hook. Compiler and emulator
 overrides are listed in the [test guide](../../test/e2e/README.md).

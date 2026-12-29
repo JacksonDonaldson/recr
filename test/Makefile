@@ -82,8 +82,8 @@ e2e-aarch64:
 
 MIPS_ARCHES := mips32 mips32le mips64 mips64le
 MIPS_PCRE2 := $(addprefix e2e-,$(MIPS_ARCHES))
-POWERPC_ARCHES := ppc32 ppc64 ppc64le
-POWERPC_PCRE2 := $(addprefix e2e-,$(POWERPC_ARCHES)) e2e-ppc64-elfv1
+POWERPC_ARCHES := ppc32 ppc64 ppc64le ppc64_elfv1
+POWERPC_PCRE2 := $(addprefix e2e-,$(subst _,-,$(POWERPC_ARCHES)))
 .PHONY: e2e-mips e2e-recr-mips e2e-mips-pcre2 e2e-recr-mips-pcre2 $(MIPS_PCRE2) e2e-powerpc-pcre2 $(POWERPC_PCRE2)
 .PHONY: e2e-recr-powerpc-pcre2
 
@@ -98,7 +98,7 @@ e2e-recr-mips-pcre2:
 	$(PYTHON) $(CURDIR)/e2e/run_recr_pcre2.py $(foreach arch,$(MIPS_ARCHES),--arch $(arch)) $(GPU_FLAGS)
 
 e2e-recr-powerpc-pcre2:
-	$(PYTHON) $(CURDIR)/e2e/run_recr_pcre2.py $(foreach arch,$(POWERPC_ARCHES),--arch $(arch)) $(GPU_FLAGS)
+	$(PYTHON) $(CURDIR)/e2e/run_recr_pcre2.py $(foreach arch,$(POWERPC_ARCHES) ppc64le_elfv1,--arch $(arch)) $(GPU_FLAGS)
 
 e2e-mips e2e-recr-mips:
 	$(PYTHON) $(CURDIR)/e2e/run_powerpc.py --mips $(if $(filter e2e-recr-mips,$@),--recr) $(GPU_FLAGS) $(COMPACTNESS_FLAGS)

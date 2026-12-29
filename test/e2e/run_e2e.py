@@ -159,10 +159,11 @@ def mips_flags(arch: str) -> tuple[str, ...]:
 def powerpc_flags(arch: str, compiler: list[str]) -> tuple[str, ...]:
     if arch == "ppc32":
         return ()
-    if arch == powerpc_toolchain.ELFV1:
+    if arch in powerpc_toolchain.ELFV1_TARGETS:
         # ELFv1 descriptors reference even unused functions. Leave PCRE2
         # code available for outlining without changing libc's unwind data.
-        return ("-mabi=elfv1", "-mcpu=powerpc64", "-mtraceback=no",
+        extra = ("-mlittle-endian", "-mlong-double-64") if arch == powerpc_toolchain.ELFV1_LE else ()
+        return (*extra, "-mabi=elfv1", "-mcpu=powerpc64", "-mtraceback=no",
                 "-fno-unwind-tables", "-fno-asynchronous-unwind-tables")
     # GCC includes nonzero traceback records in the function extents.
     return ("-mabi=elfv2",) if any("musl" in arg for arg in compiler) else ("-mabi=elfv2", "-mtraceback=no")

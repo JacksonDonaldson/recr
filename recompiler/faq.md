@@ -805,8 +805,10 @@ restrictions.
   Both jumps and calls must reach within the 256 MiB region of PC + 4.
   For example, use `--cc "zig cc -target mipsel-linux-musl"` for mips32le.
 - **PowerPC** uses static non-PIE ELF or raw images. Use ppc32 for
-  big-endian System V, ppc64 or ppc64le for ELFv2 hooks. Recr needs
-  four-byte branches and cannot create a new TOC.
+  big-endian System V and ppc64 or ppc64le for 64-bit hooks. In either
+  byte order an .opd table with ELF flags 0 or 1 selects ELFv1. Supply code addresses
+  for hooks and function imports. Recr needs four-byte branches and a
+  single existing TOC for ELFv1. Raw PPC64 images use ELFv2.
 
 On 32-bit ARM, AArch64, MIPS and PowerPC, budget one contiguous range per
 extension section. An ISA override cannot change the input binary's ABI.

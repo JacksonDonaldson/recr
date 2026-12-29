@@ -1,4 +1,4 @@
-"""PowerPC System V and ELFv2 static extension fixups."""
+"""PowerPC System V, ELFv1 and ELFv2 static extension fixups."""
 
 from __future__ import annotations
 
@@ -16,15 +16,19 @@ if TYPE_CHECKING:
 
 
 _ADDR32, _ADDR16, _LO, _HI, _HA = 1, 3, 4, 5, 6
-REL24, _REL14, _REL32, _ADDR64, _REL64 = 10, 11, 26, 38, 44
+REL24, _REL14, _REL32, ADDR64, _REL64 = 10, 11, 26, 38, 44
+BRANCHES = (REL24, _REL14)
+_TOC16_LO, _TOC16_HA, _TOC16_LO_DS = 48, 50, 64
+_TOC_FIELDS = (_TOC16_LO, _TOC16_HA, _TOC16_LO_DS)
 _REL16_LO, _REL16_HA = 250, 252
-_FIELDS = {_ADDR32: 4, _ADDR16: 2, _REL32: 4, _ADDR64: 8, _REL64: 8}
+_FIELDS = {_ADDR32: 4, _ADDR16: 2, _REL32: 4, ADDR64: 8, _REL64: 8}
 
 
 def relocation_name(kind: int, bits: int) -> str:
     suffix = {
         _ADDR32: "ADDR32", _ADDR16: "ADDR16", _LO: "ADDR16_LO", _HI: "ADDR16_HI", _HA: "ADDR16_HA",
-        REL24: "REL24", _REL14: "REL14", _REL32: "REL32", _ADDR64: "ADDR64", _REL64: "REL64",
+        REL24: "REL24", _REL14: "REL14", _REL32: "REL32", ADDR64: "ADDR64", _REL64: "REL64",
+        _TOC16_LO: "TOC16_LO", _TOC16_HA: "TOC16_HA", _TOC16_LO_DS: "TOC16_LO_DS",
         _REL16_LO: "REL16_LO", _REL16_HA: "REL16_HA",
     }.get(kind)
     if suffix is None:
@@ -64,16 +68,20 @@ def use_local_entries(section: Section, entries: set[int], target: Target) -> No
 
 def validate_relocation(section: Section, relocation: Relocation, target: Target) -> tuple[int | None, bool]:
     kind, offset = relocation.kind, relocation.offset
-    width = _FIELDS.get(kind, 4 if kind in (REL24, _REL14) else 2)
+    width = _FIELDS.get(kind, 4 if kind in BRANCHES else 2)
     if not 0 <= offset <= len(section.data) - width:
         raise ValueError(f"{width}-byte relocation extends outside the section")
     if kind in _FIELDS and width <= target.bits // 8:
         return (None if kind in (_REL32, _REL64) else width), False
-    if kind in (REL24, _REL14):
+    if kind in BRANCHES:
         word = int.from_bytes(section.data[offset:offset + 4], target.byteorder)
         if (not section.flags & 4 or offset % 4 or word & 2
                 or word >> 26 != (18 if kind == REL24 else 16)):
             raise ValueError(f"expected an aligned relative PowerPC branch, got {word:#010x}")
+    elif target.elfv1 and kind in _TOC_FIELDS:
+        start = offset - (2 if target.byteorder == "big" else 0)
+        if not section.flags & 4 or start % 4 or start + 4 > len(section.data):
+            raise ValueError("expected a PowerPC64 TOC instruction field")
     elif kind not in (_LO, _HI, _HA) or target.bits != 32:
         raise ValueError(f"unsupported PowerPC relocation {kind}")
     return None, False
@@ -89,12 +97,23 @@ def apply(section: Section, relocation: Relocation, resolve: Callable[[Symbol, i
     signed = kind in (_REL32, _REL64)
     if signed:
         value -= address
-    elif kind in (REL24, _REL14):
+    elif kind in BRANCHES:
         word = int.from_bytes(section.data[offset:offset + 4], target.byteorder)
         value = encoding.encode(word, address, value, target.bits)
+    elif target.elfv1 and kind in _TOC_FIELDS:
+        value -= target.elfv1.toc
+        high = (value + 0x8000) >> 16
+        if not -(1 << 15) <= high < 1 << 15:
+            raise ValueError(f"PowerPC64 TOC displacement {value:#x} out of range")
+        if kind == _TOC16_LO_DS:
+            if value % 4:
+                raise ValueError("unaligned PowerPC64 TOC DS displacement")
+            # The low two bits select the DS-form opcode.
+            value |= int.from_bytes(section.data[offset:offset + 2], target.byteorder) & 3
+        value = (high if kind == _TOC16_HA else value) & 0xFFFF
     elif kind in (_LO, _HI, _HA):
         if kind != _LO:
             value = (value + (0x8000 if kind == _HA else 0)) >> 16
         value &= 0xFFFF
-    width = _FIELDS.get(kind, 4 if kind in (REL24, _REL14) else 2)
+    width = _FIELDS.get(kind, 4 if kind in BRANCHES else 2)
     section.write_word(address, value, width, signed=signed, byteorder=target.byteorder)
