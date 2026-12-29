@@ -373,13 +373,16 @@ def test_sandbox(task: str, agent: str, model: str, tmp_path: Path, monkeypatch:
     assert wheel.name.startswith(f"recr-{record['recr_version']}-")
     assert record["recr_sha256"] == hashlib.sha256(wheel.read_bytes()).hexdigest()
     with ZipFile(wheel) as package:
-        assert package.read("recr.py") == (run.ROOT.parent / "recr.py").read_bytes()
+        for name in ("recr.py", "recompiler/faq.md", "recompiler/assembly_patches.md"):
+            assert package.read(name) == (run.ROOT.parent / name).read_bytes()
         assert not any(name.startswith(("usability_testing/", "test/")) for name in package.namelist())
     workspace = result / "workspace"
     assert not (result / "workspace.tar").exists()
     names = (workspace / "initial").read_text().splitlines()
     assert sorted(names) == sorted(["initial", *expected])
-    assert (workspace / "guide").read_bytes() == (run.ROOT.parent / "recompiler/faq.md").read_bytes()
+    guide = (workspace / "guide").read_bytes()
+    assert guide.startswith((run.ROOT.parent / "recompiler/faq.md").read_bytes())
+    assert b"\n## Direct assembly patches\n" in guide and b".option pic0" in guide
     assert (workspace / "build.sh").read_bytes() == b"hello\n"
     assert (workspace / "patched").read_bytes() == (result / "patched").read_bytes()
     activity = (result / "activity.log").read_text()
