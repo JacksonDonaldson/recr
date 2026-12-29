@@ -59,10 +59,14 @@ Point EAX at a separate zeroed word for each call. Call the second,
 third and first functions in that order and exit with the last result.
 An unused function of 127 NOPs and a RET at `0x410440` provides space.
 
-**Correction.** Treat potentially overlapping RAM accesses as conflicting
-in both scalar and [batched dependency checks](optimizers/outliner.py#L1482).
-Keep access widths available for stack analysis. Check the emitted order
-and program output for mixed-width loads and stores in both directions.
+**Fixed.** The [outliner](optimizers/outliner.py#L1215) now groups memory
+dependencies by address space in scalar and batched checks. Access widths
+remain available for stack analysis. When only some sites can share the
+full sequence, the remaining sites can still share a contiguous subset.
+The [x86 execution tests](test/optimizers/test_memory_order.py) check
+emitted order, return values and final memory for both load/store orders,
+overlapping stores and independent loads. The
+[GPU test](test/gpu/test_gpu_decode.py#L1124) checks the conflict masks.
 
 ### 2. Live stack slot
 

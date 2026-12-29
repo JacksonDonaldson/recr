@@ -199,6 +199,11 @@ once the backend implements the following behavior.
   call's effects on the reordered window and its control-flow paths in
   `can_outline_region`. Prove that any register or stack slot the call
   overwrites is dead where it is overwritten or that its value is preserved.
+- Give all RAM accesses in a backend the same memory space name. The
+  outliner assumes accesses in that space can overlap at any width. It
+  preserves their order whenever either access writes. Keep widths in the
+  IR for stack analysis and use distinct names for independent spaces
+  such as RISC-V RAM and CSRs.
 - For instructions that can move only in a shared ending, restrict
   `is_call_outlinable` and `can_reorder_across`. Opt in with `tail_context`.
   Check returns and non-linking jumps in `is_tail_return` and `is_tail_jump`.

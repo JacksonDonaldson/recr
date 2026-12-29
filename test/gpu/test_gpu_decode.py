@@ -1134,12 +1134,16 @@ def test_gpu_outline_conflicts_match_cpu(gpu_backend: str, monkeypatch: pytest.M
             depends_on=random.sample(states, offset % 3),
         ))
     items[3].modifies.extend(StateSpace(StateSpaceKind.REGISTER, f"clobber{i}", 8) for i in range(65))
+    # Store a dword, load a byte and a dword to different registers, then store a byte.
+    image = _ImageBinary(bytes.fromhex("c7002a000000 0fb610 8b18 c6002b"), 60)
+    items[60:] = [isa.disassemble(image, pc) for pc in (60, 66, 69, 71)]
     block = BasicBlock(Address.absolute(0), instructions=items)
     index = outliner._InstructionIndex(blocks=[block], positions={id(block): 0})
     match = outliner.BasicBlockMatch((block,), (), frozenset(), 0, 0)
     monkeypatch.setattr(outliner, "_GPU_MIN_WINDOW_INSTRUCTIONS", 1)
     conflicts = outliner._prepare_window_conflicts([match] * 64, isa, index)[0]
     assert len(conflicts) == 64
+    assert [mask >> 60 for mask in conflicts[60:]] == [0, 0b001, 0b001, 0b111]
     accepted = rejected = 0
     for first in range(len(items) - 1):
         for last in range(first + 1, len(items)):

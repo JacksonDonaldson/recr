@@ -1303,6 +1303,16 @@ def test_can_swap_instruction_rejects_dependencies() -> None:
     assert outliner.can_swap_instruction([independent], reader) is True
 
 
+def test_can_swap_instruction_distinguishes_memory_spaces() -> None:
+    reader = _instruction(depends_on=(StateSpace(StateSpaceKind.MEMORY, "ram", 4),))
+    group = [_instruction(modifies=(R10,)), reader]
+    unknown_width = _instruction(modifies=(StateSpace(StateSpaceKind.MEMORY, "ram", 0),))
+    csr = _instruction(modifies=(StateSpace(StateSpaceKind.MEMORY, "csreg", 1),))
+
+    assert not outliner.can_swap_instruction(group, unknown_width)
+    assert outliner.can_swap_instruction(group, csr)
+
+
 def test_can_swap_instruction_rejects_control_transfer() -> None:
     independent = _instruction(modifies=(R10,))
     branch = _instruction(

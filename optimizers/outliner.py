@@ -27,6 +27,7 @@ from ir import (
     InstructionType,
     Reference,
     StateSpace,
+    StateSpaceKind,
 )
 from isa.mips import MIPS32ISA
 from isa.riscv import RISCV32ISA, RISCV64ISA
@@ -1211,6 +1212,20 @@ def convert_basic_block_to_given_instruction_order_and_minimize_instruction_dist
     return _clone_block_with_instructions(basic_block, reordered), indices[0]
 
 
+def _dependency_keys(states: list[StateSpace]) -> Iterator[StateSpace | str]:
+    """Alias every access in a memory space, retaining widths in the IR."""
+    for state in states:
+        yield state.name if state.kind is StateSpaceKind.MEMORY else state
+
+
+def _conflicts(
+    instruction: Instruction, writes: set[StateSpace | str], reads: set[StateSpace | str],
+) -> bool:
+    if not writes.isdisjoint(_dependency_keys(instruction.depends_on)):
+        return True
+    return any(key in writes or key in reads for key in _dependency_keys(instruction.modifies))
+
+
 def _reorder_window(
     items: list[Instruction], indices: list[int], selected: list[Instruction], isa: ISA | None,
     *, conflicts: tuple[int, ...] | None = None,
@@ -1228,8 +1243,8 @@ def _reorder_window(
         ] + items[last + 1:]
     targets = set(indices)
     gaps: list[Instruction] = []
-    gap_writes: set[StateSpace] = set()
-    gap_reads: set[StateSpace] = set()
+    gap_writes: set[StateSpace | str] = set()
+    gap_reads: set[StateSpace | str] = set()
     # Every gap stays after the selected subsequence, so a later selected
     # instruction must be able to cross every gap seen up to that point.
     for index in range(first + 1, last + 1):
@@ -1237,17 +1252,15 @@ def _reorder_window(
         if index in targets:
             if gaps and (
                 not _can_reorder(instruction, isa)
-                or not gap_writes.isdisjoint(instruction.depends_on)
-                or not gap_writes.isdisjoint(instruction.modifies)
-                or not gap_reads.isdisjoint(instruction.modifies)
+                or _conflicts(instruction, gap_writes, gap_reads)
             ):
                 return None
         else:
             if not _can_reorder(instruction, isa):
                 return None
             gaps.append(instruction)
-            gap_writes.update(instruction.modifies)
-            gap_reads.update(instruction.depends_on)
+            gap_writes.update(_dependency_keys(instruction.modifies))
+            gap_reads.update(_dependency_keys(instruction.depends_on))
 
     return items[:first] + selected + gaps + items[last + 1:]
 
@@ -1268,18 +1281,9 @@ def can_swap_instruction(
     ):
         return False
 
-    group_modifies = _state_set(group_to_move, modifies=True)
-    group_depends = _state_set(group_to_move, modifies=False)
-    other_modifies = set(to_swap_with.modifies)
-    other_depends = set(to_swap_with.depends_on)
-
-    if group_modifies & other_depends:
-        return False
-    if other_modifies & group_depends:
-        return False
-    if group_modifies & other_modifies:
-        return False
-    return True
+    writes = set(_dependency_keys(to_swap_with.modifies))
+    reads = set(_dependency_keys(to_swap_with.depends_on))
+    return not any(_conflicts(instruction, writes, reads) for instruction in group_to_move)
 
 
 def _select_plans(
@@ -1389,9 +1393,10 @@ def _select_plans(
             failed.append(match)
             continue
         if len(plan.match.blocks) < len(match.blocks):
-            # Some source sites could not participate.  Let full matches
-            # claim their blocks first, then select the remainder.
+            # Sites blocked by a dependency can still share a contiguous
+            # subset. The fallback filters out all blocks claimed above it.
             deferred.append(plan)
+            failed.append(match)
             continue
         selected.append(plan)
         used.update(id(block) for block in plan.match.blocks)
@@ -1510,23 +1515,23 @@ def _prepare_window_conflicts(
         # The device rejects a crossing involving a barrier before looking at
         # state, so its ABI clobbers need no bit positions.
         state_ids = dict.fromkeys(
-            state for instruction, barrier in zip(instructions, barriers, strict=True) if not barrier
-            for states in (instruction.modifies, instruction.depends_on) for state in states
+            key for instruction, barrier in zip(instructions, barriers, strict=True) if not barrier
+            for states in (instruction.modifies, instruction.depends_on) for key in _dependency_keys(states)
         )
         if len(state_ids) > 64:
             continue
-        bits = {state: 1 << number for number, state in enumerate(state_ids)}
+        bits = {key: 1 << number for number, key in enumerate(state_ids)}
         start = len(rows) // 4
         for offset, (instruction, barrier) in enumerate(zip(instructions, barriers, strict=True)):
             if barrier:
                 rows.extend((offset, 1, 0, 0))
                 continue
             reads = 0
-            for state in instruction.depends_on:
-                reads |= bits[state]
+            for key in _dependency_keys(instruction.depends_on):
+                reads |= bits[key]
             writes = 0
-            for state in instruction.modifies:
-                writes |= bits[state]
+            for key in _dependency_keys(instruction.modifies):
+                writes |= bits[key]
             rows.extend((offset, 0, reads, writes))
         ranges[position] = (start, len(rows) // 4)
     try:
@@ -2291,17 +2296,6 @@ def _is_non_fallthrough(instruction: Instruction) -> bool:
         InstructionType.BRANCH,
         InstructionType.RET,
     )
-
-
-def _state_set(
-    instructions: list[Instruction], *, modifies: bool
-) -> set[StateSpace]:
-    states: set[StateSpace] = set()
-    for instruction in instructions:
-        states.update(
-            instruction.modifies if modifies else instruction.depends_on
-        )
-    return states
 
 
 def _block_sort_key(block: BasicBlock) -> tuple[int, str]:
