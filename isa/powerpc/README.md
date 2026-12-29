@@ -180,6 +180,8 @@ the image's r2. Other TOC fixups and direct calls to imports requiring
 global entry setup are rejected.
 
 Run `make -C test e2e-powerpc-pcre2` for [PCRE2 on all four ELF targets](../../test/e2e/README.md#powerpc-pcre2).
+Run `make -C test e2e-recr-powerpc-pcre2` to hook both matchers and verify
+patch replay on PPC32 and both PPC64 ELFv2 targets.
 Use `make -C test e2e-powerpc` for the graph workload and
 `make -C test e2e-recr-powerpc` to include a Ghidra hook. Compiler and emulator
 overrides are listed in the [test guide](../../test/e2e/README.md).

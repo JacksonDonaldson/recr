@@ -156,6 +156,18 @@ def mips_flags(arch: str) -> tuple[str, ...]:
     return (f"-march={arch[:6]}r2", "-mno-abicalls", "-fno-pic", "-G0")
 
 
+def powerpc_flags(arch: str, compiler: list[str]) -> tuple[str, ...]:
+    if arch == "ppc32":
+        return ()
+    if arch == powerpc_toolchain.ELFV1:
+        # ELFv1 descriptors reference even unused functions. Leave PCRE2
+        # code available for outlining without changing libc's unwind data.
+        return ("-mabi=elfv1", "-mcpu=powerpc64", "-mtraceback=no",
+                "-fno-unwind-tables", "-fno-asynchronous-unwind-tables")
+    # GCC includes nonzero traceback records in the function extents.
+    return ("-mabi=elfv2",) if any("musl" in arg for arg in compiler) else ("-mabi=elfv2", "-mtraceback=no")
+
+
 def _target(arch: str) -> Target:
     if arch == X86_64:
         return Target(
@@ -171,17 +183,7 @@ def _target(arch: str) -> Target:
         compiler = powerpc_toolchain.compiler(arch)
         cpu = powerpc_toolchain.TARGETS[arch.removesuffix("_elfv1")]
         libc = "musl" if any("musl" in arg for arg in compiler) else "gnu"
-        flags = ("-fno-stack-protector", "-fno-sanitize=all")
-        if arch == powerpc_toolchain.ELFV1:
-            # ELFv1 descriptors reference even unused functions. Leave PCRE2
-            # code available for outlining without changing libc's unwind data.
-            flags += ("-mabi=elfv1", "-mcpu=powerpc64", "-mtraceback=no",
-                      "-fno-unwind-tables", "-fno-asynchronous-unwind-tables")
-        elif arch != "ppc32":
-            flags += ("-mabi=elfv2",)
-            if libc == "gnu":
-                # GCC includes nonzero traceback records in the DWARF extents.
-                flags += ("-mtraceback=no",)
+        flags = ("-fno-stack-protector", "-fno-sanitize=all", *powerpc_flags(arch, compiler))
         return Target(
             name=arch,
             configure_host=f"{cpu}-linux-{libc}",

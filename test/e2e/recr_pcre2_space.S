@@ -4,6 +4,8 @@
 .thumb
 #elif defined(__mips__)
 .set noreorder
+#elif defined(__powerpc64__)
+.abiversion 2
 #endif
 
 .macro spare name, section, flags, count
@@ -23,6 +25,8 @@
 #elif defined(__mips__)
     jr $ra
     nop
+#elif defined(__powerpc__)
+    blr
 #else
     ret
 #endif

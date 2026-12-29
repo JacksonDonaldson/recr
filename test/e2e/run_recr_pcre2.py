@@ -20,7 +20,8 @@ import yaml
 
 from run_e2e import (
     Layout, PCRE2_COMMIT, PROJECT_ROOT, X86_LAYOUT, Target, _checkout, _fail, _ghidra_export,
-    _git_head, _layout, _prepare_dirs, _read_receipt, _run, _target, _verify_codezipped, mips_flags, pcre2_cmake_flags,
+    _git_head, _layout, _prepare_dirs, _read_receipt, _run, _target, _verify_codezipped,
+    mips_flags, pcre2_cmake_flags, powerpc_flags,
 )
 from arm_pcre2 import PROFILES, arm_compiler, join_thumb_aliases
 import cache
@@ -28,21 +29,35 @@ from binary.binary import Binary
 from binary.pe import GUARD_CF, GUARD_FUNCTION_TABLE, LOAD_CONFIG, GuardCF, PE
 from binary.permissions import format_permissions
 from binary.raw import RawBinary, Region
-from test import mips_toolchain
+from test import mips_toolchain, powerpc_toolchain
 
 HERE = Path(__file__).resolve().parent
 PE_CFG = "pe-x86_64-cfg"
 PE_DLLS = ("pe-x86_64-dll", PE_CFG)
 PE_ARCHES = ("pe-x86_64", "pe-x86_64-aslr", *PE_DLLS)
 ELF_ARCHES = ("x86_64", "x86", "riscv32", "riscv64", *PROFILES, "aarch64")
-ARCHES = (*ELF_ARCHES, *mips_toolchain.TARGETS, *PE_ARCHES)
+ARCHES = (*ELF_ARCHES, *mips_toolchain.TARGETS, *powerpc_toolchain.TARGETS, *PE_ARCHES)
 RV32_FLAGS = ("-march=rv32imafdc", "-mabi=ilp32d")
 QEMU_RUNNERS = {
     **{arch: (f"{arch.upper()}_QEMU", f"qemu-{cpu}") for arch, cpu in mips_toolchain.TARGETS.items()},
+    "ppc32": ("PPC32_QEMU", "qemu-ppc"),
+    "ppc64": ("PPC64_QEMU", "qemu-ppc64"),
+    "ppc64le": ("PPC64LE_QEMU", "qemu-ppc64le"),
     "x86": ("X86_QEMU", "qemu-i386"),
     "riscv32": ("RISCV32_QEMU", "qemu-riscv32"),
     "riscv64": ("RISCV64_QEMU", "qemu-riscv64"),
     "aarch64": ("AARCH64_QEMU", "qemu-aarch64"),
+}
+SYMBOL_LANGUAGES = {
+    "x86": "x86:LE:32:default:gcc",
+    "riscv32": "RISCV:LE:32:default:gcc",
+    "aarch64": "AARCH64:LE:64:v8A:default",
+    "ppc32": "PowerPC:BE:32:default:default",
+    "ppc64": "PowerPC:BE:64:default:default",
+    "ppc64le": "PowerPC:LE:64:default:default",
+    **{arch: f"MIPS:{'LE' if arch.endswith('le') else 'BE'}:{arch[4:6]}:default:gcc"
+       for arch in mips_toolchain.TARGETS},
+    **{arch: "x86:LE:64:default:windows" for arch in PE_ARCHES},
 }
 HOOKS = {
     "pcre2_match_8": "void *, const uint8_t *, size_t, size_t, uint32_t, void *, void *",
@@ -99,6 +114,10 @@ def _pcre2test(layout: Layout, arch: str) -> Path:
     return layout.source / f"pcre2test{suffix}"
 
 
+def _is_zig(compiler: list[str]) -> bool:
+    return compiler[0] == os.environ.get("ZIG") or Path(compiler[0]).name == "zig"
+
+
 def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]:
     arm = arch in PROFILES
     x86 = arch == "x86"
@@ -106,6 +125,7 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
     rv64 = arch == "riscv64"
     aarch64 = arch == "aarch64"
     mips = arch in mips_toolchain.TARGETS
+    powerpc = arch in powerpc_toolchain.TARGETS
     pe = arch in PE_ARCHES
     if pe:
         compiler = shlex.split(os.environ.get("MINGW64_CC", "x86_64-w64-mingw32-gcc"))
@@ -122,6 +142,9 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
     elif mips:
         compiler = cmake_compiler = mips_toolchain.compiler(arch)
         target_flags = mips_flags(arch)
+    elif powerpc:
+        compiler = cmake_compiler = powerpc_toolchain.compiler(arch)
+        target_flags = powerpc_flags(arch, compiler)
     elif x86:
         compiler = ["gcc"]
         target_flags = ("-m32",)
@@ -140,7 +163,7 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
         build_flags = (*flags, "-mno-relax", "-fno-stack-protector", "-fno-sanitize=all")
     elif aarch64 or x86:
         build_flags = (*flags, "-fno-stack-protector", "-fno-sanitize=all")
-    elif mips:
+    elif mips or powerpc:
         build_flags = (*build_flags, "-fno-stack-protector", "-fno-sanitize=all")
     options = []
     if arch != "x86_64":
@@ -207,10 +230,13 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
             # pointer to 0x080cfce0, inside the soft build's spare.
             spare_start = 0x080cf400 if PROFILES[arch].isa == "armv7a" and PROFILES[arch].fpu else 0x080cfc60
             link += [f"-Wl,--section-start,.recrx={spare_start:#x}"]
-    elif rv32 or aarch64 or x86 or mips:
+    elif rv32 or aarch64 or x86 or mips or powerpc:
         link += ["-static"]
-        if x86 and Path(cmake_compiler[0]).name == "zig":
+        if x86 and _is_zig(cmake_compiler):
             link += ["-Wl,--image-base=0x8048000"]
+        elif arch == "ppc32" and _is_zig(cmake_compiler):
+            # Use the PPC64 image base to keep low constants out of the spares.
+            link += ["-Wl,--image-base=0x1000000"]
     elif rv64:
         link += ["-Wl,--no-relax"]
     _run([
@@ -283,19 +309,11 @@ def _typed_export(layout: Layout, binary: Path, arch: str, compiler: list[str],
     bias = 0x10000000 if pe else 0
     symbols = _pe_symbols(binary, compiler) if pe else _symbols(binary)
     path = layout.results / "pcre2test.typed.xml"
-    if arch in ("x86", "riscv32", "aarch64") or arch in mips_toolchain.TARGETS or pe:
+    if arch in SYMBOL_LANGUAGES:
         # Use exact symbol extents for the hooks and spares. This avoids
         # decompiling the several megabytes of statically linked Zig runtime.
         root = ET.Element("PROGRAM")
-        language = {
-            "x86": "x86:LE:32:default:gcc",
-            "riscv32": "RISCV:LE:32:default:gcc",
-            "aarch64": "AARCH64:LE:64:v8A:default",
-        }.get(arch, "x86:LE:64:default:windows")
-        if arch in mips_toolchain.TARGETS:
-            endian = "LE" if arch.endswith("le") else "BE"
-            language = f"MIPS:{endian}:{arch[4:6]}:default:gcc"
-        ET.SubElement(root, "PROCESSOR", LANGUAGE_PROVIDER=language)
+        ET.SubElement(root, "PROCESSOR", LANGUAGE_PROVIDER=SYMBOL_LANGUAGES[arch])
         if pe:
             # Exercise exports analyzed at a different image base.
             root.set("IMAGE_BASE", f"{PE(binary).image_base + bias:x}")
@@ -341,8 +359,12 @@ def _typed_export(layout: Layout, binary: Path, arch: str, compiler: list[str],
             start &= ~1
         return f"{start + bias:08x}"
 
+    ppc64 = Binary(binary) if arch in ("ppc64", "ppc64le") else None
     for name in symbol_extents:
         start, length = symbols[name]
+        # LLVM includes a minimal traceback table in PPC64 function sizes.
+        if ppc64 and length >= 16 and ppc64.read(start + length - 12, 12) == bytes(12):
+            length -= 12
         start = start & ~1 if arm else start
         for node in functions.findall(f"FUNCTION[@NAME='{name}']"):
             functions.remove(node)
@@ -478,6 +500,28 @@ def _check_output(binary: Path, arch: str, *, patched: bool) -> None:
               f"Expected stdout:\n{expected.decode()}Actual stdout:\n{actual.decode(errors='replace')}")
 
 
+def _check_powerpc_hooks(binary: Path, output: Path) -> None:
+    """Local calls can skip the global entry, so check its TOC setup separately."""
+    original, patched = Binary(binary), Binary(output)
+    with binary.open("rb") as stream:
+        elf = ELFFile(stream)
+        order = "little" if elf.little_endian else "big"
+        symbols = elf.get_section_by_name(".symtab")
+        for name in HOOKS:
+            symbol, = symbols.get_symbol_by_name(name)
+            start = symbol["st_value"]
+            local = 0
+            if elf.elfclass == 64:
+                if symbol["st_other"]["local"] != 3:
+                    _fail(f"{binary} lacks the expected +8 ELFv2 local entry for {name}")
+                local = 8
+                if patched.read(start, local) != original.read(start, local):
+                    _fail(f"{output} changed the global entry for {name}")
+            branch = int.from_bytes(patched.read(start + local, 4), order)
+            if branch & 0xfc000003 != 0x48000000:
+                _fail(f"{output} lacks a relative B at the {name} hook site")
+
+
 def _check_interval_patch(binary: Path, output: Path) -> None:
     """Follow the three rel32 jumps in the x86-64 image independently of recr."""
     patched = Binary(output)
@@ -547,7 +591,7 @@ def _extension_inputs(layout: Layout, compiler: list[str], flags: tuple[str, ...
         ], cwd=layout.root, log_name=f"extension-{name}.log", logs=layout.logs)
         objects[name] = obj
     archive = layout.root / "libsubject.a"
-    ar = ([compiler[0], "ar"] if Path(compiler[0]).name == "zig" else
+    ar = ([compiler[0], "ar"] if _is_zig(compiler) else
           [subprocess.check_output([*compiler, "-print-prog-name=ar"], text=True).strip()])
     _run([*ar, "rcs", str(archive), str(objects["subject"])],
          cwd=layout.root, log_name="extension-archive.log", logs=layout.logs)
@@ -588,6 +632,9 @@ def _check(layout: Layout, arch: str, *, backend: str | None) -> None:
     binary, compiler, flags = _build(layout, arch)
     if arch in PROFILES:
         PROFILES[arch].verify(binary)
+    if arch in powerpc_toolchain.TARGETS:
+        with binary.open("rb") as stream:
+            powerpc_toolchain.verify_abi(ELFFile(stream), arch)
     _check_output(binary, arch, patched=False)
     control = (layout.source / "testdata/testinput1").read_bytes()
     expected = _execute(binary, arch, control)
@@ -618,6 +665,7 @@ def _check(layout: Layout, arch: str, *, backend: str | None) -> None:
     inputs = [
         str(binary), str(export), str(HERE / "recr_pcre2.re.c"),
         *([str(HERE / "recr_pcre2.re.s")] if arch == "x86_64" else []),
+        *([str(HERE / "recr_pcre2_ppc64.re.s")] if arch in ("ppc64", "ppc64le") else []),
         *(["--cc", shlex.join(compiler)] if arch != PE_CFG else []),
     ]
     if arch in PE_ARCHES:
@@ -631,10 +679,12 @@ def _check(layout: Layout, arch: str, *, backend: str | None) -> None:
             _fail(f"{full} changed the upstream control output")
     _run_recr(layout, inputs, extension, output, receipt, backend=backend, log_name="recr.log", patch=patch)
     _verify_codezipped(binary, output, receipt)
-    bits = 32 if arch in ("x86", "riscv32", *PROFILES, "mips32", "mips32le") else 64
+    bits = 32 if arch in ("x86", "riscv32", *PROFILES, "mips32", "mips32le", "ppc32") else 64
     _replay(binary, output, patch, receipt, bits)
     if arch == "x86_64":
         _check_interval_patch(binary, output)
+    if arch in powerpc_toolchain.TARGETS:
+        _check_powerpc_hooks(binary, output)
     if arch in PE_ARCHES:
         original, hooked = PE(binary), PE(output)
         relocatable = arch != "pe-x86_64"

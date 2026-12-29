@@ -44,7 +44,7 @@ Run `make -C test <target>` from the repository root. See the
 | [Cortex-M and ARMv7-A](#arm-pcre2-firmware) | `e2e-arm-pcre2` runs both workloads | `e2e-recr-arm` also checks hooks and outlining |
 | AArch64 | `e2e-aarch64` | `e2e-recr ARCH=aarch64` |
 | [MIPS](#mips-pcre2) | `e2e-mips-pcre2`, `e2e-mips` | `e2e-recr-mips-pcre2`, `e2e-recr-mips` |
-| [PowerPC](#powerpc-pcre2) | `e2e-powerpc-pcre2`, `e2e-powerpc` | `e2e-recr-powerpc` |
+| [PowerPC](#powerpc-pcre2) | `e2e-powerpc-pcre2`, `e2e-powerpc` | `e2e-recr-powerpc-pcre2`, `e2e-recr-powerpc` |
 | [AMD64 PE](#windows-pe-pcre2test) | Compaction runs as part of the hook workloads | `e2e-recr-pe`, `e2e-recr-pe-cfg` |
 
 Use [`e2e-recr`](#recr-hooks-in-upstream-pcre2test) without `ARCH` for
@@ -136,8 +136,17 @@ ELF when Ghidra omits spare space. Add `VULKAN=1` to require Vulkan.
 
 ## PowerPC PCRE2
 
-Run `make -C test e2e-powerpc-pcre2` to build and compact the pinned PCRE2
-release for all four targets. Add `VULKAN=1` to require Vulkan scans.
+Run the compaction benchmark on all four targets and the
+[recr hook checks](#recr-hooks-in-upstream-pcre2test) on PPC32 and both
+PPC64 ELFv2 targets. ELFv1 function descriptors are supported only by codezip.
+
+```sh
+make -C test e2e-powerpc-pcre2
+make -C test e2e-recr-powerpc-pcre2
+```
+
+Add `VULKAN=1` to either command to require Vulkan scans. For one hook
+build use `make -C test e2e-recr ARCH=ppc64le` or set `ARCH` to `ppc32` or `ppc64`.
 
 | Make target | Linked ABI | Default compiler and libc | QEMU |
 | --- | --- | --- | --- |
@@ -146,15 +155,15 @@ release for all four targets. Add `VULKAN=1` to require Vulkan scans.
 | `e2e-ppc64le` | Little-endian PPC64 ELFv2 | Zig, musl | ppc64le |
 | `e2e-ppc64-elfv1` | Big-endian PPC64 ELFv1 | GCC, glibc | ppc64 |
 
-The runner verifies the static executable, byte order, ABI flags and
-descriptor section before running the upstream suite. The compiler and
+Both runners verify the static executable, byte order, ABI flags and
+descriptor section before running under QEMU. The compiler and
 emulator overrides below also apply here. For ELFv1 set `PPC64_ELFV1_CC`
 and optionally `PPC64_ELFV1_QEMU` (defaults to the PPC64 emulator). See
 [tool setup](../setup.md). The GNU builds use libtool's `-all-static`.
 The ELFv1 grep corpus uses the C locale because static glibc cannot load
 the host locale archive. The upstream tests retain their locale selection.
 
-The runner saves full Ghidra XML for both executables. It decodes all
+The codezip runner saves full Ghidra XML for both executables. It decodes all
 parsed function ranges, including split functions and the static runtime.
 A rejected instruction or a range ending mid-instruction fails the run.
 The per-binary `decoded_instructions` count includes each address once.
@@ -173,6 +182,15 @@ reclaim space, pass receipt validation and meet its own minimum.
 See `test/build/e2e/<arch>/results/summary.json` for the full export and
 compaction function counts. The ELFv1 directory is `ppc64_elfv1`.
 The graph checks below exercise outlining separately.
+
+The recr runner links its own `pcre2test` with spare functions and builds
+typed XML from the ELF symbols. The PPC32 Zig build uses the PPC64 image
+base of `0x1000000` to avoid low constants that look like pointers into
+the spares. On PPC64, the XML excludes LLVM's 12-byte traceback records.
+The runner checks that both matcher hooks use a relative B and that the
+ELFv2 global entry instructions remain intact before the hook at +8.
+A [PPC64 assembly helper](recr_pcre2_ppc64.re.s) loads the address of the
+shared countdown and import pointers without changing the program's TOC.
 
 ## PowerPC shortest paths
 
@@ -223,8 +241,9 @@ make -C test e2e-recr ARCH=armv7a_mixed
 The target builds the pinned release's upstream `pcre2test` for x86-32, x86-64,
 RV32, RV64, AArch64 and the 21 [ARM firmware configurations](#arm-pcre2-firmware).
 Select a MIPS target with `ARCH` or run `e2e-recr-mips-pcre2` for all four MIPS variants.
-It runs natively on x86-64, under QEMU user mode on x86-32, RISC-V, MIPS and AArch64,
-and under Unicorn with newlib stdin/stdout adapters on 32-bit ARM.
+The [PowerPC targets](#powerpc-pcre2) also support individual and group runs.
+It runs natively on x86-64, under QEMU user mode on x86-32, RISC-V, MIPS,
+PowerPC and AArch64, and under Unicorn with newlib stdin/stdout adapters on 32-bit ARM.
 The separate PE target runs three AMD64 Windows variants under Wine.
 The runner links `pcre2test` directly and disables CMake's optional Readline
 support so a development library in the sysroot cannot change the link.
@@ -267,7 +286,7 @@ In addition to Ghidra and the JDK, this target needs CMake, GCC and binutils,
 executables. x86-32 builds pcre2 with Zig and compiles the extension with
 `gcc -m32`. RV32 uses `zig cc` for its musl sysroot and GCC for the
 extension. Its typed XML uses ELF symbol extents for the hooks, imported
-function, and spare functions. AArch64 and MIPS use Zig for both builds and
+function, and spare functions. AArch64, MIPS and PowerPC use Zig for both builds and
 use ELF symbol extents in their typed XML. The other ELF targets use Ghidra
 analysis.
 The 32-bit ARM builds need `arm-none-eabi-gcc`, newlib and Unicorn 2.

@@ -22,6 +22,7 @@ import recr
 import run_cortex_m3
 import run_e2e
 import run_recr_pcre2
+from binary.binary import Binary
 from binary.raw import Region
 from recompiler.exports import read_ghidra_exports
 from recompiler.target import X86_64
@@ -361,24 +362,133 @@ def test_powerpc_pcre2_targets(arch: str, cpu: str, compiler: str, monkeypatch: 
     if arch != "ppc32":
         assert ("-mabi=elfv1" if arch == "ppc64_elfv1" else "-mabi=elfv2") in target.cflags
     if arch == "ppc64_elfv1":
+        assert arch not in run_recr_pcre2.ARCHES
         assert "-all-static" in target.make_flags[0]
         assert target.configure_host == "powerpc64-linux-gnu"
         monkeypatch.setenv("PPC64_ELFV1_CC", "sdk-gcc -m64")
         assert run_e2e._target(arch).compiler == "sdk-gcc -m64"
-    elif arch != "ppc32":
+        return
+    assert arch in run_recr_pcre2.ARCHES and arch not in run_recr_pcre2.ELF_ARCHES
+    assert run_recr_pcre2._runner(arch) == target.runner
+    commands = []
+    monkeypatch.setattr(run_recr_pcre2, "_run", lambda command, **kwargs: commands.append(command))
+    _, driver, flags = run_recr_pcre2._build(run_e2e._layout(arch), arch)
+    assert driver == shlex.split(compiler)
+    assert flags == (() if arch == "ppc32" else ("-mabi=elfv2",))
+    assert f"-DCMAKE_C_COMPILER={';'.join(driver)}" in commands[0]
+    config = next(arg for arg in commands[0] if arg.startswith("-DCMAKE_C_FLAGS="))
+    required = {"-fno-pic", "-fno-pie", "-fno-jump-tables", "-fno-stack-protector", "-fno-sanitize=all", *flags}
+    assert required <= set(shlex.split(config.split("=", 1)[1]))
+    assert required | {"-static", "-no-pie"} <= set(commands[-1])
+    assert ("-Wl,--image-base=0x1000000" in commands[-1]) == (arch == "ppc32")
+    if arch != "ppc32":
         monkeypatch.setenv(f"{arch.upper()}_CC", f"{powerpc_toolchain.TARGETS[arch]}-linux-gnu-gcc")
         assert "-mtraceback=no" in run_e2e._target(arch).cflags
+        assert "-mtraceback=no" in run_recr_pcre2._build(run_e2e._layout(arch), arch)[2]
+
+
+def test_powerpc_recr_versioned_zig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PPC32_CC", raising=False)
+    monkeypatch.setenv("ZIG", "zig-0.17.1")
+    commands = []
+    monkeypatch.setattr(run_recr_pcre2, "_run", lambda command, **kwargs: commands.append(command))
+    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: "ar")
+    layout = run_e2e.Layout(tmp_path, tmp_path, tmp_path, tmp_path, tmp_path)
+    _, compiler, flags = run_recr_pcre2._build(layout, "ppc32")
+    link = commands[-1]
+    run_recr_pcre2._extension_inputs(layout, compiler, flags)
+    assert "-Wl,--image-base=0x1000000" in link
+    assert commands[-1][:3] == ["zig-0.17.1", "ar", "rcs"]
 
 
 def test_powerpc_make_targets() -> None:
     output = subprocess.check_output([
         "make", "-s", "--no-print-directory", "-C", str(run_e2e.TEST_DIR), "PYTHON=echo",
-        "e2e-powerpc-pcre2", "VULKAN=1", "RAISE_MINIMA=1",
+        "e2e-powerpc-pcre2", "e2e-recr-powerpc-pcre2", "VULKAN=1", "RAISE_MINIMA=1",
     ], text=True)
     assert [shlex.split(line) for line in output.splitlines()] == [
         [str(run_e2e.TEST_DIR / "e2e/run_e2e.py"), "--arch", arch, "--vulkan", "--raise-minima"]
         for arch in ("ppc32", "ppc64", "ppc64le", "ppc64_elfv1")
-    ]
+    ] + [[str(run_e2e.TEST_DIR / "e2e/run_recr_pcre2.py"), "--arch", "ppc32", "--arch", "ppc64",
+          "--arch", "ppc64le", "--vulkan"]]
+
+
+@pytest.mark.parametrize("arch", ["ppc32", "ppc64", "ppc64le"])
+def test_powerpc_matcher_export_and_hooks(
+    arch: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv(f"{arch.upper()}_CC", raising=False)
+    layout = run_e2e.Layout(tmp_path, tmp_path, tmp_path, tmp_path, tmp_path)
+    compiler = powerpc_toolchain.compiler(arch)
+    wide = arch != "ppc32"
+    flags = ("-mabi=elfv2",) if wide else ()
+    source = ".global _start\n_start: blr\n"
+    for name in run_recr_pcre2.HOOKS:
+        source += f".globl {name}\n.type {name},@function\n{name}:\n"
+        if wide:
+            source += f"addis 2,12,1\naddi 2,2,-8\n.localentry {name},8\n"
+        source += "nop\nblr\n"
+        if wide:
+            source += ".space 12\n"
+        source += f".size {name},.-{name}\n"
+    source += """
+        .global pcre2_get_ovector_count_8
+        pcre2_get_ovector_count_8: blr
+        .size pcre2_get_ovector_count_8,4
+    """
+    binary = powerpc_toolchain.build(
+        tmp_path, arch, source, "pcre2test", *flags, str(run_recr_pcre2.HERE / "recr_pcre2_space.S"),
+    )
+    xml = run_recr_pcre2._typed_export(layout, binary, arch, compiler, flags)
+    parsed = run_e2e.parse_re_file(str(xml))
+    assert parsed.isa == arch
+    symbols = run_recr_pcre2._symbols(binary)
+    extents = {f.name: (f.start_address, f.length) for f in parsed.functions}
+    assert extents == {
+        **{name: (symbols[name][0], 16 if wide else 8) for name in run_recr_pcre2.HOOKS},
+        **{name: symbols[name] for name in (*run_recr_pcre2.SPARES, run_recr_pcre2.OVECTOR_COUNT)},
+    }
+    root = ET.parse(xml)
+    endian = "LE" if arch == "ppc64le" else "BE"
+    language = f"PowerPC:{endian}:{64 if wide else 32}:default:default"
+    assert root.find("PROCESSOR").get("LANGUAGE_PROVIDER") == language
+    size = "unsigned long int" if wide else "unsigned int"
+    signature = root.findtext("FUNCTIONS/FUNCTION[@NAME='pcre2_dfa_match_8']/TYPEINFO_CMT")
+    assert signature == (f"int pcre2_dfa_match_8(void *, const uint8_t *, {size}, {size}, unsigned int, "
+                         f"void *, void *, int *, {size})")
+    period = root.find("SYMBOL_TABLE/SYMBOL[@NAME='recr_pcre2_period']")
+    assert int(period.get("ADDRESS"), 16) == symbols[run_recr_pcre2.PERIOD][0]
+
+    output = tmp_path / "hooked"
+    image = Binary(binary)
+    order = "little" if arch.endswith("le") else "big"
+    for name in run_recr_pcre2.HOOKS:
+        start = symbols[name][0]
+        image.write(start + (8 if wide else 0), (0x48000004).to_bytes(4, order))
+    image.write_to_disk(output)
+    run_recr_pcre2._check_powerpc_hooks(binary, output)
+    # BL would overwrite the return address before the hook gets control.
+    image.write(symbols["pcre2_match_8"][0] + (8 if wide else 0), (0x48000005).to_bytes(4, order))
+    image.write_to_disk(output)
+    with pytest.raises(SystemExit):
+        run_recr_pcre2._check_powerpc_hooks(binary, output)
+    assert "lacks a relative B" in capsys.readouterr().err
+    if wide:
+        image.write(symbols["pcre2_match_8"][0] + 8, (0x48000004).to_bytes(4, order))
+        image.write(symbols["pcre2_dfa_match_8"][0], bytes(4))
+        image.write_to_disk(output)
+        with pytest.raises(SystemExit):
+            run_recr_pcre2._check_powerpc_hooks(binary, output)
+        assert "changed the global entry for pcre2_dfa_match_8" in capsys.readouterr().err
+        missing = powerpc_toolchain.build(
+            tmp_path, arch, source.replace(".localentry pcre2_match_8,8", ""), "missing", *flags,
+        )
+        with pytest.raises(SystemExit):
+            run_recr_pcre2._check_powerpc_hooks(missing, missing)
+        assert "lacks the expected +8 ELFv2 local entry for pcre2_match_8" in capsys.readouterr().err
+    monkeypatch.setattr(run_recr_pcre2, "_build", lambda *_: (binary, compiler, flags))
+    with pytest.raises(ValueError, match="expected PowerPC target"):
+        run_recr_pcre2._check(layout, "ppc32" if wide else "ppc64", backend=None)
 
 
 @pytest.mark.parametrize("empty", ["plain", "utf"])

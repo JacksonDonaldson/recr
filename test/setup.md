@@ -81,6 +81,7 @@ tests, respectively.
 ```sh
 make -C test e2e-outline-audit
 make -C test e2e-powerpc-pcre2
+make -C test e2e-recr-powerpc-pcre2
 make -C test e2e
 make -C test e2e-mutation
 make -C test e2e-recr
