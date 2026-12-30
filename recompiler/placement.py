@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 
 from elftools.elf.elffile import ELFFile
@@ -12,10 +14,10 @@ from elftools.elf.enums import ENUM_RELOC_TYPE_i386, ENUM_RELOC_TYPE_x64
 from elftools.elf.relocation import RelocationSection
 
 from binary.permissions import PermissionRange, format_permissions
-from ir import Address, Instruction, InstructionType, JumpRange
+from ir import Address, AddressKind, Instruction, InstructionType, JumpRange
 from isa.isa import ISA
-from isa.riscv.encoding import UPPER, relative_immediate
-from isa.x86_64 import X86ISA
+from isa.riscv.encoding import UPPER, relocation_immediate
+from isa.x86_64 import X86_64ISA, X86ISA
 from recompiler import aarch64, arm, coff, mips, powerpc, powerpc_elfv1, riscv
 from recompiler.growth import Growth
 from recompiler.target import PPC_MACHINES, X86_64, LoadTimeRelocationError, Target
@@ -80,6 +82,14 @@ class Section:
     pc_bias: dict[int, int] = field(default_factory=dict)
     promoted_branches: dict[int, int] = field(default_factory=dict)
     arm_thumb: bool | None = None
+    # Section-relative entry offset to forbidden absolute jump destinations.
+    excluded_entries: dict[int, frozenset[int]] = field(default_factory=dict)
+    # ELF rel32 fields belonging to direct CALLs in split x86-64 code.
+    split_call_fields: set[int] = field(default_factory=set)
+
+    @property
+    def excluded_starts(self) -> frozenset[int]:
+        return frozenset(address - offset for offset, sites in self.excluded_entries.items() for address in sites)
 
     @property
     def permissions(self) -> int:
@@ -385,9 +395,11 @@ class Space:
 
     def spans(
         self, size: int, align: int, flags: int, bounds: tuple[int, int] | None,
-        *, residue: int = 0,
+        *, residue: int = 0, allowed_starts: tuple[int, ...] | None = None,
+        excluded_starts: frozenset[int] = frozenset(),
     ) -> Iterator[tuple[int, int, int]]:
-        """Yield each eligible range and its inclusive aligned start bounds."""
+        """Yield aligned start bounds, optionally restricted to sorted discrete addresses."""
+        excluded = sorted(at for at in excluded_starts if (at - residue) % align == 0)
         for index, region in enumerate(self.ranges):
             if region.flags & flags != flags:
                 continue
@@ -396,15 +408,31 @@ class Space:
                 lower, upper = max(lower, bounds[0]), min(upper, bounds[1])
             first = self.aligned(lower - residue, align) + residue
             last = (upper - residue) // align * align + residue
+            if allowed_starts is not None:
+                lo, hi = bisect_left(allowed_starts, first), bisect_right(allowed_starts, last)
+                for at in allowed_starts[lo:hi]:
+                    if (at - first) % align == 0 and at not in excluded_starts:
+                        yield index, at, at
+                continue
+            if excluded:
+                lo, hi = bisect_left(excluded, first), bisect_right(excluded, last)
+                for at in excluded[lo:hi]:
+                    if first < at:
+                        yield index, first, at - align
+                    first = at + align
             if first <= last:
                 yield index, first, last
 
     def candidates(
         self, size: int, align: int, flags: int, *, bounds: tuple[int, int] | None = None,
         near: int | None = None, endpoints: bool = False, residue: int = 0,
+        allowed_starts: tuple[int, ...] | None = None,
+        excluded_starts: frozenset[int] = frozenset(),
     ) -> Iterator[tuple[int, int]]:
         candidates = []
-        for index, first, last in self.spans(size, align, flags, bounds, residue=residue):
+        for index, first, last in self.spans(
+            size, align, flags, bounds, residue=residue, allowed_starts=allowed_starts, excluded_starts=excluded_starts,
+        ):
             region = self.ranges[index]
             start = first if near is None else (
                 self.nearest(first - residue, last - residue, align, near - residue) + residue
@@ -420,9 +448,11 @@ class Space:
 
     def allocate(
         self, size: int, align: int, flags: int, *, bounds: tuple[int, int] | None = None,
-        near: int | None = None,
+        near: int | None = None, excluded_starts: frozenset[int] = frozenset(),
     ) -> PermissionRange | None:
-        candidate = next(self.candidates(size, align, flags, bounds=bounds, near=near), None)
+        candidate = next(self.candidates(
+            size, align, flags, bounds=bounds, near=near, excluded_starts=excluded_starts,
+        ), None)
         if candidate is not None:
             return self.take(*candidate, size)
         return None
@@ -482,7 +512,7 @@ def _instructions(section: Section, isa: ISA, target: Target = X86_64) -> list[_
         if target.machine == "EM_RISCV":
             kind = relocations.get(offset)
             word = int.from_bytes(raw, "little")
-            immediate = relative_immediate(word, len(raw), target.bits)
+            immediate = relocation_immediate(word, len(raw), target.bits)
             elf_relocated = immediate is UPPER and kind is not None
             if immediate is UPPER:
                 relative_data = not elf_relocated
@@ -521,11 +551,168 @@ def _instructions(section: Section, isa: ISA, target: Target = X86_64) -> list[_
     return items
 
 
+def _x86_split_call_fields(section_index: int, section: Section, items: list[_Instruction]) -> set[int]:
+    """Distinguish unlinked E8 operands from instructions that push RIP as data."""
+    writes: Counter[int] = Counter()
+    rel32 = {}
+    for relocation in section.relocations:
+        encoding = _X86_RELOCATION_FORMATS.get(relocation.kind)
+        if encoding is None:
+            continue  # _apply_x86 diagnoses unsupported relocations.
+        width, _, relative = encoding
+        writes.update(range(relocation.offset, relocation.offset + width))
+        if relative and width == 4:
+            rel32[relocation.offset] = relocation
+
+    fields = set()
+    for item in items:
+        call = item.original
+        if call.type is not InstructionType.CALL or call.flows_to[0].kind is not AddressKind.ABSOLUTE:
+            continue
+        end = item.offset + call.length
+        original_target = item.branch
+        written = sum(writes[at] for at in range(item.offset, end))
+        if written:
+            if end - 4 not in rel32 or written != 4:
+                raise ValueError(f"cannot split {section.name} with an invalid CALL fixup at {item.offset:#x}")
+            fixup = rel32[end - 4]
+            if fixup.symbol.section == section_index:
+                # In S + A - P both section bases cancel. CALL measures
+                # its displacement from the end of the four-byte field.
+                original_target = fixup.symbol.offset + fixup.addend + 4
+            fields.add(end - 4)
+        if original_target == end:
+            raise ValueError(f"cannot split {section.name} with CALL to the next instruction at {item.offset:#x}")
+    return fields
+
+
+def _x86_entry_offsets(isa: X86_64ISA, source: Section, relocation: Relocation, offset: int) -> set[int]:
+    """Resolve possible entries referenced by an ELF field."""
+    if not source.flags & 4 or relocation.kind not in (2, 4):
+        return {offset}
+    # PC32 and PLT32 use the relocation field as P. Only a matching
+    # instruction adds a RIP bias, which includes any trailing immediate.
+    field = relocation.offset
+    entries = set()
+    spec = isa._sleigher.spec
+    for start in range(max(0, field + 4 - isa._MAX_INSTRUCTION_LENGTH), field):
+        raw = source.data[start:start + isa._MAX_INSTRUCTION_LENGTH]
+        resolved = spec.resolve(raw, isa._sleigher.context)
+        if resolved is None or resolved.length > len(raw):
+            continue
+        relative = spec.relative_target(resolved, raw, start)
+        if relative is not None and relative[1:] == (field - start, 4):
+            entries.add(offset + start + resolved.length - field)
+    return entries or {offset}  # A pointer table can also live in executable bytes.
+
+
+def _x86_saves_fip(
+    isa: X86_64ISA, extension: Object, index: int, hooks: Iterable[Symbol], *, include_relative_tables: bool = False,
+) -> bool:
+    """Check for an x87 instruction-pointer save in an executable section."""
+    section = extension.sections[index]
+    data = section.data
+    if not isa.contains_possible_x87_save(data):
+        return False
+    # The same bytes can be a MOV operand at one entry and FNSTENV at another.
+    pending = set()
+    for symbol in (*extension.symbols.values(), *extension.function_symbols, *hooks):
+        if symbol.section == index:
+            pending.add(symbol.offset)
+    for source in extension.sections.values():
+        for relocation in source.relocations:
+            if relocation.symbol.section == index:
+                offset = relocation.symbol.offset + relocation.addend
+                pending.update(_x86_entry_offsets(isa, source, relocation, offset))
+                if include_relative_tables:
+                    # A matching speculative decode can hide the real target
+                    # of a relative pointer table in an executable section.
+                    pending.add(offset)
+
+    rel32 = {r.offset for r in section.relocations if r.kind in (2, 4)}
+    image = _Image(data)
+    seen = set()
+    # Sweep the section once, including unlisted code after returns. Alternate
+    # entries then follow their own control flow, which can end inside an operand.
+    linear = 0
+    while linear < len(data) or pending:
+        offset = linear if linear < len(data) else pending.pop()
+        if offset in seen or not 0 <= offset < len(data):
+            continue
+        seen.add(offset)
+        try:
+            flow = isa.decode_flows(image, offset)
+        except ValueError:
+            return True
+        following = offset + flow.length
+        raw = data[offset:following]
+        if isa._ENV_STORE_PREFIX.search(raw) and isa._stores_x87_environment(raw):
+            return True
+        if offset == linear:
+            linear = following
+        replaced = None
+        if flow.length >= 5:
+            spec = isa._sleigher.spec
+            resolved = spec.resolve(raw, isa._sleigher.context)
+            relative = spec.relative_target(resolved, raw, offset)
+            if relative is not None and relative[2] == 4:
+                if offset + relative[1] in rel32:
+                    # RELA replaces the encoded target. With a zero placeholder
+                    # the decoder merges CALL/Jcc's continuation and target.
+                    if relative[0] != following or spec.mnemonic(resolved).upper() == "JMP":
+                        replaced = relative[0]
+                elif flow.type not in (InstructionType.BRANCH, InstructionType.CALL):
+                    # A RIP-relative LEA can expose another local entry.
+                    pending.add(relative[0])
+        for destination in flow.flows_to:
+            if destination.kind is not AddressKind.ABSOLUTE:
+                return True
+            if destination.value in (linear, replaced):
+                continue
+            pending.add(destination.value)
+    return False
+
+
+def extension_saves_x87_pointer(isa: X86_64ISA, extension: Object, target: Target) -> bool:
+    """Check all executable input sections before rewriting the original image."""
+    if target.pe_image_base is not None:
+        # COFF entry fixups use different offsets from ELF RELA. Retain
+        # candidates until their instruction boundaries can be established.
+        return any(isa.contains_possible_x87_save(section.data)
+                   for section in extension.sections.values() if section.flags & 4)
+    return any(_x86_saves_fip(isa, extension, index, (), include_relative_tables=True)
+               for index, section in extension.sections.items() if section.flags & 4)
+
+
+def x86_original_entries(
+    isa: X86_64ISA, extension: Object, imports: dict[str, int], target: Target,
+) -> Iterator[int]:
+    """Include original code addresses named by extension relocation addends."""
+    yield from imports.values()
+    for section in extension.sections.values():
+        for relocation in section.relocations:
+            value = relocation.fixed_value(imports)
+            if value is None:
+                continue
+            # An ELF PC32 table may be in executable bytes. Speculatively
+            # decoding an instruction at the field cannot rule out a table.
+            yield value
+            if target.pe_image_base is None:
+                yield from _x86_entry_offsets(isa, section, relocation, value)
+
+
 def _split(
-    section: Section, space: Space, isa: ISA, target: Target,
-    hook_bounds: dict[int, tuple[int, int]], jump: JumpRange,
+    section_index: int, section: Section, space: Space, isa: ISA, target: Target,
+    hook_bounds: dict[int, tuple[int, int]], jump: JumpRange, *, saves_fip: bool,
 ) -> None:
     items = _instructions(section, isa, target)
+    if saves_fip:
+        # Per-section disassembly resets the ISA's image context. A save in
+        # any executable section can still expose the previous x87 PC.
+        assert isinstance(isa, X86_64ISA)
+        isa._has_env_store = True
+    if target.machine == "EM_X86_64":
+        section.split_call_fields = _x86_split_call_fields(section_index, section, items)
     offsets = {item.offset for item in items}
     for offset in hook_bounds.keys() - offsets:
         raise ValueError(f"hook entry at {section.name}+{offset:#x} is not an instruction boundary")
@@ -546,12 +733,16 @@ def _split(
         for end, first, index, last in candidates:
             count = 0
             payload = 0
+            excluded = set()
             for i, item in enumerate(remaining, 1):
                 bounds = hook_bounds.get(item.offset)
                 if bounds is not None:
                     # Promotion can change the offset of an entry within a fragment.
                     first = max(first, space.aligned(bounds[0] - payload, align))
                     last = min(last, (bounds[1] - payload) // align * align)
+                    excluded.update(at - payload for at in section.excluded_entries.get(item.offset, ()))
+                    while first in excluded:
+                        first += align
                 payload += len(item.data)
                 if first > last or first + payload > end:
                     break
@@ -564,6 +755,8 @@ def _split(
                 break
         else:
             reach = " while satisfying hook entry jump ranges" if hook_bounds else ""
+            if section.excluded_entries:
+                reach += " and avoiding RISC-V semihosting markers"
             raise ValueError(
                 f"insufficient cleared executable space for {section.name}+{remaining[0].offset:#x}{reach}. "
                 f"The next fragment starts with a {len(remaining[0].data)}-byte instruction and "
@@ -586,10 +779,26 @@ def _split(
         for item in members:
             address = fragment.address + cursor
             raw = item.data
+            original = item.original
+            if isinstance(isa, X86_64ISA) and isa.x87_requires_original_pc(original):
+                # A section-relative offset is not the PC of an intact section.
+                raise ValueError(
+                    f"cannot encode split instruction {raw.hex(' ')} in {section.name}+{item.offset:#x} at {address:#x}. "
+                    "An x87 save can observe its instruction pointer"
+                )
+            if item.offset + original.length - 4 in section.split_call_fields:
+                # RELA supplies the target later. Check the template at its
+                # actual PC without treating the object offset as a target.
+                original = Instruction(raw, InstructionType.OUTLINE_RESULT_CALL, len(raw), address)
             if item.branch is not None:
                 destination = section.address(item.branch)
+                if (target.machine == "EM_X86_64" and original.type is InstructionType.CALL
+                        and destination == address + len(raw)):
+                    raise ValueError(f"cannot split {section.name} into a zero-displacement CALL at {item.offset:#x}")
                 tail = raw[item.branch_offset:]
-                template = isa.disassemble(_Image(tail), 0)
+                # A full decode would replace the section's x87 save context
+                # with that of the isolated branch template.
+                template = isa.decode_flows(_Image(tail), 0)
                 branch_address = address + item.branch_offset
                 try:
                     instruction = isa.set_instruction_target(
@@ -606,7 +815,7 @@ def _split(
             elif item.relative_data:
                 raise ValueError(f"cannot split {section.name} with an unrelocated PC-relative operand at offset {item.offset:#x}")
             # ELF fixups validate the final displacements for unlinked operands.
-            elif not item.elf_relocated and not isa.can_encode(item.original, address):
+            elif not item.elf_relocated and not isa.can_encode(original, address):
                 raise ValueError(f"cannot encode split instruction {item.original.original_data.hex(' ')} in {section.name}+{item.offset:#x} at {address:#x}")
             fragment.data[cursor:cursor + len(raw)] = raw
             cursor += len(raw)
@@ -691,11 +900,19 @@ def place(
     )
     overflow = []
 
+    @cache
+    def saves_fip() -> bool:
+        return isinstance(isa, X86_64ISA) and any(
+            _x86_saves_fip(isa, object_, index, hook_entries or ())
+            for index, section in sections if section.flags & 4
+        )
+
     def split_or_grow(
-        section: Section, alignment: int, sites: dict[int, tuple[int, int]], bounds: tuple[int, int] | None,
+        index: int, alignment: int, sites: dict[int, tuple[int, int]], bounds: tuple[int, int] | None,
     ) -> None:
+        section = object_.sections[index]
         if space.growth is None:
-            _split(section, space, isa, target, sites, jump)
+            _split(index, section, space, isa, target, sites, jump, saves_fip=saves_fip())
             return
         # Splitting can add bridge instructions but cannot shrink the payload.
         if sum(r.size for r in space.ranges if r.flags & section.permissions == section.permissions) < len(section.data):
@@ -704,9 +921,12 @@ def place(
         # A failed split may already have consumed ranges and promoted branches.
         # Try it in isolation before falling back to an intact section.
         trial = Space(space.ranges)
-        candidate = Section(section.name, section.data, section.flags, alignment, section.relocations)
+        candidate = Section(
+            section.name, section.data, section.flags, alignment, section.relocations,
+            excluded_entries=section.excluded_entries,
+        )
         try:
-            _split(candidate, trial, isa, target, sites, jump)
+            _split(index, candidate, trial, isa, target, sites, jump, saves_fip=saves_fip())
         except ValueError:
             overflow.append((section, alignment, bounds))
         else:
@@ -715,6 +935,7 @@ def place(
             section.instruction_addresses = candidate.instruction_addresses
             section.pc_bias = candidate.pc_bias
             section.promoted_branches = candidate.promoted_branches
+            section.split_call_fields = candidate.split_call_fields
 
     split = []
     for index, section in sections:
@@ -733,7 +954,10 @@ def place(
             for _, lo, hi in _x86_64_relocation_bounds(object_, section, imports):
                 intact_bounds = max(intact_bounds[0], lo), min(intact_bounds[1], hi)
         alignment = section.placement_alignment(target)
-        region = space.allocate(len(section.data), alignment, section.permissions, bounds=intact_bounds, near=near)
+        region = space.allocate(
+            len(section.data), alignment, section.permissions, bounds=intact_bounds, near=near,
+            excluded_starts=section.excluded_starts,
+        )
         if region is not None:
             section.fragments.append(Fragment(region.start, bytearray(section.data), permissions=region.flags))
             continue
@@ -755,9 +979,9 @@ def place(
                 continue
         if section.flags & 4 and target.pe_image_base is None and target.machine in ("EM_X86_64", "EM_RISCV"):
             if sites:
-                split_or_grow(section, alignment, sites, bounds)
+                split_or_grow(index, alignment, sites, bounds)
             else:
-                split.append((section, alignment))
+                split.append((index, alignment))
         elif space.growth is not None:
             overflow.append((section, alignment, bounds))
         else:
@@ -765,14 +989,16 @@ def place(
                 f"insufficient cleared space for {section.name} ({len(section.data)} contiguous bytes). "
                 f"The section {space.describe_capacity(alignment, section.permissions, bounds)}"
             )
-    for section, alignment in split:
-        split_or_grow(section, alignment, {}, None)
+    for index, alignment in split:
+        split_or_grow(index, alignment, {}, None)
 
     # Trampolines precede code, and PE loader tables follow read-only data.
     order = {5: 0, 7: 1, 6: 2, 4: 3}
     for section, alignment, bounds in sorted(overflow, key=lambda item: order[item[0].permissions]):
         assert space.growth is not None
-        region = space.growth.allocate(len(section.data), alignment, section.permissions, bounds=bounds)
+        region = space.growth.allocate(
+            len(section.data), alignment, section.permissions, bounds=bounds, excluded_starts=section.excluded_starts,
+        )
         section.fragments.append(Fragment(region.start, bytearray(section.data), permissions=region.flags))
 
     def resolve(symbol: Symbol, addend: int) -> int:
@@ -855,6 +1081,8 @@ def _apply_x86(
 
     if relative:
         value -= address
+    if offset in section.split_call_fields and value == 0:
+        raise ValueError("split CALL would have zero displacement")
     if target.machine == "EM_386":
         value &= _I386_RELOCATION_MASK
     section.write_word(address, value, width, signed=signed)

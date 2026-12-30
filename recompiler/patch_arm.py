@@ -9,7 +9,7 @@ from elftools.elf.enums import ENUM_RELOC_TYPE_AARCH64
 from binary.binary import Binary
 from ir import Function, Instruction, InstructionType
 from isa import ArmISA, ISA, create_isa
-from isa.aarch64.encoding import LITERAL, data_immediate
+from isa.aarch64.encoding import literal_span as a64_literal_span
 from isa.cortex_m3.encoding import it_mask
 from recompiler import arm
 from recompiler.placement import Relocation, _Image
@@ -61,16 +61,7 @@ def literal_span(isa: ISA, instruction: Instruction) -> tuple[int, int] | None:
     """Return the bytes read by a PC-relative literal load, including SIMD loads."""
     if isinstance(isa, ArmISA):
         return isa.literal_span(instruction)
-    word = int.from_bytes(instruction.original_data, "little")
-    if data_immediate(word) is not LITERAL:
-        return None
-    opc = word >> 30
-    if opc == 3:  # PRFM
-        return None
-    # SIMD loads read S, D or Q. Integer loads read W, X or a sign-extended W.
-    size = (4, 8, 16 if word & (1 << 26) else 4)[opc]
-    start = LITERAL.target(word, instruction.address)
-    return start, start + size
+    return a64_literal_span(int.from_bytes(instruction.original_data, "little"), instruction.address)
 
 
 def check_reads(image: Binary, isa: ISA, lo: int, hi: int, written: dict[int, Site]) -> None:
@@ -97,9 +88,11 @@ def check_reads(image: Binary, isa: ISA, lo: int, hi: int, written: dict[int, Si
 def validate_window(
     image: Binary, function: Function, instructions: tuple[Instruction, ...], target: Target, isa: ISA,
 ) -> None:
-    """Reject IT openers, exclusive sequences and reads of overwritten code."""
+    """Reject IT openers, system accesses, exclusive sequences and reads of overwritten code."""
     if any(_it(instruction) for instruction in instructions):
         raise ValueError("cannot move a Thumb IT block into an assembly patch trampoline")
+    if isinstance(isa, ArmISA) and any(isa.accesses_system_state(item) for item in instructions):
+        raise ValueError("cannot move ARM system state access into an assembly patch trampoline")
     start = instructions[0].address
     end = instructions[-1].address + instructions[-1].length
     for block in function.basic_blocks:

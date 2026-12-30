@@ -16,11 +16,13 @@ import pytest
 import yaml
 
 from binary.binary import Binary
+from binary.elf import ELF
 from binary.permissions import PermissionRange
 from ir import Address
 from isa import create_isa
-from recr import Hook, _trampoline, main
+from recr import Hook, _trampoline, _trampoline_window, main
 from recompiler import compaction_cache
+from recompiler.growth import Growth
 from recompiler.placement import Object, Section, Space, Symbol, _Image, place
 from recompiler.raw import read_raw_input
 from recompiler.target import raw_target
@@ -31,6 +33,14 @@ TEST = Path(__file__).resolve().parent
 FIXTURES = TEST / "fixtures"
 RISCV64_CC = shlex.split(os.environ.get("RISCV64_CC", "riscv64-linux-gnu-gcc"))
 RISCV64_SYSROOT = os.environ.get("RISCV64_SYSROOT", "/usr/riscv64-linux-gnu")
+
+
+def _assert_jal_zero(data: bytes, pc: int, destination: int) -> None:
+    """RV32I §1.1.5. J-type immediate bits 20, 10:1, 11 and 19:12."""
+    word = int.from_bytes(data, "little")
+    assert len(data) == 4 and word & 0xFFF == 0x06F
+    displacement = (word & 0xFF000) | ((word >> 20 & 1) << 11) | (word >> 20 & 0x7FE)
+    assert pc + displacement - ((word >> 31) << 20) == destination
 
 
 @pytest.mark.parametrize("bits,abi", [(32, "ilp32"), (64, "lp64")])
@@ -74,8 +84,7 @@ def test_trampoline_placement_checks_reach_from_the_return_instruction(offset):
 
     trampoline = _trampoline(hook, space, isa, target)
     assert trampoline.address == slot
-    return_jump = isa.disassemble(_Image(bytes(trampoline.data[4:])), 0)
-    assert return_jump.flows_to == [Address.absolute(-(1 << 20) & 0xffffffffffffffff)]
+    _assert_jal_zero(trampoline.data[4:], slot + 4, hook.resume)
     assert slot + 4 - (1 << 20) == hook.resume
 
 
@@ -119,6 +128,43 @@ def test_rv32_trampoline_can_wrap_the_auipc_displacement() -> None:
     assert (slot - 0x80000000) & 0xffffffff == original + 0x7ffff000
 
 
+@pytest.mark.parametrize("bits,abi", [(32, "ilp32"), (64, "lp64")])
+def test_auipc_hint_placement(bits: int, abi: str) -> None:
+    """RV32I Table 4. Only AUIPC with a real destination needs a page-congruent PC."""
+    target = raw_target(f"riscv{bits}", {"march": f"rv{bits}ic", "abi": abi})
+    isa = create_isa(target.isa, march=target.march)
+    original, slot = 0x400000, 0x400102
+    for rd in (0, 1):
+        raw = (0x80000017 | rd << 7).to_bytes(4, "little")
+        item = isa.disassemble(_Image(raw), 0)
+        item.address = original
+        hook = Hook("worker", original, (item,), b"")
+        window = _trampoline_window(hook, isa, target)
+        assert window.alignment == (4096 if rd else 2)
+        space = Space([PermissionRange(slot, slot + 8, 5)])
+        if rd:
+            before = space.ranges.copy()
+            with pytest.raises(ValueError, match="cannot relocate"):
+                _trampoline(hook, space, isa, target)
+            assert space.ranges == before
+        else:
+            assert window.bounds == window.return_bounds
+            placed = _trampoline(hook, space, isa, target)
+            assert placed.address == slot and placed.data[:4] == raw
+
+        # The same distinction matters when a compiled hook must be split.
+        section = Section(".text.hook", raw + bytes.fromhex("13000000 67800000"), 6, 2)
+        space = Space([PermissionRange(site, site + 8, 5) for site in (slot, slot + 16)])
+        if rd:
+            with pytest.raises(ValueError, match="unrelocated PC-relative operand"):
+                place(Object({1: section}, {}), space, {}, isa, target)
+        else:
+            first, second = place(Object({1: section}, {}), space, {}, isa, target)
+            assert first.data[:4] == raw
+            _assert_jal_zero(first.data[4:], first.address + 4, second.address)
+            assert second.data == section.data[4:]
+
+
 def test_split_riscv_hook_uses_reachable_first_and_continuation_fragments():
     isa = create_isa("riscv64")
     target = raw_target("riscv64", {"march": "rv64ic", "abi": "lp64"})
@@ -132,7 +178,7 @@ def test_split_riscv_hook_uses_reachable_first_and_continuation_fragments():
     first, second = placed
     assert {first.address, second.address} == {0x300100, 0x300200}
     assert section.address(symbol.offset) == first.address
-    assert first.data[-4:] == target.jump(first.address + len(first.data) - 4, second.address)
+    _assert_jal_zero(first.data[-4:], first.address + len(first.data) - 4, second.address)
 
 
 def test_riscv_entry_jump_range_applies_to_the_symbol_inside_its_section():
@@ -149,8 +195,41 @@ def test_riscv_entry_jump_range_applies_to_the_symbol_inside_its_section():
 
     assert placed.address == slot
     assert section.address(symbol.offset) == last_target
-    jump = isa.disassemble(_Image(target.jump(original, last_target)), 0)
-    assert jump.flows_to == [Address.absolute(0xffffe)]
+    _assert_jal_zero(target.jump(original, last_target), original, last_target)
+
+
+@pytest.mark.parametrize("layout", ["intact", "split", "trial", "growth"])
+def test_riscv_semihosting_section_placement(layout: str, riscv64_sample: Path) -> None:
+    """RV32I §§1.1.5, 1.1.8. The immediate restriction applies at the symbol's final PC."""
+    isa = create_isa("riscv64", march="rv64ic")
+    target = raw_target("riscv64", {"march": "rv64ic", "abi": "lp64"})
+    image = ELF(riscv64_sample)
+    slot = (max(start + size for start, size in image.mapped_ranges()) + 4095) & -4096
+    symbol = Symbol("hook", 1, 4)
+    pc = slot + 4 - 0x30900
+    excluded = frozenset(pc + 0x30900 + n * 4096 for n in range(16))
+    code = b"\x01\x00" * 12 + bytes.fromhex("67800000")
+    section = Section(".text.hook", code, 6, 2, excluded_entries={4: excluded})
+    ranges = []
+    if layout == "intact":
+        ranges.append(PermissionRange(slot, slot + 30, 5))
+    elif layout in ("split", "trial"):
+        ranges.extend([PermissionRange(slot, slot + 18, 5), PermissionRange(slot + 64, slot + 80, 5)])
+    growth = Growth(image, compact=False) if layout in ("trial", "growth") else None
+    space = Space(ranges, growth)
+    fragments = place(Object({1: section}, {}), space, {}, isa, target, hook_entries={symbol: pc})
+    assert section.address(symbol.offset) == slot + 6
+    assert target.jump(pc, slot + 6) == bytes.fromhex("6f003310")
+    if layout in ("split", "trial"):
+        first, second = fragments
+        assert first.address == slot + 2 and second.address == slot + 64
+        assert first.data[:-4] + second.data == code
+        _assert_jal_zero(first.data[-4:], first.address + len(first.data) - 4, second.address)
+    else:
+        fragment, = fragments
+        assert fragment.address == slot + 2 and fragment.data == code
+    if growth is not None:
+        assert bool(growth.sections) == (layout == "growth")
 
 
 def _qemu_command(binary: Path, bits: int) -> list[str | Path]:
@@ -182,12 +261,12 @@ def test_recr_hooks_a_halfword_aligned_riscv_branch_entry(
         .balign 4
         c.nop
     transform:
-        c.beqz a0, .Ltaken
+        c.beqz a0, taken
         {adjust}
         c.addi a0, 3
         c.addi sp, 16
         ret
-    .Ltaken:
+    taken:
         c.li a0, 2
         ret
         .size transform, .-transform
@@ -205,6 +284,7 @@ def test_recr_hooks_a_halfword_aligned_riscv_branch_entry(
         elf = ELFFile(stream)
         symbols = elf.get_section_by_name(".symtab")
         transform, = symbols.get_symbol_by_name("transform")
+        taken, = symbols.get_symbol_by_name("taken")
         spare, = symbols.get_symbol_by_name("spare")
         entry, length = transform["st_value"], transform["st_size"]
         slot = spare["st_value"]
@@ -232,15 +312,16 @@ def test_recr_hooks_a_halfword_aligned_riscv_branch_entry(
 
     original, rewritten = Binary(binary), Binary(output)
     isa = create_isa("riscv64")
-    branch = isa.disassemble(original, entry)
+    destination = Address.absolute(taken["st_value"])
+    assert isa.disassemble(original, entry).flows_to == [destination, Address.absolute(entry + 2)]
     assert len(output.read_bytes()) == len(binary.read_bytes())
     assert rewritten.read(entry, 1) == b"\x6f"  # jal zero, hook, directly at the halfword-aligned entry
     if adjust_size == 4:
         assert rewritten.read(entry + 4, 2) == b"\x01\x00"  # c.nop over the last parcel of the moved addi
     assert rewritten.read(resume, length - window_size) == original.read(resume, length - window_size)
-    assert isa.disassemble(rewritten, slot).flows_to == [branch.flows_to[0], Address.absolute(slot + 2)]
+    assert isa.disassemble(rewritten, slot).flows_to == [destination, Address.absolute(slot + 2)]
     assert rewritten.read(slot + 2, adjust_size) == original.read(entry + 2, adjust_size)
-    assert isa.disassemble(rewritten, slot + window_size).flows_to == [Address.absolute(resume)]
+    _assert_jal_zero(rewritten.read(slot + window_size, 4), slot + window_size, resume)
 
     previous = output.read_bytes(), receipt.read_bytes()
     layout["riscv"]["march"] = "rv64izicsr"
@@ -509,6 +590,172 @@ def test_recr_hooks_a_riscv32_elf_without_compressed_instructions(tmp_path: Path
     assert _apply_patchstream(Binary(binary), patch.read_bytes(), "I") == output.read_bytes()
     assert subprocess.run(_qemu_command(binary, 32)).returncode == 10
     assert subprocess.run(_qemu_command(output, 32)).returncode == 15
+
+
+@pytest.mark.parametrize("bits,abi", [(32, "ilp32"), (64, "lp64")])
+@pytest.mark.parametrize("lead,arch", [("", "i"), ("1308", "ic"), ("4300", "gc")],
+                         ids=["word", "split", "fmadd"])
+@pytest.mark.parametrize("hook", ["@", "@@"])
+def test_riscv_semihosting_trampoline(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], bits: int, abi: str, lead: str, arch: str, hook: str,
+) -> None:
+    """RV32I §1.1.8. Moving the entry marker turns a semihosting call into a breakpoint."""
+    image, manifest, source = (tmp_path / name for name in ("image.bin", "raw.yaml", "hook.re.c"))
+    output, receipt = tmp_path / "output", tmp_path / "receipt"
+    base = 0x400000
+    # With compression the marker can span ADDI or FMADD.S and C.ADDI4SPN.
+    prefix = bytes.fromhex(lead + "1310f001 73001000")
+    manifest.write_text(yaml.safe_dump({
+        "binary": image.name, "isa": f"riscv{bits}", "riscv": {"march": f"rv{bits}{arch}", "abi": abi},
+        "regions": [dict(start_address=base, file_offset=0, length=544, permissions="rx")],
+        "functions": {"worker": dict(start_address=base, length=len(prefix) + 8, declaration="int worker(void);")},
+        "freed": [dict(address=base + 32, length=512, permissions="rx")],
+    }))
+    source.write_text(f"int {hook}worker(void) {{ return worker() + 1; }}")
+    args = [str(manifest), str(source), "--codezipless", "--cc", shlex.join(RISCV64_CC),
+            "-o", str(output), "-r", str(receipt)]
+    # An exit shift of six leaves the entry HINT independent.
+    image.write_bytes((prefix + bytes.fromhex("13506040 67800000")).ljust(544, b"\x00"))
+    assert main(args) == 0
+    previous = output.read_bytes(), receipt.read_bytes()
+    assert prefix[:4] in previous[0][32:]
+    capsys.readouterr()
+    image.write_bytes((prefix + bytes.fromhex("13507040 67800000")).ljust(544, b"\x00"))
+    assert main(args) == 1
+    assert "semihosting" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+
+@pytest.mark.parametrize("bits,abi", [(32, "ilp32"), (64, "lp64")])
+@pytest.mark.parametrize("hook", ["@", "@@"])
+@pytest.mark.parametrize("original", [True, False], ids=["resume", "replace"])
+def test_riscv_semihosting_entry_jump(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], bits: int, abi: str, hook: str, original: bool,
+) -> None:
+    """RV32I §§1.1.5, 1.1.8. The new JAL must not turn EBREAK into a service call."""
+    base = 0x400000
+    image, manifest, source = (tmp_path / name for name in ("image.bin", "raw.yaml", "hook.re.c"))
+    output, receipt = tmp_path / "output", tmp_path / "receipt"
+    value = "worker() + 1" if original else "17"
+    source.write_text(f"int {hook}worker(void) {{ return {value}; }}")
+    args = [str(manifest), str(source), "--codezipless", "--cc", shlex.join(RISCV64_CC),
+            "-o", str(output), "-r", str(receipt)]
+
+    def prepare(size: int, shift: int = 7) -> None:
+        # ADDI a6,tp,257 ends in 1210. The debugger checks the last
+        # parcel of the entry jump and the following C.ADDI4SPN.
+        code = bytes.fromhex(f"13081210 f001 73001000 1350{shift << 4:02x}40 67800000")
+        slots = [(0x1000, 8), (0x30900, size)] if original else [(0x30900, size)]
+        regions = [dict(start_address=base, file_offset=0, length=len(code), permissions="rx")]
+        for offset, length in slots:
+            regions.append(dict(start_address=base + offset, file_offset=len(code), length=length, permissions="rx"))
+            code += bytes(length)
+        image.write_bytes(code)
+        manifest.write_text(yaml.safe_dump({
+            "binary": image.name, "isa": f"riscv{bits}", "riscv": {"march": f"rv{bits}ic", "abi": abi},
+            "regions": regions,
+            "functions": {"worker": dict(start_address=base, length=18, declaration="int worker(void);")},
+            "freed": [dict(address=base + offset, length=length, permissions="rx") for offset, length in slots],
+        }))
+
+    # JAL x0,+0x30900 encodes as 6f001310. The first eight free bytes
+    # hold ADDI and the jump back to C.ADDI4SPN.
+    prepare(512)
+    assert main(["--plan", *args]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert main(args) == 0
+    data = output.read_bytes()
+    assert data[2:6] != bytes.fromhex("1310f001")
+    assert data[4:18] == image.read_bytes()[4:18]
+    if original:
+        assert plan["trampolines"]["worker"]["address"] == base + 0x1000
+        assert data[18:22] == bytes.fromhex("13081210")
+        _assert_jal_zero(data[22:26], base + 0x1004, base + 4)
+    else:
+        assert not plan["trampolines"]
+    text, = [s for s in plan["sections"] if s["permissions"] == "rx" and s["size"]]
+    align = text["placement_alignment"]
+    _assert_jal_zero(data[:4], base, base + 0x30900 + align)
+
+    # With only one placement, the exact exit shift determines eligibility.
+    if original:
+        assert text["size"] > 8
+    prepare(text["size"], 6)
+    assert main(args) == 0
+    previous = output.read_bytes(), receipt.read_bytes()
+    assert previous[0][:6] == bytes.fromhex("6f001310 f001")
+    capsys.readouterr()
+    prepare(text["size"])
+    for options in (["--plan"], []):
+        assert main([*options, *args]) == 1
+        assert "semihosting" in capsys.readouterr().err
+        assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+
+@pytest.mark.parametrize("bits,abi", [(32, "ilp32"), (64, "lp64")])
+@pytest.mark.parametrize("hook", ["@", "@@"])
+@pytest.mark.parametrize("offset", [0, 8, 10], ids=["entry", "external-breakpoint", "exit-parcel"])
+def test_riscv_semihosting_replacement(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], bits: int, abi: str, hook: str, offset: int,
+) -> None:
+    """RV32I §1.1.8. The debugger reads both markers even across function extents."""
+    base = 0x400000
+    image, manifest, source = (tmp_path / name for name in ("image.bin", "raw.yaml", "hook.re.c"))
+    output, receipt = tmp_path / "output", tmp_path / "receipt"
+    source.write_text(f"int {hook}worker(void) {{ return 17; }}")
+    manifest.write_text(yaml.safe_dump({
+        "binary": image.name, "isa": f"riscv{bits}", "riscv": {"march": f"rv{bits}ic", "abi": abi},
+        "regions": [dict(start_address=base, file_offset=0, length=544, permissions="rx")],
+        "functions": {"worker": dict(start_address=base + offset, length=16 - offset,
+                                     declaration="int worker(void);")},
+        "freed": [dict(address=base + 32, length=512, permissions="rx")],
+    }))
+    args = [str(manifest), str(source), "--cc", shlex.join(RISCV64_CC), "-o", str(output), "-r", str(receipt)]
+    image.write_bytes(bytes.fromhex("1310f001 73001000 13506040 67800000").ljust(544, b"\x00"))
+    assert main(["--codezipless", *args]) == 0
+    previous = output.read_bytes(), receipt.read_bytes()
+    assert previous[0][:offset] == image.read_bytes()[:offset]
+    _assert_jal_zero(previous[0][offset:offset + 4], base + offset, base + 32)
+    capsys.readouterr()
+    image.write_bytes(bytes.fromhex("1310f001 73001000 13507040 67800000").ljust(544, b"\x00"))
+    for options in (["--plan", "--codezipless"], ["--codezipless"], []):
+        assert main([*options, *args]) == 1
+        assert "semihosting" in capsys.readouterr().err
+        assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+
+@pytest.mark.parametrize("bits,abi", [(32, "ilp32"), (64, "lp64")])
+@pytest.mark.parametrize("external", [False, True], ids=["internal", "neighbor"])
+def test_riscv_semihosting_replacement_body(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], bits: int, abi: str, external: bool,
+) -> None:
+    """Keep debugger-visible markers even when there is no import of the old body."""
+    base = 0x400000
+    image, manifest, source = (tmp_path / name for name in ("image.bin", "raw.yaml", "hook.re.c"))
+    output = tmp_path / "output"
+    source.write_text("int @worker(void) { return 17; }")
+    # In the short function, JAL x0,+0x30902 ends in 33 10. Reusing
+    # its bytes could supply 13 10 to a neighboring EBREAK instead.
+    length = 8 if external else 20
+    entry = "6f003310 f001" if external else "1310f001"
+    manifest.write_text(yaml.safe_dump({
+        "binary": image.name, "isa": f"riscv{bits}", "riscv": {"march": f"rv{bits}ic", "abi": abi},
+        "regions": [dict(start_address=base, file_offset=0, length=544, permissions="rx")],
+        "functions": {"worker": dict(start_address=base, length=length, declaration="int worker(void);")},
+        "freed": [dict(address=base + 32, length=512, permissions="rx")],
+    }))
+    args = [str(manifest), str(source), "--cc", shlex.join(RISCV64_CC), "-o", str(output)]
+    for shift in (6, 7):
+        code = bytes.fromhex(f"13051500 {entry} 73001000 1350{shift << 4:02x}40 67800000")
+        image.write_bytes(code.ljust(544, b"\x00"))
+        assert main(["--plan", *args]) == 0
+        plan = json.loads(capsys.readouterr().out)
+        if shift == 6:
+            assert plan["replacements"] == {"worker": {"address": base + 4, "size": length - 4}}
+        else:
+            assert plan["replacements"] == {}
+            assert main(args) == 0
+            assert output.read_bytes()[4:len(code)] == code[4:]
 
 
 @pytest.mark.parametrize("bits,abi", [(32, "ilp32"), (64, "lp64")])

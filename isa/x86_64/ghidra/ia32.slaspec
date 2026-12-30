@@ -1,6 +1,12 @@
 # Local additions to Ghidra 12.2. See other_peoples_bugs.md for the rebuild.
 @include "x86.slaspec"
 
+# SDM vol. 2A, JMP FF /4. Address size selects how to fetch a near
+# indirect destination. Operand size determines the width of the target.
+:JMP rm32 is lockprefx=0 & vexMode=0 & addrsize=0 & opsize=1 & byte=0xff; rm32 & reg_opcode=4 ... {
+    goto [rm32];
+}
+
 # Keep VEX register selectors within the eight IA-32 vector registers.
 with : lockprefx=0 & vexMode=1 & vexVVVV<8 {
 @include "fma.sinc"
@@ -35,7 +41,8 @@ with : lockprefx=0 & vexMode=1 & vexVVVV<8 & $(VEX_PRE_66) & $(VEX_0F38) {
 :VPGATHERQQ YmmReg1, vMem32y, vexVVVV_YmmReg is vexL=1 & $(VEX_W1) & vexVVVV_YmmReg; byte=0x91; YmmReg1 ... & gatherRegs ... & vMem32y { opaque_memory(vMem32y); }
 }
 
-with : lockprefx=0 & vexMode=2 & $(VEX_PRE_66) & $(VEX_0F38) & evexZ=0 & evexB=0 & evexAAA!=0 & evexV5=0 {
+# SDM Table 2-39. EVEX.vvvv is reserved, but IA-32 ignores EVEX.V'.
+with : lockprefx=0 & vexMode=2 & $(VEX_PRE_66) & $(VEX_0F38) & evexZ=0 & evexB=0 & evexAAA!=0 & vexVVVV=0 {
 :VSCATTERQPS vMem32x^XmmOpMask, XmmReg1 is evexL=0 & $(VEX_W0) & XmmOpMask; byte=0xa3; XmmReg1 ... & vMem32x { opaque_memory(vMem32x); }
 :VSCATTERQPS vMem32y^XmmOpMask, XmmReg1 is evexL=1 & $(VEX_W0) & XmmOpMask; byte=0xa3; XmmReg1 ... & vMem32y { opaque_memory(vMem32y); }
 :VSCATTERQPS vMem32z^YmmOpMask, YmmReg1 is evexL=2 & $(VEX_W0) & YmmOpMask; byte=0xa3; YmmReg1 ... & vMem32z { opaque_memory(vMem32z); }

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 import subprocess
 
@@ -10,7 +10,8 @@ from elftools.elf.elffile import ELFFile
 import pytest
 
 from isa import create_isa
-from test.isa.manual_cases import check_encoding, check_names, goldens, lines
+from test.isa.manual_cases import check_encoding, check_names, check_placements, lines
+from test.isa.powerpc_manual import expectation
 from test.isa.test_powerpc import cases
 from test.powerpc_toolchain import assemble
 
@@ -56,6 +57,7 @@ def _expand(line: str) -> list[Form]:
 
 
 INDEX = [row for line in lines("powerpc.txt") for row in _expand(line)]
+WORDS = dict(line.split() for line in lines("powerpc.words"))
 
 
 def _assemble(path: Path, target: str, rows: list[Form]) -> bytes:
@@ -75,8 +77,9 @@ def _assemble(path: Path, target: str, rows: list[Form]) -> bytes:
 def test_powerpc_manual_index(wide: bool) -> None:
     rows = [r for r in INDEX if wide or not r.wide]
     entries = {r.entry for r in rows}
-    check_names({r.key for r in rows}, set(goldens("ppc64" if wide else "ppc32")))
-    assert (len(entries), len(rows)) == ((209, 404) if wide else (162, 325))
+    check_names({r.key for r in INDEX}, set(WORDS))
+    assert len(WORDS) == len(lines("powerpc.words"))
+    assert (len(entries), len(rows)) == ((209, 404) if wide else (165, 331))
 
     # Map every existing assembler spelling, including aliases and OE/Rc
     # suffixes, then account for the entries outside its state table.
@@ -91,16 +94,11 @@ def test_powerpc_manual_index(wide: bool) -> None:
 @pytest.mark.parametrize("target", ["ppc32", "elfv1", "ppc64", "ppc64le"])
 def test_powerpc_manual_encodings(tmp_path: Path, target: str) -> None:
     isa = create_isa("ppc64" if target == "elfv1" else target)
-    rows = [r for r in INDEX if isa.bits == 64 or not r.wide]
-    expected = goldens(f"ppc{isa.bits}")
+    rows = [r for r in INDEX if target != "ppc32" or not r.wide]
     data = _assemble(tmp_path, target, rows)
     assert len(data) == 4 * len(rows)
     assert len({data[i:i + 4] for i in range(0, len(data), 4)}) == len(rows)
-    for i, row in enumerate(rows):
-        case = expected[row.key]
-        if target == "ppc64le":
-            move = case.relocation
-            if move not in ("fixed", "="):
-                move = bytes.fromhex(move)[::-1].hex()
-            case = replace(case, data=case.data[::-1], relocation=move)
+    examples = [expectation(row.assembly, WORDS[row.key], target, move=32) for row in rows]
+    check_placements(examples, (278, 10, 43) if target == "ppc32" else (346, 10, 48))
+    for i, (row, case) in enumerate(zip(rows, examples, strict=True)):
         check_encoding(isa, row.key, data[4 * i:4 * i + 4], case)

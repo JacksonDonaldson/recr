@@ -266,15 +266,67 @@ ISA contract:
         write, a call at the same stack depth, or a return makes it dead.
         Instructions that copy RSP or RBP into another register, or compute an
         RSP- or RBP-relative address with LEA, reject the site because the
-        analysis cannot follow the alias.
+        analysis cannot follow the alias. Vector indices can reach the
+        return slot through a stack or frame base. A masked store cannot
+        prove that any particular byte was overwritten. On x86-64 an
+        FS or GS base and 32-bit address truncation each prevent the
+        stack walk from proving a fixed offset from RSP or RBP.
+        A downward adjustment of RSP or a restore from a lower RBP
+        can expose a previously popped slot. Account for the subsequent
+        read even when no memory operand uses a negative displacement.
+        LEAVE reads the saved frame pointer after restoring RSP.
+
+        On both x86 targets STI can inhibit interrupts through the next
+        instruction when IF starts clear. MOV to SS and, in 32-bit mode,
+        POP SS also protect the next instruction. These instructions stay
+        fixed and cannot be reordered. Their functions are excluded from
+        outlining, since a new call or jump could consume the interrupt
+        shadow even across a block boundary.
+        ENDBR32 in IA-32 and ENDBR64 in 64-bit mode must remain at the
+        original indirect target. No instruction can move across them.
+
+        On both x86 targets MOV to CR0, CR3 or CR4 and WRMSR can change
+        mappings or permissions for the next fetch. They stay fixed and
+        exclude the function from outlining. Fences, serializing operations,
+        port I/O, locked instructions (including memory XCHG), x87 controls,
+        MXCSR transfers and XGETBV cannot enter an outline window or move
+        across one. A barrier can still permit relocation in program order.
+        SIMD instructions read MXCSR when they depend on its controls or
+        preserve its sticky status bits, and write it when they can set them.
+        The x87 condition codes alias both flags and FPUStatusWord. Waiting
+        forms read the status and control words to check pending exceptions.
+        MMX register operations and EMMS check pending exceptions and reset
+        TOP in FPUStatusWord. MMX register operations mark all tags valid.
+        EMMS marks them empty. Both write the FPUTagWord that x87 stack
+        operations use to check and update register occupancy.
+        Non-control x87 operations can write FPUInstructionPointer,
+        FPUDataPointer and FPULastInstructionOpcode. The latter two
+        writes cover differences in processor features, exception state
+        and opcode compatibility mode. Without a memory operand the
+        data pointer is undefined. Of these fields FNOP, FINCSTP,
+        FDECSTP and FFREE write only the instruction pointer.
+        MOV with DR4 or DR5 reads CR4 and aliases DR6 or DR7 when CR4.DE
+        is clear. It must keep its address because CR4.DE can cause #UD.
+
+        On x86-64, a decoded CALL rel32 with zero displacement stays fixed.
+        Its successor can consume the pushed RIP. The stack walk accounts
+        for an eight-byte push. With CET shadow stacks enabled, the CPU
+        pushes a shadow-stack entry only for a nonzero displacement.
+        Relocating an ordinary direct call must retain that distinction.
+        A synthesized outline call can still move before it has a target.
+        Both register encodings of POP RSP replace the stack pointer
+        with an unknown value. POP RBP clears the known frame offset.
+        POP reads the old stack top before using the incremented stack
+        pointer to address a memory destination.
 
         On x86-32 the same stack-slot proof tracks ESP and EBP. The call
         pushes four bytes. Rewriting rejects indexed or segmented stack
         accesses and 16-bit stack addressing when it cannot prove the slot
         dead. The proof follows later ESP adjustments even when all stack
-        accesses are at or above ESP. MOV to SS and POP SS inhibit interrupts
-        through the next instruction. Neither can move or be reordered, and
-        their containing functions are excluded from outlining.
+        accesses are at or above ESP. LSS has no interrupt shadow and can
+        relocate. In 32-bit mode it can change both the stack base and the
+        choice of ESP or SP for implicit stack accesses. It therefore blocks
+        reordering and excludes its function from outlining in that mode.
         Original calls keep their addresses so callees and inline code
         observe the same pushed EIP. The stack walk models an unprefixed
         CALL rel32 with zero displacement followed in the same block by a
@@ -300,6 +352,14 @@ ISA contract:
         jump preserves each later call's PC and link value. Functions with
         LR/SC instructions are ineligible because a new jump can change the
         reservation sequence's forward-progress guarantees.
+        An EBREAK followed by the exact semihosting exit marker excludes
+        the function from call and tail outlining. A debugger can test
+        the four preceding bytes for the entry marker, even across an
+        instruction boundary. Each instruction contributing bytes to an
+        existing marker must remain in place. Retargeting a branch must
+        preserve whether its upper parcel completes the entry marker.
+        Cross-function reads of either marker protect the observed bytes
+        from compaction and reuse even if the export omits the breakpoint.
 
         Cortex-M3 and AArch64 preserve the PCs of recursive BLs to the
         function entry and ADRs targeting addresses outside its extent.
@@ -307,6 +367,9 @@ ISA contract:
         An earlier window requires make_outline_skip to keep the original
         link or address value. Calls into the function interior and other
         PC-relative data forms exclude the function from outlining.
+        A32 and Thumb literal references cover every halfword touched
+        by the load. A function entry can be the second word of a
+        doubleword read. Both instruction states share these observations.
 
         On 32-bit ARM, BL writes LR and leaves SP alone. A BL-based window
         must neither read nor write LR. The reordered continuation and all
@@ -333,11 +396,14 @@ ISA contract:
         use individual registers. CP0 and CP2 each use one shared state.
         Exception returns ERET and DERET are fixed four-byte RETs without
         a delay slot. ERET also clears the reservation. All floating
-        condition codes and exception flags alias FCSR. Calls include
+        condition codes and exception flags alias FCSR. FIR is a separate
+        read-only 32-bit state. Calls include
         hard-float argument and caller-saved register effects.
 
         On PowerPC, BL writes LR without changing r1. Every continuation
         must overwrite LR before a read. The shared body ends in BLR.
+        PPR and PPR32 share one state, including the priority changes
+        encoded by specific non-recording OR instructions.
         Existing calls and synchronization barriers stay at their original
         PCs. Earlier windows use make_outline_skip. Direct calls into the
         function interior, traps and reservations exclude the function.
@@ -399,13 +465,17 @@ ISA contract:
         their xPSR dependency, suppresses implicit narrow flag updates, and
         adds the implicit continuation for a
         predicated return or unconditional branch. Context-dependent
-        instructions cannot move independently. Single-address flow queries
-        decode without an enclosing IT block.
+        instructions require their original execution context. Single-address
+        flow queries decode without an enclosing IT block. The encoder may
+        allow a new PC within the same context. Outlining, reordering and
+        trampoline entry require their own checks.
 
         AArch64 marks landing pads, pointer authentication, and exclusive
         accesses as context-dependent. These instructions cannot move into a
-        hook trampoline. Reads of TPIDR_EL0, FPCR, and FPSR can move within
-        the same execution level and retain their state dependencies.
+        hook trampoline. Data authentication with PC-independent operands
+        and selected system writes can move within the original privilege
+        and register context. Reads of TPIDR_EL0, NZCV, FPCR and FPSR
+        can move into a trampoline and retain their state dependencies.
 
         track_interior_references opts in to scanning for references to
         interior instruction addresses as well as entries. An interior
@@ -420,6 +490,9 @@ ISA contract:
             indirect call: [UNK_NONLOCAL, address + length]
             return: []
             flows_from is left empty; the code-flow recovery pass fills it.
+
+        On x86 and RISC-V an explicit target equal to the continuation appears once.
+        The instruction type still distinguishes a transfer from fallthrough.
 
         fallthrough_target returns the implicit next address of a decoded
         instruction, or None when there is no implicit continuation. An
@@ -456,8 +529,10 @@ ISA contract:
         csreg space and alias floating-point status and rounding state. Calls
         conservatively depend on integer and floating-point argument registers,
         SP, GP, TP, and memory. Unknown transfers preserve the integer
-        callee-saved registers, SP, GP, and TP. Q aliases every FP view to the
-        128-bit register. Zfinx-family operands use integer state. RV32
+        callee-saved registers, SP, GP, and TP. Every FP view aliases the full
+        FLEN register, including compressed transfers and scalar operands of
+        vector operations. F alone uses 32 bits, D uses 64 and Q uses 128.
+        Zfinx-family operands use integer state. RV32
         double-width pairs name both registers, except that a pair beginning
         at zero contributes no state. Vector groups of unknown runtime size
         conservatively alias the vector file. CM.JT has an unknown local
@@ -475,7 +550,8 @@ ISA contract:
 
         On PowerPC, r0-r31, lr, ctr, xer and pc use the native width.
         A zero RA field in base-or-zero operands omits the base read.
-        All condition fields alias cr. Scalar floating registers alias the
+        All condition fields alias cr. Partial updates read the incoming
+        cr to preserve the unselected fields. Scalar floating registers alias the
         low 32 VSX registers, named vs0-vs31 on PPC64 and f0-f31 on PPC32.
         Vector registers alias vs32-vs63. Each accumulator aliases four
         consecutive low VSX registers. Reservation, vector status and
@@ -487,11 +563,14 @@ ISA contract:
         On AArch64, W registers alias X registers, WSP aliases SP, and
         scalar and lane views of SIMD registers alias the full 128-bit V
         register. XZR and WZR contribute no state. NZCV is one flag state.
-        FPCR and FPSR share a state space. Calls read the AAPCS64 integer
+        FPCR and FPSR share fpstate. Writing either register reads the
+        incoming fpstate to preserve the other. Calls read the AAPCS64 integer
         and SIMD argument registers and conservatively clobber all V
         registers because even the preserved V8–V15 preserve only their
         low 64 bits. The reference scan recognizes direct branches, ADR,
         literal loads, and addresses formed with ADRP or wide immediates.
+        A literal load also marks each aligned word it reads as accessed
+        code when it overlaps an instruction, including a function entry.
 
         is_outlinable returns false if:
             flows are present and flows_to is not a single fallthrough edge

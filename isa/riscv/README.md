@@ -40,13 +40,25 @@ retain their base meaning when the hint extension is absent.
 ## Decoding and relocation
 
 The decoder reads one 16-bit or 32-bit instruction at a time. It rejects
-unaligned addresses, truncated parcels, unsupported longer instruction
+unaligned addresses, truncated parcels, parcels spanning the XLEN address
+boundary, unsupported longer instruction
 lengths, and unresolved constructors. Integer and floating-point register
 state uses ABI names. RAM, CSR accesses, and atomic reservations are tracked
-separately. B and Zicond name their scalar operands. Q promotes all FP
-registers to 128 bits. Zfinx, Zdinx and Zhinx use integer registers and
-RV32 doubles use even register pairs. The compiler still requires a
-supported ABI. The decoder checks rounding modes, including on exact
+separately. After matching enabled extensions, the
+[RV64I listing](https://docs.riscv.org/reference/isa/v20260120/unpriv/rv-32-64g.html)
+permits only ADDIW and the W shifts under OP-IMM-32. The draft ADDIWU
+encoding in the stock grammar is outside this profile. B and Zicond name
+their scalar operands. Every floating-point
+view uses FLEN, including implicit call effects. F alone has 32-bit
+registers, D has 64-bit registers and Q has 128-bit registers. With no
+declared FP register file, conservative ABI effects keep 64-bit FP state.
+Zfinx, Zdinx and Zhinx use integer registers and RV32 doubles use even
+register pairs. The encoder rejects register views whose widths conflict
+with XLEN or FLEN. It also checks FP register-file selection, including
+the shared encodings of F and Zfinx. The same compressed transfer can
+select a floating-point register on RV32 and an integer register on RV64.
+The compiler still requires a supported ABI.
+The decoder checks rounding modes, including on exact
 widening conversions. FMIN and FMAX can set floating-point status flags.
 
 V instructions conservatively account for the whole vector register file
@@ -56,9 +68,15 @@ constraints including register pairs, whole-register alignment and the
 RV32 index width. Runtime SEW, LMUL, vector length, privilege and CSR
 availability remain execution-time conditions.
 
-Zcmp, Zcmt, register-pair memory operations, vector operations, new atomics,
-cache operations, synchronization, hints, MOPs and control-flow integrity
-instructions stay fixed. CM.POPRET and CM.POPRETZ end the function. CM.JT
+Relocation in the same execution context preserves the bytes of vector,
+register-pair and Zalasr memory operations, atomics, cache operations,
+fences, MOPs and the Zcmp register moves. They remain subject to ordering,
+hook and outlining checks. Zcmp stack operations and Zcmt table transfers
+stay fixed because restart or a table fetch fault can expose the original PC.
+WFI and Zawrs can save the next PC on interrupt. NTL hints must stay with
+the following instruction. LPAD, shadow-stack checks that can trap and
+privileged returns also require their original context.
+CM.POPRET and CM.POPRETZ end the function. CM.JT
 has an unresolved jump target and CM.JALT has an indirect call target and a
 continuation. A Zicfilp hook preserves a leading LPAD and aligns its
 trampoline to four bytes. Replacing an entry can still succeed when a
@@ -74,9 +92,64 @@ Relocation preserves the absolute destinations of direct jumps and branches.
 It preserves the value of an AUIPC result when the new PC leaves that value
 encodable in the original instruction width. The encoder rejects relocation
 that would require editing a separate low-immediate instruction.
+An AUIPC with destination x0 discards its result. Outside Zicfilp this
+[RV32I Table 4 HINT](https://docs.riscv.org/reference/isa/v20260120/unpriv/rv32.html)
+can move unchanged at any instruction-aligned address, including in a
+trampoline or a split extension section. A Zicfilp LPAD encoded in the
+same space retains its original address.
 For RV64 absolute `HI20` relocations, [recr](../../recompiler/riscv.py)
 accepts high addresses reachable with a sign-extended LUI and a signed
 12-bit offset.
+
+[RV32I §1.1.7, Table 3](https://docs.riscv.org/reference/isa/v20260120/unpriv/rv32.html)
+requires implementations to ignore FENCE's unused rd and rs1 fields.
+Only fm=8 with both masks set to RW selects FENCE.TSO. Reserved modes
+use normal FENCE ordering. With [Zifencei](https://docs.riscv.org/reference/isa/unpriv/zifencei.html),
+FENCE.I ignores funct12, rs1 and rd. The decoder retains every field
+in the instruction bytes, and each fence blocks reordering and outlining.
+
+### Semihosting
+
+The [semihosting sequence in RV32I §1.1.8](https://docs.riscv.org/reference/isa/v20260120/unpriv/rv32.html)
+uses three adjacent 32-bit instructions, `slli x0,x0,31`, `ebreak` and
+`srai x0,x0,7`. A debugger reads the surrounding words to recognize the
+service call. The decoder checks the mapped neighbors, including across
+function ranges and GPU decode batches. All three instructions stay at their
+original addresses. Isolated shift hints can move. A compressed `c.ebreak`
+does not form the sequence.
+
+The [debugger interface](https://docs.riscv.org/reference/semihosting/v1.0/binary-interface.html)
+also matters when the entry marker is absent. If `ebreak` is followed by
+the exact exit marker, call and tail outlining exclude the function.
+Reordering the preceding four bytes could create or erase the entry
+marker, even when those bytes straddle two instructions in compressed
+code. When the entry marker spans a 32-bit instruction and C.ADDI4SPN,
+neither can move into a trampoline. A debugger can read the two parcels
+on opposite sides of address zero even though each actual instruction
+must fit within the address space. This also applies to floating-point,
+vector and cache instructions. The decoder tracks the marker separately
+from the instruction's own context so that an isolated vector operation
+can still move and a PREFETCH.R cannot change into an ORI under another
+profile. The [outlining tests](../../test/optimizers/test_riscv_outliner.py)
+and [hook tests](../../test/test_recr_riscv.py) exercise both layouts
+and nearby one-bit changes.
+
+When an existing branch ends immediately before the second parcel of
+the entry marker, a new target may change the low parcel of the branch.
+Its high parcel must still match `13 10` if it matched before, or remain
+different if it did not. The high parcel of the exit shift can also be
+an independent entry at `c.lw a2,68(s0)`. The reference scan records
+reads across function boundaries, even if the export omits the function
+containing EBREAK. Compaction and replacement keep those bytes intact.
+
+An entry jump can also create a marker. If the retained code starts with
+`f0 01`, EBREAK and the exit shift, a JAL ending in `13 10` completes
+the marker. In the [J-type format in RV32I §1.1.5](https://docs.riscv.org/reference/isa/v20260120/unpriv/rv32.html),
+this fixes every immediate bit except bits 15 through 12. The 16 affected
+displacements range from `+0x30900` through `+0x3f900` in steps of
+`0x1000`. The planner excludes these addresses at the hook symbol,
+including when the linker splits a section or extends an ELF image.
+With four-byte instruction alignment there is no such overlap.
 
 ## Outlining
 
@@ -175,19 +248,27 @@ inventory, profile collisions, register and alignment restrictions, and
 agreement among decoding and relocation paths. See the
 [coverage notes](../../test/isa/manual/README.md#risc-v) for sources and regeneration.
 
+`test/isa/test_riscv_compressed.py` checks every 16-bit encoding in the
+three compressed quadrants of RV32GC and RV64GC against the C 2.0 field
+diagrams. It checks both decode paths, rejects reserved and custom slots
+in these profiles and tests a second placement for every legal instruction.
+GNU as and ld verify the non-HINT words and every changed displacement.
+
 `test/isa/test_riscv.py` uses GNU RISC-V binutils to assemble both RV32 and RV64
 fixtures. Tests check instruction boundaries against GNU objdump, register and
 memory effects against independently specified results, and relocation across
 the corpus against newly assembled bytes. Direct branches and jumps are
 checked against GNU-linked bytes at their displacement limits. Both decode
 paths check reserved encodings and every proper prefix of the corpus.
-The CUDA tests compare RV32 and RV64 scans with the scalar decoder and cover
+The device tests check the same compressed quadrants against the manual,
+compare RV32 and RV64 scans with the scalar decoder and cover
 pointer widths, address wrapping, malformed parcels, mapping boundaries, and
 CPU fallback after a failed batch. The RV32 and RV64 end-to-end checks run the
 pcre2 suite and pcre2grep corpus under QEMU.
 
 ```sh
 python -m pytest -q test/isa/test_riscv.py test/isa/test_riscv_references.py
+python -m pytest -q test/isa/test_riscv_manual.py test/isa/test_riscv_extensions.py test/isa/test_riscv_compressed.py
 python -m pytest -q test/gpu -k 'riscv or rv32'
 make -C test e2e-riscv
 make -C test e2e-riscv32

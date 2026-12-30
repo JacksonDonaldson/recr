@@ -13,22 +13,185 @@ import pytest
 import yaml
 
 from binary.binary import Binary
+from binary.elf import ELF
 from binary.permissions import PermissionRange
 import codezip
 from isa import create_isa
-from recr import main
+from recr import Hook, _trampoline, _trampoline_at, _trampoline_space_error, _trampoline_window, main
 from recompiler.arm import CALL, JUMP24, validate_relocation
 from recompiler.docs import documentation
+from recompiler.growth import Growth
 from recompiler.placement import Object, Relocation, Section, Space, Symbol, place, validate_relocations
 from recompiler.raw import read_raw_input
 from recompiler.target import arm_target, executable_target
 from test.e2e.run_e2e import verify_retained_tail
 from test.isa.test_arm_profiles import _assemble
+from test.isa.test_cortex_m3 import Image
 from test.test_recr import _apply_patchstream
 from test.test_recr_cortex_m3 import _FIRMWARE, _run, _wrap, arm_firmware, build
 
 
 PROFILES = ("cortex_m4", "cortex_m7", "cortex_m33", "armv7a", "armv7a_thumb")
+
+
+@pytest.mark.parametrize("direct", [False, True], ids=["c", "assembly"])
+@pytest.mark.parametrize(("isa", "operation", "allowed"), [
+    *((state, operation, allowed) for state in ("cortex_m3", "armv7a", "armv7a_thumb")
+      for operation, allowed in (("dmb sy", False), ("mrs r1,apsr", True), ("movw r1,#5", True))),
+    ("cortex_m3", "msr primask,r1", False),
+    ("cortex_m3", "mrs r1,primask", False),
+])
+def test_arm_trampoline_system_state(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], direct: bool, isa: str, operation: str, allowed: bool,
+) -> None:
+    """A hook may change the system context even for a position-independent instruction."""
+    source = _FIRMWARE.replace("ldr.n r1, literal", operation)
+    elf, _, _, manifest, records, _ = arm_firmware(tmp_path, isa, source=source)
+    site = records["transform"]["start_address"]
+    output, receipt = tmp_path / "patched", tmp_path / "receipt.yaml"
+    output.write_bytes(b"old image")
+    receipt.write_bytes(b"old receipt")
+    if direct:
+        hook = tmp_path / "hook.re.s"
+        mode = ".arm" if isa == "armv7a" else ".thumb\n.thumb_func"
+        branch = "b" if isa == "armv7a" else "b.w"
+        hook.write_text(f'''@{{transform}} -> adjust expect "{Binary(elf).read(site, 4).hex(" ")}"
+            .syntax unified
+            .section .text.adjust,"ax",%progbits
+            .balign 4
+            .global adjust
+            .type adjust,%function
+            {mode}
+        adjust:
+            {branch} __recr_resume_adjust
+            .size adjust, .-adjust
+        ''')
+    else:
+        hook = tmp_path / "hook.re.c"
+        hook.write_text("int @transform(int x) { return transform(x) + 1; }")
+    result = main([str(manifest), str(hook), "-o", str(output), "-r", str(receipt)])
+    if allowed:
+        assert result == 0
+        assert output.read_bytes() != b"old image" and receipt.read_bytes() != b"old receipt"
+    else:
+        assert result == 1
+        assert "cannot move ARM system" in capsys.readouterr().err
+        assert output.read_bytes() == b"old image" and receipt.read_bytes() == b"old receipt"
+
+
+@pytest.mark.parametrize(("name", "branch"), [
+    ("armv7a", "bne"), ("armv7a_thumb", "bne.w"), ("cortex_m3", "b.w"),
+])
+@pytest.mark.parametrize(("start", "delta"), [(0xffffffe0, 64), (0x20, -64)])
+def test_arm_wrapped_branch_trampoline(tmp_path: Path, name: str, branch: str, start: int, delta: int) -> None:
+    """A wrapped direct target is reachable from a nearby trampoline on the source side."""
+    target = arm_target(name)
+    isa = create_isa(name)
+    raw = _assemble(tmp_path, name, f"{branch} .{delta:+}")
+    item = isa.disassemble(Image(raw, start), start)
+    hook = Hook("transform", start, (item,), b"")
+    window = _trampoline_window(hook, isa, target)
+    lo, hi = window.bounds
+    site = start - 16
+    assert lo <= site <= hi
+    trampoline = _trampoline_at(hook, site, isa, target)
+    assert trampoline.data[:4] == _assemble(tmp_path, name, f"{branch} .{delta + 16:+}")
+
+
+@pytest.mark.parametrize("start,offset,delta", [
+    (0x400000, 0, 1040), (0x400000, 0, -1040),
+    (0x400000, 4, 1044), (0x400000, -4, -1044),
+    (0xfffffe00, 1024, -16), (0x200, -1024, 16),
+    (0x04000000, 0xff000000, 1040 - 0x01000000),
+    (0x04000000, 0, 0xff0000),
+])
+def test_arm_adr_interior_trampoline(tmp_path: Path, start: int, offset: int, delta: int) -> None:
+    """A5.2.4. 1040 is 65 rotated right 28. Neither adjacent word fits."""
+    target = arm_target("armv7a")
+    isa = create_isa(target.isa)
+    at = start + delta
+
+    def adr(displacement: int) -> bytes:
+        if displacement == 0xff000000:
+            # Force ADD. GAS otherwise substitutes SUB #0x01000000,
+            # which would hide the wrap in the candidate calculation.
+            return _assemble(tmp_path, target.isa, "add r0,pc,#255,8")
+        return _assemble(tmp_path, target.isa, f"{'add' if displacement >= 0 else 'sub'} r0,pc,#{abs(displacement)}")
+
+    item = isa.disassemble(Image(adr(offset), start), start)
+    hook = Hook("transform", start, (item,), b"")
+    space = Space([PermissionRange(at - 4, at + 12, 5)])
+    assert _trampoline_space_error(hook, space, isa, target) is None
+    fragment = _trampoline(hook, space, isa, target)
+    assert fragment.address == at
+    moved = (offset - delta + 2**31) % 2**32 - 2**31
+    assert fragment.data == adr(moved) + _assemble(tmp_path, target.isa, f"b .{-delta:+d}")
+    assert space.ranges == [PermissionRange(at - 4, at, 5), PermissionRange(at + 8, at + 12, 5)]
+    for invalid in (at - 4, at + 4):
+        only = Space([PermissionRange(invalid, invalid + 8, 5)])
+        assert _trampoline_space_error(hook, only, isa, target) is not None
+        with pytest.raises(ValueError, match="no encodable trampoline|insufficient cleared"):
+            _trampoline(hook, only, isa, target)
+
+
+def test_arm_adr_extended_trampoline(tmp_path: Path) -> None:
+    """The first location after the ELF load pages can also be in a gap."""
+    target = arm_target("armv7a")
+    isa = create_isa(target.isa)
+    first = 0x08010000
+    start = first - 1036
+    path = build(tmp_path, ".arm\n.global _start\n_start: add r0,pc,#0\nmov r7,#1\nsvc #0",
+                 "cortex-a9", state="arm", base=start)
+    elf = ELF(path)
+    assert elf.read(start, 4) == bytes.fromhex("00008fe2")
+    item = isa.disassemble(elf, start)
+    hook = Hook("transform", start, (item,), b"")
+    growth = Growth(elf, compact=False)
+    fragment = _trampoline(hook, Space([], growth), isa, target)
+    assert fragment.address == first + 4
+    assert fragment.data == bytes.fromhex("410e4fe2 fa fe ff ea")
+    assert growth.sections[5].start == first + 4
+    result = tmp_path / "extended"
+    expanded = growth.materialize(result)
+    expanded.write(start, _assemble(tmp_path, target.isa, "b .+1040"))
+    expanded.write(fragment.address, fragment.data)
+    expanded.write_to_disk(result)
+    assert _run(path) == _run(result) == (start + 8) & 255
+    # A failed handler placement can force replay into the next legal slot.
+    alternate = _trampoline(hook, Space([], Growth(elf, compact=False)), isa, target, {first + 4})
+    assert alternate.address == first + 20
+
+
+def test_arm_adr_intersect_placements(tmp_path: Path) -> None:
+    target = arm_target("armv7a")
+    isa = create_isa(target.isa)
+    start = 0x400000
+    raw = _assemble(tmp_path, target.isa, "add r0,pc,#0\nsub r1,pc,#16")
+    items = tuple(isa.disassemble(Image(raw, start), start + i) for i in (0, 4))
+    window = _trampoline_window(Hook("value", start, items, b""), isa, target)
+    # Both 1040 and 1056 fit. A magnitude of 1036 fails either instruction.
+    assert window.allowed_starts is not None
+    assert start + 1040 in window.allowed_starts
+    assert start + 1020 not in window.allowed_starts
+    assert start - 1036 not in window.allowed_starts
+
+
+def test_arm_split_literal_trampoline_bounds(tmp_path: Path) -> None:
+    """DDI 0406C.c A8.8.85. LDRSB A1 has two unsigned nibbles and a direction bit."""
+    target = arm_target("armv7a")
+    isa = create_isa("armv7a")
+    start = 0x8001000
+    raw = _assemble(tmp_path, isa.name, "ldrsb r1,[pc,#3]")
+    instruction = isa.disassemble(Image(raw, start), start)
+    hook = Hook("transform", start, (instruction,), b"")
+    window = _trampoline_window(hook, isa, target)
+    assert window.bounds == (start + 3 - 255, start + 3 + 255)
+    for delta in (-252, 256):
+        trampoline = _trampoline_at(hook, start + delta, isa, target)
+        assert trampoline.data[:4] == _assemble(tmp_path, isa.name, f"ldrsb r1,[pc,#{3 - delta}]")
+    for delta in (-256, 260):
+        with pytest.raises(ValueError, match="offset does not fit"):
+            _trampoline_at(hook, start + delta, isa, target)
 
 
 def test_documented_mixed_arm_workflow(

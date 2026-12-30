@@ -1,4 +1,4 @@
-"""Run rewritten ELF32 fixtures and verify x86-32 CLI safety checks."""
+"""Run rewritten ELF32 fixtures and verify x86 CLI safety checks."""
 
 from __future__ import annotations
 
@@ -273,26 +273,37 @@ def test_elf32_pop_ss_blocks_outlining(elf32, tmp_path: Path, prefix: str, block
         assert len(targets) == 1
 
 
-def test_raw_i386_pop_ss_trampoline_boundary(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    image, manifest, source = (tmp_path / name for name in ("image.bin", "raw.yaml", "hook.re.c"))
+@pytest.mark.parametrize("name,encoding", [
+    ("x86", "17"), ("x86", "8ed0"), ("x86", "fb"),
+    ("x86_64", "8ed0"), ("x86_64", "fb"), ("x86_64", "66fb"),
+])
+def test_raw_x86_interrupt_shadow_trampoline_boundary(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str, encoding: str,
+) -> None:
+    # Intel SDM vol. 3A §§7.8.1, 7.8.3. A trampoline's return jump
+    # must never replace the instruction protected by STI or MOV/POP SS.
+    prefix = bytes.fromhex("8cd0 50 90" if encoding == "17" else "8cd0 90 90")
+    pair = bytes.fromhex(encoding + " 89e0")
+    length = len(prefix) + len(pair) + 2
+    image, manifest, source = (tmp_path / file for file in ("image.bin", "raw.yaml", "hook.re.c"))
     output, receipt = tmp_path / "patched", tmp_path / "receipt.yaml"
     manifest.write_text(yaml.safe_dump({
-        "binary": image.name, "isa": "x86",
+        "binary": image.name, "isa": name,
         "regions": [dict(start_address=0x1000, file_offset=0, length=256, permissions="rx")],
-        "functions": {"fn": dict(start_address=0x1000, length=9, declaration="int fn(void);")},
+        "functions": {"fn": dict(start_address=0x1000, length=length, declaration="int fn(void);")},
         "freed": [dict(address=0x1040, length=192, permissions="rx")],
     }))
     source.write_text("int @fn(void) { return fn() + 2; }")
     args = [str(manifest), str(source), "--codezipless", "-o", str(output), "-r", str(receipt)]
-    # The five-byte entry jump ends immediately before POP SS.
-    image.write_bytes(bytes.fromhex("8cd0 50 90 90 17 89e0 c3").ljust(256, b"\0"))
+    # The five-byte entry jump ends immediately before the protected pair.
+    image.write_bytes((prefix + b"\x90" + pair + b"\xc3").ljust(256, b"\0"))
     assert recr.main(args) == 0
     previous = output.read_bytes(), receipt.read_bytes()
-    assert previous[0][5:9] == bytes.fromhex("17 89e0 c3")
+    assert previous[0][0] == 0xe9 and previous[0][5:length] == pair + b"\xc3"
     capsys.readouterr()
 
-    # Moving one NOP before the RET puts POP SS at the end of the trampoline.
-    original = bytes.fromhex("8cd0 50 90 17 89e0 90 c3").ljust(256, b"\0")
+    # Moving one NOP before the RET would split the pair.
+    original = (prefix + pair + b"\x90\xc3").ljust(256, b"\0")
     image.write_bytes(original)
     assert recr.main(args) == 1
     assert "cannot relocate entry instruction of 'fn' from 0x1004" in capsys.readouterr().err

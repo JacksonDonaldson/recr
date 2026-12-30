@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 
 
@@ -38,6 +39,7 @@ MANUAL = tuple(_manual_forms())
 
 _GROUPS = [
     ("movf movt", "$2,$4,$fcc7", "v0 a0 fcsr", "v0"),
+    ("rdhwr", "$2,$0", "cp0", "v0"),
     ("rdhwr", "$2,$29", "userlocal", "v0"),
     ("nop", "", "", ""),
     ("lui", "$2,17", "", "v0"),
@@ -158,6 +160,22 @@ def gprs(wide: bool) -> list[str]:
             + ["t8", "t9", "k0", "k1", "gp", "sp", "fp", "ra"])
 
 
+def call_state(wide: bool) -> tuple[set[str], set[str]]:
+    # O32 and N64 hard-float argument banks and volatile state (ir.md).
+    names = gprs(wide)
+    args = set(names[4:12 if wide else 8]) | {"t9", "gp", "sp", "memory", "fcsr"}
+    args.update(f"f{i}" for i in range(12, 20 if wide else 16))
+    clobbers = set(names[1:16]) | {"t8", "t9", "ra", "hi", "lo", "pc", "memory", "fcsr"}
+    clobbers.update(f"f{i}" for i in range(24 if wide else 20))
+    return args, clobbers
+
+
+def system_state(wide: bool) -> set[str]:
+    return set(gprs(wide)[1:]) | {
+        "hi", "lo", "pc", "memory", "fcsr", "userlocal", "reservation", "cp0", "cp2",
+    } | {f"f{i}" for i in range(32)}
+
+
 def integer_edges(wide: bool) -> Iterator[Case]:
     for i, reg in enumerate(gprs(wide)):
         r = {reg} - {"zero"}
@@ -212,8 +230,8 @@ def branches() -> Iterator[Case]:
             yield f"{op} $fcc{cc}", {"fcsr", "pc"}, {"pc"}
 
 
-# State goldens for the operands in mips_manual.txt. These include forms
-# outside the default Zig assembler's instruction vocabulary.
+# Volume II, section 3.2. The PS and L forms require FR=1 on both targets.
+# The control transfers below include forms absent from LLVM's assembler.
 LONG = set("ceil.l.d ceil.l.s cvt.d.l cvt.l.d cvt.l.s cvt.s.l floor.l.d floor.l.s "
            "round.l.d round.l.s trunc.l.d trunc.l.s".split())
 _FP_GROUPS = [
@@ -228,7 +246,7 @@ _FP_GROUPS = [
     ("luxc1", "a0 a1 memory", "f2"),
     ("suxc1", "a0 a1 f2", "memory"),
 ]
-_FIXED_GROUPS = [
+_CONTROL_GROUPS = [
     ("cache pref synci", "a0 memory", "memory"),
     ("prefx", "a0 a1 memory", "memory"),
     ("teqi tgei tgeiu tlti tltiu tnei", "a0", ""),
@@ -250,5 +268,73 @@ _FIXED_GROUPS = [
 PAIRED = {name: (reads, writes) for names, reads, writes in _FP_GROUPS for name in names.split()}
 PAIRED.update({f"c.{cond}.ps": ("f2 f4 fcsr", "fcsr")
                for cond in "f un eq ueq olt ult ole ule sf ngle seq ngl lt nge le ngt".split()})
-FIXED = {name: (reads, writes) for names, reads, writes in _FIXED_GROUPS for name in names.split()}
-EXTENDED = LONG | PAIRED.keys() | FIXED.keys() | {"sdbbp", "bc2f", "bc2t", "bc2fl", "bc2tl"}
+CONTROL = {name: (reads, writes) for names, reads, writes in _CONTROL_GROUPS for name in names.split()}
+EXTENDED = LONG | PAIRED.keys() | CONTROL.keys() | {"sdbbp", "bc2f", "bc2t", "bc2fl", "bc2tl"}
+
+
+# These reasons apply to the operands in mips_manual.txt. In particular the
+# register traps compare distinct inputs and the immediate traps read a0.
+LINK = "The original link register value is PC + 8 and can be read as data."
+TRAP = "A trap can expose the faulting PC in EPC to the exception handler."
+HAZARD = "The barrier must retain its place in the surrounding CP0 hazard sequence."
+_CONTEXT = [
+    ("bal bgezal bgezall bltzal bltzall jal jalr jalr.hb", LINK),
+    ("jr.hb ehb ssnop", HAZARD),
+    ("teq teqi tge tgei tgeu tgeiu tlt tlti tltu tltiu tne tnei", TRAP),
+    ("break syscall", "The handler uses EPC to locate the instruction and resume execution."),
+    ("sdbbp", "The debug handler uses DEPC to retrieve the breakpoint code."),
+    ("ll sc lld scd", "The reservation sequence must fit in a contiguous 2048-byte region."),
+    ("pause", "Descheduling on LLBit records PC + 4 in EPC."),
+    ("wait", "An interrupt can resume from the saved PC immediately after WAIT."),
+    ("sync", "The memory barrier orders accesses on opposite sides of this instruction."),
+    ("synci", "Instruction cache synchronization must precede the associated hazard barrier."),
+    ("cache", "Index and tag operations depend on the cache state at the original fetch site."),
+    ("di ei", "Changing interrupt delivery introduces an execution hazard before the next barrier."),
+    ("mfc0 mtc0 dmfc0 dmtc0", "CP0 register access must preserve software-managed hazard spacing."),
+    ("rdpgpr wrpgpr", "The previous shadow register set is valid in the original exception context."),
+    ("eret deret", "The return restores the saved exception PC and resolves instruction hazards."),
+    ("tlbp tlbr tlbwi tlbwr", "The TLB sequence may change mappings used to fetch relocated code."),
+    ("cop2 mfc2 mtc2 dmfc2 dmtc2 mfhc2 mthc2 cfc2 ctc2 lwc2 ldc2 swc2 sdc2",
+     "The implementation defines CP2 register and operation semantics, including hazards."),
+]
+FIXED_REASON = {name: reason for names, reason in _CONTEXT for name in names.split()}
+
+
+@cache
+def _assembler_effects(wide: bool) -> dict[str, tuple[set[str], set[str]]]:
+    effects = {line.strip(): (reads, writes) for line, reads, writes in (*cases(wide), *fp_cases(wide))}
+    args, clobbers = call_state(wide)
+    for line, reads, writes in branches():
+        if line.split()[0] in ("bltzal", "bltzall", "bgezal", "bgezall"):
+            reads, writes = reads | args, writes | clobbers
+        effects[line + ",.+16"] = reads, writes
+    effects.update({
+        "b .+16": ({"pc"}, {"pc"}),
+        "bal .+16": (args | {"pc"}, clobbers),
+        "j 0x401234": ({"pc"}, {"pc"}),
+        "jal 0x401234": (args | {"pc"}, clobbers),
+        # Volume II, JALR and JALR.HB. The stored link is PC + 8.
+        "jalr $31,$25": (args | {"pc", "t9"}, clobbers),
+        "jalr.hb $31,$25": (args | {"pc", "t9"}, clobbers),
+        "jr $31": ({"ra"}, {"pc"}),
+        "jr.hb $31": ({"ra"}, {"pc"}),
+        "ssnop": (set(), set()),
+        "ehb": (set(), set()),
+        "pause": ({"pc", "reservation"}, {"cp0"}),
+    })
+    return effects
+
+
+def manual_effects(row: ManualForm, wide: bool) -> tuple[set[str], set[str]]:
+    op = row.mnemonic
+    if op in ("break", "syscall", "sdbbp"):
+        system = system_state(wide)
+        return system, system
+    if op in ("bc2f", "bc2t", "bc2fl", "bc2tl"):
+        return {"cp2", "pc"}, {"pc"}
+    if op in LONG:
+        return {"f2", "fcsr"}, {"f0", "fcsr"}
+    if op in CONTROL or op in PAIRED:
+        reads, writes = CONTROL[op] if op in CONTROL else PAIRED[op]
+        return set(reads.split()), set(writes.split())
+    return _assembler_effects(wide)[row.assembly]

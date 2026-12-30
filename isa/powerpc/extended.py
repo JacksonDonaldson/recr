@@ -144,6 +144,8 @@ def validate(word: int, opcode: Opcode) -> None:
     """Check constraints between operand fields that masks cannot express."""
     name = opcode.name
     t, a, b = word >> 21 & 31, word >> 16 & 31, word >> 11 & 31
+    if name == "sc" and (word >> 5 & 127) > 2:  # Book I §2.6. SCV uses all 128 levels.
+        raise ValueError("reserved PowerPC SC level")
     if displacement_form(name) and word & (1 << 52) and a:
         raise ValueError("PC-relative PowerPC instructions require RA=0")
     if name == "pnop" and _forbidden_suffix(word & 0xffffffff):

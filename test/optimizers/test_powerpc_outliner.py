@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from binary.raw import RawBinary, Region
@@ -10,7 +12,7 @@ from ir import Address, FreeSpace, Function, InstructionType
 from isa import create_isa
 from optimizers import outliner
 from test.isa.test_powerpc import BASE, Image
-from test.powerpc_toolchain import TARGETS, assemble
+from test.powerpc_toolchain import TARGETS, assemble, build, run
 from uplifter import Uplifter
 
 
@@ -22,6 +24,78 @@ _BODY = """
     subf 3,4,3
     ori 3,3,3
 """
+
+
+def _execute_logical_sites(tmp_path: Path, name: str, operation: str, offsets: list[int], raw: bytes) -> int:
+    # All branches inside the image are relative. Run every copy in
+    # sequence, feeding each result into the next invocation.
+    calls = "\n".join(f"bl image+{offset}" for offset in offsets)
+    # QEMU's PPC64 CPUs implement the low and medium-low priorities.
+    # Check PPR32[43:45] after returning from the final OR site.
+    observe = name != "ppc32" and operation in ("or 6,6,5", "or 6,6,6")
+    initialize = "or 1,1,1" if observe else ""
+    read_priority = "mfspr 4,898\nsrwi 4,4,18\nandi. 4,4,7\nxor 3,3,4" if observe else ""
+    exe = build(tmp_path, name, f"""
+        .global _start
+    _start:
+        li 3,3
+        li 4,7
+        li 5,2
+        li 6,1
+        {initialize}
+        {calls}
+        {read_priority}
+        li 0,1
+        sc
+        b .
+        .p2align 6
+    image:
+        .byte {','.join(map(str, raw))}
+    """, "logical.elf")
+    return run(name, exe)
+
+
+@pytest.mark.parametrize("name", TARGETS)
+@pytest.mark.parametrize("operation,shared", [
+    ("or 6,6,5", True), ("or 6,6,6", False), ("or 31,31,31", False),
+    ("or 26,26,26", False), ("ori 31,31,0", False), ("and 0,0,0", False),
+])
+@pytest.mark.usefixtures("call_outlining")
+def test_special_logical_operations_preserve_order(tmp_path: Path, name: str, operation: str, shared: bool) -> None:
+    # Power ISA v3.1C II §§3.2,4.3.3 and III §§9.2.1,11.3. The two
+    # instructions on either side of the operation cannot pay for a body
+    # separately. A single operand change gives an ordinary, shareable OR.
+    body = f"addi 3,3,17\nmulli 3,3,5\n{operation}\nxor 3,3,6\nsubf 3,4,3"
+    site = assemble(tmp_path, name, f"mflr 0\n{body}\nmtlr 0\nblr")
+    original = bytes(128) + site * 3
+    path = tmp_path / "image"
+    path.write_bytes(original)
+    image = RawBinary(path, [Region(BASE, 0, len(original), 5)])
+    uplifter = Uplifter(name, image)
+    starts = [BASE + 128 + i * len(site) for i in range(3)]
+    for index, start in enumerate(starts):
+        uplifter.uplift_function(Function(str(index), start - BASE, start, len(site)))
+    uplifter.build_xrefs()
+    space = FreeSpace(Address.absolute(BASE), 128)
+    result = outliner.run_optimizer(image, uplifter, uplifter.isa, [space])
+    value = 3
+    for _ in starts:
+        value = ((value + 17) * 5 ^ (3 if shared else 1)) - 7
+    if name != "ppc32" and operation in ("or 6,6,5", "or 6,6,6"):
+        value ^= 2 if shared else 3  # Book II §3.2, Table 3.1
+    offsets = [start - BASE for start in starts]
+    for data in (original, image.image_bytes()):
+        assert _execute_logical_sites(tmp_path, name, operation, offsets, data) == value % 256
+    if not shared:
+        assert not result.selected_matches and image.image_bytes() == original
+        return
+    block, = result.extracted_instructions
+    assert image.read(block.start_location.value, 24) == assemble(tmp_path, name, body + "\nblr")
+    for start in starts:
+        call = uplifter.isa.decode_flows(image, start + 4)
+        assert call.type is InstructionType.CALL
+        assert call.flows_to == (block.start_location, Address.absolute(start + 8))
+        assert image.read(start + 8, 8) == site[-8:]
 
 
 def _stack_frame(name: str) -> tuple[str, str]:

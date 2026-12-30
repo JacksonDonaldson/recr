@@ -13,7 +13,7 @@ from binary.raw import RawBinary, Region
 from codezip import main
 from isa import create_isa
 from isa.riscv import native_references, references
-from test.isa.test_riscv import assemble, binutils, text_bytes
+from test.isa.riscv_assembly import assemble, binutils, text_bytes
 from test.test_recr_riscv import _qemu_command
 
 

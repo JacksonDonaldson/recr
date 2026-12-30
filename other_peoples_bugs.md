@@ -3,9 +3,11 @@
 ## Ghidra base and local builds
 
 The base is [Ghidra 12.2](https://github.com/NationalSecurityAgency/ghidra/releases/tag/Ghidra_12.2_build).
-Keep the four original tables for upstream regression tests. The decoder
-loads the separate production tables below. The source wrappers include
-the corresponding original top-level specifications.
+Tests check the four original tables against the Intel SDM or RISC-V
+manuals. Known upstream defects are strict expected failures, so an
+unexpected pass also requires review. The decoder loads the separate
+production tables below. The source wrappers include the corresponding
+original top-level specifications.
 
 | Stock table | Production table | Source and changes |
 | --- | --- | --- |
@@ -40,18 +42,45 @@ A 64-bit VSIB index element can contribute to a 32-bit effective address.
 The new gather and scatter constructors use Ghidra's 32-bit VSIB tables.
 The new VEX forms restrict register selectors to 0–7. Gather requires
 distinct destination, mask and index registers. Scatter requires a nonzero
-mask, zero EVEX.b and EVEX.z, and reserved vvvv and V′ fields. These memory
+mask, zero EVEX.b and EVEX.z, and reserved vvvv. IA-32 ignores V′, R′
+and B for these VSIB addresses (Intel SDM vol. 2A Tables 2-32 and 2-39). These memory
 operations and CLFLUSHOPT use a resultless P-code userop. This conservatively
-marks all tracked state as read and written and keeps them at their original
-addresses. FMA retains the original P-code.
+marks all tracked state as read and written. They retain an ordering
+barrier while remaining relocatable. FMA retains the original P-code.
+
+The stock IA-32 tables also lack JMP FF /4 for a 16-bit address with a
+32-bit destination. `67 ff 23` must load the jump target from [BP+DI]
+(SDM vol. 2A Table 2-1 and JMP). Stock INC consumed the same bytes.
 
 ## Ghidra 12.2 x86 changes shared by both modes
 
 [The rebuild script](isa/x86_64/ghidra/build.sh) copies stock language
-sources to a temporary directory. It adjusts `ia.sinc` and `mpx.sinc` before
+sources to a temporary directory. It applies the patches below before
 compiling [IA-32](isa/x86_64/ghidra/ia32.slaspec) and
 [Intel 64](isa/x86_64/ghidra/intel64.slaspec).
 
+- Stock SLEIGH can consume an incomplete x87 instruction after WAIT.
+  For `9b dd b4`, FSAVE is missing its SIB and disp32. The first byte
+  still encodes WAIT. In IA-32, `67 9b dd b4 24 f8 ff ff ff` consumes
+  six bytes in stock SLEIGH. It should consume the two-byte WAIT followed
+  by a seven-byte FNSAVE with the default address size. See Intel SDM
+  vol. 2A §2.1.1 and FSAVE/FNSAVE, and vol. 2C WAIT/FWAIT. The
+  [scalar resolver](isa/sleigher/x86_sleigher.py) handles these
+  boundaries for FCLEX, FINIT, FSAVE, FSTCW, FSTENV and FSTSW. The
+  [paired tests](test/isa/test_x86_sleigh.py) exercise stock and
+  packaged resolution. The [device tests](test/gpu/test_gpu_decode.py)
+  check scans that delegate the same constructors to the CPU.
+- Stock `ia.sinc` lets a preceding 66H supply the mandatory prefix of
+  [VPCOMPRESSB](https://cdrdv2-public.intel.com/782156/325383-sdm-vol-2abcd.pdf#page=1921)
+  in `66 62 f2 7c 08 63 03` and VPACKSSWB in `66 62 f1 7c 08 63 c1`.
+  Both require pp=01 inside EVEX. [Intel SDM vol. 2A Tables 2-49
+  and 2-50](https://cdrdv2-public.intel.com/789575/253666-sdm-vol-2a.pdf#page=92)
+  require #UD for a preceding 66H, F2H, F3H or REX. REX already ends
+  prefix parsing in long mode. The [local rules](isa/x86_64/ghidra/operands.py)
+  record the presence of the other three prefixes separately, so even
+  repeated 66H bytes cannot cancel. The [EVEX tests](test/isa/test_x86_evex.py)
+  and [device tests](test/gpu/test_manual_flows.py) also check all four
+  pp values with legal 67H, FS and GS overrides in both modes.
 - The generic NOP patterns cover 0F 18–1F. They win over PREFETCHNTA
   and PREFETCHT0/T1/T2 in both modes and over the MPX constructors
   in long mode. For example, `0f 18 0b` is PREFETCHT0 and
@@ -77,10 +106,86 @@ compiling [IA-32](isa/x86_64/ghidra/ia32.slaspec) and
   against adding a transfer that clears bounds registers or biasing
   the displacement of `f3 0f 1b 4c 24 08`. BNDMK takes its lower bound
   directly from ESP or RSP and its upper bound from the effective address.
+- The MOV rules in `ia.sinc` accept reserved control and debug registers.
+  Examples include CR1 `0f 20 c8`, CR5 `0f 22 e8`, CR9 `44 0f 20 c8`
+  and DR8 `44 0f 23 c0`. The 64-bit rules reject legal register transfers
+  `0f 23 04` and `67 0f 21 c0` based on Mod or address size. Both modes
+  treat DR4 and DR5 as independent registers in `0f 21 e0` and `0f 21 e8`.
+  SDM vol. 2B pp. 4-40–44 gives the valid selectors, ignores Mod and
+  makes DR4 and DR5 aliases when CR4.DE is clear. The
+  [stock and packaged tests](test/isa/test_x86_sleigh.py) check each rule.
+- In `ia.sinc`, `bit64` overlaps the high bit of `addrsize`. A 67H prefix
+  clears it while the CPU stays in long mode. Stock rejects `BLSI EAX,[ESP+16]`
+  (`67 c4 e2 78 f3 9c 24 10 00 00 00`) and `MOVSXD RAX,[EBP+16]`
+  (`67 48 63 85 10 00 00 00`). The first error also affects
+  BLSMSK, BLSR and MULX with a 32-bit VEX destination. The
+  [Intel 64 rules](isa/x86_64/ghidra/intel64.slaspec) add the
+  32-bit address cases for these instructions and for MOVSXD with a
+  32- or 64-bit destination. They cover memory operands only. [SDM vol. 2A
+  §2.1.1](https://cdrdv2-public.intel.com/843829/325383-sdm-vol-2abcd-dec-24.pdf#page=32)
+  marks 67H on these register-only forms as reserved. IA-32 retains ARPL at
+  63 /r. See [SDM vol. 2A Tables 2-28 and 2-29](https://cdrdv2-public.intel.com/843829/325383-sdm-vol-2abcd-dec-24.pdf#page=65)
+  and [vol. 2B MOVSXD](https://cdrdv2-public.intel.com/774492/325383-sdm-vol-2abcd.pdf#page=860).
+  [Memory tests](test/isa/test_x86_memory.py) cover ESP and EBP with
+  and without FS or GS and check the displacement when moving an
+  EIP-relative operand.
+- Stock also omits the 16-bit MOVSXD form in long mode. [SDM vol. 2B
+  p. 4-124](https://cdrdv2-public.intel.com/774492/325383-sdm-vol-2abcd.pdf#page=860)
+  discourages using MOVSXD without REX.W but defines `66 63 /r`. For example,
+  `66 63 c1` copies CX into AX, preserving the upper bits of RAX, and
+  `66 63 44 24 10` reads two bytes at RSP+16. The local constructors
+  also cover EIP-relative `66 67 63 05 10 00 00 00`. REX.W takes precedence
+  over 66H and selects a four-byte source with a 64-bit destination.
+  [Paired tests](test/isa/test_x86_sleigh.py) check both operand widths.
+  [Device tests](test/gpu/test_manual_flows.py) check instruction boundaries
+  for all three widths, including the host fallback for 66H.
 - The VERR and VERW userops omit the selector argument. Both `0f 00 23`
   and `0f 00 2b` should read memory through EBX or RBX and update ZF.
   Passing `rm16` to each userop also restores the register dependencies
   for `0f 00 e0` and `0f 00 e8`.
+- The `lockable.sinc` INC memory constructors omit the opcode extension.
+  The local tables constrain INC to /0 and reject `fe 38` and `ff 38`
+  (reserved /7 in SDM vol. 2D Table A-6).
+- Stock `ia.sinc` reverses the register fields of MOVDQ2Q. For
+  `f2 0f d6 c1` the destination is MM0 and the source is XMM1
+  (SDM 325383-064US vol. 2B p. 4-75, Operand Encoding). The
+  [selector tests](test/isa/test_x86_mmx.py) follow vol. 2A §2.2.1.2
+  and use REX.B to extend the r/m source to XMM9, despite the mention
+  of REX.R in the MOVDQ2Q description. MOVQ2DQ uses REX.R for its
+  XMM destination. Both require Mod=11B. Stock also accepts memory
+  selectors for PEXTRW `0f c5`, PEXTRW `66 0f c5` and MASKMOVDQU
+  `66 0f f7`. The latter's implicit memory destination leaves both
+  explicit operands in registers. PEXTRW `66 0f 3a 15` permits a
+  memory destination.
+
+[Operand corrections](isa/x86_64/ghidra/operands.py) apply only to the
+temporary copy. [Paired tests](test/isa/test_x86_sleigh.py) check the
+packaged and stock tables against the same SDM Operand Encoding, Operation
+and Flags Affected entries. The [NASM bytes](test/isa/manual/intel.bytes)
+are indexed by table row and operand alternative. The following are
+representative Ghidra 12.2 failures.
+
+| Operation and bytes | Required effect missing or incorrect in stock P-code |
+| --- | --- |
+| BOUND `62 03`, INVPCID `66 0f 38 82 44 24 10` | Read the bounds and index, or use ModR/M.reg for the invalidation type |
+| BOUND `62 44 24 f8`, LGDT `0f 01 14 24`, SGDT `0f 01 04 24` | Count both bounds and both descriptor fields. LIDT and SIDT have the same 6-byte or 10-byte layout as LGDT and SGDT |
+| SGDT `0f 01 03`, SIDT `0f 01 0b`, SLDT `66 0f 00 c0`, STR `66 0f 00 c8` | Read the corresponding descriptor register |
+| SLDT `48 0f 00 44 24 f8`, SMSW `48 0f 01 64 24 f8`, EXTRACTPS `66 0f 3a 17 4c 24 f8 03` | Store m16, m16 and m32. The register alternative's size can overstate the actual overwrite |
+| LAR `0f 02 44 24 f8`, LSL `48 0f 03 44 24 f8`, PINSRB `66 0f 3a 20 4c 24 f8 03` | Select m16 or m8 even with an r32 register alternative |
+| MOV `48 8e 5c 24 f8`, MOVNTI `48 0f c3 44 24 f8`, PEXTRD `66 0f 3a 16 4c 24 f8 03` | Model the indicated r/m64 source, m64 store or m32 store. MOV loads only the low selector |
+| RDFSBASE `f3 0f ae c0`, RDGSBASE `f3 48 0f ae c8`, RDPKRU `0f 01 ee` | Read FS/GS base or ECX. RDPKRU clears EDX |
+| RDRAND `0f c7 f0`, PEXT `c4 e2 72 f5 03` | Zero-extend the actual result in EAX |
+| FLD `d9 c1`, FUCOM `dd e1`, FNSTENV `d9 33`, FSTENV `9b d9 33` | Record FIP on the first two. Mask exceptions after saving the environment |
+| FINCSTP `d9 f7`, FLD `d9 03` | Clear C1 or push without consuming old ST(7) |
+| PCMPESTRI `66 0f 3a 61 ca 03`, VCOMISD `62 f1 fd 08 2f ca` | Update flags. VCOMISD reads both operands |
+| MOVMSKPD `66 0f 50 c1`, PABSB `66 0f 38 1c ca`, VPHSUBD `c4 e2 69 06 cb` | Operand 1 is write-only. Similar extra inputs occurred in unary SSE, MMX and vector conversions |
+| UNPCKLPD `66 0f 14 ca`, PUNPCKLQDQ `66 0f 6c ca` | Retain the input supplying the low element |
+| KSHIFTLD `c4 e3 79 33 ca 03`, VPEXTRW `c4 e3 79 15 d3 03` | Read K2 or write EBX using the correct register field |
+| VCVTPS2PH `c4 e3 79 1d 13 03`, VSTMXCSR `c5 f8 ae 1b` | Write memory or read MXCSR |
+| VPBROADCASTB `62 f2 7d 09 7a c8`, VEXPANDPS `62 f2 7d 29 88 ca` | Read EAX for 7A, which requires a register source. Read K1 for VEXPANDPS |
+| VMOVSD `62 f1 ef 09 11 d9`, VPCOMPRESSD `62 f2 7d 09 8b d1`, VMOVDQA32 `62 f1 7d 09 7f cb` | Use the r/m destination and preserve inactive lanes on merge masking |
+| VPERMT2PD `62 f2 ed c9 7f cb`, VEXP2PS `62 f2 7d c9 c8 ca` | Table 1 is a source even with zero masking. Exponentiation has only one data source |
+| VINSERTF128 `c4 e3 6d 18 cb 03` | Assemble the result from both sources without consuming the prior destination |
 
 [Six shared SAE constructors](isa/x86_64/ghidra/sae.sinc) cover the
 register forms of VEXP2PD/PS, VRCP28PD/PS and VRSQRT28PD/PS. The original
@@ -139,13 +244,56 @@ removal.
 
 - In long mode the address-size override on `67 48 8d 05 55 00 00 00`
   makes the LEA relative to the next EIP. The original constructor uses
-  an absolute displacement. [The reassembler](isa/sleigher/x86_sleigher.py)
-  keeps this form at its original PC. [Relocation tests](test/isa/test_x86_64_isa.py)
-  also check that an absolute SIB form can move.
+  an absolute displacement. The [local table](isa/x86_64/ghidra/intel64.slaspec)
+  and [reassembler](isa/sleigher/x86_sleigher.py) preserve the zero-extended
+  32-bit effective address, including across wraparound.
+  [Relocation tests](test/isa/test_x86_64_isa.py) cover loads, stores, LEA
+  and an absolute SIB control.
+- Stock VGATHERDPS `62 f2 7d 09 92 0c 9b` loses the mask write and
+  vector index. `c4 e2 69 92 0c 9b` loses the memory read. The
+  [VSIB validator](isa/sleigher/x86_vsib.py) checks selectors and masks,
+  including the high index bits in long mode. The
+  [stack checks](isa/x86_64/isa.py) recognize index 4 in
+  `62 f2 7d 49 92 8c a4 10 00 00 00` as ZMM4. Any signed lane may
+  select the temporary return slot.
+- In Ghidra 12.2 `ia.sinc`, DIV `f7 f0` and IDIV `f7 f8` compute the
+  quotient and remainder without a flag write. The SDM vol. 2 Flags
+  Affected entries leave six arithmetic flags undefined, so the
+  [x86 decoder](isa/sleigher/x86_sleigher.py) must model a clobber when
+  checking reordering. The same omission applies to MOV to or from
+  control and debug registers (`0f 20 c0`, `44 0f 22 c0`, `0f 21 c0`,
+  `0f 23 c0`, SDM vol. 2B pp. 4-41 and 4-43).
+  FXCH `d9 c9` omits the C1 clear specified by the
+  FPU Flags Affected entry. The [paired tests](test/isa/test_x86_sleigh.py)
+  check the flag and status-word writes against the SDM.
+- The x87 P-code for FPREM `d9 f8`, FPREM1 `d9 f5` and FADD `d8 c1`
+  leaves out status updates observable with FNSTSW AX. FRNDINT `d9 fc`
+  needs the rounding mode from the control word. The
+  [x87 reader](isa/sleigher/README.md#x87-control-and-status) tracks both
+  words and the shared flags. See the [paired SDM cases](test/isa/test_x86_sleigh.py)
+  and [execution tests](test/optimizers/test_x86_barriers.py).
+- FADD `d8 03`, FLD `d9 03` and FST `dd 13` can set the data
+  pointer and last opcode read by FNSTENV `d9 33`. The
+  [x87 reader](isa/sleigher/README.md#saved-x87-pointers-and-opcode)
+  adds the missing writes, including the possible opcode update for
+  register-only arithmetic such as FADD `d8 c1`.
+- Stock P-code misses the tag write of PUNPCKLBW `0f 60 c9` and
+  CVTPD2PI `66 0f 2d c9`, and the TOP reset of EMMS `0f 77`.
+  The [MMX and x87 rules](isa/sleigher/README.md#mmx-and-x87-tags)
+  also account for FLD1 `d9 e8` checking occupancy, FLDENV `d9 23`
+  classifying existing slots and FFREE `dd c1` selecting a tag
+  without reading the value in ST(1).
 - The long-mode NOP rule still covers RDSSPD `f3 0f 1e c9`.
   [The x86-64 outliner](isa/x86_64/isa.py) checks this opcode directly
   to preserve shadow-stack reads. The [barrier tests](test/optimizers/test_outliner.py)
   exercise it alongside RDSSPQ.
+- The stock specifications omit implicit MXCSR dependencies for SIMD
+  arithmetic such as ADDSS. The [x86 decoder](isa/sleigher/x86_sleigher.py)
+  models floating-point control and sticky exceptions, including
+  [EVEX suppression](test/isa/test_x86_ordering.py). The
+  [paired tests](test/isa/test_x86_sleigh.py) check ADDSS, VADDPS,
+  VCMPPS and VRCP14PS against Intel SDM vol. 1 §10.2.3 and the vol. 2
+  SIMD Floating-Point Exceptions entries.
 - XBEGIN uses a P-code userop for its abort target. The
   [x86 decoder](isa/sleigher/x86_sleigher.py) records both possible
   successors. For `c7 f8 55 00 00 00` at 0x1000 the [flow tests](test/isa/test_flows.py)

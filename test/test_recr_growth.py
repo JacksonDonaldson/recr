@@ -15,8 +15,10 @@ import yaml
 
 from binary.elf import ELF
 from binary.pe import PE
+from binary.permissions import PermissionRange
 from recr import main
 from recompiler.growth import Growth
+from recompiler.placement import Space
 
 
 @pytest.fixture(params=[
@@ -311,6 +313,54 @@ def test_compact_growth_reach_limit(sample_elf: Path, tmp_path: Path) -> None:
         assert region.start == expected
     with pytest.raises(ValueError, match="outside jump range"):
         Growth(image).allocate(8, 4, 5, bounds=(base - 8, base - 1))
+
+
+def test_sparse_replay_ranges() -> None:
+    ranges = [PermissionRange(0x1000, 0x1100, 5), PermissionRange(0x2000, 0x2100, 4)]
+    space = Space(ranges)
+    allowed = (0xffc, 0x1004, 0x1010, 0x1014, 0x1024, 0x10fc, 0x2004)
+    spans = list(space.spans(8, 8, 5, (0x1008, 0x1fff), residue=4, allowed_starts=allowed))
+    assert spans == [(0, 0x1014, 0x1014), (0, 0x1024, 0x1024)]
+    candidates = space.candidates(8, 8, 5, near=0x1020, residue=4, allowed_starts=allowed)
+    assert list(candidates) == [(0, 0x1024), (0, 0x1014), (0, 0x1004)]
+    assert not list(space.candidates(8, 8, 5, allowed_starts=()))
+    # Ignore an unaligned hole inside a valid span. Two adjacent aligned
+    # exclusions split the range into two remaining pairs of starts.
+    blocked = frozenset({0x1006, 0x1014, 0x101c})
+    spans = list(space.spans(8, 8, 5, (0x1004, 0x102c), residue=4, excluded_starts=blocked))
+    assert spans == [(0, 0x1004, 0x100c), (0, 0x1024, 0x102c)]
+    candidates = space.candidates(8, 8, 5, near=0x1014, residue=4, allowed_starts=allowed, excluded_starts=blocked)
+    assert list(candidates) == [(0, 0x1004), (0, 0x1024)]
+    assert space.ranges == ranges
+
+
+def test_sparse_replay_growth(sample_elf: Path, tmp_path: Path) -> None:
+    # A file-aligned compact load would begin 512 bytes into the page,
+    # too late for the first admissible position.
+    data = sample_elf.read_bytes()
+    path = tmp_path / "in"
+    path.write_bytes(data + bytes((512 - len(data)) % 4096))
+    image = ELF(path)
+    base = (max(a + n for a, n in image.mapped_ranges()) + 4095) & -4096
+    growth = Growth(image)
+    allowed = tuple(base + i for i in (-4, 0, 4, 12, 16, 20, 28, 36))
+    with pytest.raises(ValueError, match="no encodable placement"):
+        growth.allocate(8, 8, 5, residue=4, allowed_starts=())
+    assert not growth.sections
+    with pytest.raises(ValueError, match="no encodable placement"):
+        growth.allocate(8, 8, 5, residue=4, allowed_starts=allowed, bounds=(base, base + 20),
+                        excluded_starts=frozenset({base + 4, base + 12, base + 20}))
+    assert not growth.sections
+    first = growth.allocate(8, 8, 5, residue=4, allowed_starts=allowed)
+    assert first == PermissionRange(base + 4, base + 12, 5)
+    second = growth.allocate(8, 8, 5, residue=4, allowed_starts=allowed, bounds=(base + 16, base + 24))
+    assert second == PermissionRange(base + 20, base + 28, 5)
+    section = growth.sections[5]
+    assert (section.start, section.end, section.used) == (first.start, second.end, 16)
+    for invalid in ((), (base + 20,), (base + 32,), (base + 36,)):
+        with pytest.raises(ValueError, match="no encodable placement"):
+            growth.allocate(8, 8, 5, residue=4, allowed_starts=invalid, bounds=(base, base + 32))
+        assert (section.start, section.end, section.used) == (first.start, second.end, 16)
 
 
 def test_growth_without_section_table(sample_elf, tmp_path):

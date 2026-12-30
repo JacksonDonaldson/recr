@@ -28,13 +28,10 @@ RED_ZONE_OBJECT = TEST_DIR / "build" / "red_zone_outline.o"
 INTEL_FORMS = ASM_DIR / "intel_64bit_forms.txt"
 INTEL_CASES = ASM_DIR / "build" / "intel_cases.json"
 STACK_CASES = ASM_DIR / "build" / "stack_cases.json"
-INTEL_STATE_EFFECTS = ASM_DIR / "intel_state_effects.json"
 STACK_CASES_SOURCES = (
     INTEL_FORMS,
     ASM_DIR / "intel_cases.py",
     ASM_DIR / "stack_cases.py",
-    PROJECT_ROOT / "ir.py",
-    *sorted((PROJECT_ROOT / "isa" / "sleigher").glob("*.py")),
 )
 
 
@@ -153,13 +150,6 @@ def stack_cases() -> dict[str, object]:
         "stack_cases.json",
     )
     return json.loads(path.read_text(encoding="utf-8"))
-
-
-@pytest.fixture(scope="session")
-def intel_state_effects() -> dict[str, dict[str, list[str]]]:
-    """Return committed state-effect expectations keyed by instruction form."""
-    payload = json.loads(INTEL_STATE_EFFECTS.read_text(encoding="utf-8"))
-    return payload["cases"]
 
 
 @pytest.fixture(scope="session")

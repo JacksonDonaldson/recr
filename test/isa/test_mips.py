@@ -7,10 +7,16 @@ from pathlib import Path
 
 import pytest
 
-from ir import Address, Function, InstructionType as Kind, StateSpace, StateSpaceKind
+from ir import Address, Function, Instruction, InstructionType as Kind, StateSpace, StateSpaceKind
 from isa import create_isa
 from isa.isa import DecodedFlow
-from test.isa.mips_cases import EXTENDED, MANUAL, bitfields, branches, cases, fp_cases, gprs, integer_edges
+from isa.mips import MIPS32ISA
+from recr import Hook, _trampoline_at, _trampoline_window
+from recompiler.target import MIPS_TARGETS
+from test.isa.mips_cases import (
+    EXTENDED, FIXED_REASON, MANUAL, bitfields, branches, call_state, cases, fp_cases,
+    integer_edges, system_state,
+)
 from test.mips_toolchain import TARGETS, assemble
 from uplifter import Uplifter
 
@@ -30,30 +36,93 @@ class Image:
         return self.data[off:off + size]
 
 
-@pytest.fixture(params=TARGETS)
-def isa(request):
-    return create_isa(request.param)
+@pytest.fixture(params=("mips32", "mips32le", "mips64", "mips64le"))
+def isa(request: pytest.FixtureRequest) -> MIPS32ISA:
+    name = request.param
+    decoder = create_isa(name)
+    assert isinstance(decoder, MIPS32ISA)
+    bits = 64 if "64" in name else 32
+    order = "little" if name.endswith("le") else "big"
+    assert (decoder.name, decoder.bits, decoder.pointer_size, decoder.byteorder) == (name, bits, bits // 8, order)
+    assert TARGETS[name] == "mips" + ("64" if bits == 64 else "") + ("el" if order == "little" else "")
+    return decoder
 
 
 def _states(names: set[str], width: int) -> set[StateSpace]:
-    sizes = {"reservation": 1, "memory": 0, "fcsr": 4}
+    sizes = {"reservation": 1, "memory": 0, "fcsr": 4, "fir": 4}
     sizes.update({f"f{i}": 8 for i in range(32)})
     kinds = {"reservation": StateSpaceKind.FLAG, "fcsr": StateSpaceKind.FLAG, "memory": StateSpaceKind.MEMORY}
     return {StateSpace(kinds.get(name, StateSpaceKind.REGISTER), name, sizes.get(name, width)) for name in names}
 
 
-def _check_state(isa, item, reads, writes, line):
+def _check_state(isa: MIPS32ISA, item: Instruction, reads: set[str], writes: set[str], line: str) -> None:
     for states, names in ((item.depends_on, reads), (item.modifies, writes)):
         assert len(set(states)) == len(states), line
         assert set(states) == _states(names, isa.pointer_size), line
 
 
-def _check_prefixes(isa, data):
+def _check_prefixes(isa: MIPS32ISA, data: bytes, pc: int = BASE) -> None:
     for length in range(len(data)):
-        prefix = Image(data[:length])
+        prefix = Image(data[:length], pc)
         for decode in (isa.disassemble, isa.decode_flows):
             with pytest.raises(ValueError):
-                decode(prefix, BASE)
+                decode(prefix, pc)
+
+
+def _refuse(isa: MIPS32ISA, item: Instruction, destination: int, reason: str) -> None:
+    assert reason and not isa.can_encode(item, destination), reason
+    with pytest.raises(ValueError):
+        isa.required_length(item, destination)
+    with pytest.raises(ValueError):
+        isa.relocate_instruction(item, destination)
+
+
+def _check_encoding(
+    isa: MIPS32ISA, image: Image, flow: DecodedFlow, reads: set[str], writes: set[str],
+    label: str, *, reason: str = "", destination: int | None = None, relocated: bytes | None = None,
+) -> Instruction:
+    """Check manual or assembled words, treating a transfer and slot as one instruction."""
+    def decode(source: Image, expected: DecodedFlow) -> Instruction:
+        pc = expected.address
+        item = isa.disassemble(source, pc)
+        assert item.original_data == source.read(pc, expected.length) and not item.flows_from, label
+        assert DecodedFlow(item.address, item.length, item.type, tuple(item.flows_to)) == expected, label
+        assert isa.decode_flows(source, pc) == expected, label
+        assert list(isa.decode_range(source, pc, pc + 1)) == [expected], label
+        following = (pc + expected.length) % (1 << isa.bits)
+        if expected.type is Kind.RET or expected.type is Kind.BRANCH and len(expected.flows_to) == 1:
+            following = None
+        assert isa.fallthrough_target(item) == following, label
+        assert item.context_dependent == bool(reason), (label, reason)
+        _check_state(isa, item, reads, writes, label)
+        return item
+
+    pc = flow.address
+    raw = image.read(pc, flow.length)
+    item = decode(image, flow)
+    _check_prefixes(isa, raw, pc)
+    assert isa.can_encode(item, pc), label
+    assert isa.required_length(item, pc) == flow.length, label
+    assert isa.relocate_instruction(item, pc) == item, label
+    _refuse(isa, item, pc + 2, "MIPS instructions require word alignment.")
+    if destination is None:
+        destination = pc + 256
+    assert pc != destination, label
+    if reason:
+        _refuse(isa, item, destination, reason)
+        return item
+
+    assert isa.can_encode(item, destination), label
+    assert isa.required_length(item, destination) == flow.length, label
+    moved = isa.relocate_instruction(item, destination)
+    expected_bytes = raw if relocated is None else relocated
+    assert moved.original_data == expected_bytes and len(expected_bytes) == flow.length, label
+    targets = flow.flows_to
+    if flow.type in (Kind.NOP, Kind.ARITHMETIC) or flow.type is Kind.BRANCH and len(targets) == 2:
+        targets = (*targets[:-1], Address.absolute((destination + flow.length) % (1 << isa.bits)))
+    expected = DecodedFlow(destination, flow.length, flow.type, targets)
+    assert moved == decode(Image(expected_bytes, destination), expected), label
+    return item
 
 
 @pytest.mark.parametrize("forms", [cases, fp_cases, integer_edges, bitfields], ids=lambda group: group.__name__)
@@ -65,39 +134,13 @@ def test_form_corpus(isa, tmp_path, forms):
     assert len(image.data) == len(reference) == len(corpus) * 4
     for i, (line, reads, writes) in enumerate(corpus):
         pc = BASE + 4 * i
-        item = isa.disassemble(image, pc)
         op = line.split()[0]
-        expected = image.data[i * 4:i * 4 + 4]
-        assert item.address == pc and item.original_data == expected and item.length == 4, line
-        assert item.type is (Kind.NOP if op == "nop" else Kind.ARITHMETIC), line
-        assert item.flows_from == [] and item.flows_to == [Address.absolute(pc + 4)], line
-        _check_state(isa, item, reads, writes, line)
-        assert isa.decode_flows(image, pc) == DecodedFlow(pc, 4, item.type, tuple(item.flows_to)), line
-        fixed = op in "ll sc lld scd sync teq tne tge tgeu tlt tltu".split()
-        assert item.context_dependent == fixed, line
-        assert isa.can_encode(item, pc) and not isa.can_encode(item, pc + 2), line
-        assert isa.can_encode(item, pc + 256) != fixed, line
-        if fixed:
-            with pytest.raises(ValueError):
-                isa.relocate_instruction(item, pc + 256)
-        else:
-            moved = isa.relocate_instruction(item, pc + 256)
-            assert moved.original_data == reference[4*i:4*i+4] == expected, line
-            assert moved.address == pc + 256 and moved.length == isa.required_length(item, pc + 256) == 4
-            assert moved.flows_to == [Address.absolute(pc + 260)] and not moved.flows_from
-            _check_state(isa, moved, reads, writes, line)
+        kind = Kind.NOP if op == "nop" else Kind.ARITHMETIC
+        flow = DecodedFlow(pc, 4, kind, (Address.absolute(pc + 4),))
+        assert reference[4*i:4*i+4] == image.read(pc, 4), line
+        item = _check_encoding(isa, image, flow, reads, writes, line, reason=FIXED_REASON.get(op, ""))
         if "fcsr" in reads or any(name.startswith("f") and name != "fp" for name in reads | writes):
             assert not isa.is_outlinable(item) and not isa.can_reorder_across(item), line
-        _check_prefixes(isa, expected)
-
-
-def _call_state(wide):
-    names = gprs(wide)
-    args = set(names[4:12 if wide else 8]) | {"t9", "gp", "sp", "memory", "fcsr"}
-    args.update(f"f{i}" for i in range(12, 20 if wide else 16))
-    clobbers = set(names[1:16]) | {"t8", "t9", "ra", "hi", "lo", "pc", "memory", "fcsr"}
-    clobbers.update(f"f{i}" for i in range(24 if wide else 20))
-    return args, clobbers
 
 
 @pytest.mark.parametrize("slot", ["addiu $2,$2,1", "add.d $f0,$f2,$f4"])
@@ -120,33 +163,20 @@ def test_branch_corpus(isa, tmp_path, slot):
         reference = assemble(tmp_path, isa.name, source(delta))
         for i, (line, reads, writes) in enumerate(corpus):
             pc = BASE + 8 * i
-            item = isa.disassemble(image, pc)
-            call = "al" in line.split()[0]
+            op = line.split()[0]
+            call = op in ("bltzal", "bltzall", "bgezal", "bgezall")
             if call:
-                args, clobbers = _call_state(wide)
+                args, clobbers = call_state(wide)
                 reads, writes = reads | args, writes | clobbers
-            assert item.type is (Kind.CALL if call else Kind.BRANCH), line
-            assert item.flows_to == [Address.absolute(pc + 16), Address.absolute(pc + 8)]
-            assert isa.decode_flows(image, pc) == DecodedFlow(pc, 8, item.type, tuple(item.flows_to))
-            assert item.length == 8 and item.original_data == image.data[8*i:8*i+8]
-            _check_state(isa, item, reads | slot_reads, writes | slot_writes, line)
-            _check_prefixes(isa, item.original_data)
+            flow = DecodedFlow(pc, 8, Kind.CALL if call else Kind.BRANCH,
+                               (Address.absolute(pc + 16), Address.absolute(pc + 8)))
             dest = pc + 16 - delta
-            if call:
-                assert not isa.can_encode(item, dest)
-                with pytest.raises(ValueError):
-                    isa.relocate_instruction(item, dest)
-            else:
-                assert isa.can_encode(item, dest)
-                moved = isa.relocate_instruction(item, dest)
-                assert moved.original_data == reference[8*i:8*i+8], line
-                assert moved.length == 8 and moved.address == dest and not moved.flows_from
-                assert moved.flows_to == [Address.absolute(pc + 16), Address.absolute(dest + 8)]
-                _check_state(isa, moved, reads | slot_reads, writes | slot_writes, line)
+            item = _check_encoding(isa, image, flow, reads | slot_reads, writes | slot_writes, line,
+                                   reason=FIXED_REASON.get(op, ""), destination=dest,
+                                   relocated=reference[8*i:8*i+8])
+            if not call:
                 beyond = dest + (4 if delta < 0 else -4)
-                assert not isa.can_encode(item, beyond)
-                with pytest.raises(ValueError):
-                    isa.relocate_instruction(item, beyond)
+                _refuse(isa, item, beyond, "The offset exceeds the signed 16-bit word displacement.")
 
 
 def test_jump_region_and_call_link(isa):
@@ -155,39 +185,69 @@ def test_jump_region_and_call_link(isa):
     assert isa.jump_displacement_range().destinations(pc) == (0x10000000, target)
     assert isa.jump_displacement_range().sources(target) == (pc, 0x1ffffff8)
     data = (0x0bffffff).to_bytes(4, isa.byteorder) + bytes(4)
-    branch = isa.disassemble(Image(data, pc), pc)
-    assert branch.flows_to == [Address.absolute(target)]
-    assert not isa.can_encode(branch, pc - 4)
-    assert isa.can_encode(branch, pc + 4)
+    flow = DecodedFlow(pc, 8, Kind.BRANCH, (Address.absolute(target),))
+    branch = _check_encoding(isa, Image(data, pc), flow, {"pc"}, {"pc"}, "j", destination=pc + 4)
+    _refuse(isa, branch, pc - 4, "J takes the high bits from the region of PC + 4.")
     for bad in (pc, target + 4, target - 1, -4, 1 << isa.bits):
         with pytest.raises(ValueError):
             isa.set_instruction_target(branch, Address.absolute(bad))
-    for word, kind in [(0x0fffffff, Kind.CALL), (0x0320f809, Kind.CALL_INDIRECT),
-                       (0x03e00008, Kind.RET), (0x03200008, Kind.BRANCH)]:
-        item = isa.disassemble(Image(word.to_bytes(4, isa.byteorder) + bytes(4), pc), pc)
-        assert item.type is kind
-        assert isa.can_encode(item, pc + 4) == (kind is Kind.RET)
-        if kind in (Kind.CALL, Kind.CALL_INDIRECT):
-            assert item.flows_to[-1] == Address.absolute(pc + 8)
-            assert isa.state.ra in item.modifies
-            assert isa.state.reg[4] in item.depends_on and isa.state.memory in item.depends_on
+    args, clobbers = call_state(isa.bits == 64)
+    resume = Address.absolute(pc + 8)
+    for word, op, kind, targets, reads, writes in [
+        (0x0fffffff, "jal", Kind.CALL, (Address.absolute(target), resume), args | {"pc"}, clobbers),
+        (0x0320f809, "jalr", Kind.CALL_INDIRECT, (Address.unknown_nonlocal(), resume), args | {"pc", "t9"}, clobbers),
+        (0x03e00008, "jr", Kind.RET, (), {"ra"}, {"pc"}),
+        (0x03200008, "jr", Kind.BRANCH, (Address.unknown_local(),), {"t9"}, {"pc"}),
+    ]:
+        image = Image(word.to_bytes(4, isa.byteorder) + bytes(4), pc)
+        _check_encoding(isa, image, DecodedFlow(pc, 8, kind, targets), reads, writes, op,
+                        reason=FIXED_REASON.get(op, ""), destination=pc + 4)
 
 
-def test_invalid(isa):
+@pytest.mark.parametrize("bias", (0, 4))
+@pytest.mark.parametrize("backward", (False, True))
+def test_wrapped_trampoline_bounds(isa: MIPS32ISA, bias: int, backward: bool) -> None:
+    """BEQ and slot reach across zero, while the return jump stays in the entry region."""
+    limit = 1 << isa.bits
+    target = MIPS_TARGETS[isa.name]
+    pc, word = (0x10, 0x1085fff7) if backward else (limit - 0x20, 0x1085000b)
+    before = (0x24820001).to_bytes(4, isa.byteorder)[:bias]
+    image = Image(before + word.to_bytes(4, isa.byteorder) + bytes(4), pc - bias)
+    items = tuple(isa.disassemble(image, address) for address in range(pc - bias, pc + 1, 4))
+    hook = Hook("wrapped", image.base, items, b"")
+    window = _trampoline_window(hook, isa, target)
+    if backward:
+        edge = -16 + 131068 - bias
+        assert window.bounds == (window.return_bounds[0], edge)
+        expected, beyond = 0x10858000, edge + 4
+    else:
+        edge = limit + 16 - 131072 - bias
+        assert window.bounds == (edge, window.return_bounds[1])
+        expected, beyond = 0x10857fff, edge - 4
+    fragment = _trampoline_at(hook, edge, isa, target)
+    assert fragment.data[:hook.size] == before + expected.to_bytes(4, isa.byteorder) + bytes(4)
+    with pytest.raises(ValueError, match="cannot encode MIPS transfer"):
+        _trampoline_at(hook, beyond, isa, target)
+
+
+def test_invalid(isa: MIPS32ISA) -> None:
     for word in [0x3c220001, 0x00201000, 0x00201061, 0x18010000, 0x03e00808, 0x03e0f809,
                  0x7c00ffc0, 0x7c0007c4, 0x74000000, 0x42000019, 0x0020000f]:
-        with pytest.raises(ValueError):
-            isa.disassemble(Image(word.to_bytes(4, isa.byteorder) + bytes(4)), BASE)
-    for slot in (0x03e00008, 0x10000001, 0x0000000c, 0x0000000f):
-        image = Image((0x03e00008).to_bytes(4, isa.byteorder) + slot.to_bytes(4, isa.byteorder))
-        with pytest.raises(ValueError, match="delay slot"):
-            isa.disassemble(image, BASE)
-    with pytest.raises(ValueError, match="misaligned"):
-        isa.disassemble(Image(bytes(8)), BASE + 2)
-    if isa.bits == 32:
-        for wide in (0xdc220000, 0x64020001, 0x00021038, 0x7c21f803):
+        for decode in (isa.disassemble, isa.decode_flows):
             with pytest.raises(ValueError):
-                isa.disassemble(Image(wide.to_bytes(4, isa.byteorder)), BASE)
+                decode(Image(word.to_bytes(4, isa.byteorder) + bytes(4)), BASE)
+    for slot in (0x03e00008, 0x10000001, 0x0000000c, 0x42000020, 0x43ffffe0, 0x00000140):
+        image = Image((0x03e00008).to_bytes(4, isa.byteorder) + slot.to_bytes(4, isa.byteorder))
+        for decode in (isa.disassemble, isa.decode_flows):
+            with pytest.raises(ValueError, match="delay slot"):
+                decode(image, BASE)
+    for decode in (isa.disassemble, isa.decode_flows):
+        with pytest.raises(ValueError, match="misaligned"):
+            decode(Image(bytes(8)), BASE + 2)
+        if isa.bits == 32:
+            for wide in (0xdc220000, 0x64020001, 0x00021038, 0x7c21f803):
+                with pytest.raises(ValueError):
+                    decode(Image(wide.to_bytes(4, isa.byteorder)), BASE)
 
 
 def test_slot_entry_rejected(isa):
@@ -200,6 +260,7 @@ def test_slot_entry_rejected(isa):
     ([0x03e00008, 0], False), ([0x03e01025, 0x0100f825], False),
     ([0x0100f825], True), ([0x8fbf0010], True), ([0x0c200000, 0], True),
     ([0x0320f809, 0], True), ([0x0c100001, 0], False),
+    ([0x0c200000, 0xc0820000], False), ([0x0320f809, 0x000000c0], False),
     ([0x50010001, 0x0100f825], False), ([0x0022f80a], False),
     ([0xc0820000, 0x0100f825], False), ([0x0100f825, 0xe0820000], False),
 ])
@@ -311,12 +372,34 @@ def test_sll_restored_indexed_base(isa, tmp_path: Path, combine: str, undo: str)
     ]
 
 
-def test_code_address_overflow(isa):
-    for pc in (-4, 1 << isa.bits, isa.mask - 3):
-        with pytest.raises(ValueError):
-            isa.disassemble(Image((0x03e00008).to_bytes(4, isa.byteorder) + bytes(4), pc), pc)
+def test_code_address_overflow(isa: MIPS32ISA) -> None:
     branch = isa.make_return_instruction()
-    assert not isa.can_encode(branch, isa.mask - 3)
+    for pc in (-4, 1 << isa.bits, (1 << isa.bits) - 4):
+        for decode in (isa.disassemble, isa.decode_flows):
+            with pytest.raises(ValueError):
+                decode(Image((0x03e00008).to_bytes(4, isa.byteorder) + bytes(4), pc), pc)
+        _refuse(isa, branch, pc, "The jump and slot must both fit within the address space.")
+
+
+def test_last_instruction_fallthrough(isa: MIPS32ISA) -> None:
+    # A complete instruction may end exactly at the address-space boundary.
+    # An unconditional branch to zero has no implicit continuation there.
+    limit = 1 << isa.bits
+    zero = Address.absolute(0)
+    flow = DecodedFlow(limit - 4, 4, Kind.NOP, (zero,))
+    _check_encoding(isa, Image(bytes(4), limit - 4), flow, set(), set(), "nop", destination=limit - 20)
+    args, volatile = call_state(isa.bits == 64)
+    for word, kind, targets, reads, writes, reason in (
+        (0x10000001, Kind.BRANCH, (zero,), {"pc"}, {"pc"}, ""),
+        (0x10850003, Kind.BRANCH, (Address.absolute(8), zero), {"a0", "a1", "pc"}, {"pc"}, ""),
+        (0x0c000000, Kind.CALL, (Address.absolute(limit - (1 << 28)), zero),
+         args | {"pc"}, volatile, FIXED_REASON["jal"]),
+    ):
+        flow = DecodedFlow(limit - 8, 8, kind, targets)
+        data = word.to_bytes(4, isa.byteorder) + bytes(4)
+        moved = None if reason else (word + 4).to_bytes(4, isa.byteorder) + bytes(4)
+        _check_encoding(isa, Image(data, limit - 8), flow, reads, writes, hex(word),
+                        destination=limit - 24, relocated=moved, reason=reason)
 
 
 def test_address_combinations(isa):
@@ -378,10 +461,9 @@ def test_transfer_forms(isa, tmp_path):
     source = "\n".join(f"{op}\nmtc1 $4,$f0" for op in _TRANSFERS)
     data = assemble(tmp_path, isa.name, source)
     assert len(data) == 8 * len(_TRANSFERS)
-    args, clobbers = _call_state(isa.bits == 64)
+    args, clobbers = call_state(isa.bits == 64)
     for i, op in enumerate(_TRANSFERS):
         pc = BASE + 8 * i
-        insn = isa.disassemble(Image(data), pc)
         dest = Address.absolute(0x401234)
         if op.startswith("j "):
             kind, flows, reads, writes = Kind.BRANCH, [dest], {"pc"}, {"pc"}
@@ -394,41 +476,26 @@ def test_transfer_forms(isa, tmp_path):
             kind, flows, reads, writes = Kind.BRANCH, [Address.unknown_local()], {"t9"}, {"pc"}
         else:
             kind, flows = Kind.CALL_INDIRECT, [Address.unknown_nonlocal(), Address.absolute(pc + 8)]
-            reads, writes = args, clobbers | ({"s0"} if "$16" in op else set())
-        assert insn.type is kind and insn.flows_to == flows, op
-        assert isa.decode_flows(Image(data), pc) == DecodedFlow(pc, 8, kind, tuple(flows))
-        _check_state(isa, insn, reads | {"a0"}, writes | {"f0"}, op)
-        _check_prefixes(isa, insn.original_data)
-        if op in ("jr $31", "j 0x401234"):
-            assert isa.can_encode(insn, pc + 256)
-            moved = isa.relocate_instruction(insn, pc + 256)
-            assert moved.original_data == data[8*i:8*i+8] and moved.flows_to == flows
-            _check_state(isa, moved, reads | {"a0"}, writes | {"f0"}, op)
-        else:
-            assert not isa.can_encode(insn, pc + 256)
-            with pytest.raises(ValueError):
-                isa.relocate_instruction(insn, pc + 256)
+            reads, writes = args | {"pc", "t9"}, clobbers | ({"s0"} if "$16" in op else set())
+        reason = "" if op == "jalr $0,$25" else FIXED_REASON.get(op.split()[0], "")
+        _check_encoding(isa, Image(data), DecodedFlow(pc, 8, kind, tuple(flows)),
+                        reads | {"a0"}, writes | {"f0"}, op, reason=reason)
 
 
 def test_system_forms(isa, tmp_path):
     data = assemble(tmp_path, isa.name, "\n".join(_SYSTEM))
     assert len(data) == len(_SYSTEM) * 4
-    system = set(gprs(isa.bits == 64)[1:]) | {"hi", "lo", "pc", "memory", "fcsr", "userlocal",
-                                          "cp0", "cp2", "reservation"}
-    system.update(f"f{i}" for i in range(32))
+    system = system_state(isa.bits == 64)
     for i, op in enumerate(_SYSTEM):
         pc = BASE + i * 4
-        item = isa.disassemble(Image(data), pc)
         call = op in ("syscall", "break")
         flows = ([Address.unknown_nonlocal()] if call else []) + [Address.absolute(pc + 4)]
         kind = Kind.CALL_INDIRECT if call else Kind.ARITHMETIC
-        assert item.flows_to == flows and item.type is kind
-        assert isa.decode_flows(Image(data), pc) == DecodedFlow(pc, 4, kind, tuple(flows))
-        _check_state(isa, item, system if call else set(), system if call else set(), op)
-        assert item.context_dependent and not isa.can_encode(item, pc + 4)
-        with pytest.raises(ValueError):
-            isa.relocate_instruction(item, pc + 4)
-        _check_prefixes(isa, item.original_data)
+        reads = writes = system if call else set()
+        if op == "pause":
+            reads, writes = {"reservation", "pc"}, {"cp0"}
+        _check_encoding(isa, Image(data), DecodedFlow(pc, 4, kind, tuple(flows)),
+                        reads, writes, op, reason=FIXED_REASON[op], destination=pc + 4)
 
 
 def test_fp_slots(isa, tmp_path, monkeypatch):
@@ -439,15 +506,9 @@ def test_fp_slots(isa, tmp_path, monkeypatch):
     expected = []
     for i, (line, reads, writes) in enumerate(corpus):
         pc = BASE + 8 * i
-        insn = isa.disassemble(image, pc)
-        assert insn.type is Kind.RET and not insn.flows_to, line
-        _check_state(isa, insn, {"ra"} | reads, {"pc"} | writes, line)
-        assert isa.can_encode(insn, pc + 128)
-        moved = isa.relocate_instruction(insn, pc + 128)
-        assert moved.original_data == image.data[8*i:8*i+8] and not moved.flows_to
-        _check_state(isa, moved, {"ra"} | reads, {"pc"} | writes, line)
-        _check_prefixes(isa, insn.original_data)
-        expected.append(DecodedFlow(pc, 8, Kind.RET, ()))
+        flow = DecodedFlow(pc, 8, Kind.RET, ())
+        _check_encoding(isa, image, flow, {"ra"} | reads, {"pc"} | writes, line, destination=pc + 128)
+        expected.append(flow)
 
     def unexpected_effects(word):
         pytest.fail(f"flow decoding calculated effects for {word:#x}")

@@ -76,3 +76,12 @@ def relative_immediate(word: int, length: int, xlen: int) -> RelativeImmediate |
                 return COMPRESSED_JUMP
         return None
     return _WORD_IMMEDIATES.get(word & 0x7F)
+
+
+def relocation_immediate(word: int, length: int, xlen: int) -> RelativeImmediate | None:
+    """Return the field that must retain its absolute value across a move."""
+    # RV32I Table 4. AUIPC x0 discards the PC-derived value. Keep its HINT
+    # payload intact. Zicfilp selects LPAD separately and forbids moving it.
+    if length == 4 and word & 0xFFF == 0x17:
+        return None
+    return relative_immediate(word, length, xlen)

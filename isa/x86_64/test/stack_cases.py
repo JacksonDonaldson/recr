@@ -6,15 +6,8 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
-import sys
 
-PROJECT_ROOT = Path(__file__).resolve().parents[3]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-from intel_cases import assemble, convert_form  # noqa: E402
-from ir import InstructionType, StateSpaceKind  # noqa: E402
-from isa.sleigher import X86Sleigher  # noqa: E402
+from intel_cases import assemble, convert_form
 
 # ``[rbx`` is the generator's placeholder for a memory operand.  Each variant
 # rewrites the opening of that operand and leaves any existing index (for
@@ -40,217 +33,43 @@ VARIANTS = (
 # invalid.  The remaining variants exercise the same ModRM/SIB paths.
 VSIB_EXCLUDED_VARIANTS = frozenset({"sib_disp8", "sib_zero", "sib_rsp_zero"})
 
-# Instructions that change the stack pointer or control flow cannot be
-# outlined even when their explicit memory operand can be biased.  The SLEIGH
-# decoder classifies some traps and control transfers as ARITHMETIC, so list
-# them explicitly rather than relying on InstructionType alone. The x87
-# environment stores also pin their own addresses.
-NON_OUTLINABLE_MNEMONICS = {
-    "BNDCL",
-    "BNDCN",
-    "BNDCU",
-    "BNDLDX",
-    "BNDMK",
-    "BNDMOV",
-    "BNDSTX",
-    "CALL",
-    "ENTER",
-    "FNSAVE",
-    "FNSTENV",
-    "FSAVE",
-    "FSTENV",
-    "GETSEC",
-    "HLT",
-    "INT",
-    "INT1",
-    "INT3",
-    "INTO",
-    "IRET",
-    "JMP",
-    "LEAVE",
-    "POP",
-    "PUSH",
-    "RET",
-    "RSM",
-    "SKINIT",
-    "STGI",
-    "CLGI",
-    "SYSCALL",
-    "SYSENTER",
-    "SYSEXIT",
-    "SYSRET",
-    "UD0",
-    "UD1",
-    "UD2",
-    "UIRET",
-    "VMCALL",
-    "VMLAUNCH",
-    "VMMCALL",
-    "VMRESUME",
-    "VMRUN",
-    "VMXOFF",
-    "XABORT",
-    "XBEGIN",
-}
-
-_LEGACY_PREFIXES = {
-    0x26,
-    0x2E,
-    0x36,
-    0x3E,
-    0x64,
-    0x65,
-    0x66,
-    0x67,
-    0xF0,
-    0xF2,
-    0xF3,
-}
-
-_SLEIGHER: X86Sleigher | None = None
+# SDM vol. 2, Operation of the following instructions and the stack and
+# unknown-state barriers of ir.md. A control transfer, bounds operation
+# or x87 state save cannot be outlined. Cache, descriptor and extended
+# context operations have unmodeled effects and conservatively clobber
+# all state, including RSP. The same holds for scatter and VSIB prefetch.
+# SDM vol. 3A §10.2.5 and vol. 1 §§8.1, 10.2.3 add ordering constraints
+# for locked operations and floating-point control/status transfers.
+NON_OUTLINABLE_MNEMONICS = frozenset("""
+    CALL JMP ENTER IRET LEAVE POP PUSH RET UD0 UD1 UD2 XBEGIN
+    BNDCL BNDCN BNDCU BNDLDX BNDMK BNDMOV BNDSTX
+    FNSAVE FNSTENV FSAVE FSTENV CLFLUSH CLFLUSHOPT CLWB INVLPG INVPCID
+    LGDT LIDT LLDT LTR LMSW LOCK XACQUIRE XRELEASE XCHG
+    FSTSW FNSTSW FSTCW FNSTCW FLDCW FLDENV FRSTOR
+    LDMXCSR VLDMXCSR STMXCSR VSTMXCSR FXSAVE FXSAVE64 FXRSTOR FXRSTOR64
+    XSAVE XSAVEC XSAVEOPT XSAVES XRSTOR XRSTORS
+    XSAVE64 XSAVEC64 XSAVEOPT64 XSAVES64 XRSTOR64 XRSTORS64
+""".split())
 
 
-def _sleigher() -> X86Sleigher:
-    global _SLEIGHER
-    if _SLEIGHER is None:
-        _SLEIGHER = X86Sleigher()
-    return _SLEIGHER
-
-
-def _is_address_operand(operand, resolved) -> bool:
-    name = operand.operand.name.lower()
-    if name.startswith(("addr", "vaddr", "bndmk_addr")):
-        return True
-    return any(
-        kind == "text" and value == "["
-        for kind, value in resolved.constructor.print_pieces
-    )
-
-
-def _address_offsets(resolved) -> list[int]:
-    offsets: list[int] = []
-    for operand in resolved.operands:
-        child = operand.resolved
-        if child is None:
-            continue
-        if _is_address_operand(operand, child):
-            offsets.append(operand.offset)
-        offsets.extend(_address_offsets(child))
-    return offsets
-
-
-def _uses_rsp_as_value(data: bytes) -> bool:
-    sleigher = _sleigher()
-    resolved = sleigher.spec.resolve(data, sleigher.context)
-    if resolved is None:
+def _expected_outlinable(assembly: str) -> bool:
+    # The source inventory uses RBX for the single memory base. No
+    # instruction uses RSP as a data operand before the base substitution.
+    assert not any(reg in assembly.lower() for reg in ("rsp", "esp")), assembly
+    mnemonic = assembly.split()[0]
+    # Every supplied base variant of a VSIB instruction uses RSP, ESP
+    # or RBP. A vector lane can select the outline call's return slot.
+    if "[rbx+" in assembly:
         return False
-
-    def walk(constructor, in_address: bool) -> bool:
-        for operand in constructor.operands:
-            child = operand.resolved
-            is_address = (
-                child is not None and _is_address_operand(operand, child)
-            )
-            if child is not None:
-                if walk(child, in_address or is_address):
-                    return True
-                continue
-            if in_address:
-                continue
-            location = sleigher.spec._location_for_operand(
-                operand, data, constructor.context
-            )
-            if location is None:
-                continue
-            state = sleigher.spec._state_space(
-                (location.space_index, location.offset, location.size)
-            )
-            if (
-                state is not None
-                and state.kind is StateSpaceKind.REGISTER
-                and state.name == "RSP"
-            ):
-                return True
-        return False
-
-    return walk(resolved, False)
-
-
-def _displacement_size(data: bytes, offset: int) -> int | None:
-    if offset >= len(data):
-        return None
-    modrm = data[offset]
-    mod = modrm >> 6
-    rm = modrm & 7
-    if mod == 3:
-        return None
-    position = offset + 1
-    if rm == 4:
-        if position >= len(data):
-            return None
-        sib = data[position]
-        position += 1
-        base = sib & 7
-        if mod == 0 and base == 5:
-            return 4
-    elif rm == 5 and mod == 0:
-        return 4
-    if mod == 0:
-        return None
-    return 1 if mod == 1 else 4
-
-
-def _starts_with_evex(data: bytes) -> bool:
-    for byte in data:
-        if byte in _LEGACY_PREFIXES:
-            continue
-        return byte == 0x62
-    return False
+    return (mnemonic not in NON_OUTLINABLE_MNEMONICS
+            and not mnemonic.startswith(("J", "LOOP", "VSCATTER", "VPSCATTER", "VGATHERPF")))
 
 
 def _is_evex_disp8(data: bytes) -> bool:
-    if not _starts_with_evex(data):
-        return False
-    sleigher = _sleigher()
-    resolved = sleigher.spec.resolve(data, sleigher.context)
-    if resolved is None:
-        return False
-    return any(
-        _displacement_size(data, offset) == 1
-        for offset in _address_offsets(resolved)
-    )
-
-
-def _non_outlinable_mnemonic(assembly: str) -> bool:
-    mnemonic = assembly.split(None, 1)[0].upper()
-    return (
-        mnemonic in NON_OUTLINABLE_MNEMONICS
-        or mnemonic.startswith("J")
-        or mnemonic.startswith("LOOP")
-    )
-
-
-def _expected_outlinable(original: bytes, assembly: str) -> bool:
-    if _non_outlinable_mnemonic(assembly):
-        return False
-
-    instruction = _sleigher().parse(original, 0)
-    if instruction is None:
-        return False
-    if instruction.type in {
-        InstructionType.CALL,
-        InstructionType.CALL_INDIRECT,
-        InstructionType.BRANCH,
-        InstructionType.RET,
-        InstructionType.OUTLINE_RESULT_CALL,
-    }:
-        return False
-    if any(
-        state.kind is StateSpaceKind.REGISTER and state.name == "RSP"
-        for state in instruction.modifies
-    ):
-        return False
-    return not _uses_rsp_as_value(original)
+    # SDM vol. 2A §§2.1 and 2.6. The address override (if present)
+    # precedes the four EVEX bytes, opcode and ModR/M. mod=01 uses disp8*N.
+    raw = data.removeprefix(b"\x67")
+    return raw[0] == 0x62 and raw[5] >> 6 == 1
 
 
 def _generate_case(
@@ -291,11 +110,7 @@ def _generate_case(
     if original_instruction == expected_instruction:
         # The variant does not bias this operand (RBP is callee-saved), so
         # EVEX disp8 compression cannot affect the result.
-        if _uses_rsp_as_value(original_instruction):
-            return case(
-                adjustable=False, outlinable=False, reason="rsp_value_use"
-            )
-        outlinable = _expected_outlinable(original_instruction, assembly)
+        outlinable = _expected_outlinable(assembly)
         return case(
             adjustable=True,
             outlinable=outlinable,
@@ -315,12 +130,7 @@ def _generate_case(
             adjustable=False, outlinable=False, reason="evex_compressed"
         )
 
-    if _uses_rsp_as_value(original_instruction):
-        return case(
-            adjustable=False, outlinable=False, reason="rsp_value_use"
-        )
-
-    outlinable = _expected_outlinable(original_instruction, assembly)
+    outlinable = _expected_outlinable(assembly)
     return case(
         adjustable=True,
         outlinable=outlinable,
@@ -346,6 +156,10 @@ def generate(forms_path: Path, output_path: Path, jobs: int = 8) -> None:
     memory_forms: list[tuple[str, str]] = []
     for form in forms:
         assembly = convert_form(form)
+        if form in {"CALL r/m64", "JMP r/m64"}:
+            # Keep the stack-based near transfers alongside m16:16,
+            # m16:32 and m16:64, which use different Group 5 selectors.
+            assembly = form.split()[0] + " [rbx]"
         if assembly is not None and "[rbx" in assembly:
             memory_forms.append((form, assembly))
 

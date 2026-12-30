@@ -5,7 +5,9 @@ Read the rewriting constraints in [AGENTS.md](../AGENTS.md) and the normative
 `isa/__init__.py` so the CLI can select them.
 
 See the backend instruction inventories and rewriting limits.
-[x86-32](x86_32.md), [Cortex-M and ARMv7-A](cortex_m3/README.md), [AArch64](aarch64/README.md), [MIPS](mips/README.md), and [PowerPC](powerpc/README.md).
+[x86-32](x86_32.md), [x86-64](x86_64/README.md), [Cortex-M and ARMv7-A](cortex_m3/README.md),
+[AArch64](aarch64/README.md), [RISC-V](riscv/README.md),
+[MIPS](mips/README.md) and [PowerPC](powerpc/README.md).
 
 ## Required instruction coverage
 
@@ -44,9 +46,12 @@ to every form and operand in that family.
   forms and behaviors exercised, regardless of how pytest groups the cases.
 - Complete the [manual coverage audit](#manual-coverage-audit) for both
   decoding and relocation before shipping a backend or adding a family.
-- Canonicalize registers at the parser/IR boundary according to `ir.md`.
-  Keep a corpus-wide state-effect golden and hand-check representative cases.
-  Derive expectations from independent tools or hand-computed cases.
+- Derive instruction expectations from the cited manual's operands,
+  implicit effects and operation, applying the ABI and the register aliases
+  in `ir.md`. Check every form. Never record the decoder's own results
+  or use its tables, predicates or relocation decisions as expectations.
+  Assemblers can supply instruction bytes at both addresses. Emulation,
+  round trips and agreement between implementations provide extra checks.
 - Test invalid operand combinations across encoding families and truncation at
   every byte boundary. Account for any shorter encoding that is itself a valid
   instruction.
@@ -180,7 +185,9 @@ instruction encodings. CUDA support is optional.
 - On ISAs where an outline call pushes a return address, batch the safety
   checks for the overwritten stack slot across candidate sites on Vulkan. Match
   the scalar `can_outline_region` verdicts for both accepted and rejected sites.
-- Use the scalar implementation as the reference. Vulkan may identify candidates
+- Check device flows at known instruction starts against the same independent
+  manual cases as the CPU. Also compare the two paths at arbitrary offsets
+  and on malformed data to check batching and fallback. Vulkan may identify candidates
   for CPU validation. Address-construction analysis may run on the CPU.
   Preserve CPU fallback for ordinary runs when Vulkan is unavailable or work
   cannot be completed on the device.
@@ -341,8 +348,8 @@ functions. Record rejection reasons by stage, including candidates lost
 before matching. Use the known planted sites as a denominator so an
 overly restrictive filter cannot hide misses.
 
-Investigate families with zero or unexpectedly low success. Reduce missed
-opportunities to regression tests, improve the implementation when safety
+Investigate families with zero or unexpectedly low success. Turn missed
+opportunities into tests with independently justified expectations, improve the implementation when safety
 can be proved, and document any remaining restrictions or untested cases.
 Keep correctness checks mandatory regardless of the measured savings.
 

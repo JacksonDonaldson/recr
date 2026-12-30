@@ -28,8 +28,18 @@ class Effects:
     name: str
     reads: tuple[StateSpace, ...]
     writes: tuple[StateSpace, ...]
-    fixed: bool = True
+    context_dependent: bool = True
     kind: InstructionType = InstructionType.ARITHMETIC
+
+    @property
+    def fixed(self) -> bool:
+        # An unchanged vector, memory-ordering or extension context permits
+        # a byte-for-byte move. Pin restart PCs, landing pads, exception
+        # returns and hints that must remain adjacent to their consumer.
+        return self.name in {
+            "cm.push", "cm.pop", "cm.popret", "cm.popretz", "cm.jt", "cm.jalt",
+            "wrs.nto", "wrs.sto", "lpad", "mnret",
+        } or self.name.startswith(("ntl.", "c.ntl.", "sspopchk.", "c.sspopchk."))
 
     def flow(self, address: int, length: int, mask: int) -> DecodedFlow:
         following = Address.absolute((address + length) & mask)
@@ -46,7 +56,7 @@ class Effects:
         flow = self.flow(address, len(data), mask)
         return Instruction(
             data, self.kind, len(data), address, modifies=list(self.writes),
-            depends_on=list(self.reads), flows_to=list(flow.flows_to), context_dependent=self.fixed,
+            depends_on=list(self.reads), flows_to=list(flow.flows_to), context_dependent=self.context_dependent,
         )
 
 
@@ -98,15 +108,22 @@ class ExtensionDecoder:
         self.table = _table(self.xlen, self.names)
         self.decode = lru_cache(maxsize=32768)(self._decode)
         self.states = {s.name: s for s in spec.all_state_spaces()}
+        # SLEIGH supplies D-width state, also used for conservative call
+        # effects when the profile does not declare an FP register file.
+        self.fp_bytes = 8
         if "q" in self.names:
+            self.fp_bytes = 16
+        elif "f" in self.names and "d" not in self.names:
+            self.fp_bytes = 4
+        if self.fp_bytes != 8:
             for name in _FPRS:
-                self.states[name] = replace(self.states[name], size=16)
+                self.states[name] = replace(self.states[name], size=self.fp_bytes)
         self.vectors = tuple(self.states[f"v{i}"] for i in range(32))
 
     def normalize(self, instruction: Instruction) -> Instruction:
         # Calls, compressed FP memory accesses and opaque constructors must
-        # alias the same full register as scalar Q instructions.
-        if "q" in self.names:
+        # alias the same full register as scalar FP instructions.
+        if self.fp_bytes != 8:
             for states in (instruction.depends_on, instruction.modifies):
                 states[:] = [self.states[s.name] for s in states]
         return instruction
@@ -147,6 +164,10 @@ class ExtensionDecoder:
                 required = "m" if f3 >= 4 else "zmmul"
             elif word >> 25 not in (0, 32) or (word >> 25 == 32 and f3 not in (0, 5)):
                 raise ValueError("invalid or disabled RISC-V register operation")
+        elif opcode == 0x1B and f3 not in (0, 1, 5):
+            # The stock RV64B grammar includes the draft ADDIWU (100).
+            # RV64I has only ADDIW and the W shifts here.
+            raise ValueError("invalid RISC-V OP-IMM-32 operation")
         elif opcode in (0x13, 0x1B) and f3 in (1, 5):
             top = word >> 26
             if top and (top != 16 or f3 != 5):
@@ -188,10 +209,15 @@ class ExtensionDecoder:
         if "rs2" in fields:
             reads += self._x(rs2)
         writes = self._x(rd) if "rd" in fields else ()
-        fixed = True
+        context_dependent = True
         kind = InstructionType.ARITHMETIC
         if ext in _INTEGER:
-            fixed = False
+            context_dependent = False
+        elif ext in ("zimop", "zcmop"):
+            # Unassigned MOPs write zero (C.MOP does nothing). A more
+            # specific shadow-stack encoding takes priority when enabled.
+            reads = ()
+            context_dependent = False
         elif ext == "v" or ext.startswith("zv"):
             return self._vector(rule, word)
         elif name.startswith("f"):
@@ -210,9 +236,14 @@ class ExtensionDecoder:
             elif not name.startswith(("fsgnj", "fclass", "fmv", "fli.")):
                 reads += (_CSR,)
                 writes += (_CSR,)
-            fixed = False
+            context_dependent = False
         elif ext == "zilsd":
             return self._load_store_pair(name, rs1, rd if name == "ld" else rs2)
+        elif ext == "zalasr":
+            if "rd" in fields:
+                reads += (_RAM,)
+            else:
+                writes = (_RAM,)
         elif word & 127 == 0x2F:
             pair = name == "amocas.q" or (name == "amocas.d" and self.xlen == 32)
             reads = self._x(rs1) + self._x(rs2, pair) + (_RAM,)
@@ -242,7 +273,7 @@ class ExtensionDecoder:
                 writes += (_RAM,)
             else:
                 reads += (_RAM,)
-        return Effects(name, tuple(dict.fromkeys(reads)), tuple(dict.fromkeys(writes)), fixed, kind)
+        return Effects(name, tuple(dict.fromkeys(reads)), tuple(dict.fromkeys(writes)), context_dependent, kind)
 
     def _load_store_pair(self, name: str, base: int, reg: int) -> Effects:
         if name == "c.ldsp" and not reg:
@@ -317,8 +348,14 @@ class ExtensionDecoder:
         if match := re.match(r"vmv([1248])r", name):
             if rd % int(match[1]) or rs2 % int(match[1]):
                 raise ValueError("unaligned vector move group")
-        if "nf" in fields and rd + (word >> 29) >= 32:
-            raise ValueError("vector segment exceeds register file")
+        if "nf" in fields:
+            nf = word >> 29
+            if rd + nf >= 32:
+                raise ValueError("vector segment exceeds register file")
+            # V indexed segment loads must be restartable. Even fractional
+            # LMUL puts each field in a distinct architectural register.
+            if nf and word & 127 == 7 and "vs2" in fields and rd <= rs2 <= rd + nf:
+                raise ValueError("indexed segment load destination overlaps its index")
         reads = writes = (_CSR,)
         # LMUL, masks, partial writes and vstart are dynamic. Keep the
         # entire vector file live without inventing scalar clobbers.

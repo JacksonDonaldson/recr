@@ -69,16 +69,30 @@ class StateSpace:
 
     Registers are canonical (sub-registers map to their parent), all flags are
     one state space, and memory is conservatively aliased until an alias
-    analysis exists. On PowerPC, floating-point and vector views alias their
+    analysis exists. On x86, SIMD operations that depend on MXCSR read it
+    and those that can accumulate exceptions also write it.
+    The x87 condition codes alias flags and FPUStatusWord. Waiting forms
+    read the status and control words to check pending exceptions.
+    MMX register operands and EMMS also check pending exceptions and
+    reset TOP. MMX register operations mark all x87 tags valid and
+    EMMS marks them empty. Stack operations share FPUTagWord.
+    Non-control x87 operations can change the saved instruction pointer,
+    data pointer and last opcode. The latter two effects include undefined
+    values and updates conditional on processor features and exceptions.
+    On PowerPC, floating-point and vector views alias their
     full VSX registers, accumulators overlap four VSX registers, and all
-    condition fields share CR. MIPS floating
-    conditions share FCSR. MIPS FPR state covers the full 64-bit register.
+    condition fields share CR. Partial CR updates depend on the old CR.
+    MIPS floating conditions share FCSR. MIPS FPR state covers the full
+    64-bit register.
     O32 scalar doubles cover an aligned pair. FR=1-only operations name
-    individual registers. CP0 and CP2 each use one shared state. RISC-V Q
-    uses 128-bit FP state, Zfinx uses integer state and RV32 pairs name both
+    individual registers. CP0 and CP2 each use one shared state. RISC-V F,
+    D and Q use the full 32-, 64- or 128-bit FP register respectively.
+    Zfinx uses integer state and RV32 pairs name both
     registers unless the pair starts at zero. Dynamic RISC-V vector groups
     conservatively alias the vector file. On 32-bit ARM,
     each pair of S registers aliases a D register and GE and Q share xPSR.
+    On AArch64, FPCR and FPSR alias fpstate. Writing either register
+    preserves the other and depends on the incoming fpstate.
     """
 
     kind: StateSpaceKind
@@ -119,16 +133,35 @@ class Instruction:
     its context is preserved, as with a PowerPC call kept at its original PC.
     The outliner can also pin an otherwise relocatable instruction, as with
     a recursive ARM call or a RISC-V call whose link value is observable.
-    On x86-32, MOV to SS and POP SS stay fixed and exclude their entire
-    function from outlining to preserve the interrupt shadow.
+    On x86, STI, MOV to SS and (in 32-bit mode) POP SS stay fixed and exclude
+    their entire function from outlining to preserve the interrupt shadow.
+    A mode-matching ENDBR marks an indirect target and stays at its PC.
+    MOV to CR0, CR3 or CR4 and WRMSR do the same because they can change
+    instruction fetch. MOV with DR4 or DR5 stays fixed because CR4.DE can
+    cause an invalid-opcode exception. Ordering barriers such as fences,
+    locked operations and floating-point control transfers cannot be
+    outlined or reordered.
+    In 32-bit mode LSS can change the stack segment and pointer width.
+    It can relocate but prevents reordering and outlining.
     A direct call's target precedes its continuation in flows_to, even
     when no-return metadata permits the call to end a function. On x86-64,
     direct and indirect calls both depend on and clobber R10, which can
     carry the static chain of a nested function.
+    A decoded x86-64 CALL rel32 to the next instruction stays fixed and
+    pushes eight bytes. Relocating another call must not create this form.
+    A stack adjustment or frame restore can expose an earlier return
+    slot to a read even when no operand addresses memory below RSP.
     RISC-V call analysis can prove an indirect target without changing these flows.
     On RISC-V all GPRs are live at every original RET. A synthesized
     outline call modifies the chosen link register and the matching
     return depends on it, even when raw decoding would report a branch.
+    An EBREAK followed by the semihosting exit marker prevents outlining
+    because a debugger can observe the four bytes before EBREAK. A split
+    entry marker keeps both contributing instructions at their original PCs.
+    A branch target change must preserve the presence or absence of that
+    marker. Reads of either marker can cross function boundaries.
+    On ARM a literal load can observe every instruction word or Thumb
+    halfword it reads, including an otherwise movable function entry.
     A synthesized outline call has a continuation. A BRANCH with an
     outline_target transfers to a shared function ending without linking.
     This target can be a block owned by the original function, with a new
@@ -146,8 +179,11 @@ class Instruction:
     depends_on: list[StateSpace] = field(default_factory=list)
     flows_from: list[Address] = field(default_factory=list)
     # A target equal to the next address may be an explicit branch or call.
+    # x86 and RISC-V list coincident target and continuation addresses once.
     flows_to: list[Address] = field(default_factory=list)
-    context_dependent: bool = False  # Requires its original execution context to relocate independently.
+    # A new PC may be encodable within the original execution context.
+    # Hooking, outlining and reordering have separate constraints.
+    context_dependent: bool = False
 
 
 @dataclass

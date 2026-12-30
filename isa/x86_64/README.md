@@ -21,11 +21,19 @@ The production decoder uses `ghidra/intel64.sla`, built with
 [local corrections](../../other_peoples_bugs.md#ghidra-122-x86-changes-shared-by-both-modes).
 The directory also contains these stock Ghidra 12.2 files.
 
-- `x86-64.sla` — original compiled SLEIGH specification for regression tests.
+- `x86-64.sla` — original compiled SLEIGH specification for strict checks
+  of upstream behavior against Intel SDM requirements.
 - `x86-64.slaspec` — top-level SLEIGH source. Rebuilding it requires the rest
   of Ghidra's `Processors/x86/data/languages` tree.
 - `x86-64.pspec` — processor spec for `x86:LE:64:default`.
 - `x86.ldefs` — language definitions used to locate the spec.
+
+The [EVEX prefix tests](../../test/isa/test_x86_evex.py) follow
+[Intel SDM vol. 2A §2.7, including Table 2-50](https://cdrdv2-public.intel.com/782156/325383-sdm-vol-2abcd.pdf).
+An earlier 66H, F2H, F3H or long-mode REX prefix makes the encoding
+invalid. The decoder remembers the presence of these prefixes even when
+a second prefix changes the operand size again. Memory examples exercise
+legal 67H address overrides and FS or GS segment overrides.
 
 Source tag:
 [`Ghidra_12.2_build`](https://github.com/NationalSecurityAgency/ghidra/releases/tag/Ghidra_12.2_build),
@@ -75,6 +83,48 @@ Full state-space access is available through the Ghidra `Language` API:
 - `Language.getRegisters()` / `Language.getContextRegisters()`
 - `Language.parse(...)` for the matched `InstructionPrototype`
 
+## Near transfers in long mode
+
+The `x86_64` target has no CPU vendor setting.
+[Intel SDM vol. 1 §6.4.7](https://www.intel.com/content/dam/develop/external/us/en/documents-tps/253665-sdm-vol-11.pdf#page=160)
+fixes near transfers at 64 bits. The [October 2017 SDM vol. 2A](https://kib.kiev.ua/x86docs/Intel/SDMs/325383-064.pdf)
+lists rel32 and r/m64 for near CALL and JMP and rel32 for near Jcc.
+[AMD64 APM vol. 1, rev. 3.24, table 3-9](https://docs.amd.com/api/khub/documents/68GKiN0gMEd6bMddsmhPwg/content#page=128)
+lists a 16-bit override even though the next page describes a fixed size.
+[AMD64 APM vol. 2, rev. 3.42, §2.5.6](https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/24593.pdf#page=93)
+explicitly permits this override.
+
+The decoder rejects an effective `66H` prefix when these interpretations
+disagree. `E8`, `E9` and `0F 80–8F` would consume different displacements.
+`FF /2` and `FF /4` would read different target widths. Near CALL and
+RET (`C2`, `C3`) would use different stack slots. Short JMP, Jcc, LOOP,
+LOOPcc and JECXZ/JRCXZ keep their rel8 and can move when the taken
+destination is already in `0..0xffff`. Only then does truncating RIP to
+16 bits preserve that address.
+
+A decoded `CALL rel32` with zero displacement pushes the next RIP for
+the following instruction to consume. It stays fixed, including with
+legal prefixes, and counts as an eight-byte push during the stack walk.
+Moving another direct call must keep a nonzero displacement. With CET
+shadow stacks enabled, only the nonzero form also pushes a shadow-stack
+entry ([Intel SDM vol. 2A, CALL](https://github.com/intel/SDM/blob/main/data/sdm/CALL.docbook)).
+The outliner's placeholder can still move before it has a target.
+
+An effective REX.W takes precedence over `66H` (SDM vol. 2A §2.2.1.2 and
+[AMD64 APM vol. 3, rev. 3.37, §1.2.2](https://docs.amd.com/api/khub/documents/j44LvPXzuuXgM0WyHKQfeQ/content#page=47)).
+Far transfers, XBEGIN rel16 and IA-32 have separate encodings and rules.
+An ambiguous transfer in a lifted function or reached from a known entry
+through omitted code stops compaction. The same bytes inside an immediate
+or found only by a speculative scan do not stop it.
+
+The GPU range scanners defer the long-mode `66H` prefix and both modes'
+VSIB and waiting x87 constructors to the scalar decoder for checks outside
+the SLA tables. For FCLEX, FINIT, FSAVE, FSTCW, FSTENV and FSTSW, a prefix
+before WAIT applies only to WAIT. A truncated second instruction also leaves
+a complete WAIT. See the [boundary examples](../../other_peoples_bugs.md#ghidra-122-x86-changes-shared-by-both-modes),
+the [flow and relocation tests](../../test/isa/test_flows.py) and
+the [device tests](../../test/gpu/test_gpu_decode.py).
+
 ## RIP-relative references
 
 For fixed-address and position-independent ELF images and for PE, the
@@ -96,9 +146,53 @@ inside an immediate for a separate instruction.
 
 Pointer scans consider full 64-bit addresses and both zero-extended and
 sign-extended 32-bit values. Call-based outlining compares RIP-relative
-operands by absolute target even above 2 GiB. An EIP-relative LEA must
-stay at its original address. If one function cannot be relocated, other
+operands by absolute target even above 2 GiB. With a 67H address-size
+override, the ModR/M relative form uses the next EIP and wraps at 32 bits
+(Intel SDM vol. 2A §2.2.1.6). Reference scanning and relocation apply
+that rule to LEA, loads and stores. An absolute displacement through a
+base-free SIB remains absolute. If one function cannot be relocated, other
 checked sites can still share the body when profitable.
+
+## Ordering and relocation in both x86 modes
+
+The outliners leave LFENCE, MFENCE, SFENCE, locked operations, memory
+XCHG and port I/O in program order. They also exclude serializing
+instructions such as CPUID, INVD and WBINVD
+([Intel SDM vol. 3A §§10.2.5, 10.3](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=301)).
+An empty register list on a fence does not permit moving a load or store
+across it. The CPU and GPU use the same barrier decisions.
+
+The [ordering tests](../../test/isa/test_x86_ordering.py) also cover
+cache-line operations, XEND, RDTSC, RDTSCP, RDPMC and changes to system
+state such as XSETBV, WRPKRU, CLTS and LMSW. XGETBV with ECX equal to
+one can observe which state components are in use (XINUSE, SDM vol. 2C
+p. 5-573 in the 2017 edition). The outliner keeps these
+operations ordered even where the SDM gives weaker guarantees than full
+serialization. MOV to or from CR8 is outside the serializing group
+(SDM vol. 2B, MOV to/from Control Registers, note 1).
+
+MOV to or from DR4 or DR5 stays at its original address. With CR4.DE
+clear those operands select DR6 or DR7. With CR4.DE set, the CPU raises
+#UD and reports the instruction address (SDM vol. 2B pp. 4-43–44).
+The [emulation tests](../../test/optimizers/test_x86_barriers.py) exercise
+both settings before and after tail sharing.
+
+An ordinary fence or XSETBV can relocate in the same execution context.
+MOV to CR0, CR3 or CR4 and WRMSR stay fixed and exclude their functions
+from outlining. Changing page tables or execution permissions can leave
+the next instruction at a trampoline address inaccessible. For WRMSR the
+value in ECX can select IA32_EFER, which includes NXE
+([SDM vol. 3A ch. 5](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=108)).
+
+x87 control operations and (V)LDMXCSR and (V)STMXCSR remain ordered
+even without an observable x87 instruction pointer. The decoder tracks
+[x87 condition codes](../sleigher/README.md#x87-control-and-status),
+[MMX and x87 tags](../sleigher/README.md#mmx-and-x87-tags) and
+[MXCSR dependencies](../sleigher/README.md#simd-control-and-status).
+The [optimizer tests](../../test/optimizers/test_x86_barriers.py) check
+admitted and rejected call sites, tail sharing and the result of an
+ADDSS that depends on the rounding mode. They also check the caller's
+saved tag word when EMMS separates two parts of a candidate outline.
 
 ## Outlining and stack-relative operands
 
@@ -107,17 +201,49 @@ modifies RSP, and anything that uses RSP as a value rather than only as an
 address base.  It also rejects trap and control-transfer mnemonics such as
 `INT`, `INT3`, `HLT`, `UD2`, and `RSM`, which the SLEIGH decoder classifies as
 `ARITHMETIC`, and stack-relative memory operands that cannot be biased in
-place.  `ENDBR32`/`ENDBR64` stay at their function entries for CET.
+place. The matching [ENDBR32 or ENDBR64](https://cdrdv2-public.intel.com/782156/325383-sdm-vol-2abcd.pdf#page=456)
+must remain at its original indirect target for CET, even if the target
+is inside a function. The [placement tests](../../test/isa/test_x86_ordering.py)
+cover both modes, extra prefixes on the decoded instruction, and MOV
+immediates containing the same bytes. An outline cannot reorder
+instructions across the marker.
+
+The ModR/M operand in a [multi-byte NOP](https://cdrdv2-public.intel.com/782151/253667-sdm-vol-2b.pdf#page=167)
+does not access memory. Even when its encoding looks RIP-relative or
+EIP-relative, the bytes can move unchanged over any distance. LEA and
+prefetch instructions still depend on the address, including PREFETCHIT0
+and PREFETCHIT1 where the pinned language prints `NOP/reserved`.
 
 Functions that use MPX are excluded from outlining. A new transfer
 without a BND prefix can clear bounds registers. BNDMK reads its base
 register directly for the lower bound, so adjusting the displacement
 cannot preserve both bounds when RSP changes.
 
-MOV to SS excludes the function from outlining. Shadow stack instructions
-cannot enter shared bodies. An FNSTENV, FSTENV, FNSAVE, FSAVE, FXSAVE or
-FXSAVE64 in executable code can expose the last x87 instruction address,
-so x87 instructions stay fixed throughout that image.
+STI with IF initially clear and MOV to SS protect the next instruction
+([Intel SDM vol. 3A §§7.8.1–7.8.3](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=205)).
+Both instructions stay fixed and exclude their function from outlining.
+This keeps an inserted call or jump from consuming the interrupt shadow.
+LSS creates no shadow. In 64-bit mode the stack pointer
+[remains 64 bits](https://cdrdv2-public.intel.com/671110/325383-sdm-vol-2abcd.pdf#page=1133),
+so LSS follows the usual register and stack checks.
+
+Shadow stack instructions cannot enter shared bodies. Interrupts, traps
+and HLT can expose a saved PC. SYSCALL puts its return PC in RCX.
+These instructions and opaque privilege, VM and system-management
+transfers stay at their original addresses, including during trampoline
+placement. XABORT retains the ordering restriction but gets its fallback
+PC from XBEGIN.
+
+F[N]STENV, F[N]SAVE, FXSAVE, XSAVE, XSAVEOPT, XSAVEC and XSAVES in
+executable code can expose the last x87 instruction address. This includes
+the REX.W forms. When such a save is possible, x87 operations recording
+their PC stay fixed throughout the image. The control instructions listed
+in Intel SDM vol. 1 §8.1.8 can move while retaining the ordering and
+outlining restrictions. XSAVE component 0 is described in §13.5.1.
+The image scan checks alternate entry paths before dismissing a possible
+save inside an instruction operand. It considers loader and raw-image
+entries, direct transfers, pointers and RIP-relative references, including
+instructions spanning adjacent executable mappings.
 
 An escaped or indexed stack address blocks outlining in its block and
 downstream blocks. A local or unresolved call in such a function excludes
@@ -129,20 +255,42 @@ RBP offsets.  A frame-pointer function that never subtracts from RSP keeps its
 locals below RSP, so both RSP- and RBP-relative accesses are checked against the
 current stack pointer.
 
-`can_outline_region` uses that analysis to decide whether a red-zone function
-may still be outlined.  The outline call pushes its return address at
-`[rsp - 8, rsp)`, so that 8-byte slot must be dead at the source site.  The moved
-window must neither read nor write the slot.  The pass then follows every
-control-flow path until the slot is overwritten by a full-width store, a call or
-push at the same stack depth, or a return; any read before that point rejects the
-site.  Calls at a different stack depth, unmodeled stack updates, unknown RBP
-state, indirect flows, and instructions that copy RSP or RBP into another
-register or compute an RSP- or RBP-relative address with `LEA` are rejected;
-the scan cannot follow those aliases.  Sites whose stack pointer is not a
+`can_outline_region` also accounts for instructions that lower RSP
+without writing the newly exposed memory. For example, `SUB RSP,8`
+followed by `POP RAX` can read the previous contents of the slot even
+if no instruction addresses memory below RSP. Restoring a lower RBP
+into RSP can have the same effect. `LEAVE` performs the restore and
+the read in one instruction.
+
+In both `58+rd` and `8F /0`, POP RSP gives RSP an unknown value
+and POP RBP clears the tracked frame base. REX.B can select R12 or
+R13 instead. [POP](https://github.com/intel/SDM/blob/main/data/sdm/POP.docbook)
+reads the old stack top before using the incremented RSP to address
+a memory destination. A full write through RSP can end the slot walk
+only when the read and write are disjoint.
+
+The outline call pushes its return address at `[rsp - 8, rsp)`, so that
+eight-byte slot must be dead at the source site. The moved window must
+neither read nor write the slot. The pass then follows every control-flow
+path until a full-width store, a call or push at the same stack depth,
+or a return makes the slot dead. Any earlier read rejects the site.
+The scan also rejects calls at a different stack depth, unmodeled stack
+updates, unknown RBP state and indirect flows. It cannot follow aliases
+through copies of RSP or RBP into another register or through stack or
+frame addresses computed with `LEA`. Sites whose stack pointer is not a
 multiple of the pointer size are rejected so two outline sites cannot have
 partially overlapping return-address slots.  The outliner drops only the sites
 that fail, recomputes the match's savings, and leaves the rest of the function
 unchanged.
+
+An FS or GS base can move a stack-relative address away from its
+apparent slot. With a 67H address-size override the processor truncates
+the effective address to 32 bits before adding the segment base.
+Either case prevents a proof about the linear return slot, even if
+the encoded displacement can be adjusted to account for a push.
+The [address tests](../../test/isa/test_x86_memory.py) and
+[outlining tests](../../test/optimizers/test_x86_barriers.py) check
+both effects against [Intel SDM vol. 1 §§3.3.7 and 3.7.4.1](https://cdrdv2-public.intel.com/843820/325462-sdm-vol-1-2abcd-3abcd-4-1.pdf#page=74).
 
 `make_call_instruction` and `make_return_instruction` synthesize the outline
 call and its terminating return.  `set_instruction_target` repatches the
@@ -158,10 +306,26 @@ operands are compressed by the instruction's tuple size; the pinned SLEIGH
 specification does not expose that size reliably for every form, so those are
 rejected conservatively rather than encoded with a possibly wrong effective
 address.  The EVEX prefix is found after any legacy prefixes, so forms such as
-`[esp+...]` and segment-relative operands are covered.  EVEX disp32 operands
-are handled normally.  The pinned SLEIGH model for `INVPCID` also resolves its
-register operand from the r/m field, so stack-relative `INVPCID` forms are
-conservatively treated as RSP value uses.
+`[esp+...]` and segment-relative operands are covered. EVEX disp32 operands
+use byte displacements. INVPCID takes its invalidation type from ModR/M.reg.
+A SIB byte alone does not make RSP the type operand. Its opaque effects
+still exclude INVPCID from outlining.
+
+VSIB stack and frame bases always count as indexed. Index 4 is a vector
+register and any signed lane can select the temporary return slot.
+The scalar and GPU stack walks require a definite store covering the
+entire slot before a later read. Masked EVEX stores and VEX mask moves
+can leave all bytes untouched. For stack-relative EVEX disp8 the walk
+also declines to infer a range without the tuple size, even on a store
+outside the outlined window.
+
+The stack walk uses the width of the memory operand in the SDM. EXTRACTPS
+stores four bytes, and SLDT and SMSW store two even under REX.W. None
+can prove a full eight-byte overwrite. The [memory tests](../../test/isa/test_x86_memory.py)
+check the fixed-size mN operands in both modes using a stack base and
+disp32. A register bit offset in BT, BTC, BTR or BTS can select another
+word, so those addresses stay unknown. Descriptor-table instructions
+access the two-byte limit and the full base, for six or ten bytes in all.
 
 ## Test fixtures
 
@@ -170,7 +334,10 @@ conservatively treated as RSP value uses.
 Intel 64-bit corpus of unique operand labels, assembled through NASM by
 `test/intel_cases.py`. The [mode inventory](../../test/isa/manual/README.md#intel)
 also covers repeated opcode rows, register and memory alternatives and
-the long-mode LAHF and SAHF forms. Build the original fixtures with
+the long-mode LAHF and SAHF forms. The [state rules](../../test/isa/intel_manual.py)
+use the operand and Operation tables from Intel SDM vol. 2 and the ABI
+and alias rules in [ir.md](../../ir.md). NASM supplies original and moved
+bytes. Build the original fixtures with
 
 ```sh
 make -C isa/x86_64/test

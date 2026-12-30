@@ -67,9 +67,10 @@ def _owner(address: int, parsed: ParseResult, exports: Exports) -> Function:
 
 def _entry_start(image: Binary, function: Function, target: Target, lifter: Uplifter) -> int:
     entry = function.start_address
+    if isinstance(lifter.isa, X86ISA):
+        first = function.basic_blocks[0].instructions[0]
+        return entry + first.length if lifter.isa.is_landing_pad(first) else entry
     prefix = image.read(entry, min(function.length, 8))
-    if target.landing_pad and prefix.startswith(target.landing_pad):
-        return entry + len(target.landing_pad)
     if target.machine == "EM_AARCH64" and int.from_bytes(prefix[:4], "little") & 0xffffff3f == 0xd503241f:
         return entry + 4  # Retain BTI with its original permitted branch types.
     if target.machine == "EM_RISCV" and "zicfilp" in lifter.isa.extensions.names:

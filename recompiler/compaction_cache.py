@@ -34,7 +34,7 @@ def _directory(uid: int) -> Path:
 
 def entry_path(
     raw: RawInput, protected: frozenset[int], preserved: frozenset[int],
-    *, preserved_ranges: Sequence[tuple[int, int]] = (),
+    *, preserved_ranges: Sequence[tuple[int, int]] = (), preserve_x87_pointer: bool = False,
 ) -> Path | None:
     uid = os.getuid()
     directory = _directory(uid)
@@ -58,7 +58,7 @@ def entry_path(
         raw.parsed.switch_case_ranges, sorted(raw.parsed.thumb_entry_points),
         sorted(raw.parsed.noreturn_entries), sorted(preserved_ranges),
         [(r.start_address, r.file_offset, r.length, r.flags) for r in binary.regions],
-        sorted(raw.symbols.items()), sorted(binary.entry_points),
+        sorted(raw.symbols.items()), sorted(binary.entry_points), preserve_x87_pointer,
     )
     digest.update(json.dumps(metadata).encode())
     if raw.parsed.isa in ("aarch64", *ARM_ISAS, "ppc32", "ppc64", "ppc64le"):

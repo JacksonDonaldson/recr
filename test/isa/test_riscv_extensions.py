@@ -9,8 +9,12 @@ import pytest
 
 from ir import Address, InstructionType
 from isa import create_isa
-from test.isa.manual_cases import Golden, check_encoding, lines
-from test.isa.test_riscv import Image, binutils, text_bytes
+from isa.isa import DecodedFlow
+from test.isa.manual_cases import Expectation, check_encoding, check_names, check_placements, lines
+from test.isa.riscv_assembly import binutils, text_bytes
+from test.isa.riscv_listing import supplement_listing
+from test.isa.riscv_manual import extension_case, extension_variants, scalar_case
+from test.isa.test_riscv import Image
 
 
 @pytest.mark.parametrize("bits", [32, 64])
@@ -33,7 +37,11 @@ def test_zcmp_or_double_store(bits, encoding, kind, reads, writes):
     assert inst.flows_to == ([] if kind == "RET" else [Address.absolute(image.base + 2)])
     assert isa.decode_flows(image, image.base).type is inst.type
     assert isa.can_encode(inst, image.base)
-    assert not isa.can_encode(inst, image.base + 2)
+    if encoding in ("26ac", "66ac"):
+        assert isa.can_encode(inst, image.base + 2)
+        assert isa.relocate_instruction(inst, image.base + 2).original_data == image.data
+    else:
+        assert not isa.can_encode(inst, image.base + 2)
     assert not isa.is_outlinable(inst)
     other = create_isa(f"riscv{bits}", march=f"rv{bits}gc").disassemble(image, image.base)
     assert other.type is InstructionType.ARITHMETIC
@@ -56,53 +64,38 @@ def test_widening_rounding_modes(bits, op):
             assert isa.can_encode(inst, image.base + 4)
 
 
-def _states(value: str) -> str:
-    states = set(value.split(","))
-    if value in ("ALL", "VOL"):
-        states = {
-            "ra", "ram", "csreg", "RESERVE", "RESERVE_ADDRESS", "RESERVE_LENGTH", "V",
-            *(f"a{i}" for i in range(8)), *(f"t{i}" for i in range(7)),
-            *(f"fa{i}" for i in range(8)), *(f"fs{i}" for i in range(12)), *(f"ft{i}" for i in range(12)),
-        }
-        if value == "ALL":
-            states.update({"sp", "gp", "tp", *(f"s{i}" for i in range(12))})
-    if "V" in states:
-        states.remove("V")
-        states.update(f"v{i}" for i in range(32))
-    return ",".join(sorted(states))
-
-
-@pytest.mark.parametrize("bits,total,vector_forms", [(32, 553, 371), (64, 562, 375)])
-def test_extension_inventory(bits: int, total: int, vector_forms: int) -> None:
-    profiles = {}
-    cases = set()
+def _examples(bits: int) -> list[tuple[str, str, bytes]]:
+    result = []
     for line in lines("riscv_extensions.txt"):
-        width, arch, encoding, relocation, reads, writes, assembly = line.split(" ", 6)
-        if width not in (str(bits), "both"):
-            continue
-        if arch not in profiles:
-            profiles[arch] = create_isa(f"riscv{bits}", march=f"rv{bits}{arch}")
+        width, arch, encoding, assembly = line.split(" ", 3)
+        if width in (str(bits), "both"):
+            result.append((arch, assembly, bytes.fromhex(encoding)))
+    return result
+
+
+@pytest.mark.parametrize("bits,total,expanded,vector_forms", [(32, 565, 869, 371), (64, 578, 918, 375)])
+def test_extension_inventory(bits: int, total: int, expanded: int, vector_forms: int) -> None:
+    examples = _examples(bits)
+    assert len(examples) == total
+    listing = supplement_listing(bits)
+    check_names(set(listing), {arch for arch, _, _ in examples})
+    for arch, entries in listing.items():
+        check_names(entries, {asm.split()[0] for group, asm, _ in examples if group == arch})
+    assert len(listing["gcv"]) == vector_forms
+    profiles = {arch: create_isa(f"riscv{bits}", march=f"rv{bits}{arch}") for arch in listing}
+    cases = {}
+    for arch, asm, pin in examples:
+        for assembly, raw in extension_variants(asm, pin):
+            assert (arch, raw) not in cases, assembly
+            cases[arch, raw] = assembly, extension_case(bits, arch, assembly, raw)
+    assert len(cases) == expanded
+    check_placements((case for _, case in cases.values()), (848, 0, 21) if bits == 32 else (897, 0, 21))
+    for (arch, raw), (assembly, expected) in cases.items():
         isa = profiles[arch]
-        raw = bytes.fromhex(encoding)
-        mnemonic = assembly.split()[0]
-        cases.add((arch, encoding))
-        kind, targets = InstructionType.ARITHMETIC, "+"
-        if mnemonic in ("cm.popret", "cm.popretz", "mnret"):
-            kind, targets = InstructionType.RET, "-"
-        elif mnemonic == "cm.jt":
-            kind, targets = InstructionType.BRANCH, "?"
-        elif mnemonic == "cm.jalt":
-            kind, targets = InstructionType.CALL_INDIRECT, "*,+"
-        check_encoding(isa, assembly, raw, Golden(raw, kind, targets, relocation, _states(reads), _states(writes)))
-        inst = isa.disassemble(Image(raw), 0x1000)
-        assert isa.can_encode(inst, inst.address)
-        if relocation == "fixed":
+        check_encoding(isa, assembly, raw, expected, profile=arch)
+        if expected.relocation == "fixed":
+            inst = isa.disassemble(Image(raw), 0x1000)
             assert not isa.is_outlinable(inst) and not isa.can_reorder_across(inst), assembly
-        for length in range(len(raw)):
-            with pytest.raises(ValueError):
-                isa.disassemble(Image(raw[:length]), 0x1000)
-    assert len(cases) == total
-    assert sum(arch == "gcv" for arch, _ in cases) == vector_forms
 
 
 @pytest.mark.parametrize("bits", [32, 64])
@@ -112,15 +105,14 @@ def test_gnu_extension_encodings(bits: int, tmp_path: Path) -> None:
     version = binutils("as", "--version").splitlines()[0].split()[-1]
     major, minor = (int(n) for n in version.split(".")[:2])
     batches = defaultdict(list)
-    for line in lines("riscv_extensions.txt"):
-        width, arch, encoding, _, _, _, assembly = line.split(" ", 6)
-        if width in (str(bits), "both"):
-            if (major, minor) < (2, 47) and arch != "gcv":
-                continue
-            batches[arch, len(encoding)].append((bytes.fromhex(encoding), assembly))
+    for arch, asm, pin in _examples(bits):
+        if (major, minor) < (2, 47) and arch != "gcv":
+            continue
+        for assembly, raw in extension_variants(asm, pin):
+            batches[arch, len(raw)].append((raw, assembly))
     for (arch, size), rows in batches.items():
         src, obj = tmp_path / "input.s", tmp_path / "input.o"
-        src.write_text((".option norvc\n" if size == 8 else "") + "".join(f"{asm}\n" for _, asm in rows))
+        src.write_text((".option norvc\n" if size == 4 else "") + "".join(f"{asm}\n" for _, asm in rows))
         binutils("as", f"-march=rv{bits}{arch}", "-mno-relax", "-o", str(obj), str(src))
         assert text_bytes(obj) == b"".join(raw for raw, _ in rows), arch
 
@@ -182,6 +174,140 @@ def test_register_files(bits, arch, encoding, reads, writes):
     assert {s.name for s in item.modifies} == set(writes.split())
 
 
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("op,encoding,fp,integer,f_read,f_write,x_read,x_write", [
+    ("fmin.s", "5385c528", "if", "i_zfinx", "csreg,fa1,fa2", "csreg,fa0", "a1,a2,csreg", "a0,csreg"),
+    ("fclass.s", "539505e0", "if", "i_zfinx", "fa1", "a0", "a1", "a0"),
+    ("fcvt.s.w", "538505d0", "if", "i_zfinx", "a1,csreg", "csreg,fa0", "a1,csreg", "a0,csreg"),
+    ("fadd.h", "53048805", "if_zfh", "i_zhinx", "csreg,fa6,fs8", "csreg,fs0", "a6,csreg,s8", "csreg,s0"),
+    ("fadd.d", "53048803", "id", "i_zdinx", "csreg,fa6,fs8", "csreg,fs0", "a6,csreg,s8", "csreg,s0"),
+])
+def test_fp_register_file_moves(
+    bits: int, op: str, encoding: str, fp: str, integer: str, f_read: str, f_write: str, x_read: str, x_write: str,
+) -> None:
+    # Unprivileged §26.1. The fields select registers by number. In
+    # RV32Zdinx, each double occupies an aligned pair of X registers.
+    if op == "fadd.d" and bits == 32:
+        x_read, x_write = "a6,a7,csreg,s8,s9", "csreg,s0,s1"
+    _check_fp_profiles(bits, op, encoding, (fp, f_read, f_write), (integer, x_read, x_write))
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("op,encoding,reads,writes", [
+    ("fmin.s", "5385c528", "csreg,fa1,fa2", "csreg,fa0"),
+    ("c.fld", "8825", "a1,ram", "fa0"),
+    ("c.fsd", "88a5", "a1,fa0", "ram"),
+    ("c.fldsp", "2225", "ram,sp", "fa0"),
+    ("c.fsdsp", "2aa4", "fa0,sp", "ram"),
+])
+def test_fp_width_moves(bits: int, op: str, encoding: str, reads: str, writes: str) -> None:
+    # D and Q, NaN boxing. A narrow operand aliases the entire FLEN
+    # register, including in a compressed transfer.
+    _check_fp_profiles(bits, op, encoding, ("idc", reads, writes), ("iqc", reads, writes))
+    if op == "fmin.s":
+        _check_fp_profiles(bits, op, encoding, ("if", reads, writes), ("id", reads, writes))
+
+
+@pytest.mark.parametrize("op,encoding,reads,writes", [
+    ("c.flw", "8865", "a1,ram", "fa0"),
+    ("c.fsw", "88e5", "a1,fa0", "ram"),
+    ("c.flwsp", "2265", "ram,sp", "fa0"),
+    ("c.fswsp", "2ae4", "fa0,sp", "ram"),
+])
+def test_rv32_zcf_moves(op: str, encoding: str, reads: str, writes: str) -> None:
+    _check_fp_profiles(32, op, encoding, ("ifc", reads, writes), ("idc", reads, writes))
+    _check_fp_profiles(32, op, encoding, ("ifc", reads, writes), ("iqc", reads, writes))
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("raw,rv32,rv64", [
+    ("8865", "c.flw fa0,8(a1)", "c.ld a0,8(a1)"),
+    ("88e5", "c.fsw fa0,8(a1)", "c.sd a0,8(a1)"),
+    ("2265", "c.flwsp fa0,8(sp)", "c.ldsp a0,8(sp)"),
+    ("2ae4", "c.fswsp fa0,8(sp)", "c.sdsp a0,8(sp)"),
+    ("13051000", "addi a0,zero,1", "addi a0,zero,1"),
+    ("2320a000", "sw a0,0(zero)", "sw a0,0(zero)"),
+])
+def test_xlen_register_moves(bits: int, raw: str, rv32: str, rv64: str) -> None:
+    # C 2.0, load/store encoding tables. Zcf and the RV64 integer forms
+    # share bytes. Even when the mnemonic agrees, an XLEN register view
+    # can change on just the read or just the write side (RV32I/RV64I).
+    image = Image(bytes.fromhex(raw))
+    source = create_isa(f"riscv{bits}", march=f"rv{bits}gc")
+    other_bits = 64 if bits == 32 else 32
+    other = create_isa(f"riscv{other_bits}", march=f"rv{other_bits}gc")
+    op = rv32 if bits == 32 else rv64
+    expected = scalar_case(op, image.data, image.data)
+    check_encoding(source, op, image.data, expected, profile="gc")
+    item = source.disassemble(image, image.base)
+    native = other.disassemble(image, image.base)
+    for pc in (image.base, image.base + expected.move):
+        assert other.can_encode(native, pc)
+        assert not other.can_encode(item, pc)
+        with pytest.raises(ValueError, match="reinterpret"):
+            other.required_length(item, pc)
+        with pytest.raises(ValueError, match="reinterpret"):
+            other.relocate_instruction(item, pc)
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("op,encoding", [
+    ("jal ra,.+64", "ef000004"), ("jalr ra,0(ra)", "e7800000"),
+    ("c.jalr a1", "8295"), ("c.jr ra", "8280"), ("fence iorw,iorw", "0f00f00f"),
+    ("vfmv.f.s fs0,v24", "57148043"), ("vfmv.s.f v8,fa6", "57540842"),
+])
+def test_implicit_fp_width_moves(bits: int, op: str, encoding: str) -> None:
+    # The psABI call/return projection, full IR barriers and V scalar
+    # operands all use the same canonical FP state as F/D/Q instructions.
+    raw = bytes.fromhex(encoding)
+    if op.startswith("v"):
+        expected = extension_case(bits, "gcv", op, raw)
+    else:
+        # The JAL target remains 64 bytes past the original instruction.
+        expected = scalar_case(op, raw, bytes.fromhex("ef000002") if op.startswith("jal ") else raw)
+    _check_profile_moves(bits, op, ("gcv", expected), ("gqcv", expected))
+    if op.startswith("v"):
+        # Zve32f and Zve64f need only F. The integer element width
+        # alone cannot determine the width of the scalar FP file.
+        for small in ("i_zve32f", "i_zve64f"):
+            _check_profile_moves(bits, op, (small, expected), ("i_zve64d", expected))
+    else:
+        _check_profile_moves(bits, op, ("ifc", expected), ("idc", expected))
+
+
+def _check_fp_profiles(
+    bits: int, op: str, encoding: str, left: tuple[str, str, str], right: tuple[str, str, str],
+) -> None:
+    def case(arch: str, reads: str, writes: str) -> tuple[str, Expectation]:
+        return arch, Expectation(bytes.fromhex(encoding), InstructionType.ARITHMETIC, "+", "=", reads, writes)
+
+    _check_profile_moves(bits, op, case(*left), case(*right))
+
+
+def _check_profile_moves(
+    bits: int, op: str, left: tuple[str, Expectation], right: tuple[str, Expectation],
+) -> None:
+    for (arch, expected), (other, _) in ((left, right), (right, left)):
+        image = Image(expected.data)
+        source = create_isa(f"riscv{bits}", march=f"rv{bits}{arch}")
+        check_encoding(source, op, image.data, expected, profile=arch)
+        item = source.disassemble(image, image.base)
+        # Extra unrelated extensions do not change this operation.
+        compatible = create_isa(f"riscv{bits}", march=f"rv{bits}{arch}_zba")
+        wrong = create_isa(f"riscv{bits}", march=f"rv{bits}{other}")
+        for pc in (image.base, image.base + expected.move):
+            assert compatible.can_encode(item, pc)
+            data = image.data if pc == image.base or expected.relocation == "=" else bytes.fromhex(expected.relocation)
+            assert compatible.relocate_instruction(item, pc) == compatible.disassemble(Image(data, pc), pc)
+            # Prime the encoder cache with identical bytes and addresses.
+            assert wrong.can_encode(wrong.disassemble(image, image.base), pc)
+            assert not wrong.can_encode(item, pc), (op, arch, other)
+            with pytest.raises(ValueError, match="reinterpret"):
+                wrong.required_length(item, pc)
+            with pytest.raises(ValueError, match="reinterpret"):
+                wrong.relocate_instruction(item, pc)
+
+
 @pytest.mark.parametrize("bits,arch,encoding", [
     (32, "i_zdinx", "d3048803"), (32, "i_zdinx", "53848803"), (32, "i_zdinx", "53049803"),
     (32, "i_zilsd", "83b50500"), (32, "i_zilsd", "23b0b500"),
@@ -233,12 +359,21 @@ def test_legacy_and_extension_flow_paths(bits):
         isa = create_isa(f"riscv{bits}", march=f"rv{bits}{arch}")
         raw = bytes.fromhex(encoding)
         image = Image(raw + bytes(4))
-        flow = next(isa.decode_range(image, image.base, image.base + 4))
-        assert (flow.type if flow else None) is kind
+        following = Address.absolute(image.base + len(raw))
+        targets = {
+            InstructionType.RET: (),
+            InstructionType.BRANCH: (Address.unknown_local(),),
+            InstructionType.CALL_INDIRECT: (Address.unknown_nonlocal(), following),
+        }.get(kind, (following,))
+        expected = DecodedFlow(image.base, len(raw), kind, targets) if kind else None
+        assert next(isa.decode_range(image, image.base, image.base + 4)) == expected
         gpu = isa._gpu_flow(image.base, int.from_bytes(raw, "little"), len(raw) | (3 << 8) if len(raw) == 4 else 2, 0)
-        assert gpu == flow
-        if flow:
-            assert isa.decode_flows(image, image.base) == flow
+        assert gpu == expected
+        if expected:
+            assert isa.decode_flows(image, image.base) == expected
+        else:
+            with pytest.raises(ValueError):
+                isa.decode_flows(image, image.base)
         if arch == "i":
             with pytest.raises(ValueError):
                 isa.decode_flows(image, image.base + 2)
@@ -259,7 +394,9 @@ def test_vector_index_width(encoding):
     with pytest.raises(ValueError):
         rv32.disassemble(image, image.base)
     rv64 = create_isa("riscv64", march="rv64gcv")
-    assert rv64.disassemble(image, image.base).context_dependent
+    item = rv64.disassemble(image, image.base)
+    assert rv64.can_encode(item, image.base + 4)
+    assert not rv64.can_reorder_across(item)
 
 
 @pytest.mark.parametrize("profile,encoding", [
@@ -273,7 +410,10 @@ def test_vector_groups(profile, encoding):
     image = Image(bytes.fromhex(encoding))
     item = isa.disassemble(image, image.base)
     assert "csreg" in {s.name for s in item.depends_on}
-    assert item.context_dependent and not isa.can_encode(item, image.base + 4)
+    assert isa.can_encode(item, image.base + 4)
+    moved = isa.relocate_instruction(item, image.base + 4)
+    assert moved.original_data == image.data
+    assert not isa.is_outlinable(item) and not isa.can_reorder_across(item)
 
 
 @pytest.mark.parametrize("profile,encoding", [
@@ -365,8 +505,8 @@ def test_no_implicit_zcmop_or_embedded_profile(bits):
     assert {s.name for s in item.modifies} == {"csreg", "ram"}
 
 
-@pytest.mark.parametrize("arch,encoding", [("i_zcmp", "42b8"), ("i_zclsd", "8061")])
-def test_fixed_instruction_cannot_move_under_a_different_profile(arch, encoding):
+@pytest.mark.parametrize("arch,encoding", [("i_zcmp", "42b8"), ("i_zcmp", "26ac"), ("i_zclsd", "8061")])
+def test_overlapping_encodings_cannot_change_profile(arch, encoding):
     image = Image(bytes.fromhex(encoding))
     isa = create_isa("riscv32", march="rv32" + arch)
     item = isa.disassemble(image, image.base)
@@ -374,3 +514,79 @@ def test_fixed_instruction_cannot_move_under_a_different_profile(arch, encoding)
     assert not other.can_encode(item, item.address + 4)
     with pytest.raises(ValueError):
         other.relocate_instruction(item, item.address + 4)
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("mop", [1, 3], ids=["unordered", "ordered"])
+def test_indexed_segment_load_overlap(bits: int, mop: int) -> None:
+    # V, vector indexed segment loads. Even fractional LMUL needs one
+    # register per field. For LMUL=1, EEW=SEW=8 the neighbours are legal.
+    isa = create_isa(f"riscv{bits}", march=f"rv{bits}gcv")
+    for nf in range(8):
+        for index in range(7, 10 + nf):
+            for opcode in (0x07, 0x27):  # LOAD-FP and STORE-FP
+                word = nf << 29 | mop << 26 | 1 << 25 | index << 20 | 10 << 15 | 8 << 7 | opcode
+                image = Image(word.to_bytes(4, "little"))
+                if opcode == 0x07 and nf and 8 <= index <= 8 + nf:
+                    for decode in (isa.disassemble, isa.decode_flows):
+                        with pytest.raises(ValueError, match="overlap"):
+                            decode(image, image.base)
+                else:
+                    inst = isa.disassemble(image, image.base)
+                    assert inst.type is InstructionType.ARITHMETIC
+                    assert isa.decode_flows(image, image.base).length == 4
+                    assert isa.can_encode(inst, image.base + 4)
+                    assert not isa.is_outlinable(inst) and not isa.can_reorder_across(inst)
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("load", [True, False], ids=["acquire", "release"])
+def test_zalasr_fields(bits: int, load: bool) -> None:
+    # Zalasr v1.0 §§16.1.2–3. A load reserves rs2 and requires aq.
+    # A store reserves rd and requires rl. Widths above XLEN are reserved.
+    isa = create_isa(f"riscv{bits}", march=f"rv{bits}i_zalasr")
+    base = create_isa(f"riscv{bits}")
+    for width in range(8):
+        for order in range(4):
+            for reserved in (0, 1, 31):
+                regs = reserved << 20 | 8 << 7 if load else 8 << 20 | reserved << 7
+                word = (6 if load else 7) << 27 | order << 25 | regs | 16 << 15 | width << 12 | 0x2F
+                image = Image(word.to_bytes(4, "little"))
+                legal = width < (3 if bits == 32 else 4) and not reserved and order & (2 if load else 1)
+                for decode in (base.disassemble, base.decode_flows):
+                    with pytest.raises(ValueError):
+                        decode(image, image.base)
+                if not legal:
+                    for decode in (isa.disassemble, isa.decode_flows):
+                        with pytest.raises(ValueError):
+                            decode(image, image.base)
+                    continue
+                item = isa.disassemble(image, image.base)
+                assert {s.name for s in item.depends_on} == ({"a6", "ram"} if load else {"a6", "s0"})
+                assert {s.name for s in item.modifies} == ({"s0"} if load else {"ram"})
+                assert not isa.can_reorder_across(item) and not isa.is_outlinable(item)
+                assert isa.can_encode(item, image.base + 4)
+                assert isa.relocate_instruction(item, image.base + 4).original_data == image.data
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("encoding", ["734010ce", "73c0c2cd", "8160", "8162"])
+def test_shadow_stack_and_mop_are_not_interchangeable(bits: int, encoding: str) -> None:
+    # Zimop assigns no source dependencies to a bare MOP. Zicfiss uses
+    # the same bits for accesses to the shadow stack and its pointer.
+    image = Image(bytes.fromhex(encoding))
+    profile = f"rv{bits}i_zimop_zcmop"
+    mop = create_isa(f"riscv{bits}", march=profile)
+    shadow = create_isa(f"riscv{bits}", march=profile + "_zicfiss")
+    ordinary = mop.disassemble(image, image.base)
+    protected = shadow.disassemble(image, image.base)
+    assert not ordinary.depends_on and not ordinary.modifies
+    assert not mop.can_reorder_across(ordinary) and not mop.is_outlinable(ordinary)
+    assert mop.can_encode(ordinary, image.base + 4)
+    assert "csreg" in {state.name for state in protected.depends_on}
+    for other, item in ((mop, protected), (shadow, ordinary)):
+        assert not other.can_encode(item, image.base + 4)
+        with pytest.raises(ValueError):
+            other.required_length(item, image.base + 4)
+        with pytest.raises(ValueError):
+            other.relocate_instruction(item, image.base + 4)

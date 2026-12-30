@@ -14,7 +14,7 @@ import gpu
 from ir import Address, AddressKind, Instruction, InstructionType, JumpRange, StateSpace, StateSpaceKind
 from isa.aarch64.encoding import (
     ADDRESS_MASK, ADR, ADRP, BRANCH26, LITERAL, PAGE_MASK, branch_immediate, check_address,
-    data_immediate, jump, load_store_scale,
+    data_immediate, jump, literal_span, load_store_scale,
 )
 from isa.isa import DecodedFlow
 from isa.link_liveness import LinkRegisterISA, TailOperation, arm_needs_outline_skip
@@ -69,8 +69,14 @@ _ATOMIC_STORES = tuple("st" + op for op in _ATOMIC_OPS)
 _STRUCTURE_TRANSFERS = ("ld1", "ld2", "ld3", "ld4", "st1", "st2", "st3", "st4")
 _FLAGS_READ = {
     aarch64.AARCH64_INS_ADC, aarch64.AARCH64_INS_ADCS, aarch64.AARCH64_INS_SBC, aarch64.AARCH64_INS_SBCS,
-    aarch64.AARCH64_INS_RMIF, aarch64.AARCH64_INS_SETF8, aarch64.AARCH64_INS_SETF16,
+    aarch64.AARCH64_INS_SETF8, aarch64.AARCH64_INS_SETF16,
 }
+_SELECTS = {
+    aarch64.AARCH64_INS_CSEL, aarch64.AARCH64_INS_CSINC, aarch64.AARCH64_INS_CSINV,
+    aarch64.AARCH64_INS_CSNEG, aarch64.AARCH64_INS_FCSEL,
+}
+_STATUS_REGISTERS = (0xDA10, 0xDA20, 0xDA21)  # NZCV, FPCR, FPSR
+_DAIF = (0xD50340DF, 0xD50340FF)  # MSR DAIFSet/DAIFClr, #imm
 _BL = 0x94000000
 _RET = bytes.fromhex("c0035fd6")
 _CALLS = (InstructionType.CALL, InstructionType.CALL_INDIRECT)
@@ -81,7 +87,8 @@ _UNMAPPED, _DEFER, _ARITHMETIC, _NOP, _BRANCH, _CONDITIONAL, _CALL = range(7)
 
 
 def _may_have_control_flow(word: int) -> bool:
-    return word & 0x1C000000 == 0x14000000 or data_immediate(word) is not None or word & 0xFFE0001F == 0
+    # UDF has a low imm16 and lies outside the branch and exception class.
+    return word & 0x1C000000 == 0x14000000 or data_immediate(word) is not None or word <= 0xFFFF
 
 
 class _WideMoves:
@@ -237,16 +244,72 @@ def _words(binary: Binary, start: int, end: int) -> Iterator[tuple[int, int]]:
                 yield base + index * 4, word
 
 
+def _read_words(span: tuple[int, int], targets: AbstractSet[int]) -> Iterator[int]:
+    for pc in range(*span, 4):
+        target = pc & ADDRESS_MASK
+        if target in targets:
+            yield target
+
+
 def _uses_pauth(insn: CsInsn) -> bool:
     return insn.alias_id in _PAUTH_HINTS or bool(_PAUTH_GROUPS.intersection(insn.groups))
+
+
+def _status_effects(insn: CsInsn, word: int, depends: set[StateSpace], modifies: set[StateSpace]) -> None:
+    if insn.update_flags:
+        modifies.add(_FLAGS)
+    if insn.id == aarch64.AARCH64_INS_RMIF:
+        # Only a partial mask merges old and new NZCV.
+        mask = word & 15
+        if mask in (0, 15):
+            depends.discard(_FLAGS)
+        else:
+            depends.add(_FLAGS)
+        if not mask:
+            modifies.discard(_FLAGS)
+    elif insn.cc in (aarch64.AArch64CC_AL, aarch64.AArch64CC_NV):
+        # Both codes always pass ConditionHolds. A compare still reads
+        # both operands. A select takes Rn even when Rm aliases Rn.
+        depends.discard(_FLAGS)
+        if insn.id in _SELECTS:
+            rn, rm = (word >> 5) & 31, (word >> 16) & 31
+            registers = _V if insn.id == aarch64.AARCH64_INS_FCSEL else _X
+            if rm != rn and rm < len(registers):
+                depends.discard(registers[rm])
+    elif insn.cc != aarch64.AArch64CC_Invalid or insn.id in _FLAGS_READ:
+        depends.add(_FLAGS)
+
+    op = insn.mnemonic
+    # SIMD saturation accumulates FPSR.QC. FP data transfers and sign
+    # operations in the Armv8.5-A profile do not perform FP arithmetic.
+    if (op.startswith(("sq", "uq", "suqadd", "usqadd", "scvtf", "ucvtf"))
+            or op.startswith("f") and op not in ("fmov", "fcsel", "fabs", "fneg")):
+        depends.add(_FP)
+        modifies.add(_FP)
+    if insn.id in (aarch64.AARCH64_INS_MRS, aarch64.AARCH64_INS_MSR):
+        sysreg = (word >> 5) & 0xFFFF
+        state = _FLAGS if sysreg == 0xDA10 else _FP if sysreg in (0xDA20, 0xDA21) else _SYSTEM
+        if insn.id == aarch64.AARCH64_INS_MRS:
+            depends.add(state)
+        else:
+            if state is _FP:
+                # MSR replaces only one of FPCR and FPSR in their shared view.
+                depends.add(_FP)
+            elif word & 0xFFFFF0FF in _DAIF:
+                depends.add(_SYSTEM)
+            modifies.add(state)
+    if op in ("wfe", "wfi", "sev", "sevl", "esb", "psb", "tsb"):
+        depends.add(_SYSTEM)
+        modifies.add(_SYSTEM)
+    if op in ("dmb", "dsb", "isb", "sb", "sys", "sysl", "ic", "dc", "at", "tlbi"):
+        depends.update((_SYSTEM, _MEMORY))
+        modifies.update((_SYSTEM, _MEMORY))
 
 
 def _unsafe_context(insn: CsInsn) -> bool:
     if insn.id == aarch64.AARCH64_INS_MRS:
         sysreg = (int.from_bytes(insn.bytes, "little") >> 5) & 0xFFFF
-        # These application-level reads have no dependence on the instruction
-        # address. Their system or floating-point state still bars outlining.
-        if sysreg in (0xDE82, 0xDA20, 0xDA21):  # TPIDR_EL0, FPCR, FPSR
+        if sysreg == 0xDE82 or sysreg in _STATUS_REGISTERS:  # TPIDR_EL0 or application status
             return False
     return (
         insn.id in _TRAPS | _EXCEPTION_RETURNS
@@ -255,6 +318,28 @@ def _unsafe_context(insn: CsInsn) -> bool:
         or _uses_pauth(insn)
         or insn.mnemonic.startswith(_EXCLUSIVE_LOADS + _EXCLUSIVE_STORES)
     )
+
+
+def _movable_in_context(insn: CsInsn) -> bool:
+    """Preserve the register bank, keys and privilege level. Hooks still reject these."""
+    word = int.from_bytes(insn.bytes, "little")
+    if insn.id == aarch64.AARCH64_INS_MSR:
+        return (
+            word & 0xFFF00000 == 0xD5100000 and (word >> 5) & 0xFFFF in _STATUS_REGISTERS
+            or word & 0xFFFFF0FF in _DAIF
+            or word & 0xFFFFFEFF in (0xD500407F, 0xD500409F)  # UAO, PAN
+        )
+    # Signed transfers and the PACIASP/PACIBSP landing pads stay fixed.
+    # PACIA/PACIB with an SP modifier can also use the PC with FEAT_PAuth_LR.
+    if insn.mnemonic in ("pacia", "pacib"):
+        return (word >> 5) & 31 != 31
+    return insn.mnemonic in {
+        "xpaclri", "pacia1716", "pacib1716", "autia1716", "autib1716",
+        "paciaz", "pacibz", "autiaz", "autibz", "autiasp", "autibsp",
+        "pacga", "pacda", "pacdb", "autia", "autib", "autda", "autdb",
+        "paciza", "pacizb", "pacdza", "pacdzb", "autiza", "autizb", "autdza", "autdzb",
+        "xpaci", "xpacd", "ldraa", "ldrab",
+    }
 
 
 def _valid_operands(insn: CsInsn) -> bool:
@@ -339,31 +424,13 @@ class AArch64ISA(LinkRegisterISA):
         word = int.from_bytes(insn.bytes, "little")
         _memory_effects(insn, depends, modifies)
         _correct_operand_access(insn, depends, modifies)
-        if insn.update_flags:
-            modifies.add(_FLAGS)
         if flow.type is InstructionType.BRANCH:
             # CBZ/CBNZ and TBZ/TBNZ test their register directly.
             depends.discard(_FLAGS)
-        if insn.cc not in (aarch64.AArch64CC_Invalid, aarch64.AArch64CC_AL, aarch64.AArch64CC_NV) or insn.id in _FLAGS_READ:
-            depends.add(_FLAGS)
+        _status_effects(insn, word, depends, modifies)
         if insn.id == aarch64.AARCH64_INS_MOVK:
             if (state := _state(insn.reg_name(insn.operands[0].reg))) is not None:
                 depends.add(state)
-        if insn.mnemonic.startswith("f") or (
-            insn.group(aarch64.AARCH64_FEATURE_HASFPARMV8) and not insn.mnemonic.startswith(("ld", "st"))
-        ):
-            depends.add(_FP)
-            modifies.add(_FP)
-        if insn.id in (aarch64.AARCH64_INS_MRS, aarch64.AARCH64_INS_MSR):
-            sysreg = (word >> 5) & 0xFFFF
-            state = _FLAGS if sysreg == 0xDA10 else _FP if sysreg in (0xDA20, 0xDA21) else _SYSTEM
-            if insn.id == aarch64.AARCH64_INS_MRS:
-                depends.add(state)
-            else:
-                modifies.add(state)
-        if insn.mnemonic in ("dmb", "dsb", "isb", "sys", "sysl", "ic", "dc", "at", "tlbi"):
-            depends.update((_SYSTEM, _MEMORY))
-            modifies.update((_SYSTEM, _MEMORY))
         if _uses_pauth(insn):
             depends.add(_SYSTEM)
         if flow.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT):
@@ -507,7 +574,9 @@ class AArch64ISA(LinkRegisterISA):
             raise ValueError("AArch64 instructions are 4 bytes wide")
         if address == instruction.address:
             return instruction.original_data
-        if instruction.context_dependent:
+        if instruction.context_dependent and not _movable_in_context(
+            self._decode(instruction.original_data, instruction.address)
+        ):
             raise ValueError("AArch64 instruction requires its original execution context")
         word = int.from_bytes(instruction.original_data, "little")
         if instruction.type is InstructionType.OUTLINE_RESULT_CALL and not instruction.flows_to:
@@ -515,7 +584,7 @@ class AArch64ISA(LinkRegisterISA):
         immediate = branch_immediate(word) or data_immediate(word)
         if immediate is not None:
             target = immediate.target(word, instruction.address)
-            word = immediate.encode(word, address, target)
+            word = immediate.encode(word, address, target, wrap=instruction.type is not InstructionType.OUTLINE_RESULT_CALL)
         elif instruction.type is InstructionType.PC_RELATIVE:
             raise ValueError("unsupported AArch64 PC-relative instruction")
         return word.to_bytes(4, "little")
@@ -536,7 +605,8 @@ class AArch64ISA(LinkRegisterISA):
             raise ValueError("expected an absolute target and a direct AArch64 branch or call")
         check_address(instruction.address)
         check_address(new_target_address.value)
-        encoded = immediate.encode(word, instruction.address, new_target_address.value)
+        encoded = immediate.encode(word, instruction.address, new_target_address.value,
+                                   wrap=instruction.type is not InstructionType.OUTLINE_RESULT_CALL)
         raw = encoded.to_bytes(4, "little")
         decoded = self._decode(raw, instruction.address)
         if instruction.type is InstructionType.OUTLINE_RESULT_CALL:
@@ -701,8 +771,19 @@ class AArch64ISA(LinkRegisterISA):
             yield address, address + 4  # BL can explicitly call its continuation.
         yield from flow.references(targets)
 
+    def iter_literal_references(
+        self, binary: Binary, start: int, end: int, targets: AbstractSet[int],
+    ) -> Iterator[tuple[int, int]]:
+        """Find each aligned word read as data, including the end of a SIMD load."""
+        for address, word in _words(binary, start, end):
+            span = literal_span(word, address)
+            if span is not None:
+                for target in _read_words(span, targets):
+                    yield address, target
+
     def iter_address_references(
         self, binary: Binary, start: int, end: int, targets: AbstractSet[int],
+        *, memory_references: set[tuple[int, int]] | None = None,
     ) -> Iterator[tuple[int, int]]:
         pages = defaultdict(list)
         for target in targets:
@@ -720,9 +801,16 @@ class AArch64ISA(LinkRegisterISA):
                 first, _ = page_sources.get(page, (address, address))
                 page_sources[page] = first, address
             elif immediate in (ADR, LITERAL) and address < end:
-                target = immediate.target(word, address) & ~3
-                if target in targets:
-                    yield address, target
+                span = literal_span(word, address)
+                if span is not None:
+                    for target in _read_words(span, targets):
+                        if memory_references is not None:
+                            memory_references.add((address, target))
+                        yield address, target
+                else:
+                    target = immediate.target(word, address) & ~3
+                    if target in targets:
+                        yield address, target
             elif word & 0x3F800000 == 0x11000000:  # ADD/SUB (immediate), W or X
                 offset = (word >> 10) & 0xFFF
                 if word & 0x400000:

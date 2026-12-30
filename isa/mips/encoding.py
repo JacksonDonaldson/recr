@@ -41,10 +41,27 @@ def delayed(word: int) -> bool:
             or op in (16, 17, 18) and word >> 21 & 31 == 8)
 
 
+def always_taken(word: int) -> bool:
+    """Recognize unconditional jumps and branch predicates true for every register value."""
+    op, rs, rt = word >> 26, word >> 21 & 31, word >> 16 & 31
+    if op in (4, 20):  # BEQ, BEQL
+        return rs == rt
+    if op in (6, 22):  # BLEZ, BLEZL
+        return rs == rt == 0
+    if op == 1:  # BGEZ, BGEZL, BGEZAL (BAL), BGEZALL
+        return rs == 0 and rt in (1, 3, 17, 19)
+    return op in (2, 3)
+
+
+def branch_offset(word: int) -> int:
+    """Displacement from the branch, measured relative to its delay slot."""
+    return 4 + signed(word, 16) * 4
+
+
 def destination(word: int, address: int, bits: int) -> int:
     if word >> 26 in (2, 3, 29):
         return JumpRegion(bits).destinations(address)[0] | ((word & 0x3ffffff) << 2)
-    return (address + 4 + signed(word, 16) * 4) & ((1 << bits) - 1)
+    return (address + branch_offset(word)) & ((1 << bits) - 1)
 
 
 def encode(word: int, address: int, target: int, bits: int) -> int:
@@ -55,7 +72,7 @@ def encode(word: int, address: int, target: int, bits: int) -> int:
         if lo <= target <= hi:
             return word & 0xfc000000 | (target >> 2 & 0x3ffffff)
     elif delayed(word) and word >> 26 not in (0, 29):
-        delta = target - address - 4
+        delta = signed(target - address - 4, bits)
         if -(1 << 17) <= delta < 1 << 17:
             return word & 0xffff0000 | (delta >> 2 & 0xffff)
     raise ValueError(f"cannot encode MIPS transfer from {address:#x} to {target:#x}")

@@ -29,6 +29,7 @@ class State:
         self.fp = tuple(StateSpace(StateSpaceKind.REGISTER, f"f{i}", 8) for i in range(32))
         self.cp0 = StateSpace(StateSpaceKind.REGISTER, "cp0", width)
         self.cp2 = StateSpace(StateSpaceKind.REGISTER, "cp2", width)
+        self.fir = StateSpace(StateSpaceKind.REGISTER, "fir", 4)
         self.fcsr = StateSpace(StateSpaceKind.FLAG, "fcsr", 4)
         self.userlocal = StateSpace(StateSpaceKind.REGISTER, "userlocal", width)
         self.volatile = (*self.reg[1:16], *self.reg[24:26], self.ra, self.hi, self.lo, self.pc,
@@ -40,7 +41,7 @@ class State:
             Operand.CP0: (self.cp0,), Operand.CP2: (self.cp2,),
             Operand.HI: (self.hi,), Operand.LO: (self.lo,), Operand.PC: (self.pc,),
             Operand.MEMORY: (self.memory,), Operand.RESERVATION: (self.reservation,),
-            Operand.FCSR: (self.fcsr,), Operand.USERLOCAL: (self.userlocal,),
+            Operand.FIR: (self.fir,), Operand.FCSR: (self.fcsr,), Operand.USERLOCAL: (self.userlocal,),
             Operand.ARGUMENTS: self.arguments, Operand.VOLATILE: self.volatile,
             Operand.SYSTEM: (*self.reg[1:], *self.fp, self.fcsr, self.userlocal, self.memory,
                              self.cp0, self.cp2, self.reservation),

@@ -3,19 +3,19 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import re
-import subprocess
 
-from elftools.elf.elffile import ELFFile
 import pytest
 import yaml
 
 from ir import Address, InstructionType, StateSpaceKind
 from isa import create_isa
-from isa.isa import DecodedFlow, ISA
+from isa.isa import DecodedFlow
 from isa.sleigher.sla import OP_INT_AND, SlaSpec
+from test.isa.riscv_assembly import assemble, binutils, text_bytes
+from test.isa.riscv_manual import parcel_references
 
 
 @dataclass(frozen=True)
@@ -39,25 +39,6 @@ class Image:
 
     def image_revision(self) -> int:
         return 0
-
-
-def binutils(command: str, *args: str) -> str:
-    return subprocess.run(
-        [f"riscv64-linux-gnu-{command}", *args], check=True,
-        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-    ).stdout
-
-
-def assemble(path: Path, xlen: int, source: str, extensions: str = "") -> Path:
-    asm, obj = path / "fixture.s", path / "fixture.o"
-    asm.write_text(".text\n.option norelax\n" + source)
-    binutils("as", f"-march=rv{xlen}gc{extensions}", "-mno-relax", "-o", str(obj), str(asm))
-    return obj
-
-
-def text_bytes(obj: Path) -> bytes:
-    with obj.open("rb") as stream:
-        return ELFFile(stream).get_section_by_name(".text").data()
 
 
 @dataclass(frozen=True)
@@ -302,11 +283,15 @@ def test_corpus_state_and_flow(backend, corpus):
                 assert state.kind is StateSpaceKind.REGISTER and state.size == 1
             else:
                 assert state.kind is StateSpaceKind.MEMORY and state.size == 1
-        assert actual.flows_from == []
-        assert actual.flows_to == [Address.absolute(address + length)], row.asm
-        assert backend.decode_flows(image, address) == DecodedFlow(
-            address, length, actual.type, tuple(actual.flows_to),
-        )
+        kind = InstructionType.ARITHMETIC
+        if row.asm in ("addi zero,zero,0", "c.nop"):
+            kind = InstructionType.NOP
+        elif row.asm.startswith("auipc "):
+            kind = InstructionType.PC_RELATIVE
+        following = Address.absolute(address + length)
+        assert actual.type is kind and actual.flows_from == [], row.asm
+        assert actual.flows_to == [following], row.asm
+        assert backend.decode_flows(image, address) == DecodedFlow(address, length, kind, (following,))
 
 
 def test_corpus_relocation_matches_assembler(backend, corpus):
@@ -411,6 +396,37 @@ def test_reserved_rv64_word_encodings(encoding: str) -> None:
         backend.decode_flows(image, image.base)
 
 
+@pytest.mark.parametrize("funct3", [2, 3, 4, 6, 7])
+def test_rv64_op_imm_32_fields(funct3: int) -> None:
+    """RV64I and B 1.0 use only funct3 000, 001 and 101 for OP-IMM-32."""
+    backend = create_isa("riscv64")
+    for imm in (0, 31, 32, 0x7ff, 0x800, 0xc9a, 0xfff):
+        # ADDIW s4,s0,imm. Changing funct3 alone must reject even a
+        # previously decoded instruction offered to the encoder.
+        base = imm << 20 | 8 << 15 | 20 << 7 | 0x1b
+        valid = Image(base.to_bytes(4, "little"))
+        item = backend.disassemble(valid, valid.base)
+        assert item.type is InstructionType.ARITHMETIC
+        assert [s.name for s in item.depends_on] == ["s0"]
+        assert [s.name for s in item.modifies] == ["s4"]
+        dest = valid.base + 4
+        assert backend.can_encode(item, dest) and backend.required_length(item, dest) == 4
+        assert backend.relocate_instruction(item, dest).original_data == valid.data
+        invalid = Image((base | funct3 << 12).to_bytes(4, "little"))
+        with pytest.raises(ValueError):
+            backend.disassemble(invalid, invalid.base)
+        with pytest.raises(ValueError):
+            backend.decode_flows(invalid, invalid.base)
+        assert list(backend.decode_range(invalid, invalid.base, invalid.base + 1)) == [None]
+        malformed = replace(item, original_data=invalid.data)
+        for pc in (valid.base, dest):
+            assert not backend.can_encode(malformed, pc)
+            with pytest.raises(ValueError):
+                backend.required_length(malformed, pc)
+            with pytest.raises(ValueError):
+                backend.relocate_instruction(malformed, pc)
+
+
 def test_same_bytes_different_xlen():
     image = Image(bytes.fromhex("8525"))  # RV32 C.JAL, RV64 C.ADDIW a1,1
     assert create_isa("riscv32").disassemble(image, image.base).type is InstructionType.CALL
@@ -485,7 +501,9 @@ def test_vector_register_groups_are_conservative(backend, tmp_path):
     instruction = backend.disassemble(image, image.base)
     assert {s.name for s in instruction.modifies} == {"csreg", *(f"v{i}" for i in range(32))}
     assert instruction.modifies == instruction.depends_on
-    assert not backend.can_encode(instruction, image.base + 2)
+    assert backend.can_encode(instruction, image.base + 2)
+    assert backend.relocate_instruction(instruction, image.base + 2).original_data == image.data
+    assert not backend.is_outlinable(instruction) and not backend.can_reorder_across(instruction)
 
 
 def test_atomic_instructions_are_rewrite_barriers(backend, tmp_path):
@@ -531,6 +549,8 @@ def test_relocation_against_gnu_assembler(
     mode = "rvc" if compressed else "norvc"
     image = Image(word.to_bytes(length, "little"), 0x400000)
     instruction = backend.disassemble(image, image.base)
+    kind = InstructionType.CALL if asm in ("jal ra,", "jal t0,", "c.jal") else InstructionType.BRANCH
+    assert instruction.type is kind
     for displacement in (-reach, -2, 2, reach - 2):
         origin = image.base - displacement
         assert backend.can_encode(instruction, origin)
@@ -547,10 +567,8 @@ def test_relocation_against_gnu_assembler(
         targets = [Address.absolute(image.base)]
         if fallthrough and displacement != length:
             targets.append(Address.absolute(origin + length))
-        assert relocated.flows_to == targets
-        assert backend.decode_flows(expected, origin) == DecodedFlow(
-            origin, length, instruction.type, tuple(targets),
-        )
+        assert relocated.type is kind and relocated.flows_to == targets
+        assert backend.decode_flows(expected, origin) == DecodedFlow(origin, length, kind, tuple(targets))
         retargeted = backend.set_instruction_target(instruction, Address.absolute(image.base + displacement))
         assert retargeted.original_data == relocated.original_data
         assert retargeted.flows_to == [Address.absolute(target.value + displacement) for target in targets]
@@ -576,6 +594,8 @@ def test_auipc_relocation(backend):
     image = Image(bytes.fromhex("1735ffff"), origin)  # AUIPC a0,-13 pages
     instruction = backend.disassemble(image, origin)
     assert instruction.type is InstructionType.PC_RELATIVE
+    assert backend.can_encode(instruction, origin + 0x2000)
+    assert backend.required_length(instruction, origin + 0x2000) == 4
     relocated = backend.relocate_instruction(instruction, origin + 0x2000)
     assert relocated.original_data == bytes.fromhex("1715ffff")
     assert relocated.flows_to == [Address.absolute(origin + 0x2004)]
@@ -591,15 +611,19 @@ def test_rv32_flow_wraps_at_xlen():
 
 
 def test_range_parity_and_pointer_widths(backend):
+    # C 2.0, Tables for Quadrants 0 and 1, and the J-type immediate.
+    # The high halfword of JAL is itself C.ADDI4SPN with nzuimm=128.
     image = Image(bytes.fromhex("ff0100ef0000010100"), 0x1001)
     start, end = image.base, image.base + len(image.data)
-    flows = list(backend.decode_range(image, start, end))
-    for address, flow in zip(range(start, end), flows, strict=True):
-        if address % 2:
-            assert flow is None
-        else:
-            assert flow == backend.decode_flows(image, address)
-    assert flows[-2].length == 2
+    expected = {
+        0x1002: DecodedFlow(0x1002, 2, InstructionType.NOP, (Address.absolute(0x1004),)),
+        0x1004: DecodedFlow(0x1004, 4, InstructionType.CALL, (Address.absolute(0x1014), Address.absolute(0x1008))),
+        0x1006: DecodedFlow(0x1006, 2, InstructionType.ARITHMETIC, (Address.absolute(0x1008),)),
+        0x1008: DecodedFlow(0x1008, 2, InstructionType.NOP, (Address.absolute(0x100a),)),
+    }
+    for address, flow in expected.items():
+        assert backend.decode_flows(image, address) == flow
+    assert list(backend.decode_range(image, start, end)) == [expected.get(pc) for pc in range(start, end)]
     assert backend.try_interpret_as_pointer(image, end - 4) == {Address.absolute(0x00010100)}
     assert backend.try_interpret_as_pointer(image, end - 3) == set()
 
@@ -609,29 +633,33 @@ def test_batched_pointer_scan_matches_scalar_at_range_boundaries(backend, mixed_
     wide = 0x1234567800002000
     image = Image(b"\x7f" + wide.to_bytes(8, "little") + (0x3000).to_bytes(4, "little"))
     targets = {0x2000, 0x3000} | ({wide} if mixed_widths else set())
+    matches = {(0x1001, 0x2000), (0x1009, 0x3000)}
+    if mixed_widths and backend.pointer_size == 8:
+        matches.add((0x1001, wide))
     for start, end in ((0x1000, 0x100D), (0x1000, 0x100A), (0x0FFF, 0x1003)):
-        expected = {
-            (address, pointer.value)
-            for address in range(start, end)
-            for pointer in backend.try_interpret_as_pointer(image, address)
-            if pointer.value in targets
-        }
+        expected = {(pc, pointer) for pc, pointer in matches if start <= pc < end}
+        assert {(pc, p.value) for pc in range(start, end)
+                for p in backend.try_interpret_as_pointer(image, pc) if p.value in targets} == expected
         found = list(backend.iter_pointer_references(image, start, end, targets))
         assert sorted(found) == sorted(expected)
 
 
 def test_batched_decode_skips_malformed_forms_and_reads_across_scan_end(backend):
+    # The 48-bit prefix, zero parcels and trailing byte are invalid.
+    # ADDI x0,x0,0 and JAL x1,. are the only two valid instruction starts.
     image = Image(bytes.fromhex("1f0013000000ef00000013"))
+    starts = {
+        0x1002: DecodedFlow(0x1002, 4, InstructionType.NOP, (Address.absolute(0x1006),)),
+        0x1006: DecodedFlow(0x1006, 4, InstructionType.CALL, (Address.absolute(0x1006), Address.absolute(0x100a))),
+    }
+    for pc in range(0x0fff, 0x100b):
+        if pc in starts:
+            assert backend.decode_flows(image, pc) == starts[pc]
+        else:
+            with pytest.raises(ValueError):
+                backend.decode_flows(image, pc)
     for start, end in ((0x1000, 0x100B), (0x1000, 0x1008), (0x0FFF, 0x1003)):
-        expected = []
-        for address in range(start, end):
-            try:
-                expected.append(backend.decode_flows(image, address))
-            except ValueError:
-                expected.append(None)
-        assert list(backend.decode_range(image, start, end)) == expected
-    assert list(backend.decode_range(image, 0x1000, 0x100B))[-1] is None
-    assert backend.decode_flows(image, 0x1006).type is InstructionType.CALL
+        assert list(backend.decode_range(image, start, end)) == [starts.get(pc) for pc in range(start, end)]
 
 
 def test_targeted_control_flow_scan_matches_full_decode(backend):
@@ -652,7 +680,10 @@ def test_targeted_control_flow_scan_matches_full_decode(backend):
         (image.base - 1, image.base + 16),
     ):
         found = list(backend.iter_control_flow_references(image, start, end, targets))
-        expected = list(ISA.iter_control_flow_references(backend, image, start, end, targets))
+        expected = [(pc, target) for pc in range(max(start + (start & 1), image.base), end, 2)
+                    for target in parcel_references(corpus[pc - image.base:pc - image.base + 4],
+                                                    pc, backend.pointer_size * 8)
+                    if target in targets]
         assert found == expected
 
 

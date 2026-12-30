@@ -1,4 +1,4 @@
-"""Check MIPS Vulkan batches, rewrites and fallback against scalar scans."""
+"""Check MIPS Vulkan flows against Volume II and compare rewrites and fallback with scalar scans."""
 
 from __future__ import annotations
 
@@ -10,12 +10,14 @@ import pytest
 import gpu
 import recr
 from binary.raw import RawBinary, Region
-from ir import AddressKind, Function, InstructionType
+from ir import Address, AddressKind, Function, InstructionType
 from isa import create_isa
-from isa.isa import ISA
+from isa.isa import DecodedFlow, ISA
 from optimizers import outliner
+from test.gpu.flow_cases import mips_words, transfer_references, word_range
 from test.gpu.test_gpu_decode import _ImageBinary, _compare_builds
 from test.isa.mips_cases import MANUAL, cases, fp_cases
+from test.isa.test_mips_manual import _expected_flow
 from test.mips_toolchain import TARGETS, assemble, compiler, run
 from test.test_recr_mips import firmware
 from test.test_unwind import _unwind_firmware
@@ -46,57 +48,84 @@ def test_mips_vulkan_build(vulkan, firmware, mode, tmp_path, monkeypatch) -> Non
 def test_mips_vulkan_manual(vulkan, name: str) -> None:
     isa = create_isa(name)
     base = 0x400000
-    data = b"".join(row.word.to_bytes(4, isa.byteorder) + bytes(4) for row in MANUAL)
+    bits = 64 if "64" in name else 32
+    order = "little" if name.endswith("le") else "big"
+    data = b"".join(row.word.to_bytes(4, order) + bytes(4) for row in MANUAL)
     image = _ImageBinary(data, base)
     end = base + len(data)
-    scalar = list(ISA.decode_range(isa, image, base, end))
-    for row, flow in zip(MANUAL, scalar[::8], strict=True):
-        assert (flow is not None) == row.supported(isa.bits), row
-    transfers = [flow for flow in scalar
+    words = []
+    for i, row in enumerate(MANUAL):
+        pc = base + i * 8
+        words.append(_expected_flow(row, pc) if row.supported(bits) else None)
+        # Vol II pp. 192 / 275. The zero slot is independently a NOP,
+        # even when the preceding instruction is unsupported on O32.
+        words.append(DecodedFlow(pc + 4, 4, InstructionType.NOP, (Address.absolute(pc + 8),)))
+    expected = word_range(words)
+    assert list(ISA.decode_range(isa, image, base, end)) == expected
+    transfers = [flow for flow in words
                  if flow and flow.type not in (InstructionType.ARITHMETIC, InstructionType.NOP)]
+    with patch.object(gpu, "available", lambda: False):
+        assert list(isa.decode_control_flow_range(image, base, end)) == transfers
     with gpu.require_backend("vulkan"):
-        assert list(isa.decode_range(image, base, end)) == scalar
+        assert list(isa.decode_range(image, base, end)) == expected
     with gpu.require_backend("vulkan"):
         assert list(isa.decode_control_flow_range(image, base, end)) == transfers
 
-    # BC2 targets must also appear in scans of unlifted code.
+    # Request BC2 destinations in isolation as well as the full target set.
     branches = [base + 8*i for i, row in enumerate(MANUAL) if row.mnemonic.startswith("bc2")]
-    targets = {pc + 16 for pc in branches}
-    with patch.object(gpu, "available", lambda: False):
-        references = list(isa.iter_control_flow_references(image, base, end, targets))
+    targets = {a.value for f in transfers for a in f.flows_to if a.kind is AddressKind.ABSOLUTE}
+    references = transfer_references(transfers)
     assert all((pc, pc + 16) in references for pc in branches)
-    with gpu.require_backend("vulkan"):
-        assert list(isa.iter_control_flow_references(image, base, end, targets)) == references
+    for selected in (targets, {pc + 16 for pc in branches}):
+        wanted = [hit for hit in references if hit[1] in selected]
+        with patch.object(gpu, "available", lambda: False):
+            assert list(isa.iter_control_flow_references(image, base, end, selected)) == wanted
+        with gpu.require_backend("vulkan"):
+            assert list(isa.iter_control_flow_references(image, base, end, selected)) == wanted
 
 
 @pytest.mark.parametrize("name", TARGETS)
 def test_mips_vulkan_flow_corpus(vulkan, name, tmp_path, monkeypatch) -> None:
     isa = create_isa(name)
-    wide = isa.bits == 64
-    source = "\n".join(line for line, _, _ in (*cases(wide), *fp_cases(wide)))
+    wide = "64" in name
+    order = "little" if name.endswith("le") else "big"
+    lines = [line for line, _, _ in (*cases(wide), *fp_cases(wide))]
+    source = "\n".join(lines)
     source += "\nbc1tl $fcc7,.+16\nadd.d $f0,$f2,$f4\nbc1f .-8\nmov.s $f0,$f2"
     data = assemble(tmp_path, name, source)
     words = [0x10008000, 0, 0x14807fff, 0x24840001, 0x0c000040, 0, 0x03e00008,
              0, 0x0320f809, 0, 0x04110001, 0, 0x03e00008, 0x08000040, 0x74000001,
              0x0000000c, 0x18010000, 0, 0x08000040]
-    data += b"".join(w.to_bytes(4, isa.byteorder) for w in words) + b"!"
-    base = 0xfffff00 if isa.bits == 32 else 0x1ffffff00
+    base = 0x1ffffff00 if wide else 0xfffff00
+    raw_pc = base + len(data)
+    data += b"".join(w.to_bytes(4, order) for w in words) + b"!"
     image = _ImageBinary(data, base)
     start, end = base + 1, base + len(data)
     monkeypatch.setattr(isa, "_RANGE_CHUNK", 31)
-    expected = list(ISA.decode_range(isa, image, start, end))
-    flows = [f for f in expected if f and f.type not in (InstructionType.ARITHMETIC, InstructionType.NOP)]
-    assert len(flows) >= 7
+    expected = word_range(mips_words(base, lines)) + [None]
+    assert list(ISA.decode_range(isa, image, base, end)) == expected
+    flows = [f for f in expected[1:] if f and f.type not in (InstructionType.ARITHMETIC, InstructionType.NOP)]
+    references = transfer_references(flows)
+    # Unlifted words can still reference code when the slot cannot be
+    # decoded. Include J, JALX and the last J with its incomplete slot.
+    for offset, index in ((52, 0x40), (56, 1), (72, 0x40)):
+        pc = raw_pc + offset
+        references.append((pc, ((pc + 4) & ~0x0fffffff) + 4 * index))
     targets = {a.value for f in flows for a in f.flows_to if a.kind is AddressKind.ABSOLUTE}
-    with gpu.require_backend("vulkan"):
-        assert list(isa.decode_range(image, start, end)) == expected
+    targets.update(target for _, target in references)
+    with patch.object(gpu, "available", lambda: False):
+        assert list(isa.decode_control_flow_range(image, start, end)) == flows
+    for first in (base, start):
+        with gpu.require_backend("vulkan"):
+            assert list(isa.decode_range(image, first, end)) == expected[first - base:]
     with gpu.require_backend("vulkan"):
         assert list(isa.decode_control_flow_range(image, start, end)) == flows
     for target in targets:
+        wanted = [hit for hit in references if hit[1] == target]
         with patch.object(gpu, "available", lambda: False):
-            scalar = list(isa.iter_control_flow_references(image, start, end, {target}))
+            assert list(isa.iter_control_flow_references(image, start, end, {target})) == wanted
         with gpu.require_backend("vulkan"):
-            assert list(isa.iter_control_flow_references(image, start, end, {target})) == scalar
+            assert list(isa.iter_control_flow_references(image, start, end, {target})) == wanted
 
 
 @pytest.mark.parametrize("name", TARGETS)

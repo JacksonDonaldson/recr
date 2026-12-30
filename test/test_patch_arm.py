@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 from capstone import CS_ARCH_AARCH64, CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_LITTLE_ENDIAN, CS_MODE_THUMB, Cs
 import pytest
+import yaml
 
 from binary.binary import Binary
 from ir import Address, BasicBlock, Function
@@ -102,6 +103,46 @@ def _trace_cortex_m(isa: str, start: int, transform: int, code: bytes, patch: di
     assert trace[trace.index(site):][:7] == [site, handler, handler + 4, replay, replay + 2, replay + 4, site + 4]
     assert machine.reg_read(arm.UC_ARM_REG_PC) == start
     assert machine.reg_read(arm.UC_ARM_REG_R0) == 30
+
+
+def test_adr_patch_interior_space(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A32 ADR can use SUB #1040, with the handler in the four preceding bytes."""
+    from unicorn import Uc, UC_ARCH_ARM, UC_MODE_ARM
+    from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_R0
+
+    base = 0x400000
+    image, manifest, patch, output, receipt = (tmp_path / name for name in (
+        "original", "input.yaml", "probe.re.s", "patched", "receipt",
+    ))
+    # ADD r0,pc,#0 and BX lr. The result must remain the original PC+8.
+    image.write_bytes(bytes.fromhex("00008fe2 1eff2fe1").ljust(1060, b"\0"))
+    stamp = {
+        "binary": image.name, "isa": "armv7a", "arm": {"float_abi": "soft"},
+        "regions": [dict(start_address=base, file_offset=0, length=1060, permissions="rx")],
+        "functions": {"value": dict(start_address=base, length=8)},
+        "freed": [dict(address=base + 1036, length=16, permissions="rx")],
+    }
+    manifest.write_text(yaml.safe_dump(stamp))
+    patch.write_text("@{value} -> adjust\n" + _handler("armv7a").replace("add r0, r0, #7", ""))
+    args = [str(manifest), str(patch), "--codezipless", "-o", str(output), "-r", str(receipt)]
+    assert main(["--plan", *args]) == 0
+    replay, = json.loads(capsys.readouterr().out)["assembly_patches"]
+    assert replay["trampoline_address"] == base + 1040
+    assert main(args) == 0
+    assert output.read_bytes()[1040:1048] == bytes.fromhex("410e4fe2 fa fe ff ea")
+    for path in (image, output):
+        cpu = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+        cpu.mem_map(base, 4096)
+        cpu.mem_write(base, path.read_bytes())
+        cpu.reg_write(UC_ARM_REG_LR, base + 128)
+        cpu.emu_start(base, base + 128, count=16)
+        assert cpu.reg_read(UC_ARM_REG_R0) == base + 8
+    prior = output.read_bytes(), receipt.read_bytes()
+    stamp["freed"] = [dict(address=base + 1044, length=16, permissions="rx")]
+    manifest.write_text(yaml.safe_dump(stamp))
+    assert main(args) == 1
+    assert "trampoline" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == prior
 
 
 @pytest.mark.parametrize("isa", (*ARM_ISAS, "aarch64"))

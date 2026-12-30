@@ -7,8 +7,8 @@ architecture](test/e2e/README.md#targets-by-architecture) to exercise a backend.
 
 | Architecture and image | Codezip constraints | recr hooks and placement |
 | --- | --- | --- |
-| [x86-32](isa/x86_32.md), non-PIE ELF | Preserves call addresses. MOV to SS or POP SS excludes the function from outlining. | System V i386, contiguous sections, existing absolute PLT stubs. Entry trampolines cannot relocate MOV to SS or POP SS. |
-| [x86-64](isa/x86_64/README.md), ELF | Checks stack aliases and the return slot for outline calls. | Fixed-width entry jumps and trampolines. Dynamic calls use existing PLT entries. Verified import stubs accept `@@`. |
+| [x86-32](isa/x86_32.md), non-PIE ELF | Preserves call addresses. Functions with STI, MOV to SS, POP SS or LSS cannot be outlined. | System V i386, contiguous sections, existing absolute PLT stubs. Entry trampolines cannot relocate STI, MOV to SS or POP SS. |
+| [x86-64](isa/x86_64/README.md), ELF | Checks stack aliases and the return slot for outline calls. Functions with STI or MOV to SS cannot be outlined. | Fixed-width entry jumps and trampolines. STI and MOV to SS stay fixed. Dynamic calls use existing PLT entries. Verified import stubs accept `@@`. |
 | [RV32 and RV64](isa/riscv/README.md), little-endian ELF | Keeps calls fixed, including proven JALR and C.JALR targets. Each shared call body needs one dead link register across all sites. All registers are live at returns. | Fixed-width jumps must reach. Compressed entry windows can span a conditional branch and fallthrough. Raw manifests declare ISA and ABI. |
 | [Cortex-M3](isa/cortex_m3/README.md), soft-float ELF | Thumb outlining preserves live LR values. | Thumb B.W hooks need contiguous sections. Entry windows allow direct branches and returns but exclude calls, indirect branches and IT blocks. |
 | [Cortex-M4/M4F, M7 and M33](isa/cortex_m3/README.md#additional-profiles), non-PIE ELF | Thumb-2 with the same LR checks as M3. | Soft, softfp or hard float where supported. M33 excludes TrustZone transitions. |
@@ -59,7 +59,21 @@ requires a device scan on fresh compaction and an availability check on
 cache hits. Neither option works with `--codezipless`. See the
 [Vulkan guide](gpu/vulkan/README.md) and [test setup](test/setup.md#additional-checks).
 
-The [manual inventories](test/isa/manual/README.md) describe instruction
-coverage by ISA. See [local specification corrections](other_peoples_bugs.md)
+The [manual inventories](test/isa/manual/README.md) give sources, profile
+limits and counts of byte-preserving moves, fixups and required refusals.
+Each case checks control flow and state against the manual and the IR.
+
+On both x86 targets MOV with DR4 or DR5 stays fixed because CR4.DE can
+cause an invalid-opcode exception. MOV to CR0, CR3 or CR4 and WRMSR stay
+fixed and exclude the containing function from outlining. They can change
+the mapping or permissions of the next instruction fetch.
+On generic [x86-64](isa/x86_64/README.md),
+a reachable `66H` near transfer whose meaning differs between Intel and AMD
+stops rewriting.
+
+On all targets a placement must preserve execution context as well as
+instruction length. Successful relocation alone does not establish hook
+or outline safety.
+See [local specification corrections](other_peoples_bugs.md)
 for x86 and RISC-V decoder changes and the [ISA guide](isa/README.md#function-outlining)
 for shared outlining behavior.

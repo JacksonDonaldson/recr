@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Iterator
+from dataclasses import dataclass, replace
 from pathlib import Path
 import subprocess
 
 from elftools.elf.elffile import ELFFile
 import pytest
 
+from ir import InstructionType
 from isa import create_isa
+from test.isa.arm_manual import Effects, effects
 from test.isa.cortex_m3_cases import GROUPS
-from test.isa.manual_cases import BASE, Image, check_encoding, check_names, goldens, lines
+from test.isa.manual_cases import BASE, Expectation, Image, check_encoding, check_names, check_placements, lines
 
 
 # AAPCS float argument conventions do not change instruction decoding.
@@ -31,6 +34,8 @@ class Form:
     group: str
     m: str
     a: str
+    thumb_bytes: str
+    arm_bytes: str
     assembly: str
 
     @property
@@ -38,7 +43,7 @@ class Form:
         return f"{self.group}/{self.m}/{self.a}/{self.assembly.replace(' ', '_')}"
 
 
-INDEX = [Form(*line.split(maxsplit=3)) for line in lines("arm.txt")]
+INDEX = [Form(*line.split(maxsplit=5)) for line in lines("arm.txt")]
 
 
 def _assemble(path: Path, profile: str, rows: list[Form]) -> list[bytes]:
@@ -72,8 +77,13 @@ def _assemble(path: Path, profile: str, rows: list[Form]) -> list[bytes]:
 
 
 TOTALS = {
-    "m3": (146, 326), "m4": (215, 416), "m4f": (245, 485), "m7": (252, 569),
-    "m33": (265, 522), "thumb": (246, 504), "arm": (266, 460),
+    "m3": (146, 331), "m4": (215, 421), "m4f": (245, 490), "m7": (252, 574),
+    "m33": (265, 527), "thumb": (248, 536), "arm": (268, 482),
+}
+
+PLACEMENTS = {
+    "m3": (262, 46, 23), "m4": (352, 46, 23), "m4f": (419, 48, 23), "m7": (503, 48, 23),
+    "m33": (456, 48, 23), "thumb": (460, 48, 28), "arm": (414, 28, 40),
 }
 
 
@@ -81,13 +91,44 @@ def _forms(profile: str) -> list[Form]:
     return [r for r in INDEX if r.group in PROFILES[profile][3].split()]
 
 
+def test_arm_manual_section_assignments() -> None:
+    # A7.7 and A8.8 use different numbers, and sometimes different
+    # headings, for the same operation. Check both before profile selection.
+    headings = {}
+    groups = set()
+    for line in lines("arm_sections.txt"):
+        section, applicable, names = line.split()
+        assert section not in headings
+        headings[section] = names.split(",")
+        groups.update(f"{group}/{section}" for group in applicable.split(","))
+    assert len(headings) == 252 + 287
+    # A7.3 and A8.3 describe suffixes and alternate spellings in the
+    # syntax diagrams. DDI 0553A.e C2.4 labels the M33 additions by name.
+    suffixes = {"", *"s w ie id bt tb x r ia db eq ne cs cc mi pl vs vc hi ls ge lt gt le".split()}
+    used = set()
+    for row in INDEX:
+        mnemonic = row.assembly.split()[0].split(".")[0]
+        if row.group == "m33":
+            assert row.m == mnemonic
+            continue
+        for prefix, number in (("A7.7.", row.m), ("A8.8.", row.a)):
+            if number == "-":
+                continue
+            section = prefix + number
+            assert any(mnemonic.startswith(op) and mnemonic[len(op):] in suffixes
+                       for op in headings[section]), (row, section)
+            used.add(f"{row.group}/{section}")
+    check_names(groups, used)
+    check_names(set("lda ldab ldah stl stlb stlh ldaex ldaexb ldaexh stlex stlexb stlexh mrs msr".split()),
+                {r.m for r in INDEX if r.group == "m33"})
+
+
 def test_arm_manual_indexes() -> None:
-    thumb = goldens("t32")
-    keys = {r.key for r in INDEX if r.group != "a"}
-    # Only M3 has no FP call clobbers.
-    calls = {r.key for r in _forms("m3") if r.m in {"17", "18", "19", "178", "194"}}
-    check_names(keys | {"m3/" + k for k in calls}, set(thumb))
-    check_names({r.key for r in _forms("arm")}, set(goldens("arm")))
+    check_names({r.key for r in INDEX}, {r.key for profile in PROFILES for r in _forms(profile)})
+    arm_rows = set(_forms("arm"))
+    for row in INDEX:
+        assert (row.thumb_bytes != "-") == (row.group != "a")
+        assert (row.arm_bytes != "-") == (row in arm_rows)
     excluded = {22, 30, 39, 40, 72, 73, 78, 80, 81, 87, 158}
     check_names({str(i) for i in range(1, 264) if i not in excluded}, {r.m for r in _forms("m7")})
     for profile, (entries, forms) in TOTALS.items():
@@ -105,26 +146,168 @@ def test_m3_existing_corpus_coverage() -> None:
     check_names(supplemental, {r.assembly for r in _forms("m3")} - corpus)
 
 
+def assembled_cases(tmp_path: Path, profile: str) -> Iterator[tuple[str, Expectation, Effects]]:
+    rows = _forms(profile)
+    encodings = _assemble(tmp_path, profile, rows)
+    assert len(set(encodings)) == len(rows)
+    rules = [effects(profile, row.assembly) for row in rows]
+    adjusted = [replace(row, assembly=rule.fixup) for row, rule in zip(rows, rules, strict=True) if rule.fixup]
+    moved = iter(_assemble(tmp_path, profile, adjusted))
+    for row, raw, rule in zip(rows, encodings, rules, strict=True):
+        pin = bytes.fromhex(row.arm_bytes if profile == "arm" else row.thumb_bytes)
+        expected = rule.expectation(pin, next(moved) if rule.fixup else None)
+        assert raw == pin, row.key
+        yield row.key, expected, rule
+
+
 @pytest.mark.parametrize("profile", PROFILES)
 def test_arm_manual_encodings(tmp_path: Path, profile: str) -> None:
     isa = create_isa(PROFILES[profile][0])
-    rows = _forms(profile)
-    expected = goldens("arm" if profile == "arm" else "t32")
-    encodings = _assemble(tmp_path, profile, rows)
-    assert len(set(encodings)) == len(rows)
-    for row, raw in zip(rows, encodings, strict=True):
-        key = "m3/" + row.key if profile == "m3" and "m3/" + row.key in expected else row.key
-        check_encoding(isa, row.key, raw, expected[key])
+    cases = list(assembled_cases(tmp_path, profile))
+    check_placements((case for _, case, _ in cases), PLACEMENTS[profile])
+    for label, expected, rule in cases:
+        raw = expected.data
+        check_encoding(isa, label, raw, expected)
+        item = isa.disassemble(Image(raw, BASE), BASE)
+        assert item.context_dependent == rule.context_dependent, label
+        if "system" in rule.reads | rule.writes:
+            assert not isa.is_outlinable(item) and not isa.can_reorder_across(item), label
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+def test_arm_long_multiply_register_restrictions(profile: str) -> None:
+    """DDI 0406C.c A8.8.178–180, .183, .189, .255–257 and DDI 0553A.e C2.4.166."""
+    isa = create_isa(PROFILES[profile][0])
+    arm = profile == "arm"
+    # RdLo, RdHi, Rn, Rm in a little-endian integer (first Thumb halfword low).
+    lo, hi, n, m = (12, 16, 0, 8) if arm else (28, 24, 0, 16)
+    rows = [r for r in _forms(profile) if r.a in {"178", "179", "180", "183", "189", "255", "256", "257"}]
+    assert len(rows) == (4 if profile == "m3" else 13)
+    for row in rows:
+        valid = bytes.fromhex(row.arm_bytes if arm else row.thumb_bytes)
+        word = int.from_bytes(valid, "little")
+        assert isa.decode_flows(Image(valid, BASE), BASE).type is InstructionType.ARITHMETIC
+        invalid = [(hi, (word >> lo) & 15)]  # RdHi must differ from RdLo.
+        invalid.extend((shift, reg) for shift in (lo, hi, n, m) for reg in ((15,) if arm else (13, 15)))
+        for shift, reg in invalid:
+            malformed = (word & ~(15 << shift)) | reg << shift
+            image = Image(malformed.to_bytes(4, "little"), BASE)
+            for decode in (isa.disassemble, isa.decode_flows):
+                with pytest.raises(ValueError):
+                    decode(image, BASE)
+
+
+@pytest.mark.parametrize(("profile", "row"), [
+    pytest.param(profile, row, id=f"{profile}-{row.assembly.split()[0]}")
+    for profile in PROFILES for row in _forms(profile)
+    if row.assembly.startswith(("ldrex", "strex", "lda", "stl"))
+])
+def test_arm_synchronization_register_restrictions(profile: str, row: Form) -> None:
+    """DDI 0406C.c A8.8.75–78, .212–215, 0403E.e A7.7.52–54, .167–169
+    and 0553A.e C2.4.42–47, .175–180. Vary one register field at a time.
+    """
+    isa = create_isa(PROFILES[profile][0])
+    op = row.assembly.split()[0]
+    arm = profile == "arm"
+    data = bytes.fromhex(row.arm_bytes if arm else row.thumb_bytes)
+    word = int.from_bytes(data, "little")
+    # Field shifts in the GNU bytes, first Thumb halfword in the low bits.
+    n = 16 if arm else 0
+    t = (0 if op.startswith("st") else 12) if arm else 28
+    forbidden = (15,) if arm else (13, 15)
+    invalid = [(n, 15), *((t, reg) for reg in forbidden)]
+    if op in ("ldrexd", "strexd"):
+        if arm:
+            # A1 encodes the even first register of a consecutive pair.
+            invalid.extend((t, reg) for reg in (1, 13, 14))
+        else:
+            invalid.extend((24, reg) for reg in forbidden)
+            if op == "ldrexd":
+                invalid.append((24, word >> t & 15))
+    if op.startswith(("strex", "stlex")):
+        d = 12 if arm else 24 if op == "strex" else 16
+        invalid.extend((d, reg) for reg in (*forbidden, word >> n & 15, word >> t & 15))
+        if op == "strexd":
+            invalid.append((d, (word >> t & 15) + 1 if arm else word >> 24 & 15))
+    for shift, reg in invalid:
+        malformed = ((word & ~(15 << shift)) | reg << shift).to_bytes(4, "little")
+        image = Image(malformed, BASE)
+        for decode in (isa.disassemble, isa.decode_flows):
+            try:
+                decode(image, BASE)
+            except ValueError:
+                continue
+            pytest.fail(f"{decode.__name__} accepted invalid {op} {malformed.hex()}")
+        assert list(isa.decode_range(image, BASE, BASE + 1)) == [None], malformed.hex()
+        assert not list(isa.decode_control_flow_range(image, BASE, BASE + 1)), malformed.hex()
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+def test_arm_synchronization_register_aliases(tmp_path: Path, profile: str) -> None:
+    """A8.8.75–78, .212–215 allow Rn to alias data. Only T1 bars SP as Rt or Rd."""
+    isa = create_isa(PROFILES[profile][0])
+    sources = ["ldrex r2,[r2]", "strex r3,r0,[r2]", "strexb r3,r2,[r2]", "strexh lr,r0,[sp]"]
+    if profile == "arm":
+        sources.extend(("ldrex sp,[r2]", "strex r3,sp,[r2]", "strex sp,r0,[r2]",
+                        "ldrexd r12,sp,[r2]", "strexd r3,r12,sp,[r2]", "strexd sp,r0,r1,[r1]"))
+    elif profile == "thumb":
+        # T1 encodes both data registers independently. Only LDREXD
+        # requires distinct data registers.
+        sources.extend(("ldrexd r4,r1,[r1]", "strexd r3,r1,r4,[r1]", "strexd r3,r0,r0,[r2]"))
+    elif profile == "m33":
+        sources.extend(("lda r1,[r1]", "stl r0,[sp]", "ldaex r1,[r1]", "stlex r2,r1,[r1]"))
+    rows = [Form("", "-", "-", "-", "-", source) for source in sources]
+    for row, raw in zip(rows, _assemble(tmp_path, profile, rows), strict=True):
+        rule = effects(profile, row.assembly)
+        check_encoding(isa, row.assembly, raw, rule.expectation(raw, None))
+        item = isa.disassemble(Image(raw, BASE), BASE)
+        assert not isa.is_outlinable(item) and not isa.can_reorder_across(item), row.assembly
+
+
+def test_a32_predication(tmp_path: Path) -> None:
+    """A8.3. An explicit condition reads APSR and survives a change of PC."""
+    isa = create_isa("armv7a")
+    rows = [Form("a", "-", "-", "-", "-", f"mov{suffix} r0,r1")
+            for suffix in "eq ne cs cc mi pl vs vc hi ls ge lt gt le".split()]
+    for cond, (row, raw) in enumerate(zip(rows, _assemble(tmp_path, "arm", rows), strict=True)):
+        pin = (cond << 28 | 0x01A00001).to_bytes(4, "little")
+        check_encoding(isa, row.assembly, raw, effects("arm", row.assembly).expectation(pin, None))
+        item = isa.disassemble(Image(raw, BASE), BASE)
+        assert not isa.is_call_outlinable(item) and not isa.can_reorder_across(item)
+
+
+@pytest.mark.parametrize("shift", ("lsl", "lsr", "asr", "ror"))
+def test_a32_register_controlled_shifts(tmp_path: Path, shift: str) -> None:
+    """A8.4.2 specifies Rs<7:0> as an input, including on compares and MOV aliases."""
+    isa = create_isa("armv7a")
+    rows = []
+    for op in "and eor sub rsb add adc sbc rsc tst teq cmp cmn orr mov bic mvn".split():
+        compare = op in ("tst", "teq", "cmp", "cmn")
+        operands = "r1,r2" if compare else "r0,r2" if op in ("mov", "mvn") else "r0,r1,r2"
+        for suffix in (("",) if compare else ("", "s")):
+            for count in ("r3", "lr"):
+                rows.append(Form("a", "-", "-", "-", "-", f"{op}{suffix} {operands},{shift} {count}"))
+    for row, raw in zip(rows, _assemble(tmp_path, "arm", rows), strict=True):
+        rule = effects("arm", row.assembly)
+        check_encoding(isa, row.assembly, raw, rule.expectation(raw, None))
+        if row.assembly.endswith(" lr"):
+            item = isa.disassemble(Image(raw, BASE), BASE)
+            assert not isa.is_call_outlinable(item) and not isa.can_reorder_across(item)
+        # A8.8.3 etc. prohibit PC as Rs. Change just that field.
+        invalid = raw[:1] + bytes([raw[1] | 15]) + raw[2:]
+        for decode in (isa.disassemble, isa.decode_flows):
+            with pytest.raises(ValueError):
+                decode(Image(invalid, BASE), BASE)
 
 
 @pytest.mark.parametrize("raw", ["b2ee410a", "b3ee410a", "b2eec10a", "b3eec10a"])
 def test_thumb_half_precision_conversions(raw: str) -> None:
+    """DDI 0403E.e A7.7 VCVTB, VCVTT. S0 aliases half of D0 and S2 aliases D1."""
     data = bytes.fromhex(raw)
+    expected = Expectation(data, InstructionType.ARITHMETIC, "+", "=", "d0,d1,fpscr", "d0,fpscr")
     for target in ("cortex_m4", "cortex_m7", "cortex_m33", "armv7a_thumb"):
         isa = create_isa(target)
-        item = isa.disassemble(Image(data, BASE), BASE)
-        assert {s.name for s in item.depends_on} == {"d0", "d1", "fpscr"}
-        assert {s.name for s in item.modifies} == {"d0", "fpscr"}
+        check_encoding(isa, raw, data, expected)
         for decode in (isa.disassemble, isa.decode_flows):
             with pytest.raises(ValueError):
                 decode(Image(data[:2], BASE), BASE)

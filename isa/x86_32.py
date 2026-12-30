@@ -34,6 +34,7 @@ class X86_32ISA(X86ISA):
     stack_register = "ESP"
     frame_register = "EBP"
     sleigher_type = X86_32Sleigher
+    _ENDBR = "ENDBR32"
     track_interior_references = True
 
     def __init__(self) -> None:
@@ -246,6 +247,14 @@ class X86_32ISA(X86ISA):
         # A later ESP adjustment can expose the call slot at or above ESP.
         return True
 
+    def _is_lss(self, instruction: Instruction) -> bool:
+        # SDM vol. 3A §3.4.5. LSS can change the stack base and SS.B,
+        # selecting SP instead of ESP for implicit CALL and RET accesses.
+        return b"\x0f\xb2" in instruction.original_data and self._mnemonic(instruction) == "LSS"
+
+    def _blocks_outlining(self, item: Instruction) -> bool:
+        return self._is_lss(item) or super()._blocks_outlining(item)
+
     def _block_entry_states(self, function: "Function") -> dict[int, set[tuple[int, int | None]]] | None:
         for block in function.basic_blocks:
             items = block.instructions
@@ -257,27 +266,29 @@ class X86_32ISA(X86ISA):
         return super()._block_entry_states(function)
 
     def can_reorder_across(self, instruction: Instruction) -> bool:
+        # Opaque operations clobber all state, including FIP. That makes
+        # them order-sensitive, independently of whether they record EIP.
+        if self._is_x87(instruction) or self._is_lss(instruction) or self._ordering_barrier(instruction):
+            return False
+        if (instruction.type is InstructionType.ARITHMETIC
+                and any(s.name == "FPUInstructionPointer" for s in instruction.modifies)):
+            return False
         return not self._position_sensitive(instruction)
 
     def is_call_outlinable(self, instruction: Instruction) -> bool:
-        return not self._position_sensitive(instruction) and super().is_call_outlinable(instruction)
+        return self.can_reorder_across(instruction) and super().is_call_outlinable(instruction)
 
     def _position_sensitive(self, instruction: Instruction) -> bool:
         if instruction.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT):
             # A call/pop sequence or a PC thunk consumes the pushed EIP.
             return True
-        data = instruction.original_data
-        if data == b"\xf3\x0f\x1e\xfb" or self._loads_ss(instruction):
-            return True
-        opcode = self._opcode_info(data)
-        if instruction.type is InstructionType.BRANCH and self._mnemonic(instruction) == "XBEGIN":
-            return True
-        # x87 saves the address of the last x87 instruction in its environment.
-        return opcode is not None and (
-            0xD8 <= opcode[-1] <= 0xDF
-            or any(state.name == "FPUInstructionPointer" for state in instruction.modifies)
-            and instruction.type is InstructionType.ARITHMETIC
-        )
+        if self._is_x87(instruction):
+            return self._mnemonic(instruction) not in self._X87_CONTROLS
+        if instruction.type is InstructionType.BRANCH:
+            return self._mnemonic(instruction) == "XBEGIN"
+        # Trap and interrupt handlers can inspect the saved EIP. Keep
+        # opaque transfers pinned even if the IR omits their effects.
+        return self._fixed_system_instruction(instruction)
 
     def _can_move_to(self, instruction: Instruction, address: int) -> bool:
         if not 0 <= address < address + instruction.length <= 1 << 32:

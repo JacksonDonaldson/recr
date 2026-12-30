@@ -8,6 +8,7 @@ from __future__ import annotations
 import pytest
 
 from ir import Address, AddressKind, InstructionType
+from isa.isa import DecodedFlow
 from isa.x86_64 import X86_64ISA
 
 
@@ -38,7 +39,7 @@ def _decode_range(isa: X86_64ISA, binary, start: int, end: int):
 
 def test_decode_range_matches_decode_flows(x86_64_isa: X86_64ISA) -> None:
     data = bytes.fromhex(
-        # mov rax, [rsp+8]; jne 0x0; nop; ret; call 0x0
+        # MOV RAX, [RSP+8], JNE +0, NOP, RET, CALL +0
         "488b442408"
         "7500"
         "90"
@@ -47,13 +48,27 @@ def test_decode_range_matches_decode_flows(x86_64_isa: X86_64ISA) -> None:
     )
     binary = _MemoryBinary(data)
 
-    for address in range(len(data)):
+    # Intel SDM vol. 2, ch. 2 (ModRM/SIB and REX), MOV, AND, OR, ADD,
+    # Jcc, NOP, RET and CALL. At +6 the disp32 spans the RET and CALL
+    # opcodes. The x86 IR lists a coincident successor only once.
+    absolute = Address.absolute
+    expected = {
+        5: DecodedFlow(5, 2, InstructionType.BRANCH, (absolute(7),)),
+        7: DecodedFlow(7, 1, InstructionType.NOP, (absolute(8),)),
+        8: DecodedFlow(8, 1, InstructionType.RET, ()),
+        9: DecodedFlow(9, 5, InstructionType.CALL, (absolute(14),)),
+    }
+    for start, length in ((0, 5), (1, 4), (2, 3), (3, 2), (4, 3), (6, 6), (10, 2), (11, 2), (12, 2)):
+        expected[start] = DecodedFlow(start, length, InstructionType.ARITHMETIC, (absolute(start + length),))
+    for address in range(len(data) - 1):
         flows = _decode_range(x86_64_isa, binary, address, address + 1)
-        try:
-            expected = x86_64_isa.decode_flows(binary, address)
-        except ValueError:
-            expected = None
-        assert flows == [expected], f"mismatch at {address:#x}"
+        assert flows == [expected[address]], f"mismatch at {address:#x}"
+        assert x86_64_isa.decode_flows(binary, address) == expected[address]
+    # Opcode 00 alone is missing the mandatory ModRM byte.
+    with pytest.raises(ValueError):
+        x86_64_isa.decode_flows(binary, 13)
+    assert _decode_range(x86_64_isa, binary, 13, 14) == [None]
+    assert _decode_range(x86_64_isa, binary, 0, 14) == [expected.get(i) for i in range(14)]
 
 
 def test_decode_range_yields_none_for_undecodable_bytes(
@@ -94,10 +109,11 @@ def test_control_flow_range_skips_straight_line_instructions(
     assert flows[1].type is InstructionType.RET
 
 
-def test_control_flow_range_is_a_subset_of_decode_range(
-    x86_64_isa: X86_64ISA,
+@pytest.mark.parametrize("delta", [0, 1])
+def test_control_flow_range_includes_every_transfer(
+    x86_64_isa: X86_64ISA, delta: int,
 ) -> None:
-    data = bytes.fromhex("488b442408" "e800000000" "7500" "c3")
+    data = bytes.fromhex(f"488b442408 e8{delta:02x}000000 75{delta:02x} c3")
     binary = _MemoryBinary(data)
 
     decoded = {
@@ -110,13 +126,18 @@ def test_control_flow_range_is_a_subset_of_decode_range(
         for flow in x86_64_isa.decode_control_flow_range(binary, 0, len(data))
     }
 
-    assert set(control) <= set(decoded)
-    for address, flow in control.items():
-        assert flow == decoded[address]
-    assert all(
-        flow.type not in (InstructionType.ARITHMETIC, InstructionType.NOP)
-        for flow in control.values()
-    )
+    def successors(next_pc: int) -> tuple[Address, ...]:
+        continuation = Address.absolute(next_pc)
+        return (Address.absolute(next_pc + delta), continuation) if delta else (continuation,)
+
+    expected = {
+        5: DecodedFlow(5, 5, InstructionType.CALL, successors(10)),
+        10: DecodedFlow(10, 2, InstructionType.BRANCH, successors(12)),
+        12: DecodedFlow(12, 1, InstructionType.RET, ()),
+    }
+    assert control == expected
+    assert {addr: flow for addr, flow in decoded.items()
+            if flow.type not in (InstructionType.ARITHMETIC, InstructionType.NOP)} == expected
 
 
 def test_iter_pointer_references_matches_per_address_reads(
@@ -134,17 +155,16 @@ def test_iter_pointer_references_matches_per_address_reads(
         )
     )
 
-    expected = []
+    expected = [(0x1000, target), (0x1010, 0x3000)]
+    scalar = []
     for address in range(0x1000, 0x1000 + len(data)):
         for pointer in x86_64_isa.try_interpret_as_pointer(binary, address):
             if pointer.kind is AddressKind.ABSOLUTE and pointer.value in {
                 target,
                 0x3000,
             }:
-                expected.append((address, pointer.value))
-    assert sorted(found) == sorted(expected)
-    assert (0x1000, target) in found
-    assert (0x1010, 0x3000) in found
+                scalar.append((address, pointer.value))
+    assert sorted(found) == sorted(scalar) == expected
 
 
 def test_iter_pointer_references_ignores_unknown_targets(

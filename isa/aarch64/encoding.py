@@ -32,20 +32,27 @@ class Immediate:
     def base(self, address: int) -> int:
         return address & PAGE_MASK if self.scale == 4096 else address
 
-    def target(self, word: int, address: int) -> int:
+    def displacement(self, word: int) -> int:
         mask = (1 << self.bits) - 1
         value = word >> self.shift
         if self.split:
             value = (value & 0x7FFFF) << 2 | (word >> 29) & 3
         value &= mask
         sign = 1 << (self.bits - 1)
-        displacement = ((value ^ sign) - sign) * self.scale
-        return (self.base(address) + displacement) & ADDRESS_MASK
+        return ((value ^ sign) - sign) * self.scale
 
-    def encode(self, word: int, source: int, destination: int) -> int:
+    def target(self, word: int, address: int) -> int:
+        return (self.base(address) + self.displacement(word)) & ADDRESS_MASK
+
+    def encode(self, word: int, source: int, destination: int, *, wrap: bool = False) -> int:
         if not 0 <= destination <= ADDRESS_MASK:
             raise ValueError(f"AArch64 target {destination:#x} is outside the 64-bit address space")
         displacement = destination - self.base(source)
+        if wrap:
+            # Original operands add a signed offset to a bits(64) PC.
+            # Generated transfers and ELF relocations use linear bounds.
+            sign = 1 << 63
+            displacement = ((displacement + sign) & ADDRESS_MASK) - sign
         bounds = self.displacement_range
         if displacement % self.scale or not bounds.minimum <= displacement <= bounds.maximum:
             raise ValueError(
@@ -84,6 +91,16 @@ def data_immediate(word: int) -> Immediate | None:
     if word & 0x3B000000 == 0x18000000 and word & 0xC4000000 != 0xC4000000:
         return LITERAL
     return None
+
+
+def literal_span(word: int, address: int) -> tuple[int, int] | None:
+    """Return the bytes loaded by LDR (literal) or LDRSW, excluding PRFM."""
+    if data_immediate(word) is not LITERAL or word >> 30 == 3:
+        return None
+    # SIMD loads read S, D or Q. LDRSW sign-extends a single word.
+    size = (4, 8, 16 if word & (1 << 26) else 4)[word >> 30]
+    start = LITERAL.target(word, address)
+    return start, start + size
 
 
 def load_store_scale(word: int) -> int | None:

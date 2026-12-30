@@ -6,7 +6,7 @@ from array import array
 from bisect import bisect_right
 from collections.abc import Callable, Iterable, Iterator, Sequence, Set
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 from struct import Struct
@@ -14,7 +14,9 @@ from typing import TYPE_CHECKING
 
 from isa.isa import DecodedFlow, ISA
 from isa.riscv.cuda_states import StateBatch, state_spaces, state_tables, transfer_effects
-from isa.riscv.encoding import COMPRESSED_JUMP, JUMP, UPPER, RelativeImmediate, relative_immediate, sign_extend
+from isa.riscv.encoding import (
+    COMPRESSED_JUMP, JUMP, UPPER, RelativeImmediate, relative_immediate, relocation_immediate, sign_extend,
+)
 from isa.riscv.extensions import ExtensionDecoder
 from isa.riscv.liveness import (
     ALL, LINKS, T0, CallLinks, LinkRow, analyze_calls, link_transfer, live_block_exits, register_mask,
@@ -45,6 +47,13 @@ _GPU_MIN_BLOCKS_PER_FUNCTION = 4
 _GPU_MAX_BLOCKS_PER_FUNCTION = 1024
 _GPU_MIN_LINK_BATCH_BLOCKS = 32
 _GPU_MAX_LINK_BATCH_BLOCKS = 8192
+# RV32I §1.1.8. A debugger distinguishes this EBREAK from a breakpoint
+# by inspecting both adjacent 32-bit shifts, even on a compressed target.
+_SEMIHOST_ENTRY = bytes.fromhex("1310f001")  # SLLI x0,x0,31
+_EBREAK = bytes.fromhex("73001000")
+_SEMIHOST_EXIT = bytes.fromhex("13507040")  # SRAI x0,x0,7
+_SEMIHOSTING = {_SEMIHOST_ENTRY: 0, _EBREAK: 4, _SEMIHOST_EXIT: 8}
+_SPLIT_SUFFIX = _SEMIHOST_ENTRY[2:] + _EBREAK + _SEMIHOST_EXIT
 _ORDINARY_COMPRESSED = frozenset({
     "c.add", "c.addi", "c.addi16sp", "c.addi4spn", "c.addiw", "c.addw",
     "c.and", "c.andi", "c.li", "c.lui", "c.mv", "c.or", "c.slli", "c.srai",
@@ -52,6 +61,17 @@ _ORDINARY_COMPRESSED = frozenset({
     "c.ldsp", "c.sw", "c.swsp", "c.sd", "c.sdsp", "c.fld", "c.fldsp",
     "c.flw", "c.flwsp", "c.fsd", "c.fsdsp", "c.fsw", "c.fswsp",
 })
+
+
+@dataclass(kw_only=True)
+class _SemihostingInstruction(Instruction):
+    """A debugger observes these bytes independently of the opcode's own context."""
+
+    intrinsic_context: bool
+
+
+class _ObservedBranch(Instruction):
+    """Retargeting this branch in place must not create a missing entry marker."""
 
 
 @lru_cache(maxsize=2)
@@ -88,8 +108,8 @@ class _RISCVISA(ISA):
         self._state_tables: tuple[gpu.GpuTables, int] | None = None
         self._reference_image = ImageCache()
         self._gp_cache: tuple[Binary, int, frozenset[int]] | None = None
-        # Relocation normally follows a can_encode check with the same fields.
-        self._checked_encoding = lru_cache(maxsize=1)(self._encode_fields)
+        # Cache the base encoding only after checking profile-sensitive state.
+        self._base_encoding = lru_cache(maxsize=1)(self._encode_fields)
         self._independent_encoding = lru_cache(maxsize=32768)(self._check_independent_encoding)
         self._call_links: CallLinks | None = None
         self._outline_liveness: dict[
@@ -121,6 +141,18 @@ class _RISCVISA(ISA):
             length = 4 if data[0] & 3 == 3 else 2
             if len(data) == length and data[0] & 0x1F != 0x1F:
                 resolved = self.spec.resolve(data, self.context)
+                if resolved is None and length == 4 and data[0] & 0x7F == 0x0F:
+                    # RV32I Table 3 and Zifencei. The pinned constructors
+                    # require zeroed unused fields. Ignore them only for
+                    # lookup, preserving the original bytes for relocation.
+                    word = int.from_bytes(data, "little")
+                    if word & 0x7000 == 0:
+                        # Reserved modes use normal FENCE with the same
+                        # predecessor/successor sets. TSO requires RW,RW.
+                        mask = 0xFFF0007F if word >> 20 == 0x833 else 0x0FF0007F
+                        resolved = self.spec.resolve((word & mask).to_bytes(4, "little"), self.context)
+                    elif word & 0x7000 == 0x1000:
+                        resolved = self.spec.resolve(b"\x0f\x10\x00\x00", self.context)
                 if resolved is not None and resolved.length == length:
                     if length == 2:
                         word = int.from_bytes(data, "little")
@@ -135,7 +167,74 @@ class _RISCVISA(ISA):
                     return resolved
         raise ValueError(f"invalid RISC-V instruction at {address:#x}: {data.hex()}")
 
+    def _semihosting_offset(self, data: bytes) -> int | None:
+        """Position of a possible instruction relative to the entry marker."""
+        # EBREAK - 4 can point into the second parcel of a 32-bit
+        # instruction. The entry word then ends in a C.ADDI4SPN.
+        if self.alignment == 2:
+            if data[2:] == _SEMIHOST_ENTRY[:2]:
+                return -2
+            if data == _SEMIHOST_ENTRY[2:]:
+                return 2
+            # A separate entry can start on the C.LW in the exit word.
+            if data == _SEMIHOST_EXIT[2:]:
+                return 10
+        return _SEMIHOSTING.get(data)
+
+    @staticmethod
+    def is_semihosting_marker(instruction: Instruction) -> bool:
+        """Whether a debugger observes this instruction as part of a service sequence."""
+        return isinstance(instruction, _SemihostingInstruction)
+
+    def _matches_parcels(self, binary: Binary, address: int, data: bytes) -> bool:
+        # A debugger's reads can cross mappings and the address-space boundary.
+        try:
+            return all(
+                binary.read((address + i) & self.address_mask, 2) == data[i:i + 2]
+                for i in range(0, len(data), 2)
+            )
+        except ValueError:
+            return False
+
+    def semihosting_references(self, binary: Binary, start: int, end: int) -> Iterator[tuple[int, int]]:
+        """Yield external EBREAKs and the first bytes they inspect inside [start, end)."""
+        # Removing or repurposing code can create a marker as well as
+        # destroy one. Match the portion outside the candidate range.
+        for gap in range(0, 4, self.alignment):
+            if self._matches_parcels(binary, end, _SEMIHOST_ENTRY[4 - gap:] + _EBREAK + _SEMIHOST_EXIT):
+                yield (end + gap) & self.address_mask, max(start, end + gap - 4)
+            if self._matches_parcels(binary, start - 8 - gap, _SEMIHOST_ENTRY + _EBREAK + _SEMIHOST_EXIT[:gap]):
+                yield (start - 4 - gap) & self.address_mask, start
+
+    def semihosting_jump_targets(self, binary: Binary, address: int) -> frozenset[int]:
+        """JAL x0 destinations that would turn the following breakpoint into a service call."""
+        if self.alignment != 2:
+            return frozenset()
+        # With RVC the debugger can see the upper parcel of a jump as
+        # the start of SLLI x0,x0,31. The remaining bytes must match too.
+        if not self._matches_parcels(binary, address + 4, _SPLIT_SUFFIX):
+            return frozenset()
+        # RV32I §1.1.5. Bits 15:12 are the only variable bits left in
+        # the J-type immediate once the upper parcel and rd are fixed.
+        upper = int.from_bytes(_SEMIHOST_ENTRY[:2], "little") << 16
+        return frozenset(address + JUMP.decode(upper | low << 12 | 0x6f) for low in range(16))
+
+    def _semihosting_context(self, binary: Binary, instruction: Instruction) -> bool:
+        offset = self._semihosting_offset(instruction.original_data)
+        if offset is None:
+            return False
+
+        start = instruction.address - offset
+        if instruction.original_data == _EBREAK:
+            # Reordering can also create a missing entry marker across RVC parcels.
+            return self._matches_parcels(binary, instruction.address + 4, _SEMIHOST_EXIT)
+        return all(
+            self._matches_parcels(binary, start + pos, word)
+            for word, pos in _SEMIHOSTING.items() if pos != offset
+        )
+
     def disassemble(self, binary: Binary, address: int) -> Instruction:
+        instruction = None
         image = self._decode_image
         if image is not None and image[0] is binary and image[1] == binary.image_revision():
             self._check_address(address)
@@ -144,18 +243,21 @@ class _RISCVISA(ISA):
             index = bisect_right(self._state_starts, address) - 1
             if index >= 0:
                 instruction = self._state_batches[index].instruction(address, self.address_mask, self._state_spaces)
-                if instruction is not None:
-                    effect = self.extensions.decode(instruction.original_data)
-                    if effect is not None:
-                        return effect.instruction(instruction.original_data, address, self.address_mask)
-                    return self.extensions.normalize(instruction)
-        data = self._read_instruction(binary, address)
+        data = instruction.original_data if instruction is not None else self._read_instruction(binary, address)
         effect = self.extensions.decode(data)
         if effect is not None:
-            return effect.instruction(data, address, self.address_mask)
-        return self.extensions.normalize(
-            self.spec.make_instruction(data, address, self._resolve(data, address), self.context)
-        )
+            instruction = effect.instruction(data, address, self.address_mask)
+        else:
+            if instruction is None:
+                instruction = self.spec.make_instruction(data, address, self._resolve(data, address), self.context)
+            instruction = self.extensions.normalize(instruction)
+        if self._semihosting_context(binary, instruction):
+            instruction = _SemihostingInstruction(**vars(instruction), intrinsic_context=instruction.context_dependent)
+            instruction.context_dependent = True
+        elif (self.alignment == 2 and len(data) == 4 and data[0] & 0x7f in (0x63, 0x6f)
+              and self._matches_parcels(binary, address + 4, _SPLIT_SUFFIX)):
+            instruction = _ObservedBranch(**vars(instruction))
+        return instruction
 
     def prepare_disassembly(self, binary: Binary, functions: Sequence[Function]) -> None:
         self._decode_image = None
@@ -441,7 +543,7 @@ class _RISCVISA(ISA):
         if instruction.length == 2:
             effect = self.extensions.decode(instruction.original_data)
             if effect is not None:
-                return not effect.fixed
+                return effect.name != "c.mop.N"
             resolved = self._resolve(instruction.original_data, instruction.address)
             return self.spec.mnemonic(resolved).lower() in _ORDINARY_COMPRESSED
         opcode = instruction.original_data[0] & 0x7F
@@ -477,7 +579,8 @@ class _RISCVISA(ISA):
             if any(i.context_dependent for items in lists for i in items):
                 return True
         return any(
-            item.length == 4 and item.original_data[0] & 0x7F == 0x2F
+            isinstance(item, (_SemihostingInstruction, _ObservedBranch))
+            or item.length == 4 and item.original_data[0] & 0x7F == 0x2F
             and item.original_data[3] >> 3 in (2, 3)
             for items in lists for item in items
         )
@@ -757,20 +860,50 @@ class _RISCVISA(ISA):
         except ValueError as exc:
             raise ValueError(f"instruction at {origin:#x} cannot reach {target:#x} from {address:#x}. {exc}") from exc
 
-    def _encode_fields(
-        self, data: bytes, length: int, instruction_type: InstructionType,
-        origin: int, address: int, target: int | None, context_dependent: bool,
+    def _checked_encoding(
+        self, instruction: Instruction, address: int, target: int | None,
     ) -> tuple[bytes, DecodedFlow]:
+        data, length, instruction_type = instruction.original_data, instruction.length, instruction.type
+        origin, context_dependent = instruction.address, instruction.context_dependent
         self._check_address(address)
+        if address + length - 1 > self.address_mask:
+            raise ValueError(f"RISC-V instruction crosses the address limit at {address:#x}")
+        # A wake-up interrupt records WFI's following PC in mepc. Check
+        # before the cached straight-line path, which sees only fallthrough.
+        if data == b"\x73\x00\x50\x10" and address != origin:
+            raise ValueError(f"cannot relocate WFI at {origin:#x}")
         effect = self.extensions.decode(data)
-        if context_dependent and (effect is None or not effect.fixed):
-            raise ValueError(f"cannot reinterpret a fixed RISC-V instruction at {origin:#x}")
+        if isinstance(instruction, _SemihostingInstruction):
+            if address != origin or self._semihosting_offset(data) is None:
+                raise ValueError(f"cannot split a RISC-V semihosting sequence at {origin:#x}")
+            context_dependent = instruction.intrinsic_context
+        if context_dependent != (effect is not None and effect.context_dependent):
+            # Zcmp/Zclsd overlap compressed FP transfers. Zicfiss redefines
+            # several MOPs. A move must not silently switch interpretations.
+            raise ValueError(f"cannot reinterpret a RISC-V instruction at {origin:#x}")
+        # XLEN and FLEN govern explicit and implicit register views.
+        # Even the same two bytes can denote C.FLW on RV32 or C.LD on RV64.
+        for state in (*instruction.depends_on, *instruction.modifies):
+            if state != self.extensions.states.get(state.name):
+                raise ValueError(f"cannot reinterpret {state.name} at {origin:#x}")
         if effect is not None:
             if target is not None or len(data) != length or effect.kind is not instruction_type:
                 raise ValueError(f"invalid re-encoding of {effect.name} at {origin:#x}")
+            # F, D and Zfh share encodings with their integer-register
+            # counterparts. Both the input and output register files matter.
+            if effect.name.startswith("f") and (
+                set(instruction.depends_on) != set(effect.reads) or set(instruction.modifies) != set(effect.writes)
+            ):
+                raise ValueError(f"cannot reinterpret {effect.name} operands at {origin:#x}")
             if effect.fixed and address != origin:
                 raise ValueError(f"cannot relocate context-dependent {effect.name} at {origin:#x}")
             return data, effect.flow(address, length, self.address_mask)
+        return self._base_encoding(data, length, instruction_type, origin, address, target)
+
+    def _encode_fields(
+        self, data: bytes, length: int, instruction_type: InstructionType,
+        origin: int, address: int, target: int | None,
+    ) -> tuple[bytes, DecodedFlow]:
         if (target is None and instruction_type in (InstructionType.ARITHMETIC, InstructionType.NOP)
                 and self._independent_encoding(data, length, instruction_type)):
             fallthrough = Address.absolute((address + length) & self.address_mask)
@@ -794,11 +927,15 @@ class _RISCVISA(ISA):
         if original.length != length:
             raise ValueError(f"invalid RISC-V instruction length at {origin:#x}. Recorded {length}, decoded {original.length}")
         word = int.from_bytes(data, "little")
-        immediate = relative_immediate(word, original.length, self.xlen)
+        immediate = relocation_immediate(word, original.length, self.xlen)
         if target is not None and (immediate is None or immediate is UPPER):
             raise ValueError(f"instruction {data.hex(' ')} at {origin:#x} has no direct branch or call target")
         if address != origin:
-            if original.constructor.template is None:
+            # The local fence constructors have no P-code. They order
+            # memory and translation accesses but never consume the PC.
+            if original.constructor.template is None and self.spec.mnemonic(original).lower() not in {
+                "fence.tso", "hfence.vvma", "hfence.gvma",
+            }:
                 raise ValueError(f"cannot relocate instruction {data.hex(' ')} from {origin:#x} to {address:#x}. It has opaque semantics")
             if immediate is JUMP or (original.length == 4 and word & 0x7F == 0x67):
                 rd = (word >> 7) & 31
@@ -823,11 +960,13 @@ class _RISCVISA(ISA):
         return data, flow
 
     def _encode(self, instruction: Instruction, address: int, target: int | None) -> Instruction:
-        data, flow = self._checked_encoding(
-            instruction.original_data, instruction.length, instruction.type,
-            instruction.address, address, target, instruction.context_dependent,
-        )
-        if type(instruction) is Instruction:
+        data, flow = self._checked_encoding(instruction, address, target)
+        if target is not None and isinstance(instruction, (_SemihostingInstruction, _ObservedBranch)):
+            if self._semihosting_offset(data) != self._semihosting_offset(instruction.original_data):
+                raise ValueError(f"retargeting the branch at {address:#x} changes a RISC-V semihosting marker")
+        if type(instruction) is Instruction or (
+            isinstance(instruction, _ObservedBranch) and address != instruction.address
+        ):
             return Instruction(
                 data, instruction.type, instruction.length, address,
                 outline_target=instruction.outline_target, modifies=instruction.modifies,
@@ -850,10 +989,7 @@ class _RISCVISA(ISA):
 
     def can_encode(self, instruction: Instruction, address: int) -> bool:
         try:
-            self._checked_encoding(
-                instruction.original_data, instruction.length, instruction.type,
-                instruction.address, address, None, instruction.context_dependent,
-            )
+            self._checked_encoding(instruction, address, None)
         except ValueError:
             return False
         return True

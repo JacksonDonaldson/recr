@@ -1,0 +1,350 @@
+# Power ISA v3.1C, assembly operand fields from the instruction pages cited
+# by the corresponding Appendix H entries in power31.txt. The first column
+# names the semantic rule. Fields are in assembly order. A trailing p means
+# an even pair. MFTB uses the SPR field, SLBMFE[V/E] exposes the optional L.
+# Rule  operand fields  Appendix H entries
+
+branch BO,BI,target_addr bc[l][a]
+branch target_addr b[l][a]
+branch BO,BI,BH bcctr[l] bclr[l] bctar[l]
+
+cr BT,BA,BB crand crnand cror crxor crandc creqv crnor crorc
+cr BF,BFA mcrf
+
+trap LEV sc scv
+trap TO,RA,RB tw td
+trap TO,RA,SI twi tdi
+trap RB,offset(RA) hashchk hashchkp
+
+load RT,D(RA) lbz lbzu lhz lha lhzu lhau lwz lwzu
+load RT,D(RA),R plbz plhz plha plwz plwa pld
+load RT,RA,RB lbzx lbzux lhzx lhzux lhaux lhax lwzux lwzx lwaux lwax ldux ldx lhbrx lwbrx ldbrx lbzcix ldcix
+load RT,RA,RB lhzcix lwzcix
+load RT,disp(RA) lwa ld ldu
+load RTp,D(RA),R plq
+load RTp,disp(RA) lq
+load FRT,D(RA) lfs lfsu lfd lfdu
+load FRT,D(RA),R plfs plfd
+load FRT,RA,RB lfsx lfsux lfdx lfdux lfiwax lfiwzx
+load FRTp,RA,RB lfdpx
+load FRTp,disp(RA) lfdp
+load VRT,RA,RB lvebx lvehx lvewx lvx lvxl
+load VRT,D(RA),R plxsd plxssp
+load VRT,disp(RA) lxsd lxssp
+load XT,RA,RB lxsdx lxsibzx lxsihzx lxsiwax lxsiwzx lxsspx lxvb16x lxvd2x lxvh8x lxvw4x lxvx lxvdsx lxvwsx
+load XT,RA,RB lxvrbx lxvrdx lxvrhx lxvrwx lxvl lxvll
+load XT,D(RA),R plxv
+load XT,disp(RA) lxv
+load XTp,D(RA),R plxvp
+load XTp,disp(RA) lxvp
+load XTp,RA,RB lxvpx
+
+store RS,D(RA) stb stbu sth sthu stw stwu
+store RS,D(RA),R pstb psth pstw pstd
+store RS,RA,RB stbux stbx sthux sthx stwux stwx stdx stdux sthbrx stwbrx stdbrx stbcix stdcix sthcix stwcix
+store RS,disp(RA) std stdu
+store RSp,D(RA),R pstq
+store RSp,disp(RA) stq
+store FRS,D(RA) stfs stfsu stfd stfdu
+store FRS,D(RA),R pstfs pstfd
+store FRS,RA,RB stfsux stfsx stfdx stfdux stfiwx
+store FRSp,RA,RB stfdpx
+store FRSp,disp(RA) stfdp
+store VRS,RA,RB stvebx stvehx stvewx stvx stvxl
+store VRS,D(RA),R pstxsd pstxssp
+store VRS,disp(RA) stxsd stxssp
+store XS,RA,RB stxsdx stxsibx stxsihx stxsiwx stxsspx stxvb16x stxvd2x stxvh8x stxvw4x stxvx stxvrbx stxvrdx
+store XS,RA,RB stxvrhx stxvrwx stxvl stxvll
+store XS,D(RA),R pstxv
+store XS,disp(RA) stxv
+store XSp,D(RA),R pstxvp
+store XSp,disp(RA) stxvp
+store XSp,RA,RB stxvpx
+
+multiple RS,D(RA) stmw
+multiple RT,D(RA) lmw
+
+string RT,RA,NB lswi
+string RT,RA,RB lswx
+string RS,RA,NB stswi
+string RS,RA,RB stswx
+
+integer RT,RA,SI addi addis mulli
+integer RT,RA,SI,R paddi
+integer RT,RA,RB add[.] addo[.] subf[.] subfo[.] mulhw[.] mulhwu[.] mullw[.] mullwo[.] divw[.] divwo[.]
+integer RT,RA,RB divwu[.] divwuo[.] divwe[.] divweo[.] divweu[.] divweuo[.] modsw moduw mulhd[.] mulhdu[.]
+integer RT,RA,RB mulld[.] mulldo[.] divd[.] divdo[.] divdu[.] divduo[.] divde[.] divdeo[.] divdeu[.]
+integer RT,RA,RB divdeuo[.] modsd modud addg6s
+integer RT,RA neg[.] nego[.]
+integer RT,L darn
+integer RT,RA,RB,RC maddhd maddhdu maddld
+
+addpcis RT,D addpcis
+
+carry RT,RA,SI addic addic. subfic
+carry RT,RA,RB addc[.] addco[.] subfc[.] subfco[.]
+carry RA,RS,RB sraw[.] srad[.]
+carry RA,RS,SH srawi[.] sradi[.]
+
+extend RT,RA,RB adde[.] addeo[.] subfe[.] subfeo[.]
+extend RT,RA addme[.] addmeo[.] addze[.] addzeo[.] subfme[.] subfmeo[.] subfze[.] subfzeo[.]
+extend RT,RA,RB,CY addex
+
+compare BF,L,RA,RB cmp cmpl
+compare BF,L,RA,SI cmpi
+compare BF,L,RA,UI cmpli
+
+byte-test BF,L,RA,RB cmprb
+byte-test BF,RA,RB cmpeqb
+
+select RT,RA,RB,BC isel
+
+logical RA,RS,UI andi. andis. ori oris xori xoris
+logical RA,RS,RB and[.] nand[.] or[.] xor[.] andc[.] eqv[.] nor[.] orc[.] cmpb cntlzdm cnttzdm bpermd cfuged
+logical RA,RS,RB pdepd pextd slw[.] srw[.] sld[.] srd[.]
+logical RA,RS cntlzw[.] cnttzw[.] extsb[.] extsh[.] popcntb popcntw prtyw extsw[.] popcntd prtyd cntlzd[.]
+logical RA,RS cnttzd[.] cbcdtd cdtbcd brd brh brw
+logical RA,RS,SH,MB,ME rlwinm[.] rlwimi[.]
+logical RA,RS,RB,MB,ME rlwnm[.]
+logical RA,RS,SH,MB rldicl[.] rldic[.] rldimi[.]
+logical RA,RS,SH,ME rldicr[.]
+logical RA,RS,RB,MB rldcl[.]
+logical RA,RS,RB,ME rldcr[.]
+logical RA,RS,SH extswsli[.]
+
+hash RB,offset(RA) hashst hashstp
+
+vsr-move RA,XS mfvsrd mfvsrld mfvsrwz
+vsr-move XT,RA mtvsrd mtvsrwa mtvsrwz mtvsrws
+vsr-move XT,RA,RB mtvsrdd
+
+spr SPR,RS mtspr
+spr RT,SPR mfspr mftb
+
+xer BF mcrxrx
+
+cr-move FXM,RS mtcrf mtocrf
+cr-move RT mfcr
+cr-move RT,FXM mfocrf
+cr-move RT,BFA setb
+cr-move RT,BI setbc setbcr setnbc setnbcr
+
+nop - pnop
+
+binary-fp FRT,FRA,FRB fcpsgn[.] fmrgew fmrgow fadd[.] fadds[.] fsub[.] fsubs[.] fdiv[.] fdivs[.]
+binary-fp FRT,FRB fabs[.] fmr[.] fnabs[.] fneg[.] fsqrt[.] fsqrts[.] fre[.] fres[.] frsqrte[.] frsqrtes[.]
+binary-fp FRT,FRB frsp[.] fctid[.] fctidz[.] fctidu[.] fctiduz[.] fctiw[.] fctiwz[.] fctiwu[.] fctiwuz[.]
+binary-fp FRT,FRB fcfid[.] fcfidu[.] fcfids[.] fcfidus[.] frin[.] friz[.] frim[.] frip[.]
+binary-fp FRT,FRA,FRC fmul[.] fmuls[.]
+binary-fp BF,FRA,FRB ftdiv fcmpo fcmpu
+binary-fp BF,FRB ftsqrt
+binary-fp FRT,FRA,FRC,FRB fmadd[.] fmadds[.] fmsub[.] fmsubs[.] fnmadd[.] fnmadds[.] fnmsub[.] fnmsubs[.]
+binary-fp FRT,FRA,FRC,FRB fsel[.]
+
+fpscr FRT mffs[.] mffsce mffsl
+fpscr FRT,DRM mffscdrni
+fpscr FRT,FRB mffscdrn mffscrn
+fpscr FRT,RM mffscrni
+fpscr BF,BFA mcrfs
+fpscr BF,U,W mtfsfi[.]
+fpscr BT mtfsb0[.] mtfsb1[.]
+fpscr FLM,FRB,L,W mtfsf[.]
+
+decimal-fp FRT,FRA,FRB dadd[.] dsub[.] dmul[.] ddiv[.] diex[.]
+decimal-fp FRTp,FRAp,FRBp daddq[.] dsubq[.] dmulq[.] ddivq[.]
+decimal-fp BF,FRA,FRB dcmpu dcmpo dtstex dtstsf
+decimal-fp BF,FRAp,FRBp dcmpuq dcmpoq dtstexq
+decimal-fp BF,FRA,DCM dtstdc
+decimal-fp BF,FRA,DGM dtstdg
+decimal-fp BF,FRAp,DCM dtstdcq
+decimal-fp BF,FRAp,DGM dtstdgq
+decimal-fp BF,FRA,FRBp dtstsfq
+decimal-fp BF,UIM,FRB dtstsfi
+decimal-fp BF,UIM,FRBp dtstsfiq
+decimal-fp TE,FRT,FRB,RMC dquai[.]
+decimal-fp TE,FRTp,FRBp,RMC dquaiq[.]
+decimal-fp FRT,FRA,FRB,RMC dqua[.] drrnd[.]
+decimal-fp FRTp,FRAp,FRBp,RMC dquaq[.]
+decimal-fp FRTp,FRA,FRBp,RMC drrndq[.]
+decimal-fp R,FRT,FRB,RMC drintx[.] drintn[.]
+decimal-fp R,FRTp,FRBp,RMC drintxq[.] drintnq[.]
+decimal-fp FRT,FRB dctdp[.] drsp[.] dcffix[.] dctfix[.] dxex[.]
+decimal-fp FRTp,FRB dctqpq[.] dcffixq[.]
+decimal-fp FRTp,FRBp drdpq[.]
+decimal-fp FRTp,VRB dcffixqq
+decimal-fp FRT,FRBp dctfixq[.] dxexq[.]
+decimal-fp VRT,FRBp dctfixqq
+decimal-fp S,FRT,FRB denbcd[.]
+decimal-fp S,FRTp,FRBp denbcdq[.]
+decimal-fp SP,FRT,FRB ddedpd[.]
+decimal-fp SP,FRTp,FRBp ddedpdq[.]
+decimal-fp FRTp,FRA,FRBp diexq[.]
+decimal-fp FRT,FRA,SH dscli[.] dscri[.]
+decimal-fp FRTp,FRAp,SH dscliq[.] dscriq[.]
+
+alignment VRT,RA,RB lvsl lvsr
+
+vector VRT,VRA,VRB vpkpx vpkuhum vpkuwum vpkudum vmrghb vmrglb vmrghh vmrglh vmrghw vmrglw vmrgew vmrgow vsl
+vector VRT,VRA,VRB vsr vslo vsro vslv vsrv vaddcuw vaddubm vadduhm vaddudm vadduwm vadduqm vaddcuq vsubcuw
+vector VRT,VRA,VRB vsububm vsubuhm vsubudm vsubuwm vsubuqm vsubcuq vmulesb vmulosb vmuleub vmuloub vmulesh
+vector VRT,VRA,VRB vmulosh vmuleuh vmulouh vmulesw vmulosw vmuleuw vmulouw vmuleud vmuloud vmulesd vmulosd
+vector VRT,VRA,VRB vmuluwm vmulhsw vmulhuw vmulhsd vmulhud vmulld vdivsw vdivuw vdivesw vdiveuw vdivsd vdivud
+vector VRT,VRA,VRB vdivesd vdiveud vdivsq vdivuq vdivesq vdiveuq vmodsw vmoduw vmodsd vmodud vmodsq vmoduq
+vector VRT,VRA,VRB vavgsb vavgub vavgsh vavguh vavgsw vavguw vabsdub vabsduh vabsduw vmaxsb vmaxub vmaxsh
+vector VRT,VRA,VRB vmaxuh vmaxsw vmaxuw vmaxsd vmaxud vminsb vminub vminsh vminuh vminsw vminuw vminsd vminud
+vector VRT,VRA,VRB vcmpequb[.] vcmpequh[.] vcmpequw[.] vcmpequd[.] vcmpequq[.] vcmpgtsb[.] vcmpgtub[.]
+vector VRT,VRA,VRB vcmpgtsh[.] vcmpgtuh[.] vcmpgtsw[.] vcmpgtuw[.] vcmpgtsd[.] vcmpgtud[.] vcmpgtsq[.]
+vector VRT,VRA,VRB vcmpgtuq[.] vcmpneb[.] vcmpnezb[.] vcmpneh[.] vcmpnezh[.] vcmpnew[.] vcmpnezw[.] vand vandc
+vector VRT,VRA,VRB veqv vnand vor vorc vnor vxor vrlb vrlh vrld vrlw vrlq vrldnm vrlwnm vrlqnm vrlwmi vrldmi
+vector VRT,VRA,VRB vrlqmi vslb vslh vsld vslw vslq vsrb vsrh vsrd vsrw vsrq vsrab vsrah vsrad vsraw vsraq
+vector VRT,VRA,VRB vcipher vcipherlast vncipher vncipherlast vpmsumb vpmsumh vpmsumd vpmsumw vclzdm vctzdm
+vector VRT,VRA,VRB vpdepd vpextd vcfuged vbpermd vbpermq vmul10ecuq vmul10euq bcdcpsgn. bcdus. bcdutrunc.
+vector VRT,VRB vupkhsb vupklsb vupkhsh vupklsh vupkhsw vupklsw vupkhpx vupklpx vnegd vnegw vextsb2w vextsh2w
+vector VRT,VRB vextsb2d vextsh2d vextsd2q vextsw2d vgbbd vclzb vclzh vclzw vclzd vctzb vctzh vctzw vctzd
+vector VRT,VRB vpopcntb vpopcnth vpopcntd vpopcntw vprtybd vprtybw vprtybq vexpandbm vexpandhm vexpanddm
+vector VRT,VRB vexpandwm vexpandqm vstribl[.] vstribr[.] vstrihl[.] vstrihr[.] bcdctn. bcdctsq.
+vector VRT,VRB,UIM vspltb vsplth vspltw vextractub vextractuh vextractd vextractuw vinsertb vinserth vinsertd
+vector VRT,VRB,UIM vinsertw
+vector VRT,SIM vspltisb vspltish vspltisw
+vector VRT,VRA,VRB,VRC vperm vpermr vsel vaddeuqm vaddecuq vsubeuqm vsubecuq vmladduhm vmsumubm vmsummbm
+vector VRT,VRA,VRB,VRC vmsumshm vmsumuhm vmsumudm vmsumcud vpermxor
+vector VRT,VRA,VRB,SH vsldbi vsrdbi
+vector VRT,VRA,VRB,SHB vsldoi
+vector RT,RA,VRB vextublx vextubrx vextuhlx vextuhrx vextuwlx vextuwrx
+vector VRT,VRA,VRB,RC vextdubvlx vextdubvrx vextduhvlx vextduhvrx vextduwvlx vextduwvrx vextddvlx vextddvrx
+vector VRT,RA,RB vinsblx vinsbrx vinshlx vinshrx vinswlx vinswrx vinsdlx vinsdrx
+vector VRT,RB,UIM vinsd vinsw
+vector VRT,RA,VRB vinsbvlx vinsbvrx vinshvlx vinshvrx vinswvlx vinswvrx
+vector BF,VRA,VRB vcmpsq vcmpuq
+vector VRT,VRA vsbox vmul10cuq vmul10uq
+vector VRT,VRA,ST,SIX vshasigmad vshasigmaw
+vector RT,VRB,N vgnb
+vector RT,VRB vclzlsbb vctzlsbb vextractbm vextracthm vextractdm vextractwm vextractqm
+vector VRT,RB mtvsrbm mtvsrhm mtvsrdm mtvsrwm mtvsrqm
+vector VRT,bm mtvsrbmi
+vector RT,VRB,MP vcntmbb vcntmbh vcntmbd vcntmbw
+vector VRT,VRA,RB vclrlb vclrrb
+vector VRT,VRA,VRB,PS bcdadd. bcdsub. bcds. bcdsr. bcdtrunc.
+vector VRT,VRB,PS bcdcfn. bcdcfz. bcdctz. bcdcfsq. bcdsetsgn.
+
+saturate VRT,VRA,VRB vpkshss vpkshus vpkswss vpkswus vpksdss vpksdus vpkuhus vpkuwus vpkudus vaddsbs vaddshs
+saturate VRT,VRA,VRB vaddsws vaddubs vadduhs vadduws vsubsbs vsubshs vsubsws vsububs vsubuhs vsubuws vsumsws
+saturate VRT,VRA,VRB vsum2sws vsum4sbs vsum4shs vsum4ubs
+saturate VRT,VRA,VRB,VRC vmhaddshs vmhraddshs vmsumshs vmsumuhs
+saturate VRT,VRB,UIM vctsxs vctuxs
+
+vector-fp VRT,VRA,VRB vaddfp vsubfp vmaxfp vminfp vcmpbfp[.] vcmpeqfp[.] vcmpgefp[.] vcmpgtfp[.]
+vector-fp VRT,VRA,VRC,VRB vmaddfp vnmsubfp
+vector-fp VRT,VRB,UIM vcfsx vcfux
+vector-fp VRT,VRB vrfim vrfin vrfip vrfiz vexptefp vlogefp vrefp vrsqrtefp
+
+vscr VRB mtvscr
+vscr VRT mfvscr
+
+vsx VRT,VRB xsabsqp xsnabsqp xsnegqp xsxexpqp xsxsigqp
+vsx XT,XB xsabsdp xsnabsdp xsnegdp xvabsdp xvabssp xvnabsdp xvnabssp xvnegdp xvnegsp xvxexpdp xvxexpsp
+vsx XT,XB xvxsigdp xvxsigsp xxbrd xxbrh xxbrq xxbrw
+vsx VRT,VRA,VRB xscpsgnqp xsiexpqp
+vsx XT,XA,XB xscpsgndp xvcpsgndp xvcpsgnsp xviexpdp xviexpsp xxland xxlandc xxleqv xxlnand xxlnor xxlor xxlorc
+vsx XT,XA,XB xxlxor xxmrghw xxmrglw xxperm xxpermr
+vsx XT,RA,RB xsiexpdp
+vsx RT,XB xsxexpdp xsxsigdp
+vsx XT,XA,XB,XC xxsel xxblendvb xxblendvd xxblendvh xxblendvw
+vsx XT,XA,XB,XC,IMM xxeval
+vsx XT,XB,UIM xxextractuw xxinsertw xxspltw
+vsx XT,IMM8 xxspltib
+vsx XT,IX,IMM32 xxsplti32dx
+vsx XT,IMM32 xxspltidp xxspltiw
+vsx XT,XA,XB,DM xxpermdi
+vsx XT,XA,XB,XC,UIM xxpermx
+vsx XT,XA,XB,SHW xxsldwi
+vsx XT,VRB,IMM xxgenpcvbm xxgenpcvdm xxgenpcvhm xxgenpcvwm
+vsx XT,UIM lxvkq
+vsx BF,XB xvtlsbb
+
+vsx-fp XT,XA,XB xsadddp xsaddsp xsdivdp xsdivsp xsmuldp xsmulsp xssubdp xssubsp xsmaddadp xsmaddmdp xsmaddasp
+vsx-fp XT,XA,XB xsmaddmsp xsmsubadp xsmsubmdp xsmsubasp xsmsubmsp xsnmaddadp xsnmaddmdp xsnmaddasp xsnmaddmsp
+vsx-fp XT,XA,XB xsnmsubadp xsnmsubmdp xsnmsubasp xsnmsubmsp xvadddp xvaddsp xvdivdp xvdivsp xvmuldp xvmulsp
+vsx-fp XT,XA,XB xvsubdp xvsubsp xvmaddadp xvmaddmdp xvmaddasp xvmaddmsp xvmsubadp xvmsubmdp xvmsubasp
+vsx-fp XT,XA,XB xvmsubmsp xvnmaddadp xvnmaddmdp xvnmaddasp xvnmaddmsp xvnmsubadp xvnmsubmdp xvnmsubasp
+vsx-fp XT,XA,XB xvnmsubmsp xscmpeqdp xscmpgedp xscmpgtdp xsmaxcdp xsmaxdp xsmaxjdp xsmincdp xsmindp xsminjdp
+vsx-fp XT,XA,XB xvcmpeqdp[.] xvcmpeqsp[.] xvcmpgedp[.] xvcmpgesp[.] xvcmpgtdp[.] xvcmpgtsp[.] xvmaxdp xvmaxsp
+vsx-fp XT,XA,XB xvmindp xvminsp
+vsx-fp VRT,VRA,VRB xsaddqp[o] xsdivqp[o] xsmulqp[o] xssubqp[o] xsmaddqp[o] xsmsubqp[o] xsnmaddqp[o]
+vsx-fp VRT,VRA,VRB xsnmsubqp[o] xscmpeqqp xscmpgeqp xscmpgtqp xsmaxcqp xsmincqp
+vsx-fp XT,XB xssqrtdp xssqrtsp xsredp xsresp xsrsqrtedp xsrsqrtesp xvsqrtdp xvsqrtsp xvredp xvresp xvrsqrtedp
+vsx-fp XT,XB xvrsqrtesp xsrsp xscvdphp xscvdpsp xscvdpspn xvcvspbf16 xvcvdpsp xvcvsphp xscvhpdp xscvspdp
+vsx-fp XT,XB xscvspdpn xvcvhpsp xvcvbf16spn xvcvspdp xsrdpi xsrdpic xsrdpim xsrdpip xsrdpiz xvrdpi xvrdpic
+vsx-fp XT,XB xvrdpim xvrdpip xvrdpiz xvrspi xvrspic xvrspim xvrspip xvrspiz xscvdpsxds xscvdpsxws xscvdpuxds
+vsx-fp XT,XB xscvdpuxws xvcvdpsxds xvcvdpsxws xvcvdpuxds xvcvdpuxws xvcvspsxds xvcvspsxws xvcvspuxds
+vsx-fp XT,XB xvcvspuxws xscvsxddp xscvuxddp xscvsxdsp xscvuxdsp xvcvsxddp xvcvuxddp xvcvsxwdp xvcvuxwdp
+vsx-fp XT,XB xvcvsxdsp xvcvuxdsp xvcvsxwsp xvcvuxwsp
+vsx-fp VRT,VRB xssqrtqp[o] xscvqpdp[o] xscvdpqp xscvqpsdz xscvqpsqz xscvqpswz xscvqpudz xscvqpuqz xscvqpuwz
+vsx-fp VRT,VRB xscvsdqp xscvudqp xscvsqqp xscvuqqp
+vsx-fp BF,XA,XB xstdivdp xvtdivdp xvtdivsp xscmpodp xscmpudp xscmpexpdp
+vsx-fp BF,XB xstsqrtdp xvtsqrtdp xvtsqrtsp
+vsx-fp BF,VRA,VRB xscmpoqp xscmpuqp xscmpexpqp
+vsx-fp R,VRT,VRB,RMC xsrqpxp xsrqpi[x]
+vsx-fp BF,XB,DCMX xststdcdp xststdcsp
+vsx-fp BF,VRB,DCMX xststdcqp
+vsx-fp XT,XB,DCMX xvtstdcdp xvtstdcsp
+
+acc AS xxmfacc
+acc AT xxmtacc xxsetaccz
+
+mma AT,XA,XB xvi16ger2 xvi16ger2pp xvi4ger8 xvi4ger8pp xvi8ger4 xvi8ger4pp
+mma AT,XA,XB,XMSK,YMSK,PMSK pmxvi16ger2 pmxvi16ger2pp pmxvi4ger8 pmxvi4ger8pp pmxvi8ger4 pmxvi8ger4pp
+
+mma-sat AT,XA,XB xvi16ger2s xvi16ger2spp xvi8ger4spp
+mma-sat AT,XA,XB,XMSK,YMSK,PMSK pmxvi16ger2s pmxvi16ger2spp pmxvi8ger4spp
+
+mma-fp AT,XA,XB xvbf16ger2 xvbf16ger2nn xvbf16ger2np xvbf16ger2pn xvbf16ger2pp xvf16ger2 xvf16ger2nn
+mma-fp AT,XA,XB xvf16ger2np xvf16ger2pn xvf16ger2pp xvf32ger xvf32gernn xvf32gernp xvf32gerpn xvf32gerpp
+mma-fp AT,XA,XB,XMSK,YMSK,PMSK pmxvbf16ger2 pmxvbf16ger2pn pmxvbf16ger2pp pmxvbf16ger2nn pmxvbf16ger2np
+mma-fp AT,XA,XB,XMSK,YMSK,PMSK pmxvf16ger2 pmxvf16ger2pn pmxvf16ger2pp pmxvf16ger2nn pmxvf16ger2np
+mma-fp AT,XA,XB,XMSK,YMSK pmxvf32ger pmxvf32gerpn pmxvf32gerpp pmxvf32gernn pmxvf32gernp
+mma-fp AT,XAp,XB xvf64ger xvf64gernn xvf64gernp xvf64gerpn xvf64gerpp
+mma-fp AT,XAp,XB,XMSK,YMSK pmxvf64ger pmxvf64gerpn pmxvf64gerpp pmxvf64gernn pmxvf64gernp
+
+cache CT,RA,RB icbt
+cache RA,RB icbi dcbz dcbst
+cache RA,RB,TH dcbt dcbtst
+cache RA,RB,L dcbf
+
+copy RA,RB copy
+copy - cpabort
+copy RA,RB,L paste.
+
+atomic RT,RA,FC ldat lwat
+atomic RS,RA,FC stdat stwat
+
+sync - isync eieio slbsync tlbsync msgsync
+sync L,SC sync
+
+reservation RT,RA,RB,EH lbarx lharx lwarx ldarx
+reservation RS,RA,RB stbcx. sthcx. stwcx. stdcx.
+reservation RTp,RA,RB,EH lqarx
+reservation RSp,RA,RB stqcx.
+
+sleep WC,PL wait
+sleep - stop
+
+return S rfebb
+return - rfscv hrfid rfid urfid
+
+history - clrbhrb
+history RT,BHRBE mfbhrbe
+
+msr RS,L mtmsr mtmsrd
+msr RT mfmsr
+
+slb RB slbie
+slb RS,RB slbieg slbmte
+slb IH slbia
+slb RS,L slbiag
+slb RT,RB,L slbmfee slbmfev
+slb RT,RB slbfee.
+
+tlb RB,RS,RIC,PRS,R tlbie tlbiel
+
+message RB msgclru msgsndu msgclr msgsnd msgclrp msgsndp

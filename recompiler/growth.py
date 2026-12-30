@@ -100,6 +100,8 @@ class Growth:
 
     def allocate(
         self, size: int, align: int, flags: int, *, bounds: tuple[int, int] | None = None, residue: int = 0,
+        allowed_starts: tuple[int, ...] | None = None,
+        excluded_starts: frozenset[int] = frozenset(),
     ) -> PermissionRange:
         layout = self._layout
         end, alignment, limit = layout.end, layout.page, layout.limit
@@ -115,7 +117,7 @@ class Growth:
             if isinstance(self.image, PE) and len(name) > 8:
                 raise ValueError(f"new PE section name {name} exceeds eight bytes")
             end = _align(end, alignment)
-            if self.compact:
+            if self.compact and allowed_starts is None:
                 cursor = layout.file_end
                 for previous in self.sections.values():
                     cursor = previous.file_offset(cursor, alignment) + previous.size
@@ -125,15 +127,33 @@ class Growth:
                 address = _compact_address(end, cursor, modulus, align, residue)
                 if address + size <= limit and (bounds is None or bounds[0] <= address <= bounds[1]):
                     end = address
-            self.sections[flags] = Addition(name, end, end, flags)
-        section = self.sections[flags]
+            section = Addition(name, end, end, flags)
+        else:
+            section = self.sections[flags]
         assert section.end == end
         start = _align(end - residue, align) + residue
+        if allowed_starts is not None:
+            # The first encodable offset may be inside the next page.
+            for at in allowed_starts:
+                if at in excluded_starts:
+                    continue
+                if at >= start and (at - residue) % align == 0 and (bounds is None or bounds[0] <= at <= bounds[1]):
+                    start = at
+                    break
+            else:
+                raise ValueError(f"no encodable placement for new section {section.name} at or above {start:#x}")
+        else:
+            while start in excluded_starts:
+                start += align
         if bounds is not None and not bounds[0] <= start <= bounds[1]:
             raise ValueError(f"new section {section.name} at {start:#x} is outside jump range "
                              f"[{bounds[0]:#x}, {bounds[1]:#x}]")
         if start + size > limit:
             raise ValueError(f"new section {section.name} exceeds the image address space")
+        if flags not in self.sections:
+            if allowed_starts is not None:
+                section.start = start
+            self.sections[flags] = section
         section.alignment = max(section.alignment, align)
         section.used += size
         section.end = start + size

@@ -22,8 +22,11 @@ from ir import (
     InstructionType,
     Reference,
 )
-from isa import ISA, ArmISA, MIPS32ISA, PPC32ISA, RISCV32ISA, RISCV64ISA, X86_32ISA, X86_64ISA, create_isa
+from isa import (
+    ISA, AArch64ISA, ArmISA, MIPS32ISA, PPC32ISA, RISCV32ISA, RISCV64ISA, X86_32ISA, X86_64ISA, create_isa,
+)
 from isa.riscv.call_targets import adjacent_jump_target, indirect_targets
+from isa.x86_64.isa import AmbiguousNearTransfer
 
 
 _BLOCK_ENDING_TYPES = frozenset(
@@ -326,6 +329,10 @@ class Uplifter:
                 continue
             try:
                 flow = self.isa.decode_flows(self.binary, pc)
+            except AmbiguousNearTransfer:
+                # A reachable, omitted caller can enter code we would
+                # otherwise reclaim. Its instruction boundary is known.
+                raise
             except ValueError:
                 continue
             if not in_code(pc, flow.length):
@@ -379,7 +386,17 @@ class Uplifter:
             if key.kind is AddressKind.ABSOLUTE
         }
         entry_targets = frozenset(entries)
+        if isinstance(self.isa, (RISCV32ISA, RISCV64ISA)):
+            # A debugger reads adjacent instruction bytes, even when its
+            # EBREAK belongs to a function absent from the export.
+            for function in self.function_map.values():
+                start = function.start_address
+                for source, target in self.isa.semihosting_references(self.binary, start, start + function.length):
+                    self.accessed_code.add(target)
+                    ref = Reference(Address.absolute(source), Address.absolute(target))
+                    _append_unique(function.incoming_references, ref)
         interior_owners = {}
+        literal_halves: dict[int, Function] = {}
         if include_interior or include_interior_pointers or self.isa.track_interior_references:
             for function in self.function_map.values():
                 for block in function.basic_blocks:
@@ -391,6 +408,10 @@ class Uplifter:
                         # A Thumb alternate entry can start in the second half of a wide instruction.
                         elif arm_decoder is not None and instruction.length == 4:
                             starts = (instruction.address, instruction.address + 2)
+                        elif isinstance(self.isa, ArmISA) and instruction.length == 4:
+                            # A literal can read the high halfword even when
+                            # the export allows no instruction to start there.
+                            literal_halves[instruction.address + 2] = function
                         for address in starts:
                             if address not in entries:
                                 entries[address] = Address.absolute(address), function.incoming_references
@@ -400,13 +421,20 @@ class Uplifter:
         # Searching the raw image for those small offsets finds unrelated data.
         pointer_targets = targets if include_interior_pointers or self.isa.track_interior_references else entry_targets
         address_references = self.isa.iter_address_references
-        if isinstance(self.isa, PPC32ISA):
-            # A load can observe even an entry word preserved as a branch target.
-            address_references = partial(self.isa.iter_address_references, accessed=self.accessed_code)
+        memory_references: set[tuple[int, int]] = set()
+        if isinstance(self.isa, (AArch64ISA, ArmISA, PPC32ISA)):
+            # A local load observes an instruction even when a second
+            # instruction in the function merely computes its address.
+            address_references = partial(self.isa.iter_address_references, memory_references=memory_references)
         if isinstance(self.isa, ArmISA) and self.isa.thumb:
             functions = tuple(f for f in self.function_map.values() if not f.arm_state or f.arm_state == self.isa.name)
-            inputs = self.isa.movt_inputs(self.binary, functions, thumb_entries, arm_decoder=arm_decoder)
-            address_references = partial(self.isa.iter_address_references, movt_inputs=inputs)
+            possible_entries = entry_targets.union(thumb_entries)
+            if isinstance(self.binary, RawBinary):
+                possible_entries = possible_entries.union(pc & ~1 for pc in self.binary.entry_points)
+            inputs, excluded = self.isa.thumb_reference_context(
+                self.binary, functions, possible_entries, arm_decoder=arm_decoder,
+            )
+            address_references = partial(address_references, movt_inputs=inputs, excluded_literals=excluded)
         # Some targets scan only function entries for removal. Tail sharing
         # must also respect alternate entries and code read as data, including
         # offsets within an instruction. Keep these extra hits out of the
@@ -423,13 +451,14 @@ class Uplifter:
                     for pc in range(first.address, last.address + last.length):
                         endings[pc] = block
         scan_targets = targets.union(endings) if endings else targets
+        address_targets = scan_targets.union(literal_halves) if literal_halves else scan_targets
         scan_pointers = scan_targets if pointer_targets is targets else pointer_targets.union(endings)
         raw_rip = isinstance(self.isa, X86_64ISA) and isinstance(self.binary, RawBinary)
         seen: dict[int, set[Reference]] = {}
         for start, end in sorted(reference_ranges(self.binary)):
             scans = [
                 (self.isa.iter_pointer_references, pointer_targets, scan_pointers, False),
-                (address_references, targets, scan_targets, False),
+                (address_references, targets, address_targets, False),
                 (self.isa.iter_control_flow_references, targets, scan_targets, True),
             ]
             if raw_rip and endings:
@@ -444,10 +473,17 @@ class Uplifter:
                         # even the first byte can be loaded as data.
                         if not control or (not local and target != owner.start_address):
                             block.tail_referenced = True
+                    access = scan is address_references and (address, target) in memory_references
+                    if access:
+                        self.accessed_code.add(target)
                     if target not in regular:
+                        if access and target in literal_halves:
+                            ref = Reference(Address.absolute(address), Address.absolute(target))
+                            _append_unique(literal_halves[target].incoming_references, ref)
                         continue
                     owner = interior_owners.get(target)
-                    if owner is not None and owner.start_address <= address < owner.start_address + owner.length:
+                    if (not access and owner is not None
+                            and owner.start_address <= address < owner.start_address + owner.length):
                         continue
                     destination, references = entries[target]
                     known = seen.get(target)

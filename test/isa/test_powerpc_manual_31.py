@@ -9,11 +9,12 @@ import subprocess
 from elftools.elf.elffile import ELFFile
 import pytest
 
-from ir import Address, Instruction, InstructionType as Kind
+from ir import Address, Instruction, InstructionType as Kind, StateSpace, StateSpaceKind
 from isa import create_isa
-from isa.isa import DecodedFlow, ISA
+from isa.isa import ISA
 from isa.powerpc.opcodes import OPCODES, lookup
-from test.isa.manual_cases import BASE, Image, check_names, lines
+from test.isa.manual_cases import BASE, Image, check_encoding, check_names, check_placements, lines
+from test.isa.powerpc_manual import FORMS, expectation
 
 
 INDEX = [line.split(maxsplit=4) for line in lines("power31.txt")]
@@ -24,6 +25,10 @@ def test_appendix_h() -> None:
     assert Counter(entries.values()) == {"I": 1120, "II": 27, "III": 37}
     names = {asm.split()[0] for *_, asm in INDEX}
     assert len(names) == len(INDEX) == 1406
+    check_names(names, set(FORMS))
+    for ref, entry, width, raw, asm in INDEX:
+        assert FORMS[asm.split()[0]].entry == entry, (ref, asm)
+        assert width in ("both", "64"), (ref, asm)
     for entry in entries:
         base = entry.split("[")[0]
         if entry.endswith("[l][a]"):
@@ -38,36 +43,6 @@ def test_appendix_h() -> None:
             if (left.value > 0xffffffff) != (right.value > 0xffffffff):
                 continue
             assert (left.value ^ right.value) & left.mask & right.mask, (left.name, right.name)
-
-
-def _states(bits: int) -> dict[str, tuple[bool, str, str]]:
-    groups = {}
-    for line in lines("power31.states"):
-        states, cases = line.split(" | ")
-        width, placement, reads, writes = states.split()
-        if width in ("both", str(bits)):
-            for case in cases.split():
-                assert case not in groups, case
-                groups[case] = placement == "fixed", reads, writes
-    return groups
-
-
-def _expected_flow(name: str, length: int) -> DecodedFlow:
-    following = Address.absolute(BASE + length)
-    if name in ("b", "ba", "bl", "bla", "bc", "bca", "bcl", "bcla"):
-        target = Address.absolute(64 if name.endswith("a") else BASE + 64)
-        kind = Kind.CALL if "l" in name else Kind.BRANCH
-        targets = (target,) if name in ("b", "ba") else (target, following)
-    elif name in ("bcctr", "bclr", "bctar"):
-        kind, targets = Kind.BRANCH, (Address.unknown_local(), following)
-    elif name in ("bcctrl", "bclrl", "bctarl", "sc", "scv", "tw", "twi", "td", "tdi", "hashchk", "hashchkp"):
-        kind, targets = Kind.CALL_INDIRECT, (Address.unknown_nonlocal(), following)
-    elif name in ("rfebb", "rfid", "hrfid", "urfid", "rfscv"):
-        kind, targets = Kind.RET, ()
-    else:
-        kind = {"pnop": Kind.NOP, "addpcis": Kind.PC_RELATIVE}.get(name, Kind.ARITHMETIC)
-        targets = (following,)
-    return DecodedFlow(BASE, length, kind, targets)
 
 
 def _assemble(tmp_path: Path, target: str, rows: list[list[str]]) -> bytes:
@@ -100,59 +75,53 @@ def _words(isa: ISA, *words: int) -> bytes:
     return b"".join(w.to_bytes(4, isa.byteorder) for w in words)
 
 
+def _check_state(states: list[StateSpace], names: str, wide: bool, label: str) -> None:
+    # ir.md and Book I §§2.3, 3.2, 4.2, 6.3, 7.2. FPR and vector
+    # names both refer to a complete 128-bit VSX register in the IR.
+    expected = [] if names == "-" else names.split(",")
+    assert [state.name for state in states] == expected, label
+    for name, state in zip(expected, states, strict=True):
+        if name == "memory":
+            assert state == StateSpace(StateSpaceKind.MEMORY, name, 0), label
+        elif name == "cr":
+            assert state == StateSpace(StateSpaceKind.FLAG, name, 4), label
+        else:
+            assert state.kind == StateSpaceKind.REGISTER, label
+            if name in ("fpscr", "vscr", "vrsave"):
+                assert state.size == 4, label
+            elif name.startswith(("f", "vs")):
+                assert state.size == 16, label
+            elif name in ("lr", "pc", "ctr", "xer") or name.removeprefix("r").isdecimal():
+                assert state.size == (8 if wide else 4), label
+
+
 @pytest.mark.parametrize("target", ["ppc32", "elfv1", "ppc64", "ppc64le"])
 def test_all_instructions(tmp_path: Path, target: str) -> None:
     isa = create_isa("ppc64" if target == "elfv1" else target)
-    rows = [r for r in INDEX if isa.bits == 64 or r[2] == "both"]
-    assert len(rows) == (1406 if isa.bits == 64 else 1273)
-    assert len({r[1] for r in rows}) == (1184 if isa.bits == 64 else 1085)
-    states = _states(isa.bits)
-    check_names({r[-1].split()[0] for r in rows}, set(states))
-    assert sum(not fixed for fixed, _, _ in states.values()) == (1353 if isa.bits == 64 else 1235)
+    wide = target != "ppc32"
+    rows = [r for r in INDEX if wide or r[2] == "both"]
+    assert len(rows) == (1406 if wide else 1289)
+    assert len({r[1] for r in rows}) == (1184 if wide else 1093)
+    cases = [expectation(asm, raw, target) for _, _, _, raw, asm in rows]
+    check_placements(cases, (1350, 3, 53) if wide else (1248, 3, 38))
     code = _assemble(tmp_path, target, rows)
     assert len(code) == 8 * len(rows)
-    for index, (ref, entry, _, raw, asm) in enumerate(rows):
-        data = _words(isa, *(int(raw[j:j + 8], 16) for j in range(0, len(raw), 8)))
-        assert code[index * 8:index * 8 + len(data)] == data, (ref, asm)
-    for index, (ref, entry, _, raw, asm) in enumerate(rows):
-        name = asm.split()[0]
-        assert lookup(int(raw, 16), isa.bits == 64).name == entry.split("[")[0], asm
-        data = code[index * 8:index * 8 + len(raw) // 2]
-        image = Image(data, BASE)
-        try:
-            item = isa.disassemble(image, BASE)
-        except ValueError as error:
-            pytest.fail(f"{target} rejected {ref} {asm} ({raw}): {error}")
-        fixed, reads, writes = states[name]
-        assert (",".join(r.name for r in item.depends_on) or "-") == reads, asm
-        assert (",".join(r.name for r in item.modifies) or "-") == writes, asm
-        assert item.context_dependent == fixed, asm
-        destination = BASE + (65536 if name == "addpcis" else 8)
-        assert isa.can_encode(item, destination) == (not fixed), asm
-        if fixed:
+    for index, (row, case) in enumerate(zip(rows, cases, strict=True)):
+        ref, entry, _, raw, asm = row
+        assert lookup(int(raw, 16), wide).name == entry.split("[")[0], asm
+        data = code[index * 8:index * 8 + len(case.data)]
+        check_encoding(isa, f"{ref} {asm}", data, case)
+        item = isa.disassemble(Image(data, BASE), BASE)
+        _check_state(item.depends_on, case.reads, wide, asm)
+        _check_state(item.modifies, case.writes, wide, asm)
+        assert item.context_dependent == (case.relocation == "fixed"), asm
+        if case.relocation == "fixed":
             assert not isa.is_outlinable(item), asm
-            with pytest.raises(ValueError):
-                isa.required_length(item, destination)
-            with pytest.raises(ValueError):
-                isa.relocate_instruction(item, destination)
         else:
-            assert isa.required_length(item, destination) == len(data)
+            destination = BASE + case.move
+            assert isa.can_encode(item, destination), asm
             moved = isa.relocate_instruction(item, destination)
-            assert moved == isa.disassemble(Image(moved.original_data, destination), destination), asm
-            if name in ("b", "bc"):
-                assert moved.flows_to[0] == item.flows_to[0]
-            elif name != "addpcis":
-                assert moved.original_data == data, asm
             assert isa.can_encode(moved, BASE) and isa.relocate_instruction(moved, BASE) == item, asm
-        assert item.original_data == data and item.length == len(data), (ref, asm)
-        flow = isa.decode_flows(image, BASE)
-        assert flow == _expected_flow(name, len(data)), asm
-        assert flow == DecodedFlow(BASE, len(data), item.type, tuple(item.flows_to)), asm
-        assert isa.can_encode(item, BASE) and isa.required_length(item, BASE) == len(data)
-        assert isa.relocate_instruction(item, BASE) == item
-        for cut in range(len(data)):
-            with pytest.raises(ValueError):
-                isa.disassemble(Image(data[:cut], BASE), BASE)
     image = Image(code, BASE)
     end = BASE + len(code)
     assert list(isa.decode_range(image, BASE, end)) == list(ISA.decode_range(isa, image, BASE, end))
@@ -233,11 +202,12 @@ def test_register_aliases_and_transfers(target: str) -> None:
     # mtTAR r4 followed by bctar and bctarl with BO=20 (ignore CR/CTR).
     move = decode(0x7C8FCBA6)
     branch, call = decode(0x4E800460), decode(0x4E800461)
-    assert move.modifies == branch.depends_on == [isa.state.spr(815)]
+    tar = StateSpace(StateSpaceKind.REGISTER, "tar", 8)
+    assert move.modifies == branch.depends_on == [tar]
     assert branch.flows_to == [Address.unknown_local()]
     assert isa.fallthrough_target(branch) is None
     assert call.flows_to == [Address.unknown_nonlocal(), Address.absolute(BASE + 4)]
-    assert isa.state.lr in call.modifies and isa.state.spr(815) in call.depends_on
+    assert StateSpace(StateSpaceKind.REGISTER, "lr", 8) in call.modifies and tar in call.depends_on
     assert not isa.call_may_be_skipped(call) and isa.call_may_be_skipped(decode(0x4C860461))
 
     image = Image(_words(isa, 0x4E800461, 0x7C8802A6), BASE)  # bctarl / mflr r4
@@ -247,8 +217,9 @@ def test_register_aliases_and_transfers(target: str) -> None:
     add = decode(0xF0864107)
     assert {r.name for r in add.depends_on} == {"vs38", "vs40", "fpscr"}
     assert {r.name for r in add.modifies} == {"vs36", "fpscr"}
-    assert decode(0x18A60000).modifies == list(isa.state.vector[36:38])
-    assert decode(0x04000000, 0xCC86000C).modifies == [isa.state.vector[36]]
+    pair = [StateSpace(StateSpaceKind.REGISTER, f"vs{i}", 16) for i in (36, 37)]
+    assert decode(0x18A60000).modifies == pair
+    assert decode(0x04000000, 0xCC86000C).modifies == pair[:1]
     matrix = decode(0x079000FC, 0xED8641D6)
     assert {r.name for r in matrix.depends_on} == {
         "fpscr", "vs12", "vs13", "vs14", "vs15", "vs38", "vs39", "vs40",
@@ -289,7 +260,7 @@ def test_displacement_load_references(target: str) -> None:
     load = isa.disassemble(image, BASE)
     assert load.type is Kind.PC_RELATIVE and load.length == 8
     assert {r.name for r in load.depends_on} == {"pc", "memory"}
-    assert load.modifies == [isa.state.gpr[4]]
+    assert load.modifies == [StateSpace(StateSpaceKind.REGISTER, "r4", 8)]
 
 
 @pytest.mark.parametrize("target", ["ppc32", "ppc64", "ppc64le"])
@@ -348,7 +319,7 @@ def test_pc_relative_prefixes(tmp_path: Path, name: str) -> None:
     isa = create_isa(name)
     rows = [r for r in INDEX if len(r[3]) == 16 and (r[1] == "paddi" or r[1].startswith(("pl", "pst")))]
     assert len(rows) == 25
-    rows = [r for r in rows if isa.bits == 64 or r[2] == "both"]
+    rows = [r for r in rows if name != "ppc32" or r[2] == "both"]
     # GNU as supplies both encodings independently, including sign changes,
     # carries between the words and the two extreme signed D34 offsets.
     high = 1 << 33
@@ -363,8 +334,13 @@ def test_pc_relative_prefixes(tmp_path: Path, name: str) -> None:
         for index, row in enumerate(rows):
             source, destination = BASE, BASE + before - after
             raw, expected = data[index * 16:index * 16 + 8], data[index * 16 + 8:index * 16 + 16]
+            asm = cases[2 * index][-1]
+            case = expectation(asm, row[3], name, move=before - after)
+            assert case.relocation == expected.hex(), row
+            check_encoding(isa, asm, raw, case)
             item = isa.disassemble(Image(raw, source), source)
-            assert item.type is Kind.PC_RELATIVE and isa.state.pc in item.depends_on, row
+            pc = StateSpace(StateSpaceKind.REGISTER, "pc", 4 if name == "ppc32" else 8)
+            assert item.type is Kind.PC_RELATIVE and pc in item.depends_on, row
             assert isa.can_encode(item, destination) and isa.required_length(item, destination) == 8
             moved = isa.relocate_instruction(item, destination)
             assert moved.original_data == expected, row
@@ -374,10 +350,13 @@ def test_pc_relative_prefixes(tmp_path: Path, name: str) -> None:
             hits = isa.iter_address_references(Image(expected, destination), destination, destination + 8, {target})
             assert (destination, target) in list(hits)
             if isa.bits == 64 and after in (-high, high - 1):
-                outside = destination + (8 if after < 0 else -8)
-                assert not isa.can_encode(item, outside), row
-                with pytest.raises(ValueError, match="out of range"):
-                    isa.relocate_instruction(item, outside)
+                for step in (4, 8):
+                    outside = destination + (step if after < 0 else -step)
+                    assert not isa.can_encode(item, outside), row
+                    with pytest.raises(ValueError, match="out of range"):
+                        isa.required_length(item, outside)
+                    with pytest.raises(ValueError, match="out of range"):
+                        isa.relocate_instruction(item, outside)
 
 
 @pytest.mark.parametrize("name", ["ppc32", "ppc64", "ppc64le"])
@@ -390,7 +369,8 @@ def test_addpcis_relocation(tmp_path: Path, name: str) -> None:
     for imm, raw in words.items():
         item = isa.disassemble(Image(raw, source), source)
         assert not isa.is_outlinable(item)
-        assert item.type is Kind.PC_RELATIVE and item.depends_on == [isa.state.pc]
+        pc = StateSpace(StateSpaceKind.REGISTER, "pc", 4 if name == "ppc32" else 8)
+        assert item.type is Kind.PC_RELATIVE and item.depends_on == [pc]
         rejected = [source + 4, source - 4, source + 65532]
         for delta in (-1, 1):
             new_imm = imm - delta

@@ -779,7 +779,7 @@ def test_prefixed_trampoline_placement(name, tmp_path):
     placed = _trampoline(hook, avail, isa, target)
     assert placed.address == 0x2040
     assert placed.data[:8] == assemble(tmp_path, name, ".long 0x0613ffff,0x3880f008")
-    assert placed.data[8:] == target.jump(0x2048, start + 8)
+    assert placed.data[8:] == assemble(tmp_path, name, f"b .{start + 8 - 0x2048:+d}")
 
 
 @pytest.mark.parametrize("name", ["ppc64", "ppc64le"])
@@ -845,7 +845,7 @@ def test_addpcis_hook_residue(tmp_path, name, capsys):
             saved = out.read_bytes(), receipt.read_bytes()
             # ADDPCIS r3,0 becomes ADDPCIS r3,-1 exactly 64 KiB away.
             assert saved[0][12:16] == (0x4C7FFFC5).to_bytes(4, order)
-            assert saved[0][16:20] == PPC_TARGETS[name].jump(0x11238, entry + 4)
+            assert saved[0][16:20] == assemble(tmp_path, name, f"b .{entry + 4 - 0x11238:+d}")
         else:
             assert main(args) == 1
             assert "cannot relocate" in capsys.readouterr().err

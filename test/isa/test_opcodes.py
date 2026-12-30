@@ -1,4 +1,4 @@
-"""Data-driven coverage for a broad set of x86-64 opcodes."""
+"""Intel SDM vol. 2 opcode, operand, Operation and Flags Affected tables."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import pytest
 
 from ir import Address, InstructionType, StateSpaceKind
 from isa.sleigher import X86Sleigher
+from test.isa.intel_operands import tracked, typed
 
 NEW_BASE = 0x500000
 
@@ -41,30 +42,13 @@ CALL_ARGUMENTS = {
 ALL_STATES = object()
 
 
-def _non_callee_saved_states(
-    sleigher: X86Sleigher,
-) -> set[tuple[StateSpaceKind, str]]:
-    return {
-        (state.kind, state.name)
-        for state in sleigher.spec.all_state_spaces()
-        if not (
-            state.kind is StateSpaceKind.REGISTER
-            and state.name in CALLEE_SAVED
-        )
-    }
-
-
 def _expected_states(
     expected: set[tuple[StateSpaceKind, str]] | None | object,
-    sleigher: X86Sleigher,
 ) -> set[tuple[StateSpaceKind, str]]:
     if expected is ALL_STATES:
-        return {
-            (state.kind, state.name)
-            for state in sleigher.spec.all_state_spaces()
-        }
+        return typed(tracked(64))
     if expected is None:
-        return _non_callee_saved_states(sleigher)
+        return typed(tracked(64) - CALLEE_SAVED)
     assert isinstance(expected, set)
     return expected
 
@@ -83,7 +67,7 @@ CASES: list[
     ('add eax, 0x20', 3, InstructionType.ARITHMETIC, {FLAGS, reg("RAX")}, {reg("RAX")}),
     ('add rax, rbx', 3, InstructionType.ARITHMETIC, {FLAGS, reg("RAX")}, {reg("RAX"), reg("RBX")}),
     ('sub ecx, edx', 2, InstructionType.ARITHMETIC, {FLAGS, reg("RCX")}, {reg("RCX"), reg("RDX")}),
-    ('imul eax, ebx', 3, InstructionType.ARITHMETIC, {FLAGS, reg("RAX")}, {FLAGS, reg("RAX"), reg("RBX")}),
+    ('imul eax, ebx', 3, InstructionType.ARITHMETIC, {FLAGS, reg("RAX")}, {reg("RAX"), reg("RBX")}),
     ('inc eax', 2, InstructionType.ARITHMETIC, {FLAGS, reg("RAX")}, {reg("RAX")}),
     ('dec rcx', 3, InstructionType.ARITHMETIC, {FLAGS, reg("RCX")}, {reg("RCX")}),
     ('neg rdx', 3, InstructionType.ARITHMETIC, {FLAGS, reg("RDX")}, {reg("RDX")}),
@@ -91,35 +75,35 @@ CASES: list[
     ('xor eax, eax', 2, InstructionType.ARITHMETIC, {FLAGS, reg("RAX")}, {reg("RAX")}),
     ('and eax, ebx', 2, InstructionType.ARITHMETIC, {FLAGS, reg("RAX")}, {reg("RAX"), reg("RBX")}),
     ('or eax, ebx', 2, InstructionType.ARITHMETIC, {FLAGS, reg("RAX")}, {reg("RAX"), reg("RBX")}),
-    ('shl eax, 1', 2, InstructionType.ARITHMETIC, {FLAGS, reg("RAX")}, {FLAGS, reg("RAX")}),
+    ('shl eax, 1', 2, InstructionType.ARITHMETIC, {FLAGS, reg("RAX")}, {reg("RAX")}),
     ('shr ebx, cl', 2, InstructionType.ARITHMETIC, {FLAGS, reg("RBX")}, {FLAGS, reg("RBX"), reg("RCX")}),
     ('sar rdx, 2', 4, InstructionType.ARITHMETIC, {FLAGS, reg("RDX")}, {FLAGS, reg("RDX")}),
     ('rol eax, 3', 3, InstructionType.ARITHMETIC, {FLAGS, reg("RAX")}, {FLAGS, reg("RAX")}),
     ('ror rbx, 4', 4, InstructionType.ARITHMETIC, {FLAGS, reg("RBX")}, {FLAGS, reg("RBX")}),
-    ('mul ecx', 2, InstructionType.ARITHMETIC, {FLAGS, reg("RAX"), reg("RDX")}, {FLAGS, reg("RAX"), reg("RCX"), reg("RDX")}),
-    ('div ecx', 2, InstructionType.ARITHMETIC, {reg("RAX"), reg("RDX")}, {reg("RAX"), reg("RCX"), reg("RDX")}),
-    ('idiv ecx', 2, InstructionType.ARITHMETIC, {reg("RAX"), reg("RDX")}, {reg("RAX"), reg("RCX"), reg("RDX")}),
+    ('mul ecx', 2, InstructionType.ARITHMETIC, {FLAGS, reg("RAX"), reg("RDX")}, {reg("RAX"), reg("RCX")}),
+    ('div ecx', 2, InstructionType.ARITHMETIC, {FLAGS, reg("RAX"), reg("RDX")}, {reg("RAX"), reg("RCX"), reg("RDX")}),
+    ('idiv ecx', 2, InstructionType.ARITHMETIC, {FLAGS, reg("RAX"), reg("RDX")}, {reg("RAX"), reg("RCX"), reg("RDX")}),
     ('cmp eax, ebx', 2, InstructionType.ARITHMETIC, {FLAGS}, {reg("RAX"), reg("RBX")}),
     ('test eax, eax', 2, InstructionType.ARITHMETIC, {FLAGS}, {reg("RAX")}),
-    ('mov eax, ebx', 2, InstructionType.ARITHMETIC, {reg("RAX")}, {reg("RAX"), reg("RBX")}),
+    ('mov eax, ebx', 2, InstructionType.ARITHMETIC, {reg("RAX")}, {reg("RBX")}),
     ('mov rax, 0x1122334455667788', 10, InstructionType.ARITHMETIC, {reg("RAX")}, set()),
-    ('movzx eax, bh', 3, InstructionType.ARITHMETIC, {reg("RAX")}, {reg("RAX"), reg("RBX")}),
+    ('movzx eax, bh', 3, InstructionType.ARITHMETIC, {reg("RAX")}, {reg("RBX")}),
     ('movsx rax, byte [rdi]', 4, InstructionType.ARITHMETIC, {reg("RAX")}, {RAM, reg("RDI")}),
     ('movsxd rax, ecx', 3, InstructionType.ARITHMETIC, {reg("RAX")}, {reg("RCX")}),
     ('lea rax, [rdi+8]', 4, InstructionType.ARITHMETIC, {reg("RAX")}, {reg("RDI")}),
     ('push rbp', 1, InstructionType.ARITHMETIC, {RAM, reg("RSP")}, {reg("RBP"), reg("RSP")}),
     ('pop rbp', 1, InstructionType.ARITHMETIC, {reg("RBP"), reg("RSP")}, {RAM, reg("RSP")}),
-    ('leave', 1, InstructionType.ARITHMETIC, {reg("RBP"), reg("RSP")}, {RAM, reg("RBP"), reg("RSP")}),
+    ('leave', 1, InstructionType.ARITHMETIC, {reg("RBP"), reg("RSP")}, {RAM, reg("RBP")}),
     ('mov rsp, rbp', 3, InstructionType.ARITHMETIC, {reg("RSP")}, {reg("RBP")}),
     ('add rsp, 8', 4, InstructionType.ARITHMETIC, {FLAGS, reg("RSP")}, {reg("RSP")}),
-    ('ret', 1, InstructionType.RET, None, {RAM, reg("RIP"), reg("RSP")}),
+    ('ret', 1, InstructionType.RET, None, {RAM, reg("RSP")}),
     ('call 0x401000', 5, InstructionType.CALL, None, CALL_ARGUMENTS),
     ('jmp 0x401000', 5, InstructionType.BRANCH, set(), set()),
     ('je 0x401000', 6, InstructionType.BRANCH, set(), {FLAGS}),
     ('nop', 1, InstructionType.NOP, set(), set()),
     ('bswap eax', 2, InstructionType.ARITHMETIC, {reg("RAX")}, {reg("RAX")}),
-    ('popcnt eax, ebx', 4, InstructionType.ARITHMETIC, {FLAGS, reg("RAX")}, {reg("RAX"), reg("RBX")}),
-    ('lzcnt eax, ebx', 4, InstructionType.ARITHMETIC, {FLAGS, reg("RAX")}, {reg("RAX"), reg("RBX")}),
+    ('popcnt eax, ebx', 4, InstructionType.ARITHMETIC, {FLAGS, reg("RAX")}, {reg("RBX")}),
+    ('lzcnt eax, ebx', 4, InstructionType.ARITHMETIC, {FLAGS, reg("RAX")}, {reg("RBX")}),
     ('clc', 1, InstructionType.ARITHMETIC, {FLAGS}, set()),
     ('stc', 1, InstructionType.ARITHMETIC, {FLAGS}, set()),
     ('cld', 1, InstructionType.ARITHMETIC, {FLAGS}, set()),
@@ -127,7 +111,7 @@ CASES: list[
     ('cmc', 1, InstructionType.ARITHMETIC, {FLAGS}, {FLAGS}),
     ('lahf', 1, InstructionType.ARITHMETIC, {reg("RAX")}, {FLAGS}),
     ('sahf', 1, InstructionType.ARITHMETIC, {FLAGS}, {reg("RAX")}),
-    ('cdq', 1, InstructionType.ARITHMETIC, {reg("RDX")}, {reg("RAX"), reg("RDX")}),
+    ('cdq', 1, InstructionType.ARITHMETIC, {reg("RDX")}, {reg("RAX")}),
     ('cqo', 2, InstructionType.ARITHMETIC, {reg("RDX")}, {reg("RAX")}),
     ('cwde', 1, InstructionType.ARITHMETIC, {reg("RAX")}, {reg("RAX")}),
     ('cdqe', 2, InstructionType.ARITHMETIC, {reg("RAX")}, {reg("RAX")}),
@@ -135,8 +119,8 @@ CASES: list[
     ('bt eax, ebx', 3, InstructionType.ARITHMETIC, {FLAGS}, {reg("RAX"), reg("RBX")}),
     ('mov [rbx], eax', 2, InstructionType.ARITHMETIC, {RAM}, {reg("RAX"), reg("RBX")}),
     ('mov r9, rdx', 3, InstructionType.ARITHMETIC, {reg("R9")}, {reg("RDX")}),
-    ('bsf eax, ebx', 3, InstructionType.ARITHMETIC, {FLAGS, reg("RAX")}, {FLAGS, reg("RAX"), reg("RBX")}),
-    ('bsr eax, ebx', 3, InstructionType.ARITHMETIC, {FLAGS, reg("RAX")}, {FLAGS, reg("RAX"), reg("RBX")}),
+    ('bsf eax, ebx', 3, InstructionType.ARITHMETIC, {FLAGS, reg("RAX")}, {reg("RBX")}),
+    ('bsr eax, ebx', 3, InstructionType.ARITHMETIC, {FLAGS, reg("RAX")}, {reg("RBX")}),
     ('int3', 1, InstructionType.ARITHMETIC, ALL_STATES, ALL_STATES),
 ]
 
@@ -209,10 +193,10 @@ def test_opcode(
     assert instruction.type is instruction_type, name
     assert {
         (state.kind, state.name) for state in instruction.modifies
-    } == _expected_states(expected_modifies, sleigher), name
+    } == _expected_states(expected_modifies), name
     assert {
         (state.kind, state.name) for state in instruction.depends_on
-    } == _expected_states(expected_sources, sleigher), name
+    } == _expected_states(expected_sources), name
     assert instruction.flows_from == [], name
     assert instruction.flows_to == _expected_flows(
         name, offset, length
@@ -237,7 +221,7 @@ def test_reassemble_matches_nasm_at_new_base(
     sleigher: X86Sleigher,
     tmp_path: Path,
 ) -> None:
-    name, length, instruction_type, _, _ = case
+    name, length, instruction_type, expected_modifies, expected_sources = case
     data = opcodes_binary.read_bytes()
     instruction = sleigher.parse(data[offset:], address=offset)
     assert instruction is not None, name
@@ -248,6 +232,9 @@ def test_reassemble_matches_nasm_at_new_base(
     assert relocated is not None, name
     assert relocated.address == new_address, name
     assert relocated.length == length, name
+    assert relocated.type is instruction_type, name
+    assert {(s.kind, s.name) for s in relocated.modifies} == _expected_states(expected_modifies), name
+    assert {(s.kind, s.name) for s in relocated.depends_on} == _expected_states(expected_sources), name
     assert relocated.modifies == instruction.modifies, name
     assert relocated.flows_from == [], name
     assert relocated.flows_to == _expected_flows(

@@ -136,7 +136,8 @@ unsupported. The checks cannot infer which state changes you intended.
   following thunks or requiring a prototype. Use even instruction addresses
   for Thumb. Import stubs and typed data labels are unsuitable.
 - When selecting a function entry, recr keeps recognized ENDBR, BTI, LPAD
-  and PowerPC64 TOC setup in place. The plan reports both the requested
+  and PowerPC64 TOC setup in place. On x86 the retained ENDBR includes
+  all its decoded prefixes. The plan reports both the requested
   address and the actual patch address. Interior addresses are never rounded.
 - The optional `expect "hh hh ..."` must match every displaced byte after any
   retained prefix. Get the bytes from `--plan` before pinning a patch.
@@ -176,7 +177,13 @@ Each owner keeps its entry and extent. Recr protects it from compaction,
 checks for conflicting declared free space and compares the window again
 after compaction. The handler section must fit contiguously. The trampoline
 must preserve the instruction widths and the targets of PC-relative
-operands. Placement checks all three jumps and retries alternate trampoline
+operands. For A32 ADR the planner checks the rotated-byte ADD and SUB
+offsets inside the reported bounds, including positions between invalid
+endpoints. In 64-bit x86, RIP-relative operands constrain placement to
+signed disp32 reach. With 32-bit addressing, the EIP-relative effective
+address wraps and every displacement fits a 32-bit field.
+
+Placement checks all three jumps and retries alternate trampoline
 addresses when the handler cannot reach. The search is bounded to 128
 attempts per phase. It can reject a fragmented layout even when a different
 arrangement could work. ELF builds may add sections after trying reclaimed

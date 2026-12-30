@@ -22,8 +22,18 @@ steals at least eight bytes, keeping any branch and slot together. It
 can relocate direct non-linking transfers, including a conditional
 branch with its original slot, and ordinary returns. Original calls,
 indirect jumps, reservations and barriers prevent entry relocation.
+JALR and JALR.HB read PC when they write a link register with PC + 8.
+JR and JALR with a discarded link use only the register target and can
+move without a fixup. An entry hook still rejects an unresolved destination,
+including in a forced hook. A .HB transfer retains its execution context.
 A target inside a bundle cannot be an internal CFG entry. External
 references to a slot protect the containing function from compaction.
+
+Branch offsets use a signed 16-bit count of words from PC + 4. Both
+target arithmetic and the PC + 8 continuation wrap at the native width.
+The instruction and its slot must fit in the address space. Trampoline
+bounds retain the branch destination on the source side of a wrap because
+the return J must reach the original continuation.
 
 Each extension section requires contiguous space. Recr uses static
 direct calls and disables small-data addressing. Supported fixups are
@@ -40,22 +50,29 @@ instruction lists in section 3.2 of MIPS Technologies' Volume II manuals for
 [MIPS32, revision 2.62](https://www.cse.iitb.ac.in/~br/courses/cs305-autumn2011/labs/lab05/MD00086-2B-MIPS32BIS-AFP-02_62.pdf)
 and [MIPS64, revision 2.50](https://0x04.net/~mwk/doc/mips/MD00087-2B-MIPS64BIS-AFP-02.50.pdf).
 Each row records the manual pages, expected ABI support and one instruction
-word. The [manual tests](../../test/isa/test_mips_manual.py) expand coverage
-to each listed format and all 16 comparison conditions. They check both
-byte orders, including rejection on the narrower target. The
-[Vulkan tests](../../test/gpu/test_mips.py) compare range and control-flow
-scans with scalar decoding across the same words.
+word. The [manual tests](../../test/isa/test_mips_manual.py) cover each
+listed format and all 16 comparison conditions. Every supported row checks
+both decoder paths, exact state names, widths and kinds, absolute flows,
+fallthrough and original placement. The tests check the bytes, length and
+both decoders at a different PC or require all three placement APIs to
+reject a move for a [specified reason](../../test/isa/mips_cases.py).
+The branch cases include the signed displacement limits and the first
+unencodable word on each side. The [Vulkan tests](../../test/gpu/test_mips.py)
+check each row's manual flow expectation and compare device range and
+control-flow scans with scalar decoding.
 
-| Manual | Index entries | Concrete forms | Accepted | Rejected |
-| --- | ---: | ---: | ---: | ---: |
-| MIPS32, O32 | 200 | 293 | 293 | 0 |
-| MIPS64, N64 | 246 | 339 | 339 | 0 |
+| ABI, per byte order | Index entries | Forms in edition | Unchanged moves | Branch fixups | Fixed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MIPS32, O32 | 200 | 293 | 216 | 21 | 56 |
+| MIPS64, N64 | 246 | 339 | 257 | 21 | 62 including PAUSE |
 
 Both manuals give B and BAL their own entries. They encode BEQ with two
 zero registers and BGEZAL with a zero source. The newer MIPS32 manual
 also lists PAUSE, which both targets accept. The combined corpus contains
-340 distinct forms. It excludes later releases and separate extension
-manuals. These counts measure example encodings, not every operand value.
+340 distinct forms. The counts describe the indexed operands. Additional
+tests vary registers, condition fields, trap predicates, shifts, prefetch
+hints and delay slots. This inventory excludes later releases, MIPS16e
+interworking, microMIPS and separate extension manuals.
 
 Set `MIPS_AS=mips64-linux-gnu-as` to check every example against GNU
 binutils with 64-bit FPRs enabled. With the default Zig toolchain, the
@@ -68,7 +85,10 @@ and canonical register effects. The [decoder tests](../../test/isa/test_mips.py)
 check both lists below against the exercised mnemonics. Every legal EXT
 and INS position and size is assembled, including the N64 doubleword forms.
 The [malformed tests](../../test/isa/test_mips_malformed.py) cover reserved
-fields, unsupported formats, invalid bitfields and random words.
+fields, unsupported formats, invalid bitfields and the complete COP1
+arithmetic and COP1X function matrices. Seeded cases randomize legal
+registers, branch offsets and slots as well as prohibited operand fields.
+The selected fields determine the expected effects and move before decoding.
 
 Both ABIs support these forms.
 
@@ -111,24 +131,51 @@ dsll dsll32 dsllv dsrl dsrl32 dsrlv dsra dsra32 dsrav drotr drotr32 drotrv
 lwu ld ldl ldr sd sdl sdr lld scd dmfc1 dmtc1 dmfc0 dmtc0 dmfc2 dmtc2
 ```
 
-RDHWR reads UserLocal (hardware register 29). CFC1 and CTC1 access FCSR
-(register 31). Floating-point condition codes and exception state share
-FCSR. State tracking uses full 64-bit FPRs. Ordinary O32 doubles
+RDHWR selectors 0–3 read CPUNum, SYNCI_Step, CC and CCRes. They use the
+shared CP0 state. Selectors 4–28 are reserved. Implementation-defined
+selectors 30 and 31 stay fixed. The indexed example uses CPUNum, which
+both cited editions define. The optional selector 29 aliases UserLocal,
+CP0 register 4 select 2. See MIPS32 Volume II table 3.31 and
+[MIPS64 Volume III revision 3.12](https://faculty.kfupm.edu.sa/COE/mudawar/coe501/tools_manuals/MIPS64_Vol3.pdf#page=113)
+sections 9.9 and 9.14 for the Release 2 definition.
+
+CFC1 selector 0 reads the 32-bit, read-only FIR. CFC1 and CTC1 access
+FCSR at selector 31. FCCR, FEXR and FENR (25, 26 and 28) access parts of
+the same register. A partial write depends on the previous FCSR value.
+See MIPS32 Volume II pp. 99 and 104–105 and MIPS64 pp. 104–105 and 110–111.
+State tracking uses full 64-bit FPRs. Ordinary O32 doubles
 cover an aligned pair. Paired singles, long conversions and LUXC1/SUXC1
 require FR=1 and name a single FPR even on MIPS32. O32 high-word moves
 cover both possible aliases. MOVF, MOVT, MOVN and MOVZ retain a dependency
 on the old destination. Arithmetic and comparisons conservatively include
-FCSR updates. System instructions, traps and reservations stay fixed.
-Floating-point instructions can relocate with their original bytes and
+FCSR updates. Floating-point instructions can relocate with their original bytes and
 stay outside shared bodies and reordering. BC1 and BC2 branches relocate
 with their slots using the same signed displacement checks as integer branches.
 
 CP0 and CP2 each have a conservative shared state. The decoder treats the
-implementation-specific fields and operations of CP2 as opaque. CP0 operations,
-non-branch CP2 operations, cache operations, immediate traps and privileged
-instructions stay fixed. ERET and DERET
-have no delay slot or fallthrough. ERET also clears the reservation.
+implementation-specific fields and operations of CP2 as opaque. Privileged
+CP0 operations, non-branch CP2 operations, CACHE, SYNCI, reservations and
+barriers stay fixed. PREF and PREFX hints 0, 1, 4–7 and 25 can move.
+Hint 30 can zero a cache line on a miss and stays fixed. Hints 21–24,
+26–29 and 31 have implementation-specific behavior and stay fixed. The
+decoder rejects reserved hints 2–3 and 8–20. This follows the later
+Release 2 assignments in MIPS32 Volume II table 3.30 for both widths.
+ERET and DERET have no delay slot or fallthrough. ERET also clears the reservation.
 SDBBP uses the same exception and resumption model as BREAK.
+
+Integer traps stay fixed when their predicate can be true. Equal operands
+make TNE, TLT and TLTU harmless. Unsigned less-than also fails for any
+source compared to zero. For an immediate trap with source zero, the
+decoder tests the signed or unsigned comparison after sign extension.
+See MIPS32 Volume II pp. 258–275 and MIPS64 pp. 355–373.
+
+SLL with both registers zero has special meanings at shifts 1 (SSNOP),
+3 (EHB) and 5 (PAUSE). PAUSE tests the reservation bit and may save PC + 4
+in EPC. WAIT and PAUSE forbid execution in a delay slot. EHB and SYNC
+are legal there and keep the whole bundle fixed. A fixed slot on a call
+also prevents outlining in that function. The IR excludes nested transfers
+and a separate exception call in a slot (SYSCALL, BREAK or SDBBP).
+See MIPS32 Volume II pp. 120, 197–198, 226, 237 and 278.
 
 Only independent non-trapping integer operations that leave the stack,
 link and reserved registers alone can enter a shared subroutine. Each
@@ -167,7 +214,7 @@ resolve arbitrary PIC code or computed addresses. Include additional
 indirect entries in the metadata. Use `--vulkan` to require
 Vulkan. CUDA is unsupported.
 
-## Safety regression checks
+## Safety mutation checks
 
 The following tests caught isolated mutations of the indicated checks.
 The [ISA tests](../../test/isa/test_mips.py) exercise the decoder and
@@ -177,6 +224,12 @@ the two scan paths and the resulting builds.
 
 | Tests | Changed or disabled checks |
 | --- | --- |
+| `test_wrapped_branch`, `test_wrapped_trampoline_bounds`, `test_last_instruction_fallthrough` | Native address width, PC + 4, limits, target validation, source-relative placement bounds and wrapped continuation |
+| `test_zero_branch_predicates`, `test_manual_form` | BLEZ and BGEZ variants on zero, BEQ and J flow, skippable links and extra scan references |
+| `test_register_trap_predicates`, `test_immediate_trap_predicates` | Register equality, signed versus unsigned comparisons, sign extension and zero operands |
+| `test_control_selectors`, `test_reserved_operands` | Legal and reserved RDHWR selectors, opaque hardware registers, read-only FIR and partial FCSR writes |
+| `test_zero_shift_aliases`, `test_prefetch_hints`, `test_paired_fields` | Barrier aliases, PAUSE dependencies and EPC, prefetch fields, implementation-defined hints and PrepareForStore |
+| `test_manual_form`, `test_invalid`, `test_link_proof`, `test_unsafe_hook` | Nested transfers, WAIT and PAUSE, fixed slots on returns and calls, unsafe trampoline slots and forced indirect jumps |
 | `test_system_fields`, `test_manual_form` | CP0 selectors and reserved fields, TLB and exception opcodes, CP2 width and operation fields, immediate traps and cache barriers |
 | `test_extended_operands`, `test_manual_form` | CP0 UserLocal alias, cache tag loads and stores, shadow register aliases, ERET reservation, SDBBP flow, FPR width and paired conditional writes |
 | `test_paired_fields`, `test_fp_opcode_matrix`, `test_reserved_operands` | Even paired FCCs, conversion formats, unused operands, PREFX and unaligned indexed memory fields |

@@ -1,12 +1,12 @@
-"""The GPU scans and outliner must agree with the CPU implementations.
+"""Check GPU scans and outlining against manual examples and the IR.
 
-Compare decoded results and complete build artifacts on each backend.
+Also compare CPU and device scans at arbitrary offsets and in complete builds.
 """
 
 from __future__ import annotations
 
 from array import array
-from itertools import chain
+from collections import Counter
 from pathlib import Path
 from random import Random
 import shlex
@@ -25,12 +25,20 @@ from binary.pe import PE
 from binary.raw import RawBinary, Region
 from ir import Address, AddressKind, BasicBlock, Function, Instruction, InstructionType, StateSpace, StateSpaceKind
 from isa import create_isa
-from isa.isa import ISA
+from isa.isa import DecodedFlow, ISA
 from isa.x86_64 import X86_64ISA
 from optimizers import outliner
 from test.aarch64_toolchain import build as build_a64, section as section_a64
 from test.binary.test_pe import OPTIONAL, pe_bytes, write_image
+from test.gpu.flow_cases import (
+    arm_branches, ia32_transfers, intel_flow, riscv_overlaps, riscv_parcels, thumb_payload, transfer_references,
+)
+from test.gpu.riscv_states import check_state, scalar_words
+from test.isa.riscv_compressed import compressed_case
+from test.isa.riscv_listing import scalar_listing
+from test.isa.riscv_manual import parcel_references
 from test.isa.test_aarch64 import STATE_CASES as A64_STATE_CASES
+from test.isa.test_aarch64 import state_corpus_flow
 from test.isa.test_cortex_m3 import assemble as assemble_thumb
 from test.isa.test_x86_evex import EVEX, SAE
 from test.optimizers.test_aarch64_outliner import BODY as A64_OUTLINE_BODY
@@ -142,7 +150,7 @@ def test_raw_build_matches_cpu(
     assert firmware.run(output, tmp_path / "hooked") == 24
 
 
-def _decode_range(isa: X86_64ISA, binary, start: int, end: int):
+def _decode_range(isa: ISA, binary, start: int, end: int):
     with gpu.require_backend(gpu.backend_name()):
         return list(isa.decode_range(binary, start, end))
 
@@ -250,7 +258,7 @@ def _intel_corpus_image(
     return bytes(blob), starts
 
 
-def _cpu_flow(isa: X86_64ISA, binary, address: int):
+def _cpu_flow(isa: ISA, binary, address: int) -> DecodedFlow | None:
     try:
         return isa.decode_flows(binary, address)
     except ValueError:
@@ -258,19 +266,18 @@ def _cpu_flow(isa: X86_64ISA, binary, address: int):
 
 
 def _compare_cpu(
-    isa: X86_64ISA, binary, ranges: list[tuple[int, int]]
+    isa: ISA, binary, ranges: list[tuple[int, int]], *, starts: dict[int, DecodedFlow] | None = None,
 ) -> int:
+    """Verify known starts independently and compare arbitrary overlaps for parity."""
     checked = 0
     for start, size in ranges:
         flows = _decode_range(isa, binary, start, start + size)
         assert len(flows) == size
         for offset, flow in enumerate(flows):
             address = start + offset
-            try:
-                expected = isa.decode_flows(binary, address)
-            except ValueError:
-                expected = None
-            assert flow == expected, f"mismatch at {address:#x}"
+            if starts is not None and address in starts:
+                assert flow == starts[address], f"manual flow at {address:#x}"
+            assert flow == _cpu_flow(isa, binary, address), f"mismatch at {address:#x}"
             checked += 1
     return checked
 
@@ -292,11 +299,19 @@ def test_decode_range_matches_cpu_on_sample(
 def test_decode_range_matches_cpu_on_opcode_corpus(
     x86_64_isa: X86_64ISA, opcodes_binary: Path, gpu_backend: str
 ) -> None:
+    from test.isa.test_opcodes import CASES, _expected_flows
+
     data = opcodes_binary.read_bytes()
     binary = _ImageBinary(data, base=0x1000)
-
-    checked = _compare_cpu(x86_64_isa, binary, [(0x1000, len(data))])
-
+    starts = {}
+    offset = 0
+    for name, length, kind, *_ in CASES:
+        pc = binary.base + offset
+        targets = _expected_flows(name, offset, length)
+        starts[pc] = DecodedFlow(pc, length, kind, tuple(Address.absolute(binary.base + t.value) for t in targets))
+        offset += length
+    assert offset == len(data)
+    checked = _compare_cpu(x86_64_isa, binary, [(binary.base, len(data))], starts=starts)
     assert checked == len(data) > 0
 
 
@@ -330,6 +345,57 @@ def test_evex_immediate_on_device(mode: str, gpu_backend: str) -> None:
     assert status[start] == gpu.STATUS_UNDECODED
 
 
+@pytest.mark.parametrize("mode", ["x86", "x86_64"])
+def test_x86_vsib_operand_validation_on_device(mode: str, gpu_backend: str) -> None:
+    # SDM VGATHERDPS, VPGATHERQQ, VSCATTERDPS and VPSCATTERQQ. Each
+    # valid form is followed by an index alias or a forbidden k0 mask.
+    isa = create_isa(mode)
+    pairs = [
+        ("c4e269920c9b", "c4e269920c8b"),
+        ("c4e2e9910cdb", "c4e2e9910ccb"),
+        ("6462f27d09920c9b", "6462f27d08920c9b"),
+        ("62f27d09a20c9b", "62f27d08a20c9b"),
+        ("62f2fd09a10cdb", "62f2fd08a10cdb"),
+    ]
+    data = b"".join(bytes.fromhex(valid + invalid) for valid, invalid in pairs)
+    image = _ImageBinary(data)
+    with gpu.require_backend(gpu_backend):
+        flows = list(isa.decode_range(image, 0, len(data)))
+    pc = 0
+    for valid, invalid in pairs:
+        size = len(bytes.fromhex(valid))
+        assert flows[pc] == DecodedFlow(pc, size, InstructionType.ARITHMETIC, (Address.absolute(pc + size),))
+        pc += size
+        assert flows[pc] is None, invalid
+        pc += len(bytes.fromhex(invalid))
+
+
+@pytest.mark.parametrize("base", [0x1000, 0x400000])
+def test_x86_64_vendor_dependent_transfers_on_device(base: int, gpu_backend: str) -> None:
+    # AMD APM vol. 1 table 3-9 permits a 16-bit operand size. Intel SDM
+    # vol. 1 §6.4.7 fixes near transfers at 64 bits. Only the short form
+    # with a low target and the effective REX.W form have one destination.
+    parts = ["66e810000000", "666740e910000000", "660f8510000000", "66ffd0",
+             "66ff2510000000", "66c20800", "66c3", "2e667510", "6648e910000000"]
+    data = b"".join(map(bytes.fromhex, parts))
+    image = _ImageBinary(data, base)
+    isa = X86_64ISA()
+    with gpu.require_backend(gpu_backend):
+        flows = list(isa.decode_range(image, base, base + len(data)))
+        control = {f.address: f for f in isa.decode_control_flow_range(image, base, base + len(data))}
+    pc = base
+    for part in parts:
+        size = len(bytes.fromhex(part))
+        expected = None
+        if part == "2e667510" and base == 0x1000:
+            expected = DecodedFlow(pc, 4, InstructionType.BRANCH, (Address.absolute(pc + 20), Address.absolute(pc + 4)))
+        if part == "6648e910000000":
+            expected = DecodedFlow(pc, 7, InstructionType.BRANCH, (Address.absolute(pc + 23),))
+        assert flows[pc - base] == expected, part
+        assert control.get(pc) == expected, part
+        pc += size
+
+
 def test_decode_range_matches_cpu_at_every_intel_corpus_byte(
     x86_64_isa: X86_64ISA,
     intel_cases: dict[str, dict[str, str]],
@@ -343,22 +409,11 @@ def test_decode_range_matches_cpu_at_every_intel_corpus_byte(
     flows = _decode_range(x86_64_isa, binary, 0, len(data))
     assert len(flows) == len(data)
 
-    mismatches = []
-    for address in range(len(data)):
-        expected = _cpu_flow(x86_64_isa, binary, address)
-        if flows[address] != expected:
-            mismatches.append(
-                (
-                    address,
-                    starts.get(address, "<mid-instruction>"),
-                    expected,
-                    flows[address],
-                )
-            )
-            if len(mismatches) == 5:
-                break
-
-    assert not mismatches, mismatches
+    for address, flow in enumerate(flows):
+        if address in starts:
+            form = starts[address]
+            assert flow == intel_flow(address, form, intel_cases[form]), form
+        assert flow == _cpu_flow(x86_64_isa, binary, address), hex(address)
 
 
 def test_decode_range_reports_undecodable_bytes(
@@ -367,7 +422,9 @@ def test_decode_range_reports_undecodable_bytes(
     binary = Binary(sample_elf)
     start = sorted(binary.mapped_ranges())[0][0]
 
-    # 0x400001 is inside the ELF header and does not decode.
+    # SDM vol. 2A §2.2.1. In long mode the ELF signature would require
+    # three successive REX prefixes. At most one is permitted.
+    assert binary.read(start + 1, 3) == b"ELF"
     flows = _decode_range(x86_64_isa, binary, start + 1, start + 2)
 
     assert flows == [None]
@@ -384,10 +441,8 @@ def test_check_addresses_never_exceeds_the_cpu_instruction_window(
 
     avail = device.check_addresses(0, len(data) + 1)
 
-    expected = bytes(
-        min(X86_64ISA._MAX_INSTRUCTION_LENGTH, len(data) - address)
-        for address in range(len(data) + 1)
-    )
+    # SDM vol. 2A §2.1 limits an instruction to 15 bytes including prefixes.
+    expected = bytes(min(15, len(data) - address) for address in range(len(data) + 1))
     assert avail == expected
 
 
@@ -535,11 +590,13 @@ def test_riscv_control_flow_candidates_match_scalar(xlen: int, gpu_backend: str)
     device = isa.device(binary)
     assert device is not None
     for start, stop in ((binary.base, end + 1), (binary.base + 2, binary.base + 9)):
-        expected = [
-            hit for flow in ISA.decode_range(isa, binary, start, stop)
-            if flow and flow.type not in (InstructionType.ARITHMETIC, InstructionType.NOP)
-            for hit in flow.references(targets)
-        ]
+        expected = [(pc, dest) for pc in range(start + (start & 1), stop, 2)
+                    for dest in parcel_references(binary.data[pc - binary.base:pc - binary.base + 4], pc, xlen)
+                    if dest in targets]
+        scalar = [hit for flow in ISA.decode_range(isa, binary, start, stop)
+                  if flow and flow.type not in (InstructionType.ARITHMETIC, InstructionType.NOP)
+                  for hit in flow.references(targets)]
+        assert scalar == expected
         with gpu.require_backend(gpu_backend):
             assert expected == list(isa.iter_control_flow_references(binary, start, stop, targets))
         assert isa.device(binary) is device
@@ -581,6 +638,19 @@ def test_rv32_gpu_control_flow_wraps_at_xlen(gpu_backend: str) -> None:
     assert isa.device(binary) is device
 
 
+@pytest.mark.parametrize("raw", ["ef008000", "13051500", "57048803"])
+def test_rv32_gpu_rejects_a_partial_final_instruction(raw: str, gpu_backend: str) -> None:
+    # JAL, ADDI and VADD require two 16-bit parcels even with IALIGN=16.
+    # A host mapping past 4 GiB cannot supply the missing RV32 parcel.
+    isa = create_isa("riscv32")
+    address = 0xfffffffe
+    binary = _ImageBinary(bytes.fromhex(raw), address)
+    with gpu.require_backend(gpu_backend):
+        assert isa.device(binary) is not None
+        assert list(isa.decode_range(binary, address, address + 1)) == [None]
+        assert not list(isa.iter_control_flow_references(binary, address, address + 1, {2, 6}))
+
+
 def test_thumb_gpu_flow_matches_scalar_corpus(tmp_path: Path, gpu_backend: str, monkeypatch) -> None:
     payload = assemble_thumb(tmp_path, """
         cbz r0,.+130
@@ -617,6 +687,12 @@ def test_thumb_gpu_flow_matches_scalar_corpus(tmp_path: Path, gpu_backend: str, 
     monkeypatch.setattr(gpu.Device, "scan_thumb_flow_candidates", scan_on_device)
     for start, end in ranges:
         expected = list(ISA.decode_range(isa, image, start, end))
+        branch_start = image.base + 1 + len(parcels)
+        payload_flows = list(thumb_payload(branch_start))
+        payload_starts = {flow.address for flow in payload_flows}
+        for flow in payload_flows:
+            assert expected[flow.address - start] == flow
+        assert expected[branch_start + 30 - start] is None  # MOVW SP
         assert list(isa.decode_range(image, start, end)) == expected
         expected_control = [flow for flow in expected if flow is not None and flow.type not in (
             InstructionType.ARITHMETIC, InstructionType.NOP,
@@ -629,6 +705,7 @@ def test_thumb_gpu_flow_matches_scalar_corpus(tmp_path: Path, gpu_backend: str, 
         with monkeypatch.context() as cpu:
             cpu.setattr(gpu, "available", lambda: False)
             wanted = list(isa.iter_control_flow_references(image, start, end, targets))
+        assert [pair for pair in wanted if pair[0] in payload_starts] == transfer_references(payload_flows)
         assert list(isa.iter_control_flow_references(image, start, end, targets)) == wanted
     assert launches == ["decode", "decode", "references"] * len(ranges)
 
@@ -636,12 +713,11 @@ def test_thumb_gpu_flow_matches_scalar_corpus(tmp_path: Path, gpu_backend: str, 
 def test_thumb_gpu_crosses_mappings_and_resumes_on_failure(
     tmp_path: Path, gpu_backend: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from isa.cortex_m3.encoding import jump
-
     base = 0x08001000
     target = base + 0x40
     path = tmp_path / "thumb.bin"
-    path.write_bytes(jump(base + 2, target) + (target | 1).to_bytes(4, "little") + b"\x00\xf0")
+    # DDI 0403E.e A7.7 B T4. S=0, J1=J2=1, imm11=29 adds 58 to PC+4.
+    path.write_bytes(bytes.fromhex("00f0 1db8") + (target | 1).to_bytes(4, "little") + b"\x00\xf0")
     image = RawBinary(path, [
         Region(base + 2, 0, 3, 5), Region(base + 5, 3, 5, 5), Region(base + 12, 8, 2, 5),
     ])
@@ -654,7 +730,13 @@ def test_thumb_gpu_crosses_mappings_and_resumes_on_failure(
     assert list(isa.iter_control_flow_references(image, base + 2, base + 14, {target})) == [(base + 2, target)]
     assert list(isa.iter_pointer_references(image, base + 2, base + 14, {target})) == [(base + 6, target)]
     assert not list(isa.iter_pointer_references(image, base + 2, base + 14, {target | 1}))
-    expected = list(ISA.decode_range(isa, image, base + 1, base + 14))
+    expected = [None] * 13
+    expected[1] = DecodedFlow(base + 2, 4, InstructionType.BRANCH, (Address.absolute(target),))
+    # The pointer also supplies two stand-alone Thumb shifts.
+    for offset in (6, 8):
+        expected[offset - 1] = DecodedFlow(base + offset, 2, InstructionType.ARITHMETIC,
+                                           (Address.absolute(base + offset + 2),))
+    assert list(ISA.decode_range(isa, image, base + 1, base + 14)) == expected
     assert list(isa.decode_range(image, base + 1, base + 14)) == expected
 
     decode = device.decode_thumb
@@ -742,7 +824,32 @@ def test_a64_gpu_range_decoding_and_direct_references(tmp_path: Path, gpu_backen
 
     monkeypatch.setattr(gpu.Device, "decode_a64", decode_on_device)
     monkeypatch.setattr(gpu.Device, "scan_a64_flow_candidates", scan_on_device)
-    expected = list(ISA.decode_range(isa, image, start, end))
+    # DDI 0602 branch, PC-relative, load literal and exception encodings.
+    # A64 BL lists its target and return address even when they coincide.
+    absolute = Address.absolute
+    prefix = [
+        (InstructionType.BRANCH, (absolute(8),)),
+        (InstructionType.CALL, (absolute(12), absolute(12))),
+        (InstructionType.BRANCH, (absolute(4), absolute(16))),
+        (InstructionType.BRANCH, (absolute(24), absolute(20))),
+        (InstructionType.BRANCH, (absolute(4), absolute(24))),
+        (InstructionType.PC_RELATIVE, (absolute(28),)),
+        (InstructionType.PC_RELATIVE, (absolute(32),)),
+        (InstructionType.PC_RELATIVE, (absolute(36),)),
+        (InstructionType.CALL_INDIRECT, (Address.unknown_nonlocal(), absolute(40))),
+        (InstructionType.BRANCH, (Address.unknown_local(),)),
+        (InstructionType.RET, ()),
+        (InstructionType.CALL_INDIRECT, (Address.unknown_nonlocal(), absolute(52))),  # UDF
+    ]
+    first_random = 56 + 4 * len(A64_STATE_CASES)  # 0xffffffff at 52 is unallocated.
+    expected = [None] * (first_random - start)
+    for pc, (kind, successors) in enumerate(prefix, 1):
+        expected[pc * 4 - start] = DecodedFlow(pc * 4, 4, kind, successors)
+    for i, (assembly, *_) in enumerate(A64_STATE_CASES):
+        pc = 56 + 4 * i
+        expected[pc - start] = state_corpus_flow(assembly, pc)
+    assert list(ISA.decode_range(isa, image, start, first_random)) == expected
+    expected.extend(ISA.decode_range(isa, image, first_random, end))
     assert list(isa.decode_range(image, start, end)) == expected
     flows = [flow for flow in expected if flow is not None and flow.type not in (
         InstructionType.ARITHMETIC, InstructionType.NOP,
@@ -752,7 +859,9 @@ def test_a64_gpu_range_decoding_and_direct_references(tmp_path: Path, gpu_backen
     with monkeypatch.context() as cpu:
         cpu.setattr(gpu, "available", lambda: False)
         references = list(isa.iter_control_flow_references(image, start, end, targets))
-    assert (8, 12) in references  # BL to its own continuation.
+    assert [pair for pair in references if pair[0] < first_random] == transfer_references(
+        flow for flow in flows if flow.address < first_random
+    )
     assert list(isa.iter_control_flow_references(image, start, end, targets)) == references
     assert launches == ["decode", "decode", "references"]
 
@@ -781,7 +890,12 @@ def test_a64_gpu_split_mappings_pointers_and_failed_decode(
     with monkeypatch.context() as cpu:
         cpu.setattr(gpu, "available", lambda: False)
         assert list(isa.iter_pointer_references(image, base, base + 19, targets)) == pointers
-    expected = list(ISA.decode_range(isa, image, base, base + 19))
+    # DDI 0602. Of the two pointer words, 0x9abcdef0 has no encoding
+    # in this profile and 0x12345678 encodes AND (immediate).
+    expected = [None] * 19
+    expected[0] = DecodedFlow(base, 4, InstructionType.BRANCH, (Address.absolute(base + 32),))
+    expected[8] = DecodedFlow(base + 8, 4, InstructionType.ARITHMETIC, (Address.absolute(base + 12),))
+    assert list(ISA.decode_range(isa, image, base, base + 19)) == expected
     assert list(isa.decode_range(image, base, base + 19)) == expected
 
     decode = device.decode_a64
@@ -1039,21 +1153,12 @@ def test_gpu_outline_matches_preserve_cpu_order_and_groups(
 
 
 @pytest.mark.parametrize("xlen", [32, 64])
-def test_riscv_gpu_scalar_instructions_match_cpu(xlen: int, gpu_backend: str) -> None:
+def test_riscv_gpu_scalar_instructions_match_cpu(xlen: int, gpu_backend: str, tmp_path: Path) -> None:
     isa = create_isa(f"riscv{xlen}")
     cpu = create_isa(f"riscv{xlen}")
-    random = Random(1984)
-    words = (
-        (random.getrandbits(32) & ~0x7f) | opcode
-        for opcode in (0x03, 0x13, 0x17, 0x1b, 0x23, 0x33, 0x37, 0x3b, 0x63, 0x67)
-        for _ in range(2048)
-    )
     compressed = b"".join(word.to_bytes(2, "little") for word in range(1 << 16) if word & 3 != 3)
-    jumps = ((random.getrandbits(32) & ~0xfff) | (link << 7) | 0x6f
-             for link in (0, 1, 5) for _ in range(1024))
-    jalr = (0x67 | (link << 7) | (base << 15) | (displacement << 20)
-            for link in (1, 5) for base in range(32) for displacement in (0, 1, 0x7ff, 0x800))
-    standard = b"".join(word.to_bytes(4, "little") for word in chain(words, jumps, jalr, (0x8067, 0x28067)))
+    words = list(scalar_words(xlen, tmp_path))
+    standard = b"".join(raw for raw, _ in words)
     image = _ImageBinary(compressed + standard + b"\x13\0", 0x1000)
     isa.prepare_disassembly(image, [Function("code", 0, image.base, len(image.data))])
     base = image.base
@@ -1062,38 +1167,129 @@ def test_riscv_gpu_scalar_instructions_match_cpu(xlen: int, gpu_backend: str) ->
     isa.disassemble(image, base + 2)
     assert len(isa._state_batches) == 1
     batch, = isa._state_batches
-    counts = [0, 0]
-    branches = [0, 0]
-    calls = [0, 0]
-    indirect = [0, 0]
+    lengths = Counter()
+    covered = Counter()
     returns = set()
-    for address in range(base, base + len(image.data), 2):
+    start = base + len(compressed)
+    end = start + len(standard)
+    for address in range(base, end, 2):
         actual = batch.instruction(address, isa.address_mask, isa._state_spaces)
-        if actual is not None:
-            oracle = cpu.disassemble(image, address)
-            assert actual == oracle, (actual.original_data.hex(), address)
-            counts[actual.length == 4] += 1
-            if actual.type is InstructionType.BRANCH:
-                branches[actual.length == 4] += 1
-            elif actual.type is InstructionType.CALL:
-                calls[actual.length == 4] += 1
-            elif actual.type is InstructionType.CALL_INDIRECT:
-                indirect[actual.length == 4] += 1
-            elif actual.type is InstructionType.RET:
-                returns.add(actual.original_data)
-    assert counts[0] > 10_000 and counts[1] > 4_000
-    assert min(branches) > 1000
-    assert calls[1] >= 2048
-    assert indirect[0] >= 31 and indirect[1] >= 256
+        if address < start:
+            raw = image.read(address, 2)
+            case = compressed_case(xlen, int.from_bytes(raw, "little"))
+        elif (address - start) % 4:
+            # A high parcel can begin another instruction. Check batching
+            # parity here without counting it toward any positive minimum.
+            if actual is not None:
+                assert actual == cpu.disassemble(image, address), (actual.original_data.hex(), address)
+            continue
+        else:
+            raw, case = words[(address - start) // 4]
+        if case is None:
+            assert actual is None, (raw.hex(), address)
+            try:
+                isa.disassemble(image, address)
+            except ValueError:
+                continue
+            pytest.fail(f"RV{xlen} accepted reserved word {raw.hex()} at {address:#x}")
+        asm, expected = case
+        if actual is None:
+            # All sampled JAL calls and jumps and both ABI JALR links
+            # must reach the device, including x0 bases and shared operands.
+            assert not asm.startswith(("jal zero,", "jal ra,", "jal t0,", "jalr ra,", "jalr t0,")), asm
+            # Check deferred forms, including floating point, through the public API.
+            check_state(xlen, address, isa.disassemble(image, address), asm, expected)
+            continue
+        check_state(xlen, address, actual, asm, expected)
+        assert actual == cpu.disassemble(image, address), (asm, address)
+        lengths[len(raw)] += 1
+        covered[asm.split()[0]] += 1
+        if expected.kind is InstructionType.RET:
+            returns.add(raw)
+        if asm.startswith(("jal ", "jalr ")):
+            covered[asm.split(",")[0]] += 1
+
+    required = scalar_listing(xlen)["I"] - {"fence", "fence.tso", "ecall", "ebreak"}
+    required.add("mul")
+    if xlen == 64:
+        required.add("mulw")
+    assert required <= covered.keys(), sorted(required - covered.keys())
+    assert lengths[2] > 10_000 and lengths[4] > 4_000
+    assert min(covered[op] for op in ("c.j", "c.beqz", "c.bnez")) > 1000
+    assert min(covered[op] for op in ("jal zero", "jal ra", "jal t0")) >= 1024
+    assert covered["c.jalr"] >= 31
+    assert min(covered["jalr ra"], covered["jalr t0"]) >= 128
     if xlen == 32:
-        assert calls[0] >= 2048
+        assert covered["c.jal"] >= 2048
     assert set(map(bytes.fromhex, ("8280", "8282", "67800000", "67800200"))) <= returns
+    assert batch.instruction(end, isa.address_mask, isa._state_spaces) is None
     with pytest.raises(ValueError):
-        isa.disassemble(image, base + len(image.data) - 2)
+        isa.disassemble(image, end)
 
     image.data = b"\x13\0\0\0" + image.data[4:]
     image._revision += 1
     assert isa.disassemble(image, base).type is InstructionType.NOP
+
+
+@pytest.mark.parametrize("xlen", [32, 64])
+@pytest.mark.parametrize("lead", [b"", bytes.fromhex("1308"), bytes.fromhex("0720"), bytes.fromhex("1360")],
+                         ids=["word", "split", "flw", "prefetch"])
+def test_riscv_semihosting_batches(
+    xlen: int, lead: bytes, gpu_backend: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RV32I §1.1.8. Adjacent markers matter even across cached decode batches."""
+    isa = create_isa(f"riscv{xlen}", march=f"rv{xlen}gc_zicbop")
+    image = _ImageBinary(lead + bytes.fromhex("1310f001 73001000 13507040 67800000"), 0x1000)
+    monkeypatch.setattr(isa, "_GPU_STATE_MIN_BYTES", 1)
+    monkeypatch.setattr(isa, "_RANGE_CHUNK", 8)
+    isa.prepare_disassembly(image, [Function("call", 0, image.base, len(image.data))])
+    # The first word can begin in ADDI, FLW or PREFETCH.R and finish in
+    # C.ADDI4SPN. Device recipes cover ADDI and the underlying ORI hint.
+    # FLW takes the host fallback path.
+    offsets = (0, 4, 10) if lead else (0, 8)
+    for offset in offsets:
+        pc = image.base + offset
+        marker = isa.disassemble(image, pc)
+        batch = isa._state_batches[offset // 8]
+        cached = batch.instruction(pc, isa.address_mask, isa._state_spaces)
+        assert (cached is None) is (not offset and lead == bytes.fromhex("0720"))
+        assert isa.can_encode(marker, pc) and isa.relocate_instruction(marker, pc) == marker
+        assert marker.context_dependent and not isa.can_encode(marker, pc + 4)
+    trap = len(lead) + 4
+    image.data = image.data[:trap] + bytes.fromhex("73000000") + image.data[trap + 4:]
+    image._revision += 1
+    for offset in offsets:
+        pc = image.base + offset
+        hint = isa.disassemble(image, pc)
+        assert hint.context_dependent is (not offset and lead == bytes.fromhex("1360"))
+        assert isa.can_encode(hint, pc + 4)
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("profile,width", [("if", 4), ("id", 8), ("iq", 16)])
+def test_riscv_state_batch_fp_width(
+    bits: int, profile: str, width: int, gpu_backend: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ABI arguments of JAL must alias each profile's complete FP registers."""
+    isa = create_isa(f"riscv{bits}", march=f"rv{bits}{profile}")
+    image = _ImageBinary(bytes.fromhex("ef000004 5385c528"), 0x1000)
+    monkeypatch.setattr(isa, "_GPU_STATE_MIN_BYTES", 1)
+    isa.prepare_disassembly(image, [Function("caller", 0, image.base, len(image.data))])
+    call = isa.disassemble(image, image.base)
+    batch, = isa._state_batches
+    assert batch.instruction(image.base, isa.address_mask, isa._state_spaces) is not None
+    assert call.flows_to == [Address.absolute(0x1040), Address.absolute(0x1004)]
+    inputs = {StateSpace(StateSpaceKind.REGISTER, f"fa{i}", width) for i in range(8)}
+    assert {s for s in call.depends_on if s.name.startswith("f")} == inputs
+    assert inputs <= set(call.modifies)
+    # FMIN.S reads fa1 and fa2 and writes fa0 in all three profiles.
+    minimum = isa.disassemble(image, image.base + 4)
+    assert {s for s in minimum.depends_on if s.name.startswith("f")} == {
+        StateSpace(StateSpaceKind.REGISTER, f"fa{i}", width) for i in (1, 2)
+    }
+    assert {s for s in minimum.modifies if s.name.startswith("f")} == {
+        StateSpace(StateSpaceKind.REGISTER, "fa0", width)
+    }
 
 
 def test_riscv_state_batch_waits_for_build_and_falls_back_on_failure(
@@ -1101,7 +1297,13 @@ def test_riscv_state_batch_waits_for_build_and_falls_back_on_failure(
 ) -> None:
     isa = create_isa("riscv64")
     image = _ImageBinary(bytes.fromhex("13851500"), 0x1000)
-    expected = isa.disassemble(image, image.base)
+    # RV32I §1.1.4, ADDI x10,x11,1. Both register views are XLEN wide.
+    expected = Instruction(
+        image.data, InstructionType.ARITHMETIC, 4, image.base,
+        depends_on=[StateSpace(StateSpaceKind.REGISTER, "a1", 8)],
+        modifies=[StateSpace(StateSpaceKind.REGISTER, "a0", 8)],
+        flows_to=[Address.absolute(image.base + 4)],
+    )
     attempts = []
 
     def fail(*args):
@@ -1119,6 +1321,44 @@ def test_riscv_state_batch_waits_for_build_and_falls_back_on_failure(
     assert isa.disassemble(image, image.base) == expected
     assert isa.disassemble(image, image.base) == expected
     assert attempts == [1]
+
+
+@pytest.mark.parametrize("name", ["x86", "x86_64"])
+@pytest.mark.parametrize("gap,last,blocked", [
+    ("0faef0", "8b06", True), ("0faee8", "8b06", True), ("0faef8", "8906", True),
+    ("0fa2", "8b06", True), ("0f22da", "8b06", True), ("bb03000000", "8b06", False),
+    ("0f01d0", "660f6ec7", True), ("bb03000000", "660f6ec7", False),  # XGETBV and MOVD
+    ("d92f", "d9fc", True), ("dfe0", "d9f8", True),  # FLDCW and FRNDINT, FNSTSW and FPREM
+    ("0f77", "0f60c1", True), ("0f77", "660f60c1", False),  # EMMS and MM/XMM PUNPCKLBW
+    ("0f77", "0f7f07", True), ("0f77", "d9e8", True),  # MM store and FLD1
+    ("0f77", "660f2ac1", True), ("0f77", "660f2a03", False),  # CVTPI2PD mm/m64
+    ("660f6eca", "f20fd6c1", True), ("660f6ec2", "f20fd6c1", False),  # MOVDQ2Q reads XMM1
+    ("0fae17", "f30f58c1", True), ("f30f58dc", "f30f58c1", True), ("0f57d2", "f30f58c1", False),
+])
+def test_x86_ordering_conflicts(
+    gpu_backend: str, name: str, gap: str, last: str, blocked: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SDM vol. 3A §10.2.5 and vol. 1 §§8.1, 10.2.3. Barriers and FP control/status."""
+    isa = create_isa(name)
+    items = []
+    pc = 0x1000
+    for raw in ("c70701000000", gap, last, *(["90"] * 5)):
+        data = bytes.fromhex(raw)
+        item = isa.disassemble(_ImageBinary(data, pc), pc)
+        assert item.original_data == data
+        items.append(item)
+        pc += len(data)
+    block = BasicBlock(Address.absolute(0x1000), instructions=items)
+    index = outliner._InstructionIndex(blocks=[block], positions={id(block): 0})
+    match = outliner.BasicBlockMatch((block,), (), frozenset(), 0, 0)
+    monkeypatch.setattr(outliner, "_GPU_MIN_WINDOW_INSTRUCTIONS", 1)
+    # This is a dependency dispatch without a separate instruction scan.
+    with gpu.require_backend(gpu_backend, scan=False):
+        masks = outliner._prepare_window_conflicts([match] * 64, isa, index)[0]
+    assert bool(masks[2] & 2) is blocked
+    for conflicts in (None, masks):
+        plan = outliner._reorder_window(items, [0, 2], [items[0], items[2]], isa, conflicts=conflicts)
+        assert (plan is None) is blocked
 
 
 def test_gpu_outline_conflicts_match_cpu(gpu_backend: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1162,6 +1402,92 @@ def test_gpu_outline_conflicts_match_cpu(gpu_backend: str, monkeypatch: pytest.M
     assert outliner._prepare_window_conflicts([match] * 64, isa, index) == {}
 
 
+def test_gpu_stack_address_overrides(gpu_backend: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Intel SDM vol. 1 §§3.3.7, 3.7.4.1 and vol. 2 stack operations."""
+    isa = X86_64ISA()
+    sites, expected, submitted = [], [], []
+
+    def add(before: str, after: str, safe: bool, *, walk: bool = True) -> None:
+        # The prefix has one hex string per instruction. Reorder the NOP
+        # and the following store in the proposed three-instruction window.
+        start = len(before.split())
+        data = bytes.fromhex(before + "90 48894708 48894710" + after + "c3")
+        fn = Function("slot", -1, 0x1000, len(data))
+        up = Uplifter("x86_64", _ImageBinary(data, 0x1000))
+        up.isa = isa
+        up.uplift_function(fn, require_terminator=True)
+        block = fn.basic_blocks[0]
+        order = block.instructions.copy()
+        assert order[start].original_data == b"\x90"
+        order[start], order[start + 1] = order[start + 1], order[start]
+        site = (block, order, start, 3)
+        assert isa.can_outline_region(fn, *site) is safe
+        sites.append(site)
+        expected.append(safe)
+        if walk:
+            submitted.append(safe)
+
+    for store, load in (("48894424f8", "488b442410"), ("488945f8", "488b4510")):
+        for prefix, flat in (("", True), ("36", True), ("64", False), ("65", False), ("67", False)):
+            for before, after, safe, below in (
+                ("48897c24f8", prefix + store + "488b4424f8", flat, True),
+                ("", prefix + load, flat, not flat),
+                ("", "eb00" + prefix + load, flat, not flat),
+                ("", "48894424f8" + prefix + load, True, True),
+            ):
+                # Flat positive offsets alone need no walk.
+                add("55 4889e5 " + before, after + "5d", safe, walk=below)
+
+    # SDM vol. 2A CALL. The 67H form still pushes eight bytes. Force a
+    # stack walk in both cases with an earlier store below RSP.
+    for call in ("e800000000", "67e800000000"):
+        for pop, safe in (("", True), ("58", False)):
+            add(f"55 4889e5 48897c24f8 {call} {pop}", "488b45f8 50 c9", safe)
+
+    # Even without a negative memory offset, SUB RSP,8 / POP, MOV RSP,RBP
+    # or LEAVE can read the exact slot overwritten by an outline call.
+    for before, after, safe in (
+        ("e800000000 58", "4883ec08 58", False),
+        ("6a2a 58", "4883c4f8 58", False),
+        ("6a2a 58", "eb00 4883ec10 488b442408 4883c410", False),
+        ("6a2a 58", "eb00 4883ec10 488b0424 4883c410", True),
+        ("6a2a 58", "4883ec08 48c704242a000000 58", True),
+        ("55 4889e5 59", "4889ec 58", False),
+        ("55 4889e5 59", "c9", False),
+    ):
+        add(before, after, safe)
+
+    # SDM POP 8F /0. POP RSP invalidates the stack state before
+    # dispatch. The kernel checks frame changes and post-POP addresses.
+    add("48c74424f005000000 68e04f0000", "8fc4 58 4883c408", False, walk=False)
+    for before, after, safe in (
+        ("55 4889e5 48c74424f005000000 68d84f0000", "8fc5 488b4500 5d", False),
+        ("48897c24f8 6a2a", "418fc4 4489e0", True),
+        ("48c74424f005000000 6a2a", "8f4424f0 488b4424f0", True),
+        ("48c74424f005000000 6a2a", "8f4424f8 488b4424f0", False),
+        ("6a0b 6a2a 58 59", "4883ec10 8f0424 58", True),
+        ("6a2a 58", "4883ec08 8f4424f8 488b4424f8", False),
+        ("6a2a 58", "4883ec08 8f4424f0 488b4424f0", False),
+        ("55 4889e5 6a2a 58", "4883ec08 8f45f8 488b45f8 5d", False),
+        ("6a2a 58", "4883ec0c 8f4424fc 4883c404 488b4424f8", False),
+    ):
+        add(before, after, safe)
+
+    observed = []
+    check = gpu.outline_stack_slots
+
+    def record(rows, orders, requests, *, pointer_size):
+        assert pointer_size == 8
+        verdicts = check(rows, orders, requests, pointer_size=pointer_size)
+        observed.extend(verdicts)
+        return verdicts
+
+    monkeypatch.setattr(gpu, "outline_stack_slots", record)
+    with gpu.require_backend(gpu_backend, scan=False):
+        assert isa.outline_region_checker()(sites) == expected
+    assert observed == submitted  # Require real kernel decisions, including the untracked cases.
+
+
 def test_gpu_outline_stack_slots_match_cpu(
     gpu_backend: str, red_zone_object: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1170,8 +1496,24 @@ def test_gpu_outline_stack_slots_match_cpu(
 
     isa = X86_64ISA()
     _, functions = _load_red_zone_functions(isa, red_zone_object)
-    sites = [(function.basic_blocks[0], function.basic_blocks[0].instructions, 1, 5)
-             for function in functions.values()]
+    # SDM CALL and the IR slot rule. In red_zone_outline.s each ordinary
+    # window begins after one MOV. In leaf_winread, include the MOV in a
+    # second window to distinguish reading [RSP-8] before and during it.
+    helper = functions.pop("helper")
+    assert [i.type for i in helper.basic_blocks[0].instructions] == [InstructionType.RET]
+    pairs = {"leaf_ok": True, "leaf_read": False, "leaf_deep": True, "leaf_over": True,
+             "leaf_call": True, "leaf_winread": True, "leaf_alias": False, "mixed_safe": True}
+    decisions = {f"{stem}_{suffix}": safe for stem, safe in pairs.items() for suffix in ("a", "b")}
+    decisions["mixed_unsafe"] = False
+    assert functions.keys() == decisions.keys()
+    sites, verdicts = [], []
+    for name, safe in decisions.items():
+        block, = functions[name].basic_blocks
+        sites.append((block, block.instructions, 1, 5))
+        verdicts.append(safe)
+        if name.startswith("leaf_winread"):
+            sites.append((block, block.instructions, 0, 6))
+            verdicts.append(False)
 
     prefix = bytes.fromhex("48894424f0 90 4889da 31c9")
     for suffix, expected in (
@@ -1185,6 +1527,9 @@ def test_gpu_outline_stack_slots_match_cpu(
         ("e800100000 eb00 488926 c3", True),  # A call kills the slot before the spill.
         ("488d4424f8 c3", False),           # LEA lets the stack address escape.
         ("48894424f8 488b4424f8 c3", True),  # Covering write kills the slot.
+        ("66fb 90 c3", False),              # STI protects the next instruction.
+        ("b8fb000000 c3", True),            # FB inside an immediate.
+        ("480fb203 c3", True),              # LSS has no interrupt shadow.
         ("90" * 257 + "c3", True),          # Instruction budget forces CPU fallback.
     ):
         data = prefix + bytes.fromhex(suffix)
@@ -1196,11 +1541,12 @@ def test_gpu_outline_stack_slots_match_cpu(
         items = block.instructions
         reordered = [items[0], items[1], items[3], items[2], *items[4:]]
         site = (block, reordered, 1, 2)
-        assert isa.can_outline_region(function, *site) is expected
         sites.append(site)
+        verdicts.append(expected)
 
-    expected = [isa.can_outline_region(site[0].containing_function, *site)
-                for site in sites]
+    for site, safe in zip(sites, verdicts, strict=True):
+        owner = site[0].containing_function
+        assert isa.can_outline_region(owner, *site) is safe, (owner.name, site[2])
     actual_verdicts = []
     gpu_check = gpu.outline_stack_slots
 
@@ -1211,14 +1557,14 @@ def test_gpu_outline_stack_slots_match_cpu(
 
     monkeypatch.setattr(gpu, "outline_stack_slots", record)
     check = isa.outline_region_checker()
-    assert check(sites) == expected
+    assert check(sites) == verdicts
     assert set(actual_verdicts) == {True, False, None}
 
     def fail(*args, **kwargs):
         raise gpu.BackendError("simulated stack-slot batch failure")
 
     monkeypatch.setattr(gpu, "outline_stack_slots", fail)
-    assert check(sites) == expected
+    assert check(sites) == verdicts
 
 
 def test_riscv_gpu_outline_link_liveness(
@@ -1247,9 +1593,22 @@ def test_riscv_gpu_outline_link_liveness(
     chain = "\nlong_chain:\n" + "j 1f\n1:\n" * 130 + "add a0,a0,t0\nret\nlong_chain_end:\n"
     _, uplifter, functions = fixture_builder(functions_source + chain, (*names, "long_chain"))
     isa = uplifter.isa
+    # Per ir.md, x0, sp, gp and tp are unavailable and RET keeps every
+    # other register live. Only t0 (x5) dies on the BEQ loop's exit. It
+    # dies on both paths from entry only in the even-numbered examples.
+    all_links = sum(1 << n for n in range(32) if n not in (0, 2, 3, 4))
+    without_t0 = all_links & ~(1 << 5)
     expected_exits = {}
+    for i, name in enumerate(names):
+        start = functions[name].start_address
+        expected_exits[name] = {
+            start: all_links if i % 2 else without_t0, start + 8: all_links,
+            start + 16: without_t0, start + 20: all_links, start + 24: all_links,
+        }
+    start = functions["long_chain"].start_address
+    expected_exits["long_chain"] = {start + 4 * i: all_links for i in range(131)}
     for name, function in functions.items():
-        expected_exits[name] = live_block_exits(function, isa._definitely_writes_link)
+        assert live_block_exits(function, isa._definitely_writes_link) == expected_exits[name]
         rows = summarize_link_graph(function, isa._definitely_writes_link)
         assert rows is not None
         assert isa._live_exit_masks(function, solve_link_graph(rows)) == expected_exits[name]
@@ -1266,7 +1625,7 @@ def test_riscv_gpu_outline_link_liveness(
     isa.prepare_outline_liveness(tuple(functions.values()))
     [(offsets, batch)] = batches
     assert len(offsets) == len(functions) + 1
-    assert set(batch[:offsets[-2]]) == {0, 1}
+    assert list(batch[:offsets[-2]]) == [live for i in range(len(names)) for live in (i % 2, 1, 0, 1, 1)]
     assert set(batch[offsets[-2]:]) == {2}
 
     def check():
@@ -1294,8 +1653,10 @@ def test_x86_32_gpu_range_references_and_fallback(gpu_backend: str, monkeypatch:
 
     isa = create_isa("x86")
     corpus = [bytes.fromhex(raw) for _, raw, *_ in STATE_CASES]
-    corpus.extend(EXAMPLES[row.key].data for row in ADDITIONS)
+    corpus.extend(EXAMPLES[row.key] for row in ADDITIONS)
+    straight = len(corpus)
     corpus.extend(bytes.fromhex(raw) for raw in MALFORMED)
+    first_transfer = len(corpus)
     corpus.extend(bytes.fromhex(raw) for raw in (
         "e801000000", "66e90100", "660f850300", "67e2fd", "66c7f80100", "ffd0", "c3",
     ))
@@ -1304,15 +1665,26 @@ def test_x86_32_gpu_range_references_and_fallback(gpu_backend: str, monkeypatch:
     base = (1 << 32) - len(data)
     binary = _ImageBinary(data, base)
     end = 1 << 32
-    expected = [_cpu_flow(isa, binary, address) for address in range(base, end)]
+    # Padding can complete truncated instructions. Compare those starts
+    # and arbitrary overlaps for parity, and require the manual result for
+    # every complete instruction and the final wrapping JMP.
+    scalar = [_cpu_flow(isa, binary, address) for address in range(base, end)]
+    for index, raw in enumerate(corpus[:straight]):
+        pc = base + 16 * index
+        assert scalar[pc - base] == DecodedFlow(
+            pc, len(raw), InstructionType.ARITHMETIC, (Address.absolute(pc + len(raw)),),
+        )
+    for flow in ia32_transfers(base + 16 * first_transfer):
+        assert scalar[flow.address - base] == flow
+    assert scalar[-2] == DecodedFlow(end - 2, 2, InstructionType.BRANCH, (Address.absolute(0),))
     cpu_control = [
-        flow for flow in expected if flow is not None
+        flow for flow in scalar if flow is not None
         and flow.type not in (InstructionType.ARITHMETIC, InstructionType.NOP)
     ]
     targets = {0, 0x12345678, base, *(flow.address for flow in cpu_control)}
     cpu_pointers = list(ISA.iter_pointer_references(isa, binary, base, end, targets))
     with gpu.require_backend(gpu_backend):
-        assert list(isa.decode_range(binary, base, end)) == expected
+        assert list(isa.decode_range(binary, base, end)) == scalar
     with gpu.require_backend(gpu_backend):
         assert list(isa.decode_control_flow_range(binary, base, end)) == cpu_control
     with gpu.require_backend(gpu_backend):
@@ -1324,7 +1696,7 @@ def test_x86_32_gpu_range_references_and_fallback(gpu_backend: str, monkeypatch:
 
     monkeypatch.setattr(gpu.Device, "decode_range", fail)
     monkeypatch.setattr(gpu.Device, "scan_pointers", fail)
-    assert list(isa.decode_range(binary, base, end)) == expected
+    assert list(isa.decode_range(binary, base, end)) == scalar
     assert list(isa.decode_control_flow_range(binary, base, end)) == cpu_control
     assert list(isa.iter_pointer_references(binary, base, end, targets)) == cpu_pointers
 
@@ -1337,10 +1709,14 @@ def test_x86_32_gpu_stack_slots_match_cpu(gpu_backend: str, monkeypatch: pytest.
         ("8b4424f8 c3", True),           # Four bytes immediately below the slot.
         ("8b4424fc c3", False),          # Reads the slot before any write.
         ("83ec04 58 c3", False),         # POP reads the slot after SUB.
+        ("b8fb000000 c3", True),         # FB inside an immediate.
+        ("0fb403 c3", True),             # LFS leaves the stack segment alone.
     ]
+    # Whole-function barriers must be rejected before dispatch to the device.
+    blocked = [("66fb 90 c3", False), ("0fb203 c3", False)]  # STI, LSS
     functions = []
     sites = []
-    for index, (suffix, expected) in enumerate(cases):
+    for index, (suffix, expected) in enumerate(cases + blocked):
         data = bytes.fromhex("894424f0 90 89da 31c9 " + suffix)
         address = 0x1000 + index * 0x100
         function = Function(f"slot_{index}", -1, address, len(data))
@@ -1363,9 +1739,28 @@ def test_x86_32_gpu_stack_slots_match_cpu(gpu_backend: str, monkeypatch: pytest.
 
     monkeypatch.setattr(gpu, "outline_stack_slots", record)
     check = isa.outline_region_checker()
-    expected = [verdict for _, verdict in cases] * 4
-    assert check(sites * 4) == expected
-    assert observed == expected
+    assert check(sites * 4) == [verdict for _, verdict in cases + blocked] * 4
+    assert observed == [verdict for _, verdict in cases] * 4
+
+
+@pytest.mark.parametrize("name", ["x86", "x86_64"])
+@pytest.mark.parametrize("suffix", ["ddb424f8ffffff", "d9bc24f8ffffff", "d9b424f8ffffff", "ddbc24f8ffffff",
+                                    "dbe2", "dbe3", "dfe0"])
+def test_x86_wait_instruction_boundaries(gpu_backend: str, name: str, suffix: str) -> None:
+    """SDM vol. 2 WAIT. Only an unprefixed 9B and a complete FN* form a pair."""
+    isa = create_isa(name)
+    start = 0x1000
+    raw = bytes.fromhex(suffix)
+    for data, size in (
+        (b"\x9b" + raw[:-1], 1), (b"\x9b" + raw, 1 + len(raw)),
+        (b"\x67\x9b" + raw, 2), (raw, len(raw)), (raw[:-1], 0),
+    ):
+        image = _ImageBinary(data, start)
+        flow = DecodedFlow(start, size, InstructionType.ARITHMETIC, (Address.absolute(start + size),))
+        with gpu.require_backend(gpu_backend):
+            assert list(isa.decode_range(image, start, start + 1)) == [flow if size else None], data.hex()
+        with gpu.require_backend(gpu_backend):
+            assert not list(isa.decode_control_flow_range(image, start, start + 1))
 
 
 def test_gpu_decode_handles_carry_truncation_and_deferred_forms(gpu_backend: str) -> None:
@@ -1402,8 +1797,8 @@ def test_x86_relative_targets_across_signed_limits(
     # a backward branch near zero has a negative target in the scalar ISA.
     image = _ImageBinary(bytes.fromhex(branch), base)
     isa = X86_64ISA()
-    expected = _cpu_flow(isa, image, base)
-    assert expected.flows_to == (Address.absolute(target),)
+    expected = DecodedFlow(base, 2, InstructionType.BRANCH, (Address.absolute(target),))
+    assert _cpu_flow(isa, image, base) == expected
     with gpu.require_backend(gpu_backend):
         assert list(isa.decode_control_flow_range(image, base, base + 1)) == [expected]
 
@@ -1467,9 +1862,16 @@ def test_thumb_scan_does_not_carry_vector_predicates_between_addresses(gpu_backe
     isa = create_isa("cortex_m3")
     image = _ImageBinary(bytes.fromhex("41fe899f 47b3 6c29 4830 ff48"), base=0x1000)
     end = image.base + len(image.data)
-    expected = [_cpu_flow(create_isa("cortex_m3"), image, address) for address in range(image.base, end)]
-    assert expected[6].type is InstructionType.ARITHMETIC
-    assert expected[10].type is InstructionType.PC_RELATIVE
+    # DDI 0403E.e A7.7. The initial MVE pattern is unavailable on M3.
+    # At each halfword start use the standalone LDR, CBZ, CMP, ADD or
+    # literal LDR interpretation, with CBZ using PC+4 + i:imm5:0.
+    absolute = Address.absolute
+    expected = [None] * len(image.data)
+    for pc in (0x1002, 0x1006, 0x1008):
+        expected[pc - image.base] = DecodedFlow(pc, 2, InstructionType.ARITHMETIC, (absolute(pc + 2),))
+    expected[4] = DecodedFlow(0x1004, 2, InstructionType.BRANCH, (absolute(0x1058), absolute(0x1006)))
+    expected[10] = DecodedFlow(0x100a, 2, InstructionType.PC_RELATIVE, (absolute(0x100c),))
+    assert [_cpu_flow(create_isa("cortex_m3"), image, pc) for pc in range(image.base, end)] == expected
     with gpu.require_backend(gpu_backend):
         assert list(isa.decode_range(image, image.base, end)) == expected
 
@@ -1479,7 +1881,15 @@ def test_arm_state_gpu_flow_and_pointers(tmp_path, gpu_backend):
     image = _ImageBinary(data, 0x1000)
     isa = create_isa("armv7a")
     start, end = 0xFFF, 0x1017
-    expected = list(ISA.decode_range(isa, image, start, end))
+    # DDI 0406C.c A8.8. The assembly uses dot-relative operands.
+    # 0xffffffff is unallocated. The pointer word is ANDEQ at +16.
+    absolute = Address.absolute
+    expected = [None] * (end - start)
+    expected[1] = DecodedFlow(0x1000, 4, InstructionType.BRANCH, (absolute(0x1040),))
+    expected[5] = DecodedFlow(0x1004, 4, InstructionType.CALL, (absolute(0xff4), absolute(0x1008)))
+    expected[9] = DecodedFlow(0x1008, 4, InstructionType.BRANCH, (absolute(0x1014), absolute(0x100c)))
+    expected[17] = DecodedFlow(0x1010, 4, InstructionType.ARITHMETIC, (absolute(0x1014),))
+    assert list(ISA.decode_range(isa, image, start, end)) == expected
     with gpu.require_backend(gpu_backend):
         assert list(isa.decode_range(image, start, end)) == expected
     with gpu.require_backend(gpu_backend):
@@ -1550,7 +1960,8 @@ def test_vulkan_small_arm_ranges(name: str, branch: str, vulkan_kernels: list[st
     # Both the branch and the unaligned pointer extend past the requested range.
     data = bytes.fromhex(branch).ljust(5, b"\xff") + (target | 1).to_bytes(4, "little")
     image = _ImageBinary(data.ljust(4096, b"\xff"), base)
-    expected = list(ISA.decode_range(isa, image, base, base + 1))
+    # DDI 0406C.c A8.8.18. A32 uses PC+8, Thumb uses PC+4 plus four.
+    expected = [DecodedFlow(base, len(bytes.fromhex(branch)), InstructionType.BRANCH, (Address.absolute(target),))]
     assert list(isa.decode_range(image, base, base + 1)) == expected
     assert list(isa.iter_control_flow_references(image, base, base + 1, targets)) == [(base, target)]
     assert list(isa.iter_pointer_references(image, base, base + 4095, targets)) == [(base + 5, target)]
@@ -1591,6 +2002,11 @@ def test_vulkan_range_flows(name: str, vulkan_kernels: list[str]) -> None:
     image = _ImageBinary(data, 0x1000)
     start, end = image.base - 1, image.base + len(data)
     expected = list(ISA.decode_range(isa, image, start, end))
+    if name == "armv7a":
+        assert expected == [None, *arm_branches(image.base)]
+    else:
+        for pc, flow in riscv_parcels(int(name[-2:]), image.base):
+            assert expected[pc - start] == flow, hex(pc)
     control = [f for f in expected if f and f.type not in (InstructionType.ARITHMETIC, InstructionType.NOP)]
     with gpu.require_backend("vulkan"):
         assert list(isa.decode_range(image, start, end)) == expected
@@ -1611,13 +2027,11 @@ def test_vulkan_riscv_extensions(name: str, arch: str, vulkan_kernels: list[str]
     )
     image = _ImageBinary(data, 0x1000)
     start, end = image.base, image.base + len(data)
-    expected = list(ISA.decode_range(isa, image, start, end))
+    expected = riscv_overlaps(int(name[-2:]), arch, start)
+    assert list(ISA.decode_range(isa, image, start, end)) == expected
     targets = set(range(start, end + 1, 2))
-    references = [
-        ref for flow in expected
-        if flow and flow.type not in (InstructionType.ARITHMETIC, InstructionType.NOP)
-        for ref in flow.references(targets)
-    ]
+    # The JAL x0 is the only direct transfer targeting the scanned range.
+    references = [] if arch == "i" else [(start + 26, start + 30)]
     with gpu.require_backend("vulkan"):
         assert list(isa.decode_range(image, start, end)) == expected
         assert list(isa.iter_control_flow_references(image, start, end, targets)) == references
@@ -1631,35 +2045,60 @@ def test_vulkan_riscv_last_parcel(name: str, vulkan_kernels: list[str]) -> None:
     isa = create_isa(name)
     start = 0xfffffffe
     image = _ImageBinary(bytes.fromhex("ef008000 01a0"), start)
-    expected = list(ISA.decode_range(isa, image, start, start + 6))
-    assert (expected[0] is None) == (name == "riscv32")
+    expected = [None] * 6
+    if name == "riscv64":
+        # JAL ra,+8, an overlapping C.ADDI4SPN and C.J +0 (C 2.0).
+        expected[0] = DecodedFlow(start, 4, InstructionType.CALL,
+                                  (Address.absolute(start + 8), Address.absolute(start + 4)))
+        expected[2] = DecodedFlow(start + 2, 2, InstructionType.ARITHMETIC, (Address.absolute(start + 4),))
+        expected[4] = DecodedFlow(start + 4, 2, InstructionType.BRANCH, (Address.absolute(start + 4),))
+    assert list(ISA.decode_range(isa, image, start, start + 6)) == expected
     with gpu.require_backend("vulkan"):
         assert list(isa.decode_range(image, start, start + 6)) == expected
     assert vulkan_kernels == ["decodeRiscv"]
 
 
-@pytest.mark.parametrize("name,encodings", [
-    ("armv7a", "000000ea 0000001a ffffffeb 000000fa 000000fb"),
-    ("riscv32", "8525 01a0 01c0 63040000 ef024000 e700d0ff 17050000"),
-    ("riscv64", "01a0 01c0 63040000 ef024000 e700d0ff 17050000"),
-])
+@pytest.mark.parametrize("name", ["armv7a", "riscv32", "riscv64"])
 def test_vulkan_direct_flows_without_scalar_decode(
-    name: str, encodings: str, vulkan_kernels: list[str], monkeypatch: pytest.MonkeyPatch,
+    name: str, vulkan_kernels: list[str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     isa = create_isa(name)
-    cpu = create_isa(name)
     base = 0xfffffffc
+    if name == "armv7a":
+        # A32 B/BL/BLX immediate. PC+8 wraps to 4. H selects bit one.
+        cases = {
+            "000000ea": (InstructionType.BRANCH, (4,)),
+            "0000001a": (InstructionType.BRANCH, (4, 0)),
+            "ffffffeb": (InstructionType.CALL, (0, 0)),
+            "000000fa": (InstructionType.CALL, (4, 0)),
+            "000000fb": (InstructionType.CALL, (6, 0)),
+        }
+    else:
+        # RV32I §1.1.5 and C 2.0. JALR clears bit zero. A JAL to its
+        # own continuation has only one successor per ir.md.
+        mask = (1 << (32 if name == "riscv32" else 64)) - 1
+        after = (base + 4) & mask
+        cases = {
+            "01a0": (InstructionType.BRANCH, (base,)),
+            "01c0": (InstructionType.BRANCH, (base, base + 2)),
+            "63040000": (InstructionType.BRANCH, ((base + 8) & mask, after)),
+            "ef024000": (InstructionType.CALL, (after,)),
+            "e700d0ff": (InstructionType.CALL_INDIRECT, (-4 & mask, after)),
+            "17050000": (InstructionType.PC_RELATIVE, (after,)),
+        }
+        if name == "riscv32":
+            cases["8525"] = (InstructionType.CALL, ((base + 0x660) & mask, base + 2))
 
     def unexpected(data, address):
         pytest.fail(f"deferred {data.hex()} at {address:#x}")
 
     monkeypatch.setattr(isa, "_decode" if name == "armv7a" else "_resolve", unexpected)
-    for encoding in encodings.split():
+    for encoding, (kind, targets) in cases.items():
         image = _ImageBinary(bytes.fromhex(encoding), base)
-        expected = cpu.decode_flows(image, base)
+        expected = DecodedFlow(base, len(image.data), kind, tuple(Address.absolute(pc) for pc in targets))
         with gpu.require_backend("vulkan"):
             assert list(isa.decode_control_flow_range(image, base, base + 1)) == [expected]
-    assert len(vulkan_kernels) == len(encodings.split())
+    assert len(vulkan_kernels) == len(cases)
 
 
 def test_vulkan_a32_scan_edges(vulkan_kernels: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1710,14 +2149,29 @@ def test_vulkan_range_mappings_and_resume(
         monkeypatch.setattr(isa, "_VULKAN_MIN_BYTES", 0)
     args = (image, base - 1, base + 13)
     kernel = decode
+    # A32 BNE +0 uses PC+8. RV BEQ x0,x0,+8 has the same two successors.
+    # Both upper RV parcels are zero, reserved by C.ADDI4SPN.
+    mask = (1 << (64 if name == "riscv64" else 32)) - 1
+    branches = [
+        DecodedFlow(pc, 4, InstructionType.BRANCH, (Address.absolute((pc + 8) & mask),
+                                                   Address.absolute((pc + 4) & mask)))
+        for pc in (base, base + 4, base + 12)
+    ]
     if method == "iter_control_flow_references":
         args += ({base + 8, base + 12, 4, 0x100000004},)
         kernel = scan
+        expected = [(base, base + 8), (base + 4, base + 12), (base + 4, base + 8),
+                    (base + 12, (base + 20) & mask)]
+    elif method == "decode_control_flow_range":
+        expected = branches
+    else:
+        expected = [None] * 14
+        for branch in branches:
+            expected[branch.address - (base - 1)] = branch
     read = getattr(isa, method)
     with monkeypatch.context() as cpu:
         cpu.setattr(gpu, "available", lambda: False)
-        expected = list(read(*args))
-    assert expected
+        assert list(read(*args)) == expected
     with gpu.require_backend("vulkan"):
         assert list(read(*args)) == expected
     assert vulkan_kernels == [kernel] * 3

@@ -42,7 +42,7 @@ both A rc fmadd fmsub fnmadd fnmsub fmadds fmsubs fnmadds fnmsubs fsel | 3,4,5,6
 both A rc fsqrt fsqrts fre fres frsqrte frsqrtes | 3,4
 both X rc fneg fmr fabs fnabs frsp fctiw fctiwz | 3,4
 both X - fcmpu fcmpo | 1,4,5
-64 X rc fcfid fctid fctidz | 3,4
+both X rc fcfid fctid fctidz | 3,4
 64 XX3 - xxland xxlandc xxlor xxlxor xxlnor | 35,4,37
 64 X - lxvw4x lxvd2x stxvw4x stxvd2x | 35,4,5
 both X - lwarx | 3,4,5,0

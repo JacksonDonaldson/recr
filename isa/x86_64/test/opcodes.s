@@ -61,7 +61,7 @@ cdqe
 xchg eax, ebx
 bt eax, ebx
 
-; Known-gap regression cases
+; SDM Vol. 2 MOV operand directions, bit scans and INT3
 mov [rbx], eax
 mov r9, rdx
 bsf eax, ebx

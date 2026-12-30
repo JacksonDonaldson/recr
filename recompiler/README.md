@@ -93,6 +93,33 @@ the extent, unresolved local flow and heuristic pointer matches.
 `--hook-entry` selects an exact exported entry with `@@`. On x86, forced
 hooks can discard scan hits proven to start inside another instruction.
 
+On x86, C hooks and direct assembly patches preserve the complete
+mode-matching ENDBR instruction at an entry, including extra prefixes.
+The five-byte jump must fit after the pad. When a C hook imports the
+original, its trampoline starts with a copy of the pad. A second ENDBR
+inside the jump window blocks the hook, even with `@@`. A later pad
+prevents reuse of the replacement body because its callers may branch
+back to earlier instructions.
+
+On RISC-V, a debugger recognizes a semihosting call by reading the
+words on both sides of EBREAK. The hook must preserve an existing
+sequence, even across function boundaries. With compressed instructions,
+the end of a new JAL can complete the entry marker before an ordinary
+breakpoint. Placement excludes just those [jump destinations](../isa/riscv/README.md#semihosting)
+and tries another aligned position. The same checks apply to hooks
+that do not call the original. A body containing the marker stays
+unavailable for reuse.
+
+On ARM and AArch64, inspection and builds check the full width of direct
+literal loads, including loads in executable ranges outside the supplied
+function list. Reading any byte of an entry window blocks both `@` and
+`@@`. A call or ADR to that entry remains valid. An external literal read
+also prevents reuse of the replacement body. In mixed ARM/Thumb images
+both instruction states can read either kind of entry. Verified state
+ranges and ELF mapping symbols distinguish code from inline data.
+See the [ARM](../isa/cortex_m3/README.md) and
+[AArch64](../isa/aarch64/README.md) reference rules.
+
 ## Placement and outputs
 
 Only imported originals need trampolines. Compaction can reuse a contiguous
@@ -109,6 +136,28 @@ declared free ranges with reclaimed space and protect overlapping functions.
 recr can [add ELF or PE sections](faq.md#what-space-can-recr-use) for code,
 data, trampolines and PE loader tables. Raw images and builds requesting
 either patch stream stay fixed-size.
+
+When splitting x86-64 ELF code, recr treats a direct `CALL` as unlinked only
+if one `R_X86_64_PC32` or `R_X86_64_PLT32` relocation covers the entire
+displacement and no other relocation touches the instruction. The final
+displacement must be nonzero and fit a signed 32-bit field. A local
+`CALL` to the next instruction keeps its section intact. Recr checks
+the original target using the addend and the same-section symbol,
+including relocations against the section itself.
+
+On x86-64 an x87 environment save in either input can observe an
+instruction address recorded by the other. Recr checks the original binary
+and the extension before compaction, trampoline placement or section
+splitting. Exported reference targets, manifest entries and resolved extension
+relocations can identify alternate entries into the original image. For a
+possible save inside an ELF operand, the extension scan
+follows alternate entries from control flow, symbols, hooks, relocations
+and RIP-relative operands. A reachable save or an unresolved path in that
+section keeps operations that record their own x87 PC intact. The COFF
+scan conservatively retains possible save encodings in executable sections.
+The raw compaction cache key includes whether either input can save the
+x87 pointer. Control instructions that leave the pointer unchanged can
+still move. See the [x87 movement rules](../isa/x86_64/README.md#ordering-and-relocation-in-both-x86-modes).
 
 For ELF growth, recr places each permission group on fresh virtual pages.
 It chooses the start address to match the next usable file offset modulo

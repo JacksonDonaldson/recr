@@ -9,12 +9,25 @@
 - `intel_cases.py` — converts the Intel forms to NASM syntax and builds
   `build/intel_cases.json` with bytes assembled at the original and relocated
   origins.
-- `stack_cases.py` — builds `build/stack_cases.json`, assembling every memory
-  form with RSP, ESP, and RBP bases plus the same form biased by the pointer
-  size.  RBP variants are unchanged because the outlining call preserves RBP.
-- `intel_state_effects.json` — committed canonical modifies/depends-on golden
-  for every decodable form. Regenerate with `make -C isa/x86_64/test
-  state-golden` after an intentional decoder change.
+- `stack_cases.py` — builds `build/stack_cases.json` from the 294 original
+  examples with an explicit RBX memory base and the two near indirect
+  CALL and JMP memory alternatives. NASM assembles ten variants for each
+  of 216 ordinary forms and seven for each of 80 VSIB forms, giving
+  2,720 cases. An existing vector index leaves no room for an
+  additional general-purpose index. Each case has RSP, ESP or RBP as a
+  base. NASM also assembles the pointer-size adjustment for RSP and ESP.
+  RBP variants are unchanged because the outlining call preserves RBP.
+  The stack decisions use the Intel SDM vol. 2A ModR/M and EVEX rules and
+  the outlining restrictions in [ir.md](../../../ir.md).
+  The Group 5 tests check near and far selector bits and all three
+  far-pointer sizes. NASM rejects the 16-bit offset spelling in long
+  mode, so the fixture emits the SDM operand-size prefix explicitly.
+
+The [manual tests](../../../test/isa/test_intel_manual.py) derive reads,
+writes, control flow and relocation from the Intel SDM vol. 2, the NASM
+operands, and the ABI and alias conventions in [ir.md](../../../ir.md).
+The [two-mode inventory](../../../test/isa/manual/README.md) also exercises
+alternative ModR/M encodings and EVEX decorators.
 
 Build everything with:
 

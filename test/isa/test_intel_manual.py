@@ -1,4 +1,4 @@
-"""Decode and reassemble the Intel 64-bit instruction form corpus."""
+"""Intel SDM vol. 2 Opcode Summary and Operation tables for the original 64-bit corpus."""
 
 from __future__ import annotations
 
@@ -6,8 +6,11 @@ from pathlib import Path
 
 import pytest
 
-from ir import Address
+from isa.isa import DecodedFlow
 from isa.sleigher import X86Sleigher
+from test.isa.intel_manual import kind, source_flows
+from test.isa.intel_operands import operands, typed
+from test.isa.intel_scalar import effects
 
 FORMS_PATH = (
     Path(__file__).parents[2]
@@ -25,49 +28,10 @@ FORMS = [
 ]
 
 
-def _immediate_target(assembly: str) -> int | None:
-    parts = assembly.split()
-    if len(parts) < 2:
-        return None
-    try:
-        return int(parts[-1], 0)
-    except ValueError:
-        return None
-
-
-def _expected_flows(
-    form: str, assembly: str, address: int, length: int
-) -> list[Address]:
-    """Derive the expected flow targets from the Intel form and NASM line."""
-    mnemonic = form.split()[0].upper()
-    fallthrough = Address.absolute(address + length)
-
-    if mnemonic in {"RET", "RETF", "IRET", "IRETD", "IRETQ"}:
-        return []
-    if mnemonic in {"CALL", "CALLF"}:
-        if "rel" in form:
-            target = _immediate_target(assembly)
-            assert target is not None, form
-            return list(dict.fromkeys([Address.absolute(target), fallthrough]))
-        return list(dict.fromkeys([Address.unknown_nonlocal(), fallthrough]))
-    if mnemonic in {"JMP", "JMPF"}:
-        if "rel" in form:
-            target = _immediate_target(assembly)
-            assert target is not None, form
-            return [Address.absolute(target)]
-        return [Address.unknown_local()]
-    if mnemonic.startswith(("J", "LOOP")) or mnemonic == "XBEGIN":
-        target = _immediate_target(assembly)
-        assert target is not None, form
-        return list(dict.fromkeys([Address.absolute(target), fallthrough]))
-    return [fallthrough]
-
-
 @pytest.mark.parametrize("form", FORMS)
 def test_intel_form(
     form: str,
     intel_cases: dict[str, dict[str, str]],
-    intel_state_effects: dict[str, dict[str, list[str]]],
     sleigher: X86Sleigher,
 ) -> None:
     case = intel_cases[form]
@@ -76,38 +40,21 @@ def test_intel_form(
 
     instruction = sleigher.parse(original, address=0)
     assert instruction is not None
-    assert instruction.length == len(original)
-    assert instruction.original_data == original
-
-    golden = intel_state_effects[form]
-    assert _state_keys(instruction.modifies) == golden["modifies"]
-    assert _state_keys(instruction.depends_on) == golden["depends_on"]
-
-    assert instruction.flows_from == [], form
-    assert instruction.flows_to == _expected_flows(
-        form, case["assembly"], 0, len(original)
-    ), form
-
-    flow = sleigher.parse_flow(original, address=0)
-    assert flow is not None, form
-    assert flow.address == instruction.address, form
-    assert flow.length == instruction.length, form
-    assert flow.type is instruction.type, form
-    assert list(flow.flows_to) == instruction.flows_to, form
-
     relocated = sleigher.reassemble(instruction, NEW_ORIGIN)
     assert relocated is not None
-    assert relocated.original_data == expected
-    assert relocated.flows_from == [], form
-    assert relocated.flows_to == _expected_flows(
-        form, case["assembly"], NEW_ORIGIN, len(original)
-    ), form
 
-
-def _state_keys(states) -> list[str]:
-    return sorted(
-        {f"{state.kind.name.lower()}:{state.name}" for state in states}
-    )
+    op = operands(64, form, case["assembly"], original)
+    reads, writes = effects(op, original)
+    for item, pc, data in ((instruction, 0, original), (relocated, NEW_ORIGIN, expected)):
+        targets = source_flows(form, case["assembly"], pc, len(data))
+        assert item.address == pc and item.original_data == data
+        assert item.length == len(data) == len(original)
+        assert item.type is kind(op)
+        assert {(s.kind, s.name) for s in item.modifies} == typed(writes)
+        assert {(s.kind, s.name) for s in item.depends_on} == typed(reads)
+        assert item.flows_from == [] and item.flows_to == targets
+        flow = sleigher.parse_flow(data, address=pc)
+        assert flow == DecodedFlow(pc, len(data), kind(op), tuple(targets))
 
 
 def test_intel_corpus_covers_every_form(
@@ -116,7 +63,24 @@ def test_intel_corpus_covers_every_form(
     assert set(intel_cases) == set(FORMS)
 
 
-def test_intel_state_corpus_covers_every_form(
-    intel_state_effects: dict[str, dict[str, list[str]]],
-) -> None:
-    assert set(intel_state_effects) == set(FORMS)
+def test_unknown_intel_operation_has_no_default() -> None:
+    op = operands(64, "UNLISTED", "UNLISTED", b"\x90")
+    with pytest.raises(ValueError, match="no SDM operation"):
+        effects(op, b"\x90")
+
+
+@pytest.mark.parametrize("family", ["VEX", "EVEX"])
+def test_vsib_operands(intel_cases: dict[str, dict[str, str]], family: str) -> None:
+    """SDM vol. 2 §2.3.12 and gather/scatter Exception Conditions."""
+    for form, case in intel_cases.items():
+        if "vm32" not in form and "vm64" not in form:
+            continue
+        data = bytes.fromhex(case["old"])
+        if "{k" in form:
+            if family == "EVEX":
+                assert data[0] == 0x62 and data[3] & 7, form
+                assert not data[3] & 0x80, form
+        elif family == "VEX":
+            assert data[0] == 0xc4
+            dest, mask, index = (data[4] >> 3) & 7, (~data[2] >> 3) & 15, (data[5] >> 3) & 7
+            assert len({dest, mask, index}) == 3, form

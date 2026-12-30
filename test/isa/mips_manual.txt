@@ -2,6 +2,9 @@
 # Page numbers refer to MD00086 rev 2.62 and MD00087 rev 2.50 respectively.
 # A dash means no entry in that edition. The SD heading on p308 is printed SDi.
 # Words are in instruction bit order. Branches have a separate NOP delay slot.
+# RDHWR uses CPUNum in both indexes. The optional UserLocal selector is
+# checked separately against MIPS64 Vol III rev 3.12 sections 9.9 and 9.14.
+# See mips_cases.py for the operand effects and reasons to preserve a PC.
 # 32  64  ABI     word      instruction
   44  37  both    46201005  abs.d $f0,$f2
   44  37  both    46c01005  abs.ps $f0,$f2
@@ -265,7 +268,7 @@
  204 285  both    4c85000f  prefx 0,$5($4)
  205 286  both    46c4102e  pul.ps $f0,$f2,$f4
  206 287  both    46c4102f  puu.ps $f0,$f2,$f4
- 207 288  both    7c02e83b  rdhwr $2,$29
+ 207 288  both    7c02003b  rdhwr $2,$0
  209 290  both    41441000  rdpgpr $2,$4
  210 291  both    46201015  recip.d $f0,$f2
  210 291  both    46001015  recip.s $f0,$f2

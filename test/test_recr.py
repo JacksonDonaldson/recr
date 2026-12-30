@@ -18,15 +18,17 @@ import yaml
 
 import codezip
 from binary.binary import Binary
+from binary.elf import ELF
 from binary.permissions import PermissionRange
 from binary.raw import RawBinary, Region
-from ir import Address
+from ir import Address, Instruction, InstructionType
 from isa.x86_64 import X86_64ISA
 from optimizers.outliner import FunctionRewrite
 from parsers.ghidra_xml import parse_with_program
 from recr import __version__, _verified_instruction_interiors, main
 from recompiler.compiler import compile_rec, rewrite_hooks
 from recompiler.exports import read_exports
+from recompiler.growth import Growth
 from recompiler.patchstream import build_patch_output, select_patch_ranges
 from recompiler.placement import Object, Relocation, Section, Space, Symbol, _Image, place
 from recompiler.target import X86_64
@@ -863,6 +865,189 @@ def test_hook_call_to_split_section_uses_final_instruction_addresses() -> None:
     assert fragment.address + 5 + int.from_bytes(fragment.data[1:5], "little", signed=True) == callee.address(0)
 
 
+def _split_call(code: bytes, relocations: list[Relocation], isa: X86_64ISA, growth: Growth | None = None) -> Section:
+    # Only one instruction and a five-byte bridge fit in the first slot. The original
+    # section offsets are out of rel32 reach of either slot.
+    base = 0x100000000
+    section = Section(".text", code + b"\x90" * 6 + b"\xc3", 6, 1, relocations)
+    slots = [PermissionRange(base, base + len(code) + 5, 5), PermissionRange(base + 256, base + 263, 5)]
+    place(Object({1: section}, {}), Space(slots, growth), {}, isa)
+    return section
+
+
+@pytest.mark.parametrize("prefix", ["", "67"], ids=["rip", "eip"])
+def test_split_nop_and_prefetch(prefix: str) -> None:
+    """SDM vol. 2B. Only the prefetch has an address to preserve across a split."""
+    nop = bytes.fromhex(prefix + "0f1f0500000000")
+    first, second = _split_call(nop, [], X86_64ISA()).fragments
+    assert (first.address, second.address) == (0x100000000, 0x100000100)
+    assert first.data == nop + b"\xe9" + (256 - len(nop) - 5).to_bytes(4, "little")
+    assert second.data == b"\x90" * 6 + b"\xc3"
+    with pytest.raises(ValueError, match="unrelocated PC-relative operand"):
+        _split_call(bytes.fromhex(prefix + "0f180500000000"), [], X86_64ISA())
+
+
+@pytest.mark.parametrize("kind", ["R_X86_64_PC32", "R_X86_64_PLT32"])
+@pytest.mark.parametrize("prefix", ["", "6748"], ids=["plain", "prefixed"])
+@pytest.mark.parametrize("delta", [-0x80000001, -0x80000000, -1, 0, 1, 0x7fffffff, 0x80000000])
+def test_split_call_uses_final_elf_displacement(kind: str, prefix: str, delta: int) -> None:
+    op = bytes.fromhex(prefix + "e8")
+    code = op + bytes(4)
+    target = Symbol("target", "SHN_ABS", 0x100000000 + len(code) + delta)
+    fixup = Relocation(len(op), ENUM_RELOC_TYPE_x64[kind], target, -4)
+    if not delta or not -0x80000000 <= delta <= 0x7fffffff:
+        problem = "zero displacement" if not delta else "signed 32-bit"
+        with pytest.raises(ValueError, match=rf"{kind}.*target.*{problem}"):
+            _split_call(code, [fixup], X86_64ISA())
+        return
+    first, second = _split_call(code, [fixup], X86_64ISA()).fragments
+    assert (first.address, second.address) == (0x100000000, 0x100000100)
+    bridge = b"\xe9" + (256 - len(code) - 5).to_bytes(4, "little")
+    assert first.data == op + delta.to_bytes(4, "little", signed=True) + bridge
+    assert second.data == b"\x90" * 6 + b"\xc3"
+
+
+@pytest.mark.parametrize("kind", ["R_X86_64_PC32", "R_X86_64_PLT32"])
+@pytest.mark.parametrize("section_symbol", [False, True], ids=["named", "section"])
+@pytest.mark.parametrize("leading", ["", "90 6748"], ids=["plain", "prefixed"])
+def test_split_call_next_same_section(
+    sample_elf: Path, kind: str, section_symbol: bool, leading: str,
+) -> None:
+    op = bytes.fromhex(leading + "e8")
+    end = len(op) + 4
+    target = Symbol("", 7, 0, section_symbol=True) if section_symbol else Symbol("next", 7, end)
+    fixup = Relocation(len(op), ENUM_RELOC_TYPE_x64[kind], target, len(op) if section_symbol else -4)
+    # RELA supplies the displacement even when the object bytes are nonzero.
+    code = op + (bytes.fromhex("7f000000") if leading else bytes(4)) + bytes.fromhex("58 9090909090 c3")
+    expected = op + bytes(4) + code[end:]
+
+    def extension() -> Object:
+        return Object({7: Section(".text", code, 6, 1, [fixup])}, {})
+
+    isa = X86_64ISA()
+    intact, = place(extension(), Space([PermissionRange(0x1000, 0x1010, 5)]), {}, isa)
+    assert intact.address == 0x1000 and intact.data == expected
+    # A bridge between CALL and POP would change both the pushed RIP and
+    # whether CET creates a shadow-stack entry.
+    slots = [PermissionRange(0x1000, 0x1000 + end + 5, 5), PermissionRange(0x1100, 0x1107, 5)]
+    current, space = extension(), Space(slots)
+    with pytest.raises(ValueError, match="cannot split .*CALL to the next instruction"):
+        place(current, space, {}, isa)
+    assert space.ranges == slots and not current.sections[7].fragments
+
+    growth = Growth(ELF(sample_elf))
+    space = Space(slots, growth)
+    grown, = place(extension(), space, {}, isa, hook_entries={Symbol("entry", 7, 0): 0x1000})
+    assert space.ranges == slots and grown.address == growth.sections[5].start
+    assert grown.data == expected
+
+
+@pytest.mark.parametrize(("symbol", "addend", "target"), [
+    (Symbol("start", 7, 0), -4, 0x1000),
+    (Symbol("before", 7, 4), -4, None),
+    (Symbol("after", 7, 6), -4, 0x1101),
+    (Symbol("", 7, 0, section_symbol=True), 2, 0x1101),
+    (Symbol("other", 8, 5), -4, 0x1205),
+    (Symbol("", 8, 0, section_symbol=True), 1, 0x1205),
+    (Symbol("external", "SHN_UNDEF", 0), -4, 0x1300),
+], ids=["start", "before", "after", "section", "other", "other-section", "external"])
+def test_split_call_near_continuation(symbol: Symbol, addend: int, target: int | None) -> None:
+    fixup = Relocation(1, ENUM_RELOC_TYPE_x64["R_X86_64_PC32"], symbol, addend)
+    caller = Section(".text", bytes.fromhex("e800000000 58 9090909090 c3"), 6, 1, [fixup])
+    other = Section(".text", bytes.fromhex("9090909090 c3"), 6, 1)
+    slots = [
+        PermissionRange(0x1000, 0x100a, 5), PermissionRange(0x1100, 0x1107, 5), PermissionRange(0x1200, 0x1206, 5),
+    ]
+    extension = Object({7: caller, 8: other}, {})
+    if target is None:
+        with pytest.raises(ValueError, match="non-instruction boundary in split section"):
+            place(extension, Space(slots), {}, X86_64ISA())
+        return
+    first, second, callee = place(extension, Space(slots), {"external": 0x1300}, X86_64ISA())
+    assert (first.address, second.address, callee.address) == (0x1000, 0x1100, 0x1200)
+    assert first.data == b"\xe8" + (target - 0x1005).to_bytes(4, "little", signed=True) + bytes.fromhex("e9f6000000")
+    assert second.data == caller.data[5:]
+
+
+@pytest.mark.parametrize("fields", [
+    [], [("PC32", 2)], [("PLT32", 4)], [("PC64", 3)], [("32", 3)],
+    [("PC32", 3), ("PLT32", 3)], [("PC32", 3), ("PC32", 2)],
+], ids=[
+    "local", "early", "late", "wide", "absolute", "duplicate", "overlap",
+])
+def test_split_call_next_requires_exact_rel32_fixup(fields: list[tuple[str, int]]) -> None:
+    code = bytes.fromhex("6748 e800000000")
+    # Fits both the signed PC-relative and unsigned absolute fields.
+    symbol = Symbol("target", "SHN_ABS", 0x90000020)
+    fixes = [Relocation(offset, ENUM_RELOC_TYPE_x64["R_X86_64_" + kind], symbol, -4) for kind, offset in fields]
+    with pytest.raises(ValueError, match="cannot split .*CALL"):
+        _split_call(code, fixes, X86_64ISA())
+
+
+def test_split_call_reports_an_unsupported_relocation() -> None:
+    target = Symbol("target", "SHN_ABS", 0x100000020)
+    fixup = Relocation(1, ENUM_RELOC_TYPE_x64["R_X86_64_PLT32"], target, -4)
+    unknown = Relocation(5, 999, target, 0)
+    with pytest.raises(ValueError, match="unsupported x86_64 relocation 999"):
+        _split_call(bytes.fromhex("e800000000"), [fixup, unknown], X86_64ISA())
+
+
+@pytest.mark.parametrize("op", ["ff94e8", "b8"], ids=["indirect-call", "mov"])
+def test_split_call_ignores_other_operands(op: str) -> None:
+    # The indirect CALL's SIB byte resembles the E8 opcode.
+    opcode = bytes.fromhex(op)
+    symbol = Symbol("offset", "SHN_ABS", 42)
+    fixup = Relocation(len(opcode), ENUM_RELOC_TYPE_x64["R_X86_64_32S"], symbol, 0)
+    first, _ = _split_call(opcode + bytes(4), [fixup], X86_64ISA()).fragments
+    assert first.data[:-5] == opcode + bytes.fromhex("2a000000")
+
+
+def test_split_call_next_with_growth(sample_elf: Path) -> None:
+    code = bytes.fromhex("e800000000")
+    growth = Growth(ELF(sample_elf))
+    intact, = _split_call(code, [], X86_64ISA(), growth).fragments
+    assert intact.address == growth.sections[5].start
+    assert intact.data == code + b"\x90" * 6 + b"\xc3"
+
+    # A successful trial split must retain the final displacement check.
+    target = Symbol("target", "SHN_ABS", 0x100000005)
+    fixup = Relocation(1, ENUM_RELOC_TYPE_x64["R_X86_64_PLT32"], target, -4)
+    with pytest.raises(ValueError, match="R_X86_64_PLT32.*target.*zero displacement"):
+        _split_call(code, [fixup], X86_64ISA(), Growth(ELF(sample_elf)))
+
+
+def test_split_call_placeholder_checks_encoding(monkeypatch: pytest.MonkeyPatch) -> None:
+    isa = X86_64ISA()
+    can_encode = isa.can_encode
+    checked = []
+
+    def reject_call(instruction: Instruction, address: int) -> bool:
+        if instruction.type is InstructionType.OUTLINE_RESULT_CALL:
+            checked.append((instruction.original_data, address))
+            return False
+        return can_encode(instruction, address)
+
+    monkeypatch.setattr(isa, "can_encode", reject_call)
+    symbol = Symbol("target", "SHN_ABS", 0x100000020)
+    fixup = Relocation(1, ENUM_RELOC_TYPE_x64["R_X86_64_PC32"], symbol, -4)
+    with pytest.raises(ValueError, match="cannot encode split instruction e8"):
+        _split_call(bytes.fromhex("e800000000"), [fixup], isa)
+    assert checked == [(bytes.fromhex("e800000000"), 0x100000000)]
+
+
+def test_split_local_call_cannot_become_call_next() -> None:
+    # A normal CALL into the second fragment must reach the intended NOP.
+    first, second = _split_call(bytes.fromhex("e801000000"), [], X86_64ISA()).fragments
+    assert first.data == bytes.fromhex("e8fc000000 e9f6000000")
+    assert second.data == b"\x90" * 6 + b"\xc3"
+
+    # In reverse placement order the target would immediately follow CALL.
+    section = Section(".text", b"\x90" * 6 + bytes.fromhex("c3 e8f4ffffff"), 6, 1)
+    slots = [PermissionRange(0x1000, 0x1005, 5), PermissionRange(0x1005, 0x100c, 5)]
+    with pytest.raises(ValueError, match="cannot split .*CALL"):
+        place(Object({1: section}, {}), Space(slots), {}, X86_64ISA())
+
+
 def test_split_section_promotes_a_short_branch_to_a_distant_fragment():
     code = bytes.fromhex("31c0 7402 90 c3 b807000000 c3")
     # The original section fits in one slot before promotion, so both slots
@@ -878,6 +1063,186 @@ def test_split_section_promotes_a_short_branch_to_a_distant_fragment():
     branch = isa.disassemble(_Image(bytes(first.data)), 2)
     assert branch.length == 6
     assert branch.flows_to[0] == Address.absolute(fragments[1].address - first.address)
+
+
+@pytest.mark.parametrize(("head", "size"), [
+    ("9090", 12), ("eb00", 12), ("7500", 13), ("e802000000", 12),
+], ids=["nop", "jmp", "jcc", "call"])
+def test_split_x87_save_after_branch(head: str, size: int) -> None:
+    # FLD1 records its PC. FNSTENV [RBX] exposes it after the bridge.
+    code = bytes.fromhex(head + " d9e8 d933 90909090909090 c3")
+    section = Section(".text", code, 6, 1)
+    slots = [PermissionRange(0x1000, 0x1000 + size, 5), PermissionRange(0x1100, 0x110a, 5)]
+    with pytest.raises(ValueError, match="cannot encode split instruction d9 e8"):
+        place(Object({7: section}, {}), Space(slots), {}, X86_64ISA())
+
+
+def test_split_x87_save_with_growth(sample_elf: Path) -> None:
+    code = bytes.fromhex("eb00 d9e8 d933 90909090909090 c3")
+    slots = [PermissionRange(0x1000, 0x100c, 5), PermissionRange(0x1100, 0x110a, 5)]
+    growth = Growth(ELF(sample_elf))
+    space = Space(slots, growth)
+    isa = X86_64ISA()
+    intact, = place(Object({7: Section(".text", code, 6, 1)}, {}), space, {}, isa)
+    assert intact.data == code and intact.address == growth.sections[5].start
+    assert space.ranges == slots
+
+    # FNSTSW AX is a control operation. Its own PC is never saved.
+    control = Section(".text", bytes.fromhex("eb00 dfe0") + code[4:], 6, 1)
+    first, second = place(Object({7: control}, {}), Space(slots), {}, isa)
+    assert first.data == bytes.fromhex("e900000000 dfe0 e9f4000000")
+    assert second.data == code[4:]
+
+
+@pytest.mark.parametrize(("observer", "flags", "blocked"), [
+    ("d933", 6, True), ("9bd933", 6, True), ("dd33", 6, True),
+    ("480fae03", 6, True), ("480fae23", 6, True),
+    ("d933", 2, False), ("b8d9330000", 6, False), ("d92b", 6, False), ("0fae0b", 6, False),
+    ("60d933", 6, True), ("600fae0b", 6, False),
+    # A second instruction stream can start inside the linear MOV operand.
+    ("eb01b0d933", 6, True), ("7501b0d933", 6, True), ("e801000000b0d933", 6, True),
+    ("eb01b890d93390", 6, True), ("eb00b8d9339090", 6, False),
+    ("75feb8d9339090", 6, False), ("ffe0b8d9339090", 6, True),
+    ("eb01b8c3d93390", 6, False), ("c3d933", 6, True),
+], ids=[
+    "fnstenv", "fstenv", "fnsave", "fxsave64", "xsave64", "data", "immediate", "fldcw", "fxrstor",
+    "undecoded-save", "undecoded-restore",
+    "jmp-save", "jcc-save", "call-save", "jmp-nop-save", "jmp-mov", "loop-mov", "indirect",
+    "jmp-ret", "unlisted-save",
+])
+@pytest.mark.parametrize("hook", [False, True], ids=["deferred", "hook"])
+def test_split_x87_other_section(observer: str, flags: int, blocked: bool, hook: bool) -> None:
+    writer = Section(".text.writer", bytes.fromhex("eb00 d9e8") + b"\x90" * 9 + b"\xc3", 6, 1)
+    other = Section(".other", bytes.fromhex(observer + " c3"), flags, 1)
+    extension = Object({7: writer, 8: other}, {})
+    slots = [
+        PermissionRange(0x1000, 0x100c, 5), PermissionRange(0x1100, 0x110a, 5),
+        PermissionRange(0x1200, 0x1200 + len(other.data), 5),
+    ]
+    entries = {Symbol("writer", 7, 0): 0x1000} if hook else {}
+    if blocked:
+        with pytest.raises(ValueError, match="cannot encode split instruction d9 e8"):
+            place(extension, Space(slots), {}, X86_64ISA(), hook_entries=entries)
+        return
+    place(extension, Space(slots), {}, X86_64ISA(), hook_entries=entries)
+    first, second = writer.fragments
+    assert first.data == bytes.fromhex("e900000000 d9e8 e9f4000000")
+    assert second.data == writer.data[4:]
+
+
+@pytest.mark.parametrize("source", [
+    "symbol", "function", "hook", "PC32", "PLT32", "64", "table", "text-table", "local", "lea", "trailing",
+])
+@pytest.mark.parametrize("offset", [1, 5], ids=["save", "ret"])
+def test_split_x87_other_entry(source: str, offset: int) -> None:
+    writer = Section(".text.writer", bytes.fromhex("eb00 d9e8") + b"\x90" * 9 + b"\xc3", 6, 1)
+    # At offset 0 MOV EAX, imm32 consumes D9 33. At offset 1 those bytes save FIP.
+    observer = Section(".text.save", bytes.fromhex("b8 d9339090 c3"), 6, 1)
+    extension = Object({7: writer, 8: observer}, {})
+    slots = [
+        PermissionRange(0x1000, 0x100c, 5), PermissionRange(0x1100, 0x110a, 5),
+        PermissionRange(0x1200, 0x1206, 5),
+    ]
+    entry = Symbol("entry", 8, offset)
+    hooks = {}
+    if source == "symbol":
+        extension.symbols[entry.name] = entry
+    elif source == "function":
+        extension.function_symbols = (entry,)
+    elif source == "hook":
+        hooks[entry] = 0x1200
+    elif source in ("PC32", "PLT32"):
+        symbol = entry if source == "PLT32" else Symbol("", 8, 0)
+        fixup = Relocation(1, ENUM_RELOC_TYPE_x64["R_X86_64_" + source], symbol, offset - symbol.offset - 4)
+        extension.sections[9] = Section(".text.jump", bytes.fromhex("e900000000"), 6, 1, [fixup])
+        slots.append(PermissionRange(0x1300, 0x1305, 5))
+    elif source == "local":
+        # The original displacement points to the opposite entry. RELA replaces it.
+        observer.data = b"\xe9" + (6 - offset).to_bytes(4, "little") + observer.data
+        fixup = Relocation(1, ENUM_RELOC_TYPE_x64["R_X86_64_PC32"], Symbol("", 8, 0), 1 + offset)
+        observer.relocations.append(fixup)
+        slots[-1] = PermissionRange(0x1200, 0x1200 + len(observer.data), 5)
+    elif source == "lea":
+        observer.data = bytes.fromhex("488d05") + offset.to_bytes(4, "little") + observer.data
+        slots[-1] = PermissionRange(0x1200, 0x1200 + len(observer.data), 5)
+    elif source == "trailing":
+        # In CMP [RIP + disp32], imm8 the RIP base includes the trailing byte.
+        fixup = Relocation(2, ENUM_RELOC_TYPE_x64["R_X86_64_PC32"], Symbol("", 8, 0), offset - 5)
+        extension.sections[9] = Section(".text.ref", bytes.fromhex("833d 00000000 00 c3"), 6, 1, [fixup])
+        slots.append(PermissionRange(0x1300, 0x1308, 5))
+    else:
+        kind = "R_X86_64_64" if source == "64" else "R_X86_64_PC32"
+        fixup = Relocation(0, ENUM_RELOC_TYPE_x64[kind], Symbol("", 8, 0), offset)
+        table = Section(".table", bytes(8), 6 if source == "text-table" else 2, 1, [fixup])
+        extension.sections[9] = table
+        slots.append(PermissionRange(0x1300, 0x1308, table.permissions))
+    if offset == 1:
+        with pytest.raises(ValueError, match="cannot encode split instruction d9 e8"):
+            place(extension, Space(slots), {}, X86_64ISA(), hook_entries=hooks)
+        return
+    place(extension, Space(slots), {}, X86_64ISA(), hook_entries=hooks)
+    first, second = writer.fragments
+    assert first.data == bytes.fromhex("e900000000 d9e8 e9f4000000")
+    assert second.data == writer.data[4:]
+    if source == "local":
+        assert observer.fragments[0].data[:5] == bytes.fromhex("e905000000")
+
+
+@pytest.mark.parametrize("opcode", ["e8", "e9"], ids=["call", "jmp"])
+def test_split_x87_alternate_continuation(opcode: str) -> None:
+    # A second entry in MOV RAX, imm64 calls or jumps to RET. Only the CALL
+    # returns to FNSTENV, even though the unlinked rel32 field is zero in both.
+    code = bytes.fromhex("48b8 " + opcode + " 00000000 d933 90 c3")
+    fixup = Relocation(3, ENUM_RELOC_TYPE_x64["R_X86_64_PC32"], Symbol("", 8, 0), 6)
+    observer = Section(".text.save", code, 6, 1, [fixup])
+    writer = Section(".text.writer", bytes.fromhex("eb00 d9e8") + b"\x90" * 9 + b"\xc3", 6, 1)
+    extension = Object({7: writer, 8: observer}, {"entry": Symbol("entry", 8, 2)})
+    slots = [
+        PermissionRange(0x1000, 0x100c, 5), PermissionRange(0x1100, 0x110a, 5),
+        PermissionRange(0x1200, 0x120b, 5),
+    ]
+    if opcode == "e8":
+        with pytest.raises(ValueError, match="cannot encode split instruction d9 e8"):
+            place(extension, Space(slots), {}, X86_64ISA())
+        return
+    place(extension, Space(slots), {}, X86_64ISA())
+    assert len(writer.fragments) == 2
+    assert observer.fragments[0].data[2:7] == bytes.fromhex("e903000000")
+
+
+@pytest.mark.parametrize("offset", [5, 9], ids=["save", "nop"])
+def test_split_x87_same_section_entry(offset: int) -> None:
+    code = bytes.fromhex("eb00 d9e8 b8d9339090 90909090 c3")
+    extension = Object({7: Section(".text", code, 6, 1)}, {"entry": Symbol("entry", 7, offset)})
+    slots = [PermissionRange(0x1000, 0x100c, 5), PermissionRange(0x1100, 0x110a, 5)]
+    if offset == 5:
+        with pytest.raises(ValueError, match="cannot encode split instruction d9 e8"):
+            place(extension, Space(slots), {}, X86_64ISA())
+        return
+    first, second = place(extension, Space(slots), {}, X86_64ISA())
+    assert first.data == bytes.fromhex("e900000000 d9e8 e9f4000000")
+    assert second.data == code[4:]
+
+
+@pytest.mark.parametrize("save", ["d933", "eb01b0d933"], ids=["direct", "jump"])
+def test_split_x87_other_section_with_growth(sample_elf: Path, save: str) -> None:
+    isa = X86_64ISA()
+    code = bytes.fromhex("eb00 d9e8") + b"\x90" * 9 + b"\xc3"
+    observer = Section(".text.save", bytes.fromhex(save + " c3"), 6, 1)
+    writer = Section(".text.writer", code, 6, 1)
+    slots = [
+        PermissionRange(0x1000, 0x100c, 5), PermissionRange(0x1100, 0x110a, 5),
+        PermissionRange(0x1200, 0x1200 + len(observer.data), 5),
+    ]
+    growth = Growth(ELF(sample_elf))
+    place(Object({1: writer, 2: observer}, {}), Space(slots, growth), {}, isa)
+    intact, = writer.fragments
+    assert intact.data == code and intact.address == growth.sections[5].start
+
+    # A later object with no save may split using the same ISA.
+    first, second = place(Object({1: Section(".text", code, 6, 1)}, {}), Space(slots), {}, isa)
+    assert first.data == bytes.fromhex("e900000000 d9e8 e9f4000000")
+    assert second.data == code[4:]
 
 
 def test_hook_syntax_preserves_comments_and_literals():

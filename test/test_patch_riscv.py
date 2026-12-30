@@ -192,7 +192,11 @@ def test_compressed_continuation() -> None:
     ("33002000 13051500", 4, "context-dependent"),
     ("17301200 13051500", 4, None),
     ("0f00f00f", 0, "unsupported"),
-], ids=["after-lr", "before-sc", "interior-lpad", "after-ntl", "entry-lpad", "fence"])
+    ("1310f001 73001000 13507040", 0, "context-dependent"),
+    ("1310f001 73001000 13507040", 8, "context-dependent"),
+    ("1310f001 73001000 13506040", 0, None),
+], ids=["after-lr", "before-sc", "interior-lpad", "after-ntl", "entry-lpad", "fence",
+        "semihosting-entry", "semihosting-exit", "standalone-hint"])
 def test_riscv_window_context(raw: str, site: int, diagnostic: str | None) -> None:
     target = raw_target("riscv32", {"march": "rv32ia_zicfilp_zihintntl", "abi": "ilp32"})
     isa = create_isa(target.isa, march=target.march)

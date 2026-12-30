@@ -1,11 +1,23 @@
-"""Stack-relative operand biasing for the x86-64 ISA."""
+"""x86-64 stack biasing, Intel SDM vol. 2A Tables 2-2, 2-3 and §2.6.
+
+NASM assembles the operand before and after the bias. Check both against
+the same SDM operation and address-register set. Only the offset changes.
+"""
 
 from __future__ import annotations
+
+import re
 
 import pytest
 
 from ir import Address, Instruction
 from isa.x86_64 import X86_64ISA
+from test.isa.intel_manual import expectation_for_operands, kind, source_flows
+from test.isa.intel_operands import operands, typed
+from test.isa.intel_scalar import effects
+from test.isa.manual_cases import check_encoding
+from test.isa.test_intel_manual import FORMS
+from test.isa.test_x86_memory import check_intel_prefixes
 
 VARIANTS = (
     "rsp_disp8",
@@ -44,35 +56,82 @@ def _state_keys(states) -> set[tuple[object, str]]:
     return {(state.kind, state.name) for state in states}
 
 
-def _memory_forms(intel_cases: dict[str, dict[str, str]]) -> set[str]:
-    return {
-        form
-        for form, case in intel_cases.items()
-        if "[rbx" in case["assembly"]
+def _check_effects(ins: Instruction, form: str, assembly: str, data: bytes) -> None:
+    # _case_bytes selects the memory instruction after NASM's standalone
+    # FWAIT. Only that second, no-wait operation gets a displacement bias.
+    if assembly.split()[0] in {"FSAVE", "FSTCW", "FSTENV", "FSTSW"}:
+        assert data[0] != 0x9b
+        assembly = "FN" + assembly[1:]
+    op = operands(64, form, assembly, data)
+    reads, writes = effects(op, data)
+    assert ins.type is kind(op), assembly
+    assert ins.address == 0 and ins.length == len(data), assembly
+    assert ins.original_data == data, assembly
+    assert ins.flows_from == [], assembly
+    assert ins.flows_to == source_flows(form, assembly, 0, len(data)), assembly
+    assert _state_keys(ins.modifies) == typed(writes), assembly
+    assert _state_keys(ins.depends_on) == typed(reads), assembly
+
+
+def _explicit_memory_forms() -> set[str]:
+    # SDM operand notation, §3.1.1.3. The original NASM corpus chooses
+    # the register alternative of r/m. Strings have implicit addresses.
+    # The three prefix examples and UD0 use a memory operand by design.
+    implicit = {"MOVS", "STOS", "LODS", "CMPS", "SCAS", "INS", "OUTS", "XLAT"}
+    memory = re.compile(r"[ ,](?:vm(?:32|64)[xyz]|m(?:\d+|em|ib|\s*$|,))")
+    return {"LOCK", "XACQUIRE", "XRELEASE", "UD0"} | {
+        form for form in FORMS if form.split()[0] not in implicit and memory.search(form)
     }
 
 
-def test_stack_cases_cover_every_memory_form(
+def test_stack_cases_cover_explicit_memory_variants(
     intel_cases: dict[str, dict[str, str]],
     stack_cases: dict[str, object],
 ) -> None:
-    memory_forms = _memory_forms(intel_cases)
+    explicit = _explicit_memory_forms()
+    memory_forms = explicit | {"CALL r/m64", "JMP r/m64"}
     cases = stack_cases["cases"]
-    assert stack_cases["memory_forms"] == len(memory_forms)
-    assert {case["form"] for case in cases} == memory_forms
+    assert stack_cases["memory_forms"] == len(memory_forms) == 296
+    assert {form for form, case in intel_cases.items() if "[rbx" in case["assembly"]} == explicit
+    # A VSIB operand already has a vector index. It cannot take a second
+    # index (the three variants using RAX*4 in the stack fixture).
+    variants = {(form, variant) for form in memory_forms for variant in VARIANTS
+                if not (variant.startswith("sib_") and re.search(r"vm(?:32|64)[xyz]", form))}
+    assert len(cases) == len(variants) == 216 * 10 + 80 * 7
+    assert {(case["form"], case["variant"]) for case in cases} == variants
 
 
-def test_every_memory_form_has_an_adjustable_case(
-    intel_cases: dict[str, dict[str, str]],
-    stack_cases: dict[str, object],
-) -> None:
-    memory_forms = _memory_forms(intel_cases)
+def test_each_explicit_memory_form_has_an_adjustable_case(stack_cases: dict[str, object]) -> None:
     adjustable_forms = {
         case["form"]
         for case in stack_cases["cases"]
         if case["adjustable"]
     }
-    assert adjustable_forms == memory_forms
+    assert adjustable_forms == _explicit_memory_forms() | {"CALL r/m64", "JMP r/m64"}
+
+
+@pytest.mark.parametrize("mnemonic,near,far", [("CALL", 2, 3), ("JMP", 4, 5)])
+def test_stack_transfer_selectors(
+    mnemonic: str, near: int, far: int,
+    intel_cases: dict[str, dict[str, str]], stack_cases: dict[str, object],
+) -> None:
+    # SDM vol. 2 Group 5. The three far-pointer widths use the same
+    # ModR/M.reg field and distinct operand-size encodings.
+    prefixes = {"m16:16": b"\x66", "m16:32": b"", "m16:64": b"\x48"}
+    for width, prefix in prefixes.items():
+        row = intel_cases[f"{mnemonic} {width}"]
+        assert bytes.fromhex(row["old"]) == prefix + bytes((0xff, far << 3 | 3))
+    for width, prefix in {**prefixes, "r/m64": b""}.items():
+        selected = [c for c in stack_cases["cases"] if c["form"] == f"{mnemonic} {width}"]
+        assert len(selected) == len(VARIANTS)
+        for case in selected:
+            for field in ("original", "adjusted"):
+                raw = _case_bytes(case, field)
+                if case["variant"].startswith("esp"):
+                    assert 0x67 in raw[:2], case
+                    raw = raw.replace(b"\x67", b"", 1)
+                assert raw.startswith(prefix + b"\xff"), case
+                assert raw[len(prefix) + 1] >> 3 & 7 == (near if width == "r/m64" else far), case
 
 
 def test_every_variant_has_cases(stack_cases: dict[str, object]) -> None:
@@ -104,6 +163,28 @@ def test_stack_cases_exercise_evex_compressed_disp8(
 
 
 @pytest.mark.parametrize("variant", VARIANTS)
+def test_unbiased_stack_encodings(
+    variant: str, stack_cases: dict[str, object], x86_64_isa: X86_64ISA,
+) -> None:
+    # Moving with the existing stack pointer is independent of whether
+    # the outline call's extra eight bytes can be compensated in place.
+    for case in stack_cases["cases"]:
+        if case["variant"] != variant:
+            continue
+        data = bytes.fromhex(case["original"])
+        label = f"{case['form']} {variant}"
+        assembly = case["assembly"]
+        check_intel_prefixes(x86_64_isa, label, data)
+        if data.startswith(b"\x9b\x67"):
+            # 67H belongs to the memory instruction following WAIT.
+            _check_effects(_disassemble(x86_64_isa, data), "WAIT", "WAIT", b"\x9b")
+            data = data[1:]
+            assembly = "FN" + assembly[1:]
+        op = operands(64, case["form"], assembly, data)
+        check_encoding(x86_64_isa, label, data, expectation_for_operands(op, data))
+
+
+@pytest.mark.parametrize("variant", VARIANTS)
 def test_adjustable_stack_cases(
     variant: str,
     stack_cases: dict[str, object],
@@ -119,14 +200,9 @@ def test_adjustable_stack_cases(
         instruction = _disassemble(
             x86_64_isa, _case_bytes(case, "original")
         )
+        _check_effects(instruction, case["form"], case["assembly"], _case_bytes(case, "original"))
         adjusted = x86_64_isa.add_extra_stack_space(instruction, 8)
-
-        assert adjusted.original_data == _case_bytes(case, "adjusted"), (
-            case["form"]
-        )
-        assert adjusted.length == instruction.length, case["form"]
-        assert adjusted.address == instruction.address, case["form"]
-        assert adjusted.type is instruction.type, case["form"]
+        _check_effects(adjusted, case["form"], case["assembly"], _case_bytes(case, "adjusted"))
         assert (
             x86_64_isa.is_outlinable(instruction) is case["outlinable"]
         ), case["form"]
@@ -148,6 +224,7 @@ def test_unadjustable_stack_cases(
         instruction = _disassemble(
             x86_64_isa, _case_bytes(case, "original")
         )
+        _check_effects(instruction, case["form"], case["assembly"], _case_bytes(case, "original"))
         assert x86_64_isa.is_outlinable(instruction) is False, case["form"]
         with pytest.raises(ValueError):
             x86_64_isa.add_extra_stack_space(instruction, 8)
@@ -179,11 +256,8 @@ def test_hand_written_adjustments(
     instruction = _disassemble(x86_64_isa, bytes.fromhex(original))
     result = x86_64_isa.add_extra_stack_space(instruction, 8)
 
-    assert instruction.flows_from == [], assembly
-    assert instruction.flows_to == [
-        Address.absolute(instruction.length)
-    ], assembly
-    assert result.original_data.hex() == adjusted, assembly
+    _check_effects(instruction, assembly, assembly, bytes.fromhex(original))
+    _check_effects(result, assembly, assembly, bytes.fromhex(adjusted))
     assert x86_64_isa.is_outlinable(instruction) is True, assembly
 
 
@@ -191,27 +265,22 @@ def test_adjustment_preserves_state_effects(x86_64_isa: X86_64ISA) -> None:
     instruction = _disassemble(x86_64_isa, bytes.fromhex("488b442408"))
     adjusted = x86_64_isa.add_extra_stack_space(instruction, 8)
 
-    assert _state_keys(adjusted.modifies) == _state_keys(
-        instruction.modifies
-    )
-    assert _state_keys(adjusted.depends_on) == _state_keys(
-        instruction.depends_on
-    )
+    for ins in (instruction, adjusted):
+        assert _state_keys(ins.modifies) == typed({"RAX"})
+        assert _state_keys(ins.depends_on) == typed({"RSP", "ram"})
 
 
 def test_adjustment_preserves_address_and_flows(x86_64_isa: X86_64ISA) -> None:
     instruction = _disassemble(x86_64_isa, bytes.fromhex("488b442408"))
     instruction.address = 0x401000
-    instruction.flows_from = [Address.absolute(instruction.address)]
-    instruction.flows_to = [
-        Address.absolute(instruction.address + instruction.length)
-    ]
+    instruction.flows_from = [Address.absolute(0x401000)]
+    instruction.flows_to = [Address.absolute(0x401005)]
 
     adjusted = x86_64_isa.add_extra_stack_space(instruction, 8)
 
-    assert adjusted.address == instruction.address
-    assert adjusted.flows_from == instruction.flows_from
-    assert adjusted.flows_to == instruction.flows_to
+    assert adjusted.address == instruction.address == 0x401000
+    assert adjusted.flows_from == instruction.flows_from == [Address.absolute(0x401000)]
+    assert adjusted.flows_to == instruction.flows_to == [Address.absolute(0x401005)]
 
 
 @pytest.mark.parametrize(
@@ -354,3 +423,17 @@ def test_stack_and_control_flow_instructions_are_not_call_outlinable(
 
     assert not x86_64_isa.is_call_outlinable(instruction), assembly
     assert x86_64_isa.is_outlinable(instruction) is (assembly in {"pop rbp", "leave", "add rsp, 8", "mov rsp, rbp"})
+
+
+@pytest.mark.parametrize("operand", [0, 3, 4, 7])
+def test_invpcid_register_selector(operand: int, x86_64_isa: X86_64ISA) -> None:
+    # SDM vol. 2A INVPCID. The invalidation type is ModR/M.reg. r/m=4
+    # introduces a SIB and does not imply that RSP supplies the type.
+    data = bytes.fromhex("660f3882") + bytes([0x44 | (operand << 3), 0x24, 0x10])
+    item = _disassemble(x86_64_isa, data)
+    assert not x86_64_isa.is_outlinable(item)
+    if operand == 4:
+        with pytest.raises(ValueError):
+            x86_64_isa.add_extra_stack_space(item, 8)
+    else:
+        assert x86_64_isa.add_extra_stack_space(item, 8).original_data == data[:-1] + b"\x18"

@@ -13,14 +13,15 @@ import yaml
 from binary.binary import Binary
 from binary.raw import RawBinary, Region
 import codezip
-from ir import Address, FreeSpace, Function, InstructionType
+from ir import Address, FreeSpace, Function, InstructionType, Reference
 from isa import create_isa
 from isa.riscv import call_targets
 from isa.riscv import isa as riscv
 from isa.riscv.liveness import live_block_exits, solve_link_graph, summarize_link_graph
 from optimizers import outliner
+from parsers.base import ParseResult
 from test.e2e.audit_outlining import _compiler_opportunities
-from test.isa.test_riscv import assemble, binutils
+from test.isa.riscv_assembly import assemble, binutils
 from test.test_recr_riscv import _qemu_command
 from uplifter import Uplifter
 
@@ -720,6 +721,91 @@ def test_cli_precall_keeps_observable_links(
                 break
             resume += instruction.length
     assert len(shared) == int(safe)
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("listed", [True, False])
+@pytest.mark.parametrize("offset", [0, 4])
+@pytest.mark.parametrize("high", ["1310", "3310"])
+def test_removal_preserves_split_marker(tmp_path: Path, bits: int, listed: bool, offset: int, high: str) -> None:
+    """Semihosting 1.0 §1.1. The preceding jump contributes bytes to EBREAK - 4."""
+    base = 0x400000
+    path = tmp_path / "code"
+    args = codezip.build_arg_parser().parse_args([str(path), str(tmp_path / "functions.yaml")])
+    for shift in (6, 7):
+        # JAL x0,+0x30900 supplies the entry marker. JAL x0,+0x30902 lacks it.
+        raw = bytes.fromhex("13051500")[:offset]
+        raw += bytes.fromhex(f"6f00{high} f001 73001000 1350{shift << 4:02x}40 67800000")
+        cut = offset + 4
+        path.write_bytes(raw)
+        image = RawBinary(path, [Region(base, 0, cut, 5), Region(base + cut, cut, 14, 5)])
+        image.riscv_march = f"rv{bits}ic"
+        up = Uplifter(f"riscv{bits}", image)
+        jump = Function("jump", 0, base, cut)
+        up.uplift_function(jump, require_terminator=True)
+        up.build_xrefs()
+        up.build_xrefs()  # A second scan must not duplicate the implicit read.
+        observed = base + cut - 2
+        reference = Reference(Address.absolute(base + cut + 2), Address.absolute(observed))
+        assert jump.incoming_references == ([reference] if shift == 7 else [])
+        assert up.accessed_code == ({observed} if shift == 7 else set())
+        assert codezip._protected_interiors(up, {}) == ({base} if shift == 7 else set())
+        assert up.isa.tail_context(jump) == (shift != 7)
+        functions = [Function("jump", 0, base, cut)]
+        if listed:
+            functions.append(Function("worker", cut, base + cut, 14))
+        parsed = ParseResult(f"riscv{bits}", functions)
+        receipt = {}
+        assert codezip.run_pipeline(args, binary=image, parsed=parsed, protected_entries=frozenset({base + cut}),
+                                    in_memory_receipt=receipt) == 0
+        if shift == 7:
+            assert not receipt["freed"]
+            assert image.image_bytes() == raw
+        else:
+            assert receipt["freed"] == [dict(address=base, length=cut, permissions="rx")]
+            assert image.image_bytes() == b"\xff" * cut + raw[cut:]
+
+
+@pytest.mark.parametrize("marker", ["shift", "split", "existing"])
+@pytest.mark.parametrize("exit_shift", [6, 7])
+def test_outlining_preserves_breakpoint(fixture_builder, marker: str, exit_shift: int) -> None:
+    """Semihosting 1.0 §1.1. A debugger reads both words adjacent to EBREAK."""
+    names = ("first", "second", "third")
+    source = ".balign 16\nspare: .zero 256\n"
+    for i, name in enumerate(names):
+        # Reordering the ADDIs can leave an entry marker next to EBREAK.
+        # The same four bytes can straddle a regular and a compressed
+        # instruction. Also check the reverse, hiding an existing marker.
+        body = [f"addi a0,a0,{n}" for n in range(1, 9)]
+        if marker == "shift":
+            body[3:3] = [f"li t0,{5 + i}", "slli zero,zero,31" if not i else f"li a2,{90 + i}"]
+        else:
+            body[3:3] = [".option rvc", f"c.li t0,{5 + i}", ".option norvc"]
+            parts = [
+                "addi a6,t1,257" if not i or marker == "existing" else f"li a2,{90 + i}",
+                ".option rvc", "c.addi4spn a2,sp,204" if not i else "c.addi a1,-1", ".option norvc",
+            ]
+            offset = len(body) if marker == "existing" else 6
+            body[offset:offset] = parts
+        body += ["ebreak", f"srai zero,zero,{exit_shift}" if not i else f"addi a3,a3,{80 + i}",
+                 f"addi a4,a4,{50 + i}", "ret"]
+        source += f"{name}:\n" + "\n".join(body) + f"\n{name}_end:\n"
+    image, up, functions = fixture_builder(source, names)
+    pc = functions["first"].start_address + 40
+    before = image.read(pc - 4, 12)
+    entry = "1310f001" if marker == "existing" else "13058500"
+    exit_word = "13507040" if exit_shift == 7 else "13506040"
+    assert before == bytes.fromhex(f"{entry} 73001000 {exit_word}")
+    assert up.isa.tail_context(functions["first"]) == (exit_shift != 7)
+    space = [FreeSpace(Address.absolute(image.symbol_address("spare")), 256)]
+    result = outliner.run_optimizer(image, up, up.isa, space)
+    assert image.read(pc, 8) == before[4:]
+    if exit_shift == 7:
+        assert image.read(pc - 4, 4) == before[:4]
+    assert result.selected_matches
+    for name in names:
+        first = functions[name].basic_blocks[0].instructions[0]
+        assert (first.type is InstructionType.OUTLINE_RESULT_CALL) == (name != "first" or exit_shift == 6)
 
 
 @pytest.mark.usefixtures("call_outlining")

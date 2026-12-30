@@ -39,25 +39,28 @@ from diagnostics import (
 )
 from input_parser import ParseError, ParseResult, parse_re_file
 from ir import Address, AddressKind, FreeSpace, Function, Instruction, InstructionType
-from isa import ArmISA
+from isa import AArch64ISA, ArmISA
 from isa.aarch64.encoding import branch_immediate as a64_branch_immediate, data_immediate as a64_data_immediate
-from isa.armv7a import pc_offset as arm_pc_offset
+from isa.armv7a import adr_offsets, literal_displacement_limit, pc_offset as arm_pc_offset
 from isa.cortex_m3.encoding import (
     branch_encoding as thumb_branch_encoding, it_mask, pc_data_displacement_range, pc_data_offset,
+    signed_delta as arm_signed_delta,
 )
 from isa.isa import ISA
-from isa.mips import MIPS32ISA
+from isa.mips import MIPS32ISA, encoding as mips_enc
 from isa.powerpc import PPC32ISA, encoding as ppc_enc
-from isa.riscv.encoding import UPPER, relative_immediate
-from isa.x86_64 import X86_64ISA
+from isa.riscv import RISCV32ISA, RISCV64ISA
+from isa.riscv.encoding import UPPER, relocation_immediate
+from isa.x86_64 import X86_64ISA, X86ISA
 from optimizers.outliner import FunctionRewrite
 from parsers.alignment import join_alignment_gaps
 from parsers.base import SplitFunction
 from parsers.ghidra_db import read_program
 from parsers.ghidra_project import locate_database, project_directory
 from parsers.yaml import EXTENSIONS as YAML_EXTENSIONS
-from recompiler import assembly_patches as assembly, compaction_cache, patch_sites, patch_x86, pe as pe_link
-from recompiler import powerpc, powerpc_elfv1
+from recompiler import (
+    assembly_patches as assembly, compaction_cache, patch_arm, patch_sites, patch_x86, pe as pe_link, powerpc, powerpc_elfv1,
+)
 from recompiler.arm_target import A_PROFILE, ArmMapping, application_mapping, context_mapping
 from recompiler.c_source import HOOK_PREFIX, HookScan, scan_hooks, template_prototypes
 from recompiler.compiler import CompilerError, assemble_unit, compile_unit, discover_unit, import_header, link_extension
@@ -66,7 +69,10 @@ from recompiler.exports import IDENTIFIER, Exports, read_exports
 from recompiler.growth import Growth
 from recompiler.inspection import Entry, Inspection, Rejection, inspect_interiors, select_entries
 from recompiler.patchstream import build_patch_output, select_patch_ranges
-from recompiler.placement import Fragment, Object, Space, Symbol, place, validate_relocations
+from recompiler.placement import (
+    Fragment, Object, Space, Symbol, extension_saves_x87_pointer, place, validate_relocations,
+    x86_original_entries,
+)
 from recompiler.plan import BuildPlan, address_bounds
 from recompiler.raw import FUNCTION_OUTSIDE_EXECUTABLE_RANGE, SKIP_SHORT_FUNCTIONS, RawInput, RawManifest, read_raw_input
 from recompiler.target import PPC_MACHINES, Target, X86_MACHINES
@@ -135,6 +141,7 @@ class TrampolineWindow:
     bounds: tuple[int, int]
     alignment: int
     residue: int
+    allowed_starts: tuple[int, ...] | None = None
 
 
 class HookError(ValueError):
@@ -413,10 +420,14 @@ def _hook(
         raise HookError("extent-fallthrough", f"{exc}. {_force_hook_hint(name)}") from exc
     except ValueError as exc:
         raise HookError("invalid-extent" if isinstance(exc, FunctionExtentError) else "uplift", str(exc)) from exc
-    end = start
-    stolen = []
     entry_index = next(i for i, block in enumerate(function.basic_blocks) if block.start_location.value == entry)
     first_block = function.basic_blocks[entry_index].instructions
+    # The decoded CET landing pad can include prefixes before or after F3.
+    if not pad and isinstance(uplifter.isa, X86ISA) and uplifter.isa.is_landing_pad(first_block[0]):
+        pad = first_block[0].original_data
+        start = entry + len(pad)
+    end = start
+    stolen = []
     if not force and function.has_unk_local_reference():
         unresolved = {
             ref.from_.value for ref in function.outgoing_references if ref.to.kind is AddressKind.UNK_LOCAL
@@ -441,6 +452,11 @@ def _hook(
             continue
         if instruction.address != end or end + instruction.length > entry_limit:
             break
+        if isinstance(uplifter.isa, X86ISA) and uplifter.isa.is_landing_pad(instruction):
+            raise HookError(
+                "entry-control-flow",
+                f"{label} cannot overwrite an ENDBR landing pad at {instruction.address:#x}",
+            )
         if instruction.type is InstructionType.RET and target.machine in X86_MACHINES:
             data = instruction.original_data
             if data not in (b"\xc3", b"\xf3\xc3") and not (len(data) == 3 and data[0] == 0xc2):
@@ -466,6 +482,16 @@ def _hook(
             raise HookError(
                 "entry-control-flow",
                 f"{label} cannot move {arch} control flow or a context-dependent instruction at {instruction.address:#x}",
+            )
+        if isinstance(uplifter.isa, (RISCV32ISA, RISCV64ISA)) and uplifter.isa.is_semihosting_marker(instruction):
+            raise HookError(
+                "entry-control-flow",
+                f"{label} cannot overwrite a RISC-V semihosting sequence at {instruction.address:#x}",
+            )
+        if isinstance(uplifter.isa, ArmISA) and uplifter.isa.accesses_system_state(instruction):
+            raise HookError(
+                "entry-control-flow",
+                f"{label} cannot move ARM system state access at {instruction.address:#x} into a trampoline",
             )
         stolen.append(instruction)
         end += instruction.length
@@ -530,8 +556,8 @@ def _hook(
                 and uplifter.extent_fallthrough(block.instructions[-1]) == entry):
             raise HookError("entry-local-control-flow", f"{label} has an earlier fragment that falls through to the entry")
         for instruction in block.instructions:
-            if isinstance(uplifter.isa, ArmISA):
-                literal = uplifter.isa.literal_span(instruction)
+            if isinstance(uplifter.isa, (ArmISA, AArch64ISA)):
+                literal = patch_arm.literal_span(uplifter.isa, instruction)
                 if literal and literal[0] < end and start < literal[1]:
                     raise HookError("entry-reference", f"{label} reads a literal overlapping its entry window {window}")
             if instruction.type not in (InstructionType.CALL, InstructionType.BRANCH):
@@ -663,19 +689,74 @@ def _check_arm_hook_literals(
                     )
 
 
+def _arm_literal_mapping(image: Binary, mapping: ArmMapping | None) -> ArmMapping | None:
+    """Use optional Cortex-M ELF mapping symbols to distinguish inline data from Thumb code."""
+    if mapping is not None or not isinstance(image, ELF) or image.machine != "EM_ARM":
+        return mapping
+    with image.path.open("rb") as stream:
+        try:
+            markers = application_mapping(ELFFile(stream))
+        except ValueError:
+            # Stripped images and inconsistent markers require a conservative scan.
+            return None
+    return None if any(marker == "$a" for _, _, marker in markers.spans) else markers
+
+
+def _arm_data_references(
+    image: Binary, isa: ArmISA, start: int, end: int, halfwords: Set[int], targets: Set[int],
+    mapping: ArmMapping | None,
+) -> Iterator[tuple[int, int, str]]:
+    """Only actual loads can observe a changed halfword outside the ordinary reference targets."""
+    for source, destination, read in isa.iter_data_references(image, start, end, halfwords):
+        if not read:
+            if destination in targets:
+                yield source, destination, "address"
+            continue
+        # A32 words and inline data can resemble narrow Thumb loads. Outside
+        # verified state ranges either decoder may identify an omitted caller.
+        size = isa.decode_flows(image, source).length
+        regions = image.permissions_for(((source, source + size),))
+        if sum(region.size for region in regions if region.flags & 1) != size:
+            continue
+        if mapping is not None:
+            first = bisect_right(mapping.spans, source, key=lambda span: span[1])
+            stop = bisect_left(mapping.spans, source + size, key=lambda span: span[0])
+            expected = "$t" if isa.thumb else "$a"
+            if any(state != expected for _, _, state in mapping.spans[first:stop]):
+                continue
+        yield source, destination, "literal load"
+
+
 def _hook_reference_errors(
     image: Binary, isa: ISA, target: Target, interior: Mapping[int, Sequence[Hook]],
     selected: dict[str, Function], forced: frozenset[str],
-    parsed: ParseResult, exports: Exports, *, audit: bool = False,
+    parsed: ParseResult, exports: Exports, *, audit: bool = False, mapping: ArmMapping | None = None,
 ) -> Iterator[tuple[str, HookError]]:
     scan_interior = (target.position_independent or isinstance(image, PE)
                      or target.machine in ("EM_386", "EM_MIPS", *PPC_MACHINES))
     scan_extra = any(hook.body_ranges or hook.plt_slot is not None for hooks in interior.values() for hook in hooks)
+    if interior and isinstance(isa, AArch64ISA):
+        # Calls and address materializations can still use the entry.
+        # A literal load would see the replacement branch as data.
+        executable = ((r.start, r.end) for r in image.file_backed_permissions() if r.flags & 1)
+        for start, end in reference_ranges(image, executable):
+            for source, destination in isa.iter_literal_references(image, start, end, interior.keys()):
+                for hook in interior[destination]:
+                    yield hook.name, HookError(
+                        "scanned-entry-reference",
+                        f"hook {hook.name!r} has a literal load at {source:#x} overlapping its entry window "
+                        f"at {destination:#x}",
+                    )
+        if not scan_extra:
+            return  # A single A64 word has no other aligned instruction starts.
     if not interior or not (target.machine == "EM_ARM" or scan_interior or scan_extra):
         return
+    targets = frozenset(interior)
+    if isinstance(isa, ArmISA) and not target.arm_mixed and not target.thumb:
+        targets = frozenset(address for address in interior if address % target.alignment == 0)
     pointer_targets = frozenset(
         address for address, hooks in interior.items()
-        if any(hook.name not in forced and hook.start < address for hook in hooks)
+        if address in targets and any(hook.name not in forced and hook.start < address for hook in hooks)
     )
     if (isinstance(image, PE) or target.machine in ("EM_386", "EM_ARM", "EM_MIPS", *PPC_MACHINES)) and pointer_targets:
         for start, end in reference_ranges(image):
@@ -697,10 +778,11 @@ def _hook_reference_errors(
         if isinstance(image, (ELF, PE)) and (scan_interior or scan_extra and target.machine != "EM_ARM")
         else [(start, start + size) for start, size in image.mapped_ranges()]
     )
-    targets = frozenset(interior)
     pending: list[tuple[str, int, str]] = []
     for start, end in reference_ranges(image, ranges):
-        if isinstance(isa, PPC32ISA):
+        if isinstance(isa, ArmISA):
+            addresses = _arm_data_references(image, isa, start, end, interior.keys(), targets, mapping)
+        elif isinstance(isa, PPC32ISA):
             addresses = ((s, d, "memory access" if access else "address")
                          for s, d, access in isa.iter_data_references(image, start, end, targets))
         else:
@@ -711,6 +793,15 @@ def _hook_reference_errors(
         )
         for source, destination, kind in references:
             for hook in interior[destination]:
+                if kind == "literal load":
+                    yield hook.name, HookError(
+                        "scanned-entry-reference",
+                        f"hook {hook.name!r} has a literal load at {source:#x} overlapping its entry window "
+                        f"at {destination:#x}",
+                    )
+                    continue
+                if isinstance(isa, ArmISA) and destination == hook.start and not hook.body_ranges:
+                    continue
                 if kind == "memory access" or (
                     target.machine in PPC_MACHINES and kind == "address" and destination > hook.start
                 ):
@@ -768,9 +859,9 @@ def _hook_reference_errors(
 def _hook_reference_targets(hooks: Sequence[Hook], target: Target) -> dict[int, list[Hook]]:
     references: dict[int, list[Hook]] = {}
     for hook in hooks:
-        alignment = 2 if target.arm_mixed else target.alignment
+        alignment = 2 if target.machine == "EM_ARM" else target.alignment
         start = hook.start - len(hook.landing_pad) if hook.body_ranges else hook.start + alignment
-        if target.machine in ("EM_MIPS", *PPC_MACHINES):
+        if target.machine in ("EM_ARM", "EM_AARCH64", "EM_MIPS", *PPC_MACHINES):
             start = hook.start
         for address in range(start, hook.resume, alignment):
             references.setdefault(address, []).append(hook)
@@ -779,7 +870,7 @@ def _hook_reference_targets(hooks: Sequence[Hook], target: Target) -> dict[int, 
 
 def _resolved_hook_errors(
     image: Binary, hooks: Sequence[Hook], lifters: Mapping[str, Uplifter], selected: dict[str, Function],
-    forced: frozenset[str], parsed: ParseResult, exports: Exports,
+    forced: frozenset[str], parsed: ParseResult, exports: Exports, mapping: ArmMapping | None,
 ) -> Iterator[tuple[str, HookError]]:
     """Apply the same per-state reference checks to inspection and builds."""
     target = exports.target
@@ -793,16 +884,22 @@ def _resolved_hook_errors(
             # Scan unlisted code too. A32 BLX can enter the second Thumb halfword.
             other = lifters["armv7a" if current.thumb else "armv7a_thumb"].isa
             for lo, size in image.mapped_ranges():
-                for source, dest in chain(other.iter_address_references(image, lo, lo + size, interior),
-                                          other.iter_control_flow_references(image, lo, lo + size, interior)):
+                addresses = _arm_data_references(image, other, lo, lo + size, interior.keys(), interior.keys(), mapping)
+                flows = ((s, d, "control flow") for s, d in other.iter_control_flow_references(
+                    image, lo, lo + size, interior,
+                ))
+                for source, dest, kind in chain(addresses, flows):
                     for hook in interior[dest]:
-                        if hook.start < dest:
+                        if kind == "literal load" or hook.start < dest:
                             mode = "Thumb" if current.thumb else "ARM"
                             yield hook.name, HookError(
                                 "scanned-entry-reference",
-                                f"interworking reference from {source:#x} into {mode} entry window at {dest:#x}",
+                                f"interworking reference from {source:#x} into {mode} entry window "
+                                f"at {dest:#x} ({kind})",
                             )
-        yield from _hook_reference_errors(image, decoder.isa, current, interior, selected, forced, parsed, exports)
+        yield from _hook_reference_errors(
+            image, decoder.isa, current, interior, selected, forced, parsed, exports, mapping=mapping,
+        )
 
 
 def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow:
@@ -812,6 +909,7 @@ def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow
     lower, upper = return_bounds = lower - return_offset, upper - return_offset
     alignment = 16 if target.guard_cf else target.alignment
     unchanged_base = hook.start - len(hook.landing_pad)
+    sparse: set[int] | None = None
     if hook.plt_slot is not None:
         # The relocated tail jump must still read the same GOT slot via disp32.
         base = hook.plt_slot - return_offset
@@ -825,7 +923,7 @@ def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow
             alignment = 4
         for instruction in hook.instructions:
             word = int.from_bytes(instruction.original_data, "little")
-            immediate = relative_immediate(word, instruction.length, target.bits)
+            immediate = relocation_immediate(word, instruction.length, target.bits)
             if immediate is None:
                 continue
             if immediate is UPPER:
@@ -840,15 +938,24 @@ def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow
     elif target.isa == "armv7a":
         for instruction in hook.instructions:
             if instruction.type is InstructionType.BRANCH:
-                lo, hi = isa.jump_displacement_range().sources(instruction.flows_to[0].value)
+                # The return jump bounds the trampoline near the original
+                # PC, even if a displaced branch crosses address zero.
+                delta = arm_signed_delta(instruction.flows_to[0].value - instruction.address)
+                lo, hi = isa.jump_displacement_range().sources(hook.start + delta)
                 lower, upper = max(lower, lo), min(upper, hi)
             elif instruction.type is InstructionType.PC_RELATIVE:
                 word = int.from_bytes(instruction.original_data, "little")
                 offset = arm_pc_offset(word)
-                if offset is not None and word & 0x0C000000:
-                    distance = 1020 if word & 0x08000000 else 4095
-                    lower = max(lower, hook.start + offset - distance)
-                    upper = min(upper, hook.start + offset + distance)
+                if offset is None:
+                    continue
+                if (distance := literal_displacement_limit(word)) is not None:
+                    lower = max(lower, unchanged_base + offset - distance)
+                    upper = min(upper, unchanged_base + offset + distance)
+                else:
+                    # ADR has gaps between representable offsets. The +8
+                    # PC bias and the instruction's offset cancel on replay.
+                    starts = {(unchanged_base + offset - delta) & 0xffffffff for delta in adr_offsets()}
+                    sparse = starts if sparse is None else sparse & starts
     elif target.thumb:
         for instruction in hook.instructions:
             word = int.from_bytes(instruction.original_data, "little")
@@ -856,7 +963,7 @@ def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow
             if instruction.type is InstructionType.BRANCH:
                 branch = thumb_branch_encoding(word, instruction.length)
                 if branch is not None:
-                    destination = instruction.flows_to[0].value
+                    destination = instruction.address + 4 + branch.displacement(word)
                     lo, hi = branch.displacement_range.sources(destination)
                     lower = max(lower, lo - bias)
                     upper = min(upper, hi - bias)
@@ -874,10 +981,13 @@ def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow
     elif target.machine == "EM_MIPS":
         for instruction in hook.instructions:
             if instruction.type is InstructionType.BRANCH:
-                destination = instruction.flows_to[0].value
-                if int.from_bytes(instruction.original_data[:4], target.byteorder) >> 26 == 2:
-                    lo, hi = isa.jump_displacement_range().sources(destination)
+                word = int.from_bytes(instruction.original_data[:4], target.byteorder)
+                if word >> 26 == 2:
+                    lo, hi = isa.jump_displacement_range().sources(instruction.flows_to[0].value)
                 else:
+                    # The return J keeps us near the original PC, even if
+                    # the branch reaches across the address-space boundary.
+                    destination = instruction.address + mips_enc.branch_offset(word)
                     lo, hi = destination - 131072, destination + 131068
                 bias = instruction.address - hook.start
                 lower, upper = max(lower, lo - bias), min(upper, hi - bias)
@@ -901,7 +1011,9 @@ def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow
             immediate = a64_branch_immediate(word) or a64_data_immediate(word)
             if immediate is None:
                 continue
-            destination = immediate.target(word, instruction.address)
+            # Keep the operand on the same side of a possible 64-bit wrap
+            # as the original PC. The return jump limits the move to 128 MiB.
+            destination = immediate.base(instruction.address) + immediate.displacement(word)
             lo, hi = immediate.displacement_range.sources(destination)
             bias = instruction.address - hook.start
             lower = max(lower, lo - bias)
@@ -909,7 +1021,9 @@ def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow
     residue = unchanged_base % alignment if alignment > target.alignment and not target.guard_cf else 0
     if residue % target.alignment:
         upper = lower - 1
-    return TrampolineWindow(size, return_bounds, (lower, upper), alignment, residue)
+    # Space and Growth apply the final bounds, alignment and image extent.
+    allowed = None if sparse is None else tuple(sorted(sparse))
+    return TrampolineWindow(size, return_bounds, (lower, upper), alignment, residue, allowed)
 
 
 def _trampoline(
@@ -919,7 +1033,7 @@ def _trampoline(
     failure = None
     candidates = space.candidates(
         window.size, window.alignment, 5, bounds=window.bounds, near=hook.start,
-        endpoints=True, residue=window.residue,
+        endpoints=True, residue=window.residue, allowed_starts=window.allowed_starts,
     )
     prefixed = target.machine in PPC_MACHINES and hook.size == 8
     if prefixed:
@@ -954,8 +1068,12 @@ def _trampoline(
                 return fragment
     if space.growth is not None:
         try:
+            starts = window.allowed_starts
+            if starts is not None and excluded:
+                starts = tuple(at for at in starts if at not in excluded)
             region = space.growth.allocate(
                 window.size, 8 if prefixed else window.alignment, 5, bounds=window.bounds, residue=window.residue,
+                allowed_starts=starts,
             )
             if region.start in excluded:
                 raise ValueError("no more growth placements")
@@ -1105,6 +1223,7 @@ def _instruction_starts(
 def _replacement_tails(
     hooks: Sequence[Hook], selected: Mapping[str, Function], imports: Mapping[str, int],
     parsed: ParseResult, exports: Exports, image: Binary, isa: ISA, diagnostics: Diagnostics, *, verbose: bool,
+    mapping: ArmMapping | None = None,
 ) -> dict[str, tuple[int, int]]:
     """Reclaim replacements, rejecting confirmed references and reporting uncertain ones."""
     if not hooks:
@@ -1120,13 +1239,29 @@ def _replacement_tails(
     references = sorted(addresses)
     labels = sorted(set(chain.from_iterable(exports.addresses.values())))
     possible: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
+    marker = None
+    if isinstance(isa, X86ISA):
+        marker = isa.is_landing_pad
+    elif isinstance(isa, (RISCV32ISA, RISCV64ISA)):
+        marker = isa.is_semihosting_marker
     for hook in hooks:
         if hook.name in imports or hook.body_ranges or hook.plt_slot is not None:
             continue
         function = selected[hook.name]
+        # A debugger can read across a function boundary. An indirect
+        # entry can reach code before its landing pad through a local branch.
+        if marker is not None and any(
+            item.address != function.start_address and marker(item)
+            for block in function.basic_blocks for item in block.instructions
+        ):
+            continue
         start = hook.start + target.jump_size
         end = function.start_address + function.length
         if start >= end or function.start_address in overlapping:
+            continue
+        if isinstance(isa, (RISCV32ISA, RISCV64ISA)) and any(
+            isa.semihosting_references(image, function.start_address, end)
+        ):
             continue
         if any(lo < end and start < hi for lo, hi in reserved):
             continue
@@ -1152,30 +1287,43 @@ def _replacement_tails(
 
     # Scan the original image once for all hooks, including locations absent
     # from the export. A local branch disappears with the replaced body.
+    alignment = 2 if isinstance(isa, ArmISA) else target.alignment
     owners = {
         address: name for name, (start, end) in candidates.items()
-        for address in range(start, end, target.alignment)
+        for address in range(start, end, alignment)
     }
     if not owners:
         return {}
     targets = frozenset(owners)
+    if alignment != target.alignment:
+        targets = frozenset(address for address in owners if address % target.alignment == 0)
     scanned = []
     # Fixed-address x86-64 images can also take a local label's address with LEA.
     scan_addresses = isa.iter_rip_references if isinstance(isa, X86_64ISA) else isa.iter_address_references
     for base, end in reference_ranges(image):
-        for kind, scan in (
-            ("pointer", isa.iter_pointer_references),
-            ("address", scan_addresses),
-            ("control flow", isa.iter_control_flow_references),
+        if isinstance(isa, ArmISA):
+            address_hits = _arm_data_references(image, isa, base, end, owners.keys(), targets, mapping)
+        else:
+            address_hits = ((s, d, "address") for s, d in scan_addresses(image, base, end, targets))
+        for source, destination, kind in chain(
+            ((s, d, "pointer") for s, d in isa.iter_pointer_references(image, base, end, targets)),
+            address_hits,
+            ((s, d, "control flow") for s, d in isa.iter_control_flow_references(image, base, end, targets)),
         ):
-            for source, destination in scan(image, base, end, targets):
-                name = owners[destination]
-                function = selected[name]
-                if not function.start_address <= source < function.start_address + function.length:
-                    scanned.append((name, kind, source, destination))
+            name = owners[destination]
+            function = selected[name]
+            if not function.start_address <= source < function.start_address + function.length:
+                scanned.append((name, kind, source, destination))
     starts = _instruction_starts({s for _, k, s, _ in scanned if k != "pointer"}, parsed, image, isa)
+    if isinstance(isa, AArch64ISA):
+        # A direct literal load can observe a reclaimed word even when
+        # the export omits its caller. Check only the executable hits.
+        sources = {s for _, kind, s, _ in scanned if kind == "address" and s not in starts}
+        for region in image.permissions_for((pc, pc + 4) for pc in sources):
+            if region.flags & 1:
+                starts.update(pc for pc, _ in isa.iter_literal_references(image, region.start, region.end, targets))
     for name, kind, source, destination in scanned:
-        if kind != "pointer" and source in starts:
+        if kind == "literal load" or (kind != "pointer" and source in starts):
             owner = f" in {selected[name].name!r}" if selected[name].name != name else ""
             detail = f"{kind} from {source:#x}{exports.source_owner(source)} to {destination:#x}{owner}"
             raise ValueError(f"reference into replacement body of {name!r}: {detail}")
@@ -1218,7 +1366,9 @@ def _check_trampoline_space(
 
 def _trampoline_space_error(hook: Hook, possible: Space, isa: ISA, target: Target) -> HookError | None:
     window = _trampoline_window(hook, isa, target)
-    for _, first, last in possible.spans(window.size, window.alignment, 5, window.bounds, residue=window.residue):
+    for _, first, last in possible.spans(
+        window.size, window.alignment, 5, window.bounds, residue=window.residue, allowed_starts=window.allowed_starts,
+    ):
         if target.machine in PPC_MACHINES and hook.size == 8 and first == last and first % 64 == 60:
             continue
         return None
@@ -1272,10 +1422,30 @@ def _trampoline_at(hook: Hook, address: int, isa: ISA, target: Target) -> Fragme
     return Fragment(address, data)
 
 
+def _lift_x87_candidate_owners(
+    image: Binary, parsed: ParseResult, candidates: Set[int],
+) -> Iterator[Function]:
+    """Verify ordinary instruction boundaries in extents with possible saves."""
+    addresses = sorted(candidates)
+    lifter = Uplifter("x86_64", image, noreturn_entries=parsed.noreturn_entries)
+    for function in parsed.functions:
+        start = function.start_address
+        index = bisect_left(addresses, start)
+        if index == len(addresses) or addresses[index] >= start + function.length:
+            continue
+        decoded = replace(function, basic_blocks=[], incoming_references=[], outgoing_references=[])
+        try:
+            lifter.uplift_function(decoded, require_terminator=True)
+        except (ValueError, NotImplementedError):
+            continue  # An unverified extent cannot rule out the candidate.
+        yield decoded
+
+
 def _compact(
     options: argparse.Namespace, parsed: ParseResult, raw: RawInput | None,
     protected: frozenset[int], diagnostics: Diagnostics, hooks: list[Hook],
     *, preserved: frozenset[int], preserved_ranges: Sequence[tuple[int, int]] = (), backend: str | None = None,
+    preserve_x87_pointer: bool = False,
 ) -> tuple[codezip.Receipt, list[FunctionRewrite]]:
     def warn_extent(start: int, covered_end: int, message: str) -> None:
         for hook in hooks:
@@ -1284,7 +1454,8 @@ def _compact(
         diagnostics.warn(message, INVALID_FUNCTION_EXTENT)
 
     path = (
-        compaction_cache.entry_path(raw, protected, preserved, preserved_ranges=preserved_ranges)
+        compaction_cache.entry_path(raw, protected, preserved, preserved_ranges=preserved_ranges,
+                                    preserve_x87_pointer=preserve_x87_pointer)
         if raw is not None and cache.PERSISTENT and not options.verbose else None
     )
     if raw is not None and path is not None:
@@ -1320,6 +1491,7 @@ def _compact(
             parsed=parsed, diagnostics=diagnostics, warn=warn, warn_invalid_extent=warn_invalid_extent,
             outline_rewrites=rewrites,
             in_memory_receipt=receipt,
+            preserve_x87_pointer=preserve_x87_pointer,
         ):
             raise ValueError(f"codezip could not prepare {options.binary} using {options.re_file}. See the compaction errors above")
     if receipt is None:
@@ -1456,7 +1628,7 @@ def _read_image(
 
 
 def _inspect(args: argparse.Namespace, raw: RawInput | None, diagnostics: Diagnostics) -> Inspection:
-    image, parsed, exports, bias, _ = _read_image(args, raw, diagnostics)
+    image, parsed, exports, bias, mapping = _read_image(args, raw, diagnostics)
     manifest = args.re_file.suffix.lower() in YAML_EXTENSIONS
     report = Inspection(str(args.binary), str(args.re_file))
     interiors = select_entries(
@@ -1514,6 +1686,7 @@ def _inspect(args: argparse.Namespace, raw: RawInput | None, diagnostics: Diagno
     inspect_interiors(interiors, exports, splits, lifters)
     if not candidates:
         return report
+    mapping = _arm_literal_mapping(image, mapping)
     # Batch image-wide reference scans. Recheck only rejected candidates
     # with the forced rules, including the forced entry window and PLT checks.
     for force in (False, True):
@@ -1545,6 +1718,7 @@ def _inspect(args: argparse.Namespace, raw: RawInput | None, diagnostics: Diagno
         failures = {}
         for key, error in _resolved_hook_errors(
             image, list(hooks.values()), lifters, selected, frozenset(hooks) if force else frozenset(), parsed, exports,
+            mapping,
         ):
             failures.setdefault(key, Rejection(error.reason, str(error)))
         for key, matches in rows.items():
@@ -1730,7 +1904,10 @@ def _build(
 
     if mixed and len(hooks) > 1:
         _check_arm_hook_literals(hooks, selected, lifters)
-    reference_error = next(_resolved_hook_errors(image, hooks, lifters, selected, forced, parsed, exports), None)
+    literal_mapping = _arm_literal_mapping(image, mapping) if hooks else None
+    reference_error = next(_resolved_hook_errors(
+        image, hooks, lifters, selected, forced, parsed, exports, literal_mapping,
+    ), None)
     if reference_error is not None:
         raise reference_error[1]
     bindings = tuple(binding for unit in units for binding in unit.bindings)
@@ -1849,6 +2026,20 @@ def _build(
     errors.extend(validate_relocations(extension, fixed_imports, target))
     if errors:
         raise ValueError("\n  ".join(errors))
+    preserve_x87_pointer = False
+    if isinstance(isa, X86_64ISA):
+        preserve_x87_pointer = extension_saves_x87_pointer(isa, extension, target)
+        if not preserve_x87_pointer:
+            # Imports of hooked originals still name their original entries
+            # here. A relocation can select an alternate entry in bytes
+            # that will later be copied into the trampoline.
+            known_entries = chain(exports.references, exports.local_jumps,
+                                  x86_original_entries(isa, extension, imports, target))
+            preserve_x87_pointer = isa.image_saves_x87_pointer(
+                image, known_entries=known_entries,
+                verify=lambda candidates: _lift_x87_candidate_owners(image, parsed, candidates),
+            )
+        isa.preserve_x87_pointer = preserve_x87_pointer
     if raw is not None and target.machine in ("EM_X86_64", "EM_AARCH64", "EM_RISCV") and raw.is_dynamic_elf():
         # Raw mappings use fixed addresses. Check what the compiler actually emitted,
         # including any objects and libraries, against the ELF loader's requirements.
@@ -1873,7 +2064,7 @@ def _build(
     splits = [split_functions[id(function)] for function in selected.values() if id(function) in split_functions]
     split_spans = [span for hook in hooks for span in hook.preserved_ranges]
     split_spans.extend((s.owner.start_address, s.owner.start_address + s.owner.length) for s in sites)
-    owner_reads = patch_x86.referenced_ranges(sites) if sites and target.machine in X86_MACHINES else set()
+    owner_reads = patch_x86.referenced_ranges(sites, isa) if sites and isinstance(isa, X86ISA) else set()
     split_spans.extend(owner_reads)
     free = list(raw.freed or ()) if raw is not None else []
     for lo, hi in owner_reads:
@@ -1967,7 +2158,10 @@ def _build(
     tails = {}
     if not args.codezipless:
         if not mixed:
-            tails = _replacement_tails(hooks, selected, imports, parsed, exports, image, isa, diagnostics, verbose=args.verbose)
+            tails = _replacement_tails(
+                hooks, selected, imports, parsed, exports, image, isa, diagnostics, verbose=args.verbose,
+                mapping=literal_mapping,
+            )
         if owner_reads:
             tails = {name: (a, b) for name, (a, b) in tails.items()
                      if not any(a < hi and lo < b for lo, hi in owner_reads)}
@@ -1995,6 +2189,7 @@ def _build(
         receipt, rewrites = _compact(
             options, parsed, raw, protected, diagnostics, hooks,
             preserved=preserved, preserved_ranges=split_spans, backend=args.backend,
+            preserve_x87_pointer=preserve_x87_pointer,
         )
         free.extend(
             PermissionRange(
@@ -2016,9 +2211,21 @@ def _build(
             raise ValueError(f"{site.binding.label}: original bytes changed during compaction")
         entries[handler.symbol] = site.start
 
+    # An unpadded JAL can contribute its upper parcel to the four bytes
+    # a debugger reads before a nearby EBREAK. Check the retained suffix.
+    excluded = {}
+    if isinstance(isa, (RISCV32ISA, RISCV64ISA)):
+        for hook in chain(hooks, replays):
+            if hook.size == 4 and hook.name not in tails:
+                excluded[hook.start] = isa.semihosting_jump_targets(image, hook.start)
+
     def layout(
         space: Space, extension: Object, imports: dict[str, int],
     ) -> tuple[Binary, Object, list[Fragment], list[Fragment], list[Fragment]]:
+        for symbol, source in entries.items():
+            if blocked := excluded.get(source):
+                destinations = extension.sections[symbol.section].excluded_entries
+                destinations[symbol.offset] = destinations.get(symbol.offset, frozenset()) | blocked
         trampolines = []
         trampoline_errors: list[str] = []
         for hook in originals:

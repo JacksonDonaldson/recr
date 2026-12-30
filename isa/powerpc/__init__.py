@@ -107,6 +107,12 @@ class PPC32ISA(WordScanISA, LinkRegisterISA):
         else:
             reads, writes = extended.effects(self.state, word, form)
             fixed = extended.requires_context(word, form.name)
+        # CR is a single dependency. Only MTCRF with all eight fields
+        # selected replaces it in full (Book I, Move To CR Fields).
+        if self.state.cr in writes and self.state.cr not in reads:
+            if form is not Form.MOVE_CR or word >> 12 & 255 != 255:
+                reads.append(self.state.cr)
+                reads.sort(key=lambda s: s.name)
         return Instruction(data, flow.type, flow.length, address, depends_on=reads, modifies=writes,
                            flows_to=list(flow.flows_to), context_dependent=fixed)
 
@@ -345,11 +351,13 @@ class PPC32ISA(WordScanISA, LinkRegisterISA):
 
     def iter_address_references(
         self, binary: Binary, start: int, end: int, targets: AbstractSet[int],
-        *, accessed: set[int] | None = None,
+        *, accessed: set[int] | None = None, memory_references: set[tuple[int, int]] | None = None,
     ) -> Iterator[tuple[int, int]]:
         for source, target, access in self.iter_data_references(binary, start, end, targets):
             if access and accessed is not None:
                 accessed.add(target)
+            if access and memory_references is not None:
+                memory_references.add((source, target))
             yield source, target
 
     def iter_data_references(

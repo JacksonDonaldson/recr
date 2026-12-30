@@ -92,6 +92,7 @@ def test_thumb_movs_interior_blocks_outlining(tmp_path, source, base, accepted):
     ("cmp r0,#0\nbeq 1f\npop {r4,pc}\n1: mov lr,r4\nbx lr", True),
     ("cmp r0,#0\nit eq\nmoveq lr,r4\nbx lr", False),
     ("ldrex r2,[r3]\nstrex r1,r2,[r3]\npop {r4,pc}", False),
+    ("dmb sy\npop {r4,pc}", False),
     ("adr r2,.+4\npop {r4,pc}", False),
     ("adr.w r2,.+5\npop {r4,pc}", False),
     ("adr.w r2,.+6\npop {r4,pc}", True),
@@ -135,7 +136,9 @@ def test_thumb_outline_call_patches_at_gnu_limits(tmp_path):
     call = isa.relocate_instruction(placeholder, source)
     assert call.type is InstructionType.OUTLINE_RESULT_CALL
     assert call.length == isa.call_instruction_length() == 4
-    lower, upper = isa.outline_call_target_bounds(source, source)
+    # BL T1 adds a signed 25-bit even displacement to PC + 4.
+    lower, upper = source + 4 - (1 << 24), source + 4 + (1 << 24) - 2
+    assert isa.outline_call_target_bounds(source, source) == (lower, upper)
     for target in (lower, upper):
         patched = isa.set_instruction_target(call, Address.absolute(target))
         assert patched.type is InstructionType.OUTLINE_RESULT_CALL

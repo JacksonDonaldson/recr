@@ -112,7 +112,7 @@ STATE_CASES = [
     ("mrs x3, nzcv", "nzcv", "x3"),
     ("msr nzcv, x3", "x3", "nzcv"),
     ("mrs x3, fpsr", "fpstate", "x3"),
-    ("msr fpcr, x3", "x3", "fpstate"),
+    ("msr fpcr, x3", "fpstate x3", "fpstate"),
     ("mrs x3, tpidr_el0", "system", "x3"),
     ("dmb ish", "mem system", "mem system"),
     ("dsb sy", "mem system", "mem system"),
@@ -207,13 +207,8 @@ def test_state_corpus_covers_form_inventory(corpus):
         assert len({corpus.data[index:index + 4] for index in range(start, start + count * 4, 4)}) == count, family
 
 
-@pytest.mark.parametrize("index", range(len(STATE_CASES)), ids=[case[0] for case in STATE_CASES])
-def test_state_corpus(isa, corpus, index):
-    assembly, depends, modifies = STATE_CASES[index]
-    source = BASE + index * 4
-    instruction = isa.disassemble(corpus, source)
-    assert instruction.length == 4
-    assert instruction.original_data == corpus.read(source, 4)
+def state_corpus_flow(assembly: str, source: int) -> DecodedFlow:
+    """DDI 0602 branch-register and sequential instructions in STATE_CASES."""
     opcode = assembly.split()[0]
     if opcode in ("ret", "retaa"):
         kind, flows = Kind.RET, ()
@@ -222,9 +217,20 @@ def test_state_corpus(isa, corpus, index):
     else:
         kind = Kind.NOP if opcode == "nop" else Kind.ARITHMETIC
         flows = (Address.absolute(source + 4),)
-    assert instruction.type is kind
-    assert instruction.flows_to == list(flows)
-    assert isa.decode_flows(corpus, source) == DecodedFlow(source, 4, kind, flows)
+    return DecodedFlow(source, 4, kind, flows)
+
+
+@pytest.mark.parametrize("index", range(len(STATE_CASES)), ids=[case[0] for case in STATE_CASES])
+def test_state_corpus(isa, corpus, index):
+    assembly, depends, modifies = STATE_CASES[index]
+    source = BASE + index * 4
+    instruction = isa.disassemble(corpus, source)
+    assert instruction.length == 4
+    assert instruction.original_data == corpus.read(source, 4)
+    expected = state_corpus_flow(assembly, source)
+    assert instruction.type is expected.type
+    assert instruction.flows_to == list(expected.flows_to)
+    assert isa.decode_flows(corpus, source) == expected
     assert {state.name for state in instruction.depends_on} == set(depends.split())
     assert {state.name for state in instruction.modifies} == set(modifies.split())
     for state in (*instruction.depends_on, *instruction.modifies):
@@ -245,9 +251,15 @@ def test_state_corpus_relocation(isa: AArch64ISA, corpus: Image) -> None:
         instruction = isa.disassemble(corpus, source)
         opcode = assembly.split()[0]
         exclusive_transfer = opcode != "clrex" and "reservation" in (*depends.split(), *modifies.split())
-        user_read = opcode == "mrs" and assembly.endswith(("tpidr_el0", "fpcr", "fpsr"))
-        if (opcode in {"bti", "paciasp", "retaa", "braa", "mrs", "msr"} and not user_read) or exclusive_transfer:
+        assert isa.can_encode(instruction, source), assembly
+        assert isa.required_length(instruction, source) == 4, assembly
+        assert isa.relocate_instruction(instruction, source) == instruction, assembly
+        # The only system register operands here are NZCV, TPIDR_EL0,
+        # FPCR and FPSR. The same execution level and register bank apply.
+        if opcode in {"bti", "paciasp", "retaa", "braa"} or exclusive_transfer:
             assert not isa.can_encode(instruction, address), assembly
+            with pytest.raises(ValueError, match="execution context"):
+                isa.required_length(instruction, address)
             with pytest.raises(ValueError, match="execution context"):
                 isa.relocate_instruction(instruction, address)
             continue
@@ -255,10 +267,11 @@ def test_state_corpus_relocation(isa: AArch64ISA, corpus: Image) -> None:
         assert isa.can_encode(instruction, address), assembly
         assert isa.required_length(instruction, address) == 4, assembly
         moved = isa.relocate_instruction(instruction, address)
-        expected_flows = {
-            "br": [Address.unknown_local()], "ret": [],
-        }.get(opcode, [Address.absolute(address + 4)])
-        assert moved == replace(instruction, address=address, flows_to=expected_flows), assembly
+        expected = state_corpus_flow(assembly, address)
+        assert moved == replace(instruction, address=address, flows_to=list(expected.flows_to)), assembly
+        image = Image(corpus.read(source, 4), address)
+        assert isa.disassemble(image, address) == moved, assembly
+        assert isa.decode_flows(image, address) == expected, assembly
 
 
 def test_truncations_and_alignment(isa, corpus, relocation_corpus):
@@ -465,6 +478,8 @@ def test_relative_encoding_matches_assembler_at_limit(
     step = max(scale, 4)
     out_of_range = relocated + step if edge == 0 else relocated - step
     assert not isa.can_encode(instruction, out_of_range)
+    with pytest.raises(ValueError, match="displacement"):
+        isa.required_length(instruction, out_of_range)
     with pytest.raises(ValueError, match="displacement"):
         isa.relocate_instruction(instruction, out_of_range)
     if direct_control:

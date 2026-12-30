@@ -36,6 +36,9 @@ extensions such as VLE and SPE.
 
 Both PPC64 byte orders use the full table. PPC32 models native 32-bit
 registers and omits the rows marked `64` in the [inventory](../../test/isa/manual/power31.txt).
+It supports conversions between floating point and 64-bit integers held in
+floating-point registers (Book I §1.5 and pp. 171–176). SC accepts levels
+0–2 and SCV accepts all 128 values of LEV (Book I §2.6).
 The decoder recognizes privileged and optional instructions independently
 of which facilities a particular processor or operating system enables.
 It checks opcode masks, reserved fields and operand combinations such as
@@ -52,10 +55,13 @@ functions stop rewriting.
 
 VSX, vector, floating-point and accumulator operands use overlapping
 register state. Some system, cache and floating-point effects are
-conservative. The [Appendix H tests](../../test/isa/test_powerpc_manual_31.py)
-check relocation for every indexed variant, including all 64 prefixed
-entries. Integer, floating-point, vector, VSX and matrix operations without
-PC-dependent operands move by copying their bytes.
+conservative. Traps and system calls include machine state. SC and program
+interrupts save the return context in SRR0 and SRR1. SCV uses LR and CTR.
+The [Appendix H tests](../../test/isa/test_powerpc_manual_31.py) derive
+dependencies, control flow and placement from the manual's
+[assembly fields](../../test/isa/manual/power_fields.txt) and
+[operation rules](../../test/isa/powerpc_manual.py). They check relocation
+for every indexed variant, including all 64 prefixed entries.
 
 ## References and relocation
 
@@ -117,15 +123,30 @@ entries and check the span of displacement loads and stores through
 known bases. Branches through LR, CTR or TAR ignore the low two bits.
 Moves that depend on a sequential address beyond the address space fail.
 
-The [placement column](../../test/isa/manual/power31.states) records
-which examples require their original execution context. These include
-exception returns, wait and stop, copy/paste sequences, branch history,
+Other operations that require their original context include exception
+returns, wait and stop, copy/paste sequences, branch history,
 changes to instruction visibility, translation or execution mode, and
 synchronization. SPR moves depend on the register and direction. Transfers
-of XER, LR, CTR, VRSAVE, SPRG0–3 and TAR and reads of TB, TBU and PVR can
-move. MFTB follows the MFSPR rules. SPR numbers 808–811 are no-ops, as
+of XER, LR, CTR, VRSAVE, SPRG0–3 and TAR and reads of TB, TBU, PVR, PPR
+and PPR32 can move. MFTB follows the MFSPR rules. SPR numbers 808–811 are no-ops, as
 are trap comparisons whose operands preclude every selected condition.
 Other SPR accesses stay in place.
+
+All eight condition fields alias `cr`. A record form, comparison or
+partial field mask preserves the other fields, so it reads and writes
+`cr`. MTCRF with FXM=255 replaces the entire register. FXM=0 leaves
+it untouched. MTOCRF requires exactly one selected field (Book I p. 129).
+
+PPR and PPR32 share the 64-bit `ppr` state. A non-recording
+`or Rx,Rx,Rx` may change priority even when the register has no assigned
+priority level. The exception is `or 26,26,26` (MISO), which refers to
+preceding stores. An MTSPR to either view, a high or very high priority
+request, or an unassigned self-OR may retain the old priority. A denied
+medium-high request selects medium (Book III §§5.3.5, 5.4.3).
+These instructions cannot move across other operations
+or enter shared bodies. EXSER (`ori 31,31,0`) and the PMU probes
+`and 0,0,0` and `and 1,1,1` retain their addresses. See Book II §§3.1–2,
+4.3.3 and Book III §§5.4.3, 9.2.1, 11.3.
 
 ## Outlining
 

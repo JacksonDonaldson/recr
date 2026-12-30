@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import json
 import os
 from pathlib import Path
 import shlex
@@ -18,7 +19,7 @@ from binary.permissions import PermissionRange
 import codezip
 from input_parser import ParseError, parse_re_file
 from isa import create_isa
-from recr import main
+from recr import Hook, _trampoline_window, main
 from recompiler.aarch64 import plt_addresses
 from recompiler.exports import read_exports
 from recompiler.placement import Object, Space, place, validate_relocations
@@ -26,6 +27,7 @@ from recompiler.raw import read_raw_input
 from recompiler.target import AARCH64
 from test.aarch64_toolchain import build, compiler, run, section
 from test.e2e.run_e2e import verify_retained_tail
+from test.isa.manual_cases import Image
 from test.test_recr import _apply_patchstream
 
 
@@ -159,6 +161,19 @@ def test_codezip_preserves_direct_and_page_address_targets(tmp_path, register):
     assert list(isa.iter_address_references(original, entry + 8, entry + 20, {target})) == [(entry + 8, target)]
 
 
+@pytest.mark.parametrize("distance,live", [(12, True), (16, False)])
+def test_a64_codezip_keeps_bytes_read_by_a_literal(tmp_path: Path, distance: int, live: bool) -> None:
+    # The last four bytes of a Q register can lie in another function.
+    program = _PROGRAM.replace("mov w0, #3", f"ldr q1, helper - {distance}\n    mov w0, #3")
+    elf, xml, _, _, records, _, _ = _firmware(tmp_path, program=program)
+    output, receipt = tmp_path / "compacted", tmp_path / "receipt.yaml"
+    assert codezip.main([str(elf), str(xml), "-o", str(output), "-r", str(receipt)]) == 0
+    freed = {row["address"] for row in yaml.safe_load(receipt.read_text())["freed"]}
+    assert (records["helper"]["start_address"] in freed) is not live
+    assert records["spare"]["start_address"] in freed
+    assert run(elf) == run(output) == 18
+
+
 def test_codezip_leaves_a64_unwind_sources_and_destinations_out_of_outlining(tmp_path):
     source = Path(__file__).parent / "e2e" / "aarch64_outline.S"
     elf = build(tmp_path, ".set OUTLINE_UNWIND,1\n" + source.read_text(), "unwind.elf", "-static", "-no-pie")
@@ -259,6 +274,148 @@ def test_rejects_elf_branch_protection(tmp_path, capsys):
     assert receipt.read_bytes() == b"previous receipt"
 
 
+def _raw_entry_hook(tmp_path: Path):
+    _, _, raw, manifest, records, _, base = _firmware(tmp_path)
+    document = yaml.safe_load(manifest.read_text())
+    spare = records["spare"]
+    document["freed"] = [{"address": spare["start_address"], "length": spare["length"], "permissions": "rx"}]
+    source, output, receipt = (tmp_path / name for name in ("hook.re.c", "output", "receipt"))
+    source.write_text("int @transform(int value) { return transform(value) + 1; }")
+    args = [str(manifest), str(source), "--codezipless", "--cc", shlex.join(compiler()),
+            "-o", str(output), "-r", str(receipt)]
+    return raw, manifest, document, base, records["transform"]["start_address"], args, output, receipt
+
+
+@pytest.mark.parametrize("op,width", [
+    ("ldr w1", 4), ("ldr x1", 8), ("ldrsw x1", 4),
+    ("ldr s1", 4), ("ldr d1", 8), ("ldr q1", 16),
+])
+def test_a64_entry_literal_boundary(tmp_path: Path, capsys, op: str, width: int) -> None:
+    """DDI 0602 LDR (literal) and LDRSW. A hook changes the entire first word."""
+    raw, manifest, document, base, address, args, output, receipt = _raw_entry_hook(tmp_path)
+    entry = address - base
+    manifest.write_text(yaml.safe_dump(document))
+    data = bytearray(raw.read_bytes())
+    for overlap in (0, 4):
+        offset = overlap - width
+        data[entry:entry + 4] = section(build(tmp_path, f"{op}, #{offset}", "load.o", "-c"))
+        raw.write_bytes(data)
+        status = main(args)
+        if not overlap:
+            assert status == 0
+            previous = output.read_bytes(), receipt.read_bytes()
+        else:
+            assert status == 1
+            assert "reads a literal overlapping its entry window" in capsys.readouterr().err
+            assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+
+def test_a64_entry_literal_executable_region(tmp_path: Path, capsys) -> None:
+    """Only executable bytes can be an unlisted LDR crossing into the hook."""
+    raw, manifest, document, base, entry, args, output, receipt = _raw_entry_hook(tmp_path)
+    pc = base + 0x3000
+    code = section(build(tmp_path, f"ldr x1, #{entry - 4 - pc}", "reader.o", "-c"))
+    region = {"start_address": pc, "file_offset": raw.stat().st_size, "length": 4, "permissions": "r"}
+    raw.write_bytes(raw.read_bytes() + code)
+    document["regions"].append(region)
+    manifest.write_text(yaml.safe_dump(document))
+    assert main(args) == 0
+    previous = output.read_bytes(), receipt.read_bytes()
+    region["permissions"] = "rx"
+    manifest.write_text(yaml.safe_dump(document))
+    assert main(args) == 1
+    assert f"literal load at {pc:#x} overlapping its entry window at {entry:#x}" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+
+@pytest.mark.parametrize("where", ["local", "caller", "omitted"])
+@pytest.mark.parametrize("marker", ["@", "@@"])
+def test_a64_literal_observes_patched_word(tmp_path: Path, capsys, where: str, marker: str) -> None:
+    # DDI 0602 LDR (literal, SIMD&FP). A Q load beginning three words
+    # before the function still consumes the word replaced by the B.
+    replace_line = "add w0, w0, w1" if where == "local" else "mov w0, #3"
+    program = _PROGRAM.replace(replace_line, "ldr q1, transform - 12")
+    elf, xml, _, _, records, _, _ = _firmware(tmp_path, program=program)
+    if where == "omitted":
+        tree = ET.parse(xml)
+        functions = tree.find("FUNCTIONS")
+        functions.remove(functions.find("FUNCTION[@NAME='_start']"))
+        tree.write(xml)
+    source, output, receipt = (tmp_path / name for name in ("hook.re.c", "output", "receipt"))
+    source.write_text(f"int {marker}transform(int value) {{ return transform(value); }}")
+    output.write_bytes(b"previous binary")
+    receipt.write_bytes(b"previous receipt")
+    assert main([str(elf), str(xml), str(source), "--cc", shlex.join(compiler()),
+                 "-o", str(output), "-r", str(receipt)]) == 1
+    error = capsys.readouterr().err
+    assert "literal" in error and "entry window" in error
+    if where != "local":
+        assert hex(records["_start"]["start_address"]) in error
+    assert output.read_bytes() == b"previous binary" and receipt.read_bytes() == b"previous receipt"
+    assert main(["--inspect", "--json", str(elf), str(xml), "transform"]) == 0
+    row, = json.loads(capsys.readouterr().out)["entries"]
+    assert row["hook"] is None and "literal" in row["forced_error"]["diagnostic"]
+
+
+@pytest.mark.parametrize("operand", ["adr x1, #0", "prfm pldl1keep, #0", "adrp x1, #0", "ldr w1, #4"])
+def test_a64_entry_without_literal_overlap(tmp_path: Path, operand: str) -> None:
+    program = _PROGRAM.replace("ldr w1, literal", operand)
+    elf, xml, *_ = _firmware(tmp_path, program=program)
+    hook = tmp_path / "hook.re.c"
+    hook.write_text("int @transform(int value) { return transform(value); }")
+    assert main([str(elf), str(xml), str(hook), "--cc", shlex.join(compiler()),
+                 "-o", str(tmp_path / "patched")]) == 0
+
+
+@pytest.mark.parametrize("omitted", [False, True])
+@pytest.mark.parametrize("marker", ["@", "@@"])
+@pytest.mark.parametrize("offset", [4, 12, 16])
+def test_a64_replacement_literal(
+    tmp_path: Path, capsys, omitted: bool, marker: str, offset: int,
+) -> None:
+    # DDI 0602 LDR (literal). The caller reads the instruction word as
+    # an integer and never calls transform. Only +16 is outside its body.
+    program = _PROGRAM.replace("mov w0, #3\n    bl transform", f"ldr w0, transform + {offset}")
+    elf, xml, _, _, records, _, _ = _firmware(tmp_path, program=program)
+    if omitted:
+        tree = ET.parse(xml)
+        functions = tree.find("FUNCTIONS")
+        functions.remove(functions.find("FUNCTION[@NAME='_start']"))
+        tree.write(xml)
+    source, output, receipt = (tmp_path / name for name in ("hook.re.c", "output", "receipt"))
+    source.write_text(f"int {marker}transform(int value) {{ return 15; }}")
+    output.write_bytes(b"previous binary")
+    receipt.write_bytes(b"previous receipt")
+    status = main([str(elf), str(xml), str(source), "--cc", shlex.join(compiler()),
+                   "-o", str(output), "-r", str(receipt)])
+    if offset == 16:
+        assert status == 0
+        assert run(elf) == run(output)
+    else:
+        assert status == 1
+        error = capsys.readouterr().err
+        assert "reference into replacement body" in error
+        assert hex(records["_start"]["start_address"]) in error
+        assert hex(records["transform"]["start_address"] + offset) in error
+        assert output.read_bytes() == b"previous binary" and receipt.read_bytes() == b"previous receipt"
+
+
+@pytest.mark.parametrize("extra", [
+    '.section .rodata,"a"\n.p2align 2\nldr w0, transform + 4',
+    "adr x0, transform + 4",
+    "prfm pldl1keep, transform + 4",
+], ids=["data", "address", "prefetch"])
+def test_a64_replacement_without_literal_read(tmp_path: Path, capsys, extra: str) -> None:
+    # A data word matching an LDR encoding cannot execute. Neither ADR
+    # nor PRFM reads the instruction bytes at the computed address.
+    elf, xml, *_ = _firmware(tmp_path, extra=extra)
+    source, output = tmp_path / "hook.re.c", tmp_path / "output"
+    source.write_text("int @transform(int value) { return 15; }")
+    assert main([str(elf), str(xml), str(source), "--cc", shlex.join(compiler()), "-o", str(output)]) == 0
+    assert "[-Wreplacement-reference]" in capsys.readouterr().err
+    assert run(elf) == 18 and run(output) == 17
+
+
 @pytest.mark.parametrize("extra_distance", (0, 4))
 def test_literal_load_trampoline_reach(firmware, tmp_path, capsys, extra_distance):
     elf, _, raw, manifest, records, _, _ = firmware
@@ -314,7 +471,10 @@ def test_codezip_rejects_mismatched_elf_and_preserves_outputs(firmware, tmp_path
     assert receipt.read_bytes() == b"previous receipt"
 
 
-@pytest.mark.parametrize("word", ("5f2403d5", "3f2303d5", "01000094"))
+@pytest.mark.parametrize("word", (
+    "5f2403d5", "3f2303d5", "01000094",  # BTI C, PACIASP, BL
+    "a000c1da", "df4103d5", "02421bd5",  # PACIA X0, X5, MSR DAIFSet, MSR NZCV
+))
 def test_rejects_bti_pac_and_control_flow_at_hook_entry(firmware, tmp_path, capsys, word):
     _, _, raw, manifest, records, _, base = firmware
     data = bytearray(raw.read_bytes())
@@ -336,6 +496,7 @@ def test_rejects_bti_pac_and_control_flow_at_hook_entry(firmware, tmp_path, caps
     ("cbz w0, helper\n    add w0, w0, #1\n    ret", 0, 6),
     ("ret", 3, 5),
     ("mrs x8, fpcr\n    mov w0, #7\n    ret", 3, 9),
+    ("mrs x8, nzcv\n    mov w0, #7\n    ret", 3, 9),
 ])
 def test_aarch64_hook_can_relocate_an_entry_branch_or_return(tmp_path, body, initial, status):
     start = _PROGRAM.index("function transform\n")
@@ -350,6 +511,31 @@ def test_aarch64_hook_can_relocate_an_entry_branch_or_return(tmp_path, body, ini
     assert run(elf) == status
     assert run(output) == status + 1
     assert output.stat().st_size == elf.stat().st_size
+
+
+@pytest.mark.parametrize(("form", "scale", "limit"), [
+    ("b.ne", 4, 1 << 20), ("tbz x0, #2,", 4, 1 << 15),
+    ("adr x0,", 1, 1 << 20), ("ldr x0,", 4, 1 << 20), ("adrp x0,", 4096, 1 << 32),
+])
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_aarch64_trampoline_with_wrapped_operand(tmp_path, form, scale, limit, direction):
+    step = max(scale, 4)
+    source = 0 if direction < 0 else (1 << 64) - 2 * step
+    delta = direction * 2 * step
+    data = section(build(tmp_path, f"{form} #{delta}", "wrapped.o", "-c"))
+    isa = create_isa("aarch64")
+    item = isa.disassemble(Image(data, source), source)
+    window = _trampoline_window(Hook("entry", source, (item,), b""), isa, AARCH64)
+    start, end = window.return_bounds
+    # The plain return jump keeps the source near the original site.
+    # ADRP permits an entire page of sources at the upper limit.
+    target = source + delta
+    assert window.bounds == (
+        max(start, target - limit + scale),
+        min(end, target + limit + (4095 if scale == 4096 else 0)),
+    )
+    pc = source - direction * step
+    assert window.bounds[0] <= pc <= window.bounds[1] and isa.can_encode(item, pc)
 
 
 def test_fixups_match_linker_and_validate_failures(tmp_path):

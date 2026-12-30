@@ -1578,7 +1578,55 @@ def test_recr_treats_ghidra_warning_as_error(
     assert "missing_range" not in capsys.readouterr().err
 
 
-def test_eip_relative_lea_trampoline_rejected(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def _x86_hook_site(tmp_path: Path) -> tuple[Path, Path, Path, list[str]]:
+    image, manifest, source = (tmp_path / name for name in ("image.bin", "raw.yaml", "hook.re.c"))
+    output, receipt = tmp_path / "output", tmp_path / "receipt"
+    base = 0x400000
+    manifest.write_text(yaml.safe_dump({
+        "binary": image.name, "isa": "x86_64",
+        "regions": [dict(start_address=base, file_offset=0, length=544, permissions="rx")],
+        "functions": {"value": dict(start_address=base, length=6, declaration="long value(void);")},
+        "freed": [dict(address=base + 32, length=512, permissions="rx")],
+    }))
+    source.write_text("long @value(void) { return value() + 1; }")
+    args = [str(manifest), str(source), "--codezipless", "-o", str(output), "-r", str(receipt)]
+    return image, output, receipt, args
+
+
+@pytest.mark.parametrize("raw", ["0f05", "0f0b", "cd80"])
+def test_x86_trampoline_observable_pc(tmp_path: Path, capsys: pytest.CaptureFixture[str], raw: str) -> None:
+    """SDM SYSCALL, UD2 and INT. RCX or the saved trap frame exposes RIP."""
+    image, output, receipt, args = _x86_hook_site(tmp_path)
+    # A matching byte pattern in MOV's immediate cannot observe RIP.
+    image.write_bytes(bytes.fromhex(f"b8 {raw} 0000 c3").ljust(544, b"\x00"))
+    assert main(args) == 0
+    previous = output.read_bytes(), receipt.read_bytes()
+    capsys.readouterr()
+    image.write_bytes(bytes.fromhex(f"{raw} 909090 c3").ljust(544, b"\x00"))
+    assert main(args) == 1
+    assert "cannot move" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+
+def test_x87_trampoline_observed_by_xsave(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """SDM vol. 1 §§8.1.8 and 13.5.1, instruction pointer in XSAVE component 0."""
+    image, output, receipt, args = _x86_hook_site(tmp_path)
+    # FLD1 records its PC. FNSTSW is a control instruction and can move.
+    fld = bytes.fromhex("d9e8 909090 c3")
+    observer = bytes.fromhex("b801000000 31d2 480fae27 c3")
+    image.write_bytes(fld.ljust(544, b"\x00"))
+    assert main(args) == 0
+    image.write_bytes((bytes.fromhex("dfe0 909090 c3") + observer).ljust(544, b"\x00"))
+    assert main(args) == 0
+    previous = output.read_bytes(), receipt.read_bytes()
+    capsys.readouterr()
+    image.write_bytes((fld + observer).ljust(544, b"\x00"))
+    assert main(args) == 1
+    assert "FPU state save can observe" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+
+def test_eip_relative_lea_trampoline(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     image, manifest, source = (tmp_path / name for name in ("image.bin", "raw.yaml", "hook.re.c"))
     output, receipt = tmp_path / "output", tmp_path / "receipt"
     base = 0x400000
@@ -1594,9 +1642,15 @@ def test_eip_relative_lea_trampoline_rejected(tmp_path: Path, capsys: pytest.Cap
     body = bytes.fromhex("488d0555000000 c3") + bytes(512)
     image.write_bytes(b"\x64" + body)
     assert main(args) == 0
+    image.write_bytes(b"\x67" + body)
+    assert main(args) == 0
+    patched = output.read_bytes()
+    at = patched.index(bytes.fromhex("67488d05"), 9)
+    assert (base + at + 8 + int.from_bytes(patched[at + 4:at + 8], "little")) % 2**32 == base + 8 + 0x55
     previous = output.read_bytes(), receipt.read_bytes()
     capsys.readouterr()
-    image.write_bytes(b"\x67" + body)
+    # A RIP-relative operand already at -2**31 cannot move forward.
+    image.write_bytes(bytes.fromhex("64488d0500000080 c3") + bytes(512))
     assert main(args) == 1
     assert "cannot relocate entry instruction" in capsys.readouterr().err
     assert (output.read_bytes(), receipt.read_bytes()) == previous

@@ -7,12 +7,40 @@ import pytest
 
 from binary.permissions import PermissionRange
 from isa.x86_64 import X86_64ISA
-from recompiler.placement import Object, Space, place, validate_relocations
-from recompiler.target import X86_64
+from recompiler.placement import (
+    Object, Relocation, Section, Space, Symbol, extension_saves_x87_pointer, place,
+    validate_relocations, x86_original_entries,
+)
+from recompiler.target import Target, X86_64
 
 
 BASE = 0x180000000
 PE_TARGET = replace(X86_64, pe_image_base=BASE, position_independent=True)
+
+
+@pytest.mark.parametrize("flags,raw,observer", [
+    (6, "d937c3", True),    # Executable FNSTENV [RDI].
+    (2, "d937c3", False),   # The same bytes in a data section.
+    (6, "d93fc3", False),   # FNSTCW saves only the control word.
+])
+@pytest.mark.parametrize("target", [X86_64, PE_TARGET], ids=["elf", "coff"])
+def test_x86_object_x87_observer(flags: int, raw: str, observer: bool, target: Target) -> None:
+    """Intel SDM vol. 2B FNSTENV and FNSTCW, with executable section permissions."""
+    extension = Object({1: Section(".section", bytes.fromhex(raw), flags, 1)}, {})
+    assert extension_saves_x87_pointer(X86_64ISA(), extension, target) is observer
+
+
+@pytest.mark.parametrize("target,addend", [(X86_64, 2), (PE_TARGET, 6)], ids=["elf", "coff"])
+def test_x86_imported_entry_addend(target: Target, addend: int) -> None:
+    """Both CALL fixups address the symbol plus six bytes through different bases."""
+    observer = Symbol("observe", "SHN_UNDEF", 0)
+    local = Symbol("local", 1, 0)
+    text = Section(".text", bytes.fromhex("e800000000 e800000000 c3"), 6, 1,
+                   [Relocation(1, 4, observer, addend), Relocation(6, 4, local, addend)])
+    # An ELF field in executable bytes can also hold a table entry.
+    assert set(x86_original_entries(X86_64ISA(), Object({1: text}, {}), {"observe": BASE}, target)) == {
+        BASE, BASE + 6, BASE + addend,
+    }
 
 
 def coff_object(kind: int, *, symbol_index: int = 0, addend: int = 0) -> bytes:

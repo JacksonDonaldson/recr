@@ -8,12 +8,13 @@ from capstone import CS_ARCH_X86, CS_MODE_32, CS_MODE_64, Cs, CsInsn
 from capstone.x86 import X86_OP_MEM, X86_REG_EIP, X86_REG_RIP
 
 from binary.binary import Binary
-from ir import Function, Instruction
+from ir import Function, Instruction, InstructionType
 from isa.isa import ISA
 from recompiler.placement import Relocation
 from recompiler.target import Target
 
 if TYPE_CHECKING:
+    from isa.x86_64 import X86ISA
     from recompiler.patch_sites import Site
 
 
@@ -67,7 +68,7 @@ def validate_window(
             raise ValueError(f"unsupported x86 instruction at {item.address:#x}")
 
 
-def referenced_ranges(sites: list[Site]) -> set[tuple[int, int]]:
+def referenced_ranges(sites: list[Site], isa: X86ISA) -> set[tuple[int, int]]:
     """Preserve bytes addressed by patch owners even when raw scans omit RIP references."""
     engine = decoder(sites[0].target)
     spans = set()
@@ -76,6 +77,11 @@ def referenced_ranges(sites: list[Site]) -> set[tuple[int, int]]:
     for owner in owners.values():
         for block in owner.basic_blocks:
             for item in block.instructions:
+                # SDM vol. 2. ENDBR and NOP use no address. Capstone can
+                # reject redundant prefixes on a retained landing pad or
+                # print a memory operand for multi-byte NOPs.
+                if item.type is InstructionType.NOP or isa.is_landing_pad(item):
+                    continue
                 insn = next(engine.disasm(item.original_data, item.address), None)
                 if insn is None or insn.size != item.length:
                     raise ValueError(f"cannot verify references at {item.address:#x}")
@@ -95,19 +101,21 @@ def rip_bounds(instructions: tuple[Instruction, ...], target: Target) -> tuple[i
     lo, hi = 0, (1 << target.bits) - 1
     engine = decoder(target)
     for item in instructions:
+        if item.type is InstructionType.NOP:
+            continue
         insn = next(engine.disasm(item.original_data, item.address))
         for operand in insn.operands:
-            if operand.type != X86_OP_MEM or operand.mem.base not in (X86_REG_RIP, X86_REG_EIP):
+            # With addr32 the effective address wraps modulo 2**32, so
+            # every EIP-relative target fits disp32 from every replay PC.
+            if operand.type != X86_OP_MEM or operand.mem.base != X86_REG_RIP:
                 continue
-            if operand.mem.base == X86_REG_EIP:
-                raise ValueError(f"unsupported EIP-relative operand at {item.address:#x}")
             base = instructions[0].address + operand.mem.disp
             lo = max(lo, base - ((1 << 31) - 1))
             hi = min(hi, base + (1 << 31))
     return lo, hi
 
 
-def check_reads(image: Binary, isa: ISA, lo: int, hi: int, written: dict[int, Site]) -> None:
+def check_reads(image: Binary, isa: X86ISA, lo: int, hi: int, written: dict[int, Site]) -> None:
     # Include reads beginning before the first overwritten byte. A pointer
     # to the site itself is legal, an absolute load from it is not.
     targets = {pc - delta for pc in written for delta in range(64) if pc >= delta}
@@ -121,6 +129,13 @@ def check_reads(image: Binary, isa: ISA, lo: int, hi: int, written: dict[int, Si
             item = next(engine.disasm(code, source, count=1), None)
             if not item or source + item.disp_offset != field or item.mnemonic == "lea":
                 continue
+            if item.mnemonic == "nop":
+                # Speculative starts lack a lifted instruction. Require the
+                # ISA to confirm the NOP, since Capstone also calls some
+                # PREFETCHh encodings NOPs.
+                flow = isa._sleigher.parse_flow(bytes(item.bytes), source)
+                if flow is not None and flow.length == item.size and flow.type is InstructionType.NOP:
+                    continue
             for operand in item.operands:
                 if (operand.type != X86_OP_MEM or operand.mem.base or operand.mem.index
                         or operand.mem.disp & mask != dest):

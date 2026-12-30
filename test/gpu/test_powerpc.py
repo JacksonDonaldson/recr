@@ -1,4 +1,4 @@
-"""Check PowerPC Vulkan batches, rewrites and fallback against scalar scans."""
+"""Check Vulkan flows against the Power ISA and compare rewrites and fallback with scalar scans."""
 
 from __future__ import annotations
 
@@ -10,10 +10,11 @@ import pytest
 import gpu
 import recr
 from binary.raw import RawBinary, Region
-from ir import AddressKind, Function, InstructionType
+from ir import Address, AddressKind, Function, InstructionType
 from isa import create_isa
-from isa.isa import ISA
+from isa.isa import DecodedFlow, ISA
 from optimizers import outliner
+from test.gpu.flow_cases import powerpc_words, transfer_references, word_range
 from test.gpu.test_gpu_decode import _ImageBinary, _compare_builds
 from test.isa.test_powerpc import cases
 from test.optimizers.test_powerpc_outliner import _BODY
@@ -43,10 +44,13 @@ def test_powerpc_vulkan_build(vulkan, firmware, mode, tmp_path, monkeypatch) -> 
 @pytest.mark.parametrize("name", TARGETS)
 def test_powerpc_vulkan_flow_corpus(vulkan, name, tmp_path, monkeypatch) -> None:
     isa = create_isa(name)
-    assembly = "\n".join(asm for asm, _, _ in cases(isa.bits == 64))
+    bits = 32 if name == "ppc32" else 64
+    order = "little" if name.endswith("le") else "big"
+    lines = [asm for asm, _, _ in cases(bits == 64)]
+    assembly = "\n".join(lines)
     # Include prefixed forms, ADDPCIS, BCTAR, SCV and interrupt returns
     # before the assembler corpus, with the prefix on an aligned boundary.
-    prefix = b"".join(w.to_bytes(4, isa.byteorder) for w in (
+    prefix = b"".join(w.to_bytes(4, order) for w in (
         0x06100000, 0x38800010, 0x07000000, 0, 0x4C864284, 0x4C860460, 0x4C860461,
         0x4C000124, 0x4C000024, 0x4C000224, 0x4C000264, 0x4C0000A4, 0x44000001, 0x7C8645E4, 0x7C864564,
     ))
@@ -70,36 +74,50 @@ def test_powerpc_vulkan_flow_corpus(vulkan, name, tmp_path, monkeypatch) -> None
         .long 0x08830004, 0x7c832088
         .long 0x4bfffffe, 0x4182fffe, 0x4c000420, 0x4e80e020, 0
     """)
-    base = 0x1010000 if isa.bits == 32 else 0x1fffffc00
+    base = 0x1010000 if bits == 32 else 0x1fffffc00
     image = _ImageBinary(code + b"\x48\0\0", base)
     start, end = base - 1, base + len(image.data)
     monkeypatch.setattr(isa, "_RANGE_CHUNK", 127)
-    expected = list(ISA.decode_range(isa, image, start, end))
+    expected = [None] + word_range(powerpc_words(bits, base, lines)) + [None] * 3
+    assert list(ISA.decode_range(isa, image, start, end)) == expected
     flows = [flow for flow in expected if flow and flow.type not in (InstructionType.ARITHMETIC, InstructionType.NOP)]
+    references = transfer_references(flows)
     targets = {dest.value for flow in flows for dest in flow.flows_to if dest.kind is AddressKind.ABSOLUTE}
+    with patch.object(gpu, "available", lambda: False):
+        assert list(isa.decode_control_flow_range(image, start, end)) == flows
     with gpu.require_backend("vulkan"):
         assert list(isa.decode_range(image, start, end)) == expected
     with gpu.require_backend("vulkan"):
         assert list(isa.decode_control_flow_range(image, start, end)) == flows
     # Check branch destinations in isolation so the continuation cannot
     # hide a missed target (or vice versa).
-    for selected in (targets, {256}, {isa.mask - 3}, {flow.address + 4 for flow in flows},
-                     {flow.flows_to[0].value for flow in flows if flow.type is InstructionType.BRANCH}):
+    for selected in (targets, {256}, {(1 << bits) - 4}, {flow.address + 4 for flow in flows},
+                     {flow.flows_to[0].value for flow in flows
+                      if flow.type is InstructionType.BRANCH and flow.flows_to[0].kind is AddressKind.ABSOLUTE}):
+        wanted = [hit for hit in references if hit[1] in selected]
+        assert wanted
         with patch.object(gpu, "available", lambda: False):
-            scalar = list(isa.iter_control_flow_references(image, start, end, selected))
-        assert scalar
+            assert list(isa.iter_control_flow_references(image, start, end, selected)) == wanted
         with gpu.require_backend("vulkan"):
-            assert list(isa.iter_control_flow_references(image, start, end, selected)) == scalar
+            assert list(isa.iter_control_flow_references(image, start, end, selected)) == wanted
 
 
-@pytest.mark.parametrize("word", [0x48000008, 0x48000001, 0x41820008, 0x4e800421, 0x44000002])
-def test_powerpc_vulkan_wrap(vulkan, word) -> None:
+@pytest.mark.parametrize("word,destinations", [
+    (0x48000008, (4,)),     # B .+8
+    (0x48000001, (0,)),     # BL .+0 also calls the source itself.
+    (0x41820008, (4, 0)),   # BEQ .+8 and its continuation
+    (0x4e800421, (0,)),     # BCTRL
+    (0x44000002, (0,)),     # SC
+])
+def test_powerpc_vulkan_wrap(vulkan, word: int, destinations: tuple[int, ...]) -> None:
+    # Power ISA v3.1C Book I branch and system call instructions. The
+    # wrapped continuation is a reference outside the linear scan range.
     isa = create_isa("ppc32")
     base = 0xfffffffc
     image = _ImageBinary(word.to_bytes(4, "big") * 2, base)
+    expected = [(base, target) for target in destinations]
     with patch.object(gpu, "available", lambda: False):
-        expected = list(isa.iter_control_flow_references(image, base, base + 8, {0, 4}))
-    assert expected and all(address == base for address, _ in expected)
+        assert list(isa.iter_control_flow_references(image, base, base + 8, {0, 4})) == expected
     for target in (0, 4):
         with gpu.require_backend("vulkan"):
             actual = list(isa.iter_control_flow_references(image, base, base + 8, {target}))
@@ -149,9 +167,16 @@ def test_powerpc_vulkan_resume(vulkan, method, scan, monkeypatch) -> None:
     if method.startswith("iter_"):
         args += ({0x48000004, *range(4, 33, 4)},)
     read = getattr(isa, method)
+    # Book I B with LI=1, AA=LK=0. Each branch explicitly targets
+    # the following word, even when it is just beyond the image.
+    if method == "decode_control_flow_range":
+        expected = [DecodedFlow(pc, 4, InstructionType.BRANCH, (Address.absolute(pc + 4),))
+                    for pc in range(0, 32, 4)]
+    else:
+        expected = [(pc, 0x48000004 if method == "iter_pointer_references" else pc + 4)
+                    for pc in range(0, 32, 4)]
     with patch.object(gpu, "available", lambda: False):
-        expected = list(read(*args))
-    assert len(expected) == 8
+        assert list(read(*args)) == expected
     original = getattr(gpu.Device, scan)
     calls = []
 

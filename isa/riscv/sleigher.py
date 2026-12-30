@@ -202,6 +202,9 @@ class RISCVSlaSpec(SlaSpec):
             # The pinned P-code only reads rs1 and omits the write to rd.
             state = StateSpace(StateSpaceKind.REGISTER, _GPRS[rd], self.xlen // 8)
             writes = tuple(dict.fromkeys((*writes, state)))
+        if mnemonic.startswith(("hlv.", "hlvx.", "hsv.")):
+            # Virtual-machine accesses use hstatus.SPVP for permission checks.
+            reads = tuple(dict.fromkeys((*reads, _CSR)))
         if flow.length == 4 and opcode == 0x73 and funct3 in (1, 2, 3, 5, 6, 7):
             rd, source = (word >> 7) & 31, (word >> 15) & 31
             if funct3 in (1, 5) or source:

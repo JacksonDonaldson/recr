@@ -113,12 +113,14 @@ _BASE = {
     "SS": "ss",
     "DS": "ds",
     "ES": "es",
-    "vm32x": "[rbx+xmm2*4]",
-    "vm32y": "[rbx+ymm2*4]",
-    "vm32z": "[rbx+zmm2*4]",
-    "vm64x": "[rbx+xmm2*8]",
-    "vm64y": "[rbx+ymm2*8]",
-    "vm64z": "[rbx+zmm2*8]",
+    # SDM vol. 2, VGATHER* and VPGATHER*: the index must differ from
+    # both the VEX mask (register 2) and destination (register 1).
+    "vm32x": "[rbx+xmm3*4]",
+    "vm32y": "[rbx+ymm3*4]",
+    "vm32z": "[rbx+zmm3*4]",
+    "vm64x": "[rbx+xmm3*8]",
+    "vm64y": "[rbx+ymm3*8]",
+    "vm64z": "[rbx+zmm3*8]",
 }
 
 _STRING_OPS = {
@@ -212,6 +214,9 @@ def convert_form(form: str) -> str | None:
         return "XRELEASE LOCK ADD byte [rbx], 1"
     if mnemonic == "UD0":
         return "UD0 eax, [rbx]"
+    if mnemonic in {"CALL", "JMP"} and rest.startswith("m16:"):
+        # SDM vol. 2 Group 5. Without FAR, NASM picks the near selector.
+        return f"{mnemonic} far {_SIZE[int(rest.split(':')[1])]} [rbx]"
     if not rest:
         return mnemonic
 
@@ -266,11 +271,19 @@ def convert_form(form: str) -> str | None:
         value = _operand(operand)
         if value is None:
             return None
+        # In EVEX VSIB instructions a mask is mandatory, even when NASM
+        # would accept an omitted mask. EVEX.aaa = 000 is reserved.
+        if ("GATHER" in mnemonic or "SCATTER" in mnemonic) and "{k1}" in operand:
+            value += "{k1}"
         converted.append(value)
     return mnemonic + " " + ", ".join(converted)
 
 
 def assemble(line: str, origin: int) -> bytes:
+    # NASM rejects "far word" in 64-bit mode. The SDM m16:16 form
+    # prefixes the m16:32 FF /3 or /5 encoding with 66H.
+    if line.startswith(("CALL far word ", "JMP far word ")):
+        line = "db 0x66\n" + line.replace("far word ", "far dword ", 1)
     with tempfile.TemporaryDirectory() as directory:
         source = Path(directory) / "case.s"
         output = Path(directory) / "case.bin"

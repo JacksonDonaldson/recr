@@ -1,5 +1,7 @@
 """ARMv7-M state, decoding, and in-place relocation with GNU binutils fixtures."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from pathlib import Path
 import subprocess
@@ -11,6 +13,7 @@ from binary.raw import RawBinary, Region
 from ir import Address, Function, InstructionType
 from isa import create_isa
 from isa.cortex_m3.encoding import jump
+from isa.isa import DecodedFlow
 from uplifter import FunctionExtentError, Uplifter
 
 
@@ -35,7 +38,7 @@ def assemble(directory: Path, source: str, cpu: str = "cortex-m3") -> bytes:
 
 
 @pytest.mark.parametrize(("source", "reads", "writes"), [
-    ("adds r2,r0,r1", {"r0", "r1"}, {"r2", "xpsr"}),
+    ("adds r2,r0,r1", {"r0", "r1", "xpsr"}, {"r2", "xpsr"}),
     ("adcs r0,r1", {"r0", "r1", "xpsr"}, {"r0", "xpsr"}),
     ("movt r8,#0x1234", {"r8"}, {"r8"}),
     ("push {r7,lr}", {"r7", "lr", "sp"}, {"sp", "mem"}),
@@ -52,12 +55,13 @@ def test_state_effects(tmp_path, source, reads, writes):
     isa = create_isa("cortex_m3")
     image = Image(assemble(tmp_path, source))
     instruction = isa.disassemble(image, image.base)
-    assert reads <= {state.name for state in instruction.depends_on}
-    assert writes <= {state.name for state in instruction.modifies}
-    flow = isa.decode_flows(image, image.base)
-    assert (flow.length, flow.type, list(flow.flows_to)) == (
-        instruction.length, instruction.type, instruction.flows_to,
-    )
+    assert reads == {state.name for state in instruction.depends_on}
+    assert writes == {state.name for state in instruction.modifies}
+    returns = source.startswith("pop")
+    kind = InstructionType.RET if returns else InstructionType.ARITHMETIC
+    targets = () if returns else (Address.absolute(image.base + len(image.data)),)
+    assert isa.decode_flows(image, image.base) == DecodedFlow(image.base, len(image.data), kind, targets)
+    assert instruction.type is kind and instruction.flows_to == list(targets)
 
 
 @pytest.mark.parametrize("source", ["ldr.w r1,[pc,#64]", "bl .+128", "movw r0,#0x1234", "bx lr"])
@@ -167,13 +171,14 @@ def test_relocation_preserves_aligned_pc_data_address(tmp_path, source, moved, a
     assert not isa.can_encode(instruction, 0x3000)
 
 
-def test_direct_jump_limit_includes_thumb_pc_bias():
+def test_direct_jump_limit_includes_thumb_pc_bias(tmp_path: Path) -> None:
     isa = create_isa("cortex_m3")
     source = 0x2000000
     lower, upper = isa.jump_displacement_range().destinations(source)
     assert (lower, upper) == (0x1000004, 0x3000002)
     for target in (lower, upper):
         data = jump(source, target)
+        assert data == assemble(tmp_path, f"b.w .{target - source:+d}")
         assert isa.decode_flows(Image(data, source), source).flows_to == (Address.absolute(target),)
     for target in (lower - 2, upper + 2, upper - 1):
         with pytest.raises(ValueError):
@@ -280,6 +285,8 @@ def test_thumb_ldrd_literal_relocation_at_both_displacement_limits(tmp_path):
         expected = assemble(tmp_path, f"ldrd r8,r10,[pc,#{offset}]")
         for residue in (0, 2):
             address = target - 4 - offset + residue
+            assert isa.can_encode(instruction, address)
+            assert isa.required_length(instruction, address) == 4
             moved = isa.relocate_instruction(instruction, address)
             assert moved.length == 4
             assert moved.original_data == expected
@@ -461,6 +468,7 @@ def test_vector_predicate_state_does_not_leak_into_independent_thumb_decode(vect
     # its predicate even when the following decode is at an unrelated address.
     isa = create_isa("cortex_m3")
     image = Image(bytes.fromhex(vector_prefix + "6c29 4830 ff48"))
-    expected = create_isa("cortex_m3").decode_flows(image, image.base + 4)
+    # DDI 0403E.e A7.7.27, CMP (immediate) T1, 0x296c.
+    expected = DecodedFlow(image.base + 4, 2, InstructionType.ARITHMETIC, (Address.absolute(image.base + 6),))
     list(isa.decode_range(image, image.base, image.base + 1))
     assert isa.decode_flows(image, image.base + 4) == expected

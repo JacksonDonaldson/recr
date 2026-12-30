@@ -35,6 +35,8 @@ def _lift(tmp_path, name, sites):
 @pytest.mark.parametrize("name,raw", [
     ("x86", "83c01f 83c410 5b 5d c3"),
     ("x86_64", "83c01f 4883c410 5b 5d c3"),
+    ("x86_64", "0f1f0500000000 c3"),  # SDM vol. 2B NOP ignores its ModR/M operand.
+    ("x86_64", "480fb203 83c01f c3"),  # LSS has no interrupt shadow (SDM vol. 3A §7.8.3).
     ("cortex_m3", "1846 0c37 bd46 80bc 7047"),
     ("cortex_m3", "00f10100 00f10200 10bd"),
     ("riscv32", "13051500 13052500 67800000"),
@@ -127,8 +129,11 @@ def test_direct_jump_uses_absolute_destination(tmp_path, same_target):
 
 @pytest.mark.parametrize("name,raw", [
     ("x86_64", "488b0500000000 c3"),  # RIP-relative load
+    ("x86_64", "0f180500000000 c3"),  # PREFETCHNTA names different bytes at each PC.
     ("x86_64", "83c007 ebfb"),  # local back edge
     ("x86_64", "83c007 7501 c3"),  # conditional exit
+    ("x86", "0fb203 83c007 c3"),  # LSS can switch the stack segment and stack-pointer width.
+    ("x86", "fb 83c007 c3"),  # STI
     ("x86_64", "8ed0 83c007 c3"),  # MOV SS
     ("x86_64", "66fb 83c007 c3"),  # prefixed STI
     ("riscv64", "2f250510 13051500 67800000"),  # LR.W

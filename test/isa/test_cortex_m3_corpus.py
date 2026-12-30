@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from pathlib import Path
 import re
 import subprocess
@@ -13,6 +12,7 @@ import pytest
 from ir import Address, InstructionType, StateSpace, StateSpaceKind
 from isa import create_isa
 from isa.isa import DecodedFlow
+from test.isa.arm_manual import effects
 from test.isa.cortex_m3_cases import GROUPS, Case
 from test.isa.test_cortex_m3 import Image
 
@@ -106,28 +106,43 @@ def test_thumb_corpus_rejects_every_proper_prefix(corpus):
                     decode(prefix, prefix.base)
 
 
-def test_thumb_corpus_relocation(corpus: tuple[tuple[Case, Image], ...]) -> None:
+def test_thumb_corpus_relocation(corpus: tuple[tuple[Case, Image], ...], tmp_path: Path) -> None:
     isa = create_isa("cortex_m3")
-    for case, image in corpus:
-        # PC-relative operands and direct branches have separate assembler tests.
-        if case.kind is InstructionType.PC_RELATIVE or case.target is not None:
-            continue
-
-        address = image.base + 0x1002
+    rules = [effects("m3", case.asm) for case, _ in corpus]
+    changes = tuple(Case(rule.fixup) for rule in rules if rule.fixup)
+    adjusted = iter(_assemble(tmp_path, changes) if changes else ())
+    for (case, image), rule in zip(corpus, rules, strict=True):
+        assert rule.kind == case.kind
+        assert rule.reads == {s.name for s in _states(case.reads, case.flags)}, case.asm
+        assert rule.writes == {s.name for s in _states(case.writes, case.flags)}, case.asm
+        # Check the other halfword alignment on byte-preserving moves.
+        address = image.base + (rule.move if rule.fixup else 0x1002)
         instruction = isa.disassemble(image, image.base)
-        if case.kind in (InstructionType.BRANCH, InstructionType.CALL_INDIRECT) or (
-            "system" in (*case.reads.split(), *case.writes.split())
-        ):
+        assert isa.can_encode(instruction, image.base)
+        assert isa.required_length(instruction, image.base) == len(image.data)
+        assert isa.relocate_instruction(instruction, image.base) == instruction
+        if rule.fixed:
             assert not isa.can_encode(instruction, address), case.asm
-            with pytest.raises(ValueError, match="execution context"):
+            with pytest.raises(ValueError):
+                isa.required_length(instruction, address)
+            with pytest.raises(ValueError):
                 isa.relocate_instruction(instruction, address)
             continue
 
         assert isa.can_encode(instruction, address), case.asm
         assert isa.required_length(instruction, address) == len(image.data), case.asm
         moved = isa.relocate_instruction(instruction, address)
-        flows = _expected_flows(case, Image(image.data, address))
-        assert moved == replace(instruction, address=address, flows_to=flows), case.asm
+        data = next(adjusted)[1].data if rule.fixup else image.data
+        destination = Image(data, address)
+        flows = _expected_flows(case, destination)
+        if case.target is not None:
+            flows[0] = Address.absolute(image.base + case.target)
+        assert moved.original_data == data and moved.address == address and moved.length == len(image.data)
+        assert moved.flows_to == flows and moved.type == case.kind, case.asm
+        assert set(moved.depends_on) == _states(case.reads, case.flags), case.asm
+        assert set(moved.modifies) == _states(case.writes, case.flags), case.asm
+        assert moved == isa.disassemble(destination, address)
+        assert isa.decode_flows(destination, address) == DecodedFlow(address, len(data), case.kind, tuple(flows))
 
 
 def test_thumb_range_and_reference_recovery(corpus):

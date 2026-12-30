@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 from elftools.elf.elffile import ELFFile
@@ -191,6 +192,14 @@ def _selected_function_names(result) -> set[str]:
     ("0fae07", False, False, False),
     ("0fae0f", False, True, False),  # FXRSTOR
     ("f30faec0", True, True, False),  # RDFSBASE, register form
+    # SDM vol. 1 §13.5.1. Set EDX:EAX=1 to include the x87 component.
+    *((f"b80100000031d2{rex}{op}", listed, True, True)
+      for op in ("0fae27", "0fae37", "0fc727", "0fc72f")  # XSAVE, XSAVEOPT, XSAVEC, XSAVES
+      for rex in ("", "48") for listed in (False, True)),
+    ("480fc727", False, False, False),  # Data outside executable ranges
+    ("480fae2f", True, True, False),    # XRSTOR64
+    ("0fc71f", False, True, False),     # XRSTORS
+    ("0fc7f0", True, True, False),      # RDRAND EAX
 ])
 def test_x87_outlining_depends_on_environment_store(tmp_path, observer, listed, executable, blocked):
     code = bytes.fromhex("d9e8 d9eb d9e0 d9e1 d9fa d9e5 ddd8 ddd8 c3")
@@ -237,7 +246,7 @@ def test_x87_outlining_depends_on_environment_store(tmp_path, observer, listed, 
 
 @pytest.mark.parametrize("prepare", [True, False])
 @pytest.mark.parametrize("complete", [True, False])
-@pytest.mark.parametrize("immediate", ["d937c390", "dd37c390", "0fae0790"])
+@pytest.mark.parametrize("immediate", ["d937c390", "dd37c390", "0fae0790", "0fae3790", "0fc72790"])
 def test_unlisted_x87_store_requires_verified_boundaries(tmp_path, prepare, complete, immediate):
     path = tmp_path / "image"
     # Split the apparent save inside MOV's immediate across executable mappings.
@@ -265,7 +274,9 @@ def test_x87_waiting_forms_and_image_scope():
     for address in (0x1000, 0x1003, 0x1006):
         ins = isa.disassemble(first, address)
         assert not isa.is_outlinable(ins)
-        assert not isa.can_encode(ins, 0x1100)
+        # SDM vol. 1 §8.1.8. FSTENV and FINIT are control instructions.
+        # Changing the PC of FLD1 changes the saved FIP.
+        assert isa.can_encode(ins, 0x1100) is (address != 0x1006)
     assert isa.is_outlinable(isa.disassemble(second, 0x1000))
 
 
@@ -339,6 +350,93 @@ def test_x86_64_mov_ss_blocks_whole_function(load, safe):
     assert bool(result.selected_matches) is safe
 
 
+def _check_x86_interrupt_paths(image: bytes, name: str, encoding: str) -> None:
+    """Run the taken and fallthrough paths with IF initially clear."""
+    import unicorn
+    from unicorn import x86_const as x86
+
+    if name == "x86":
+        mode, sp, pc, width = unicorn.UC_MODE_32, x86.UC_X86_REG_ESP, x86.UC_X86_REG_EIP, 4
+    else:
+        mode, sp, pc, width = unicorn.UC_MODE_64, x86.UC_X86_REG_RSP, x86.UC_X86_REG_RIP, 8
+    for fallthrough in (False, True):
+        cpu = unicorn.Uc(unicorn.UC_ARCH_X86, mode)
+        cpu.mem_map(0x1000, 0x4000)
+        cpu.mem_write(0x1000, image)
+        cpu.reg_write(sp, 0x4ff0)
+        cpu.mem_write(0x4ff0, (0x4f00).to_bytes(width, "little"))
+        # SDM vol. 3A §3.4.5. Selector 8 names a flat writable data segment.
+        cpu.reg_write(x86.UC_X86_REG_GDTR, (0, 0x4000, 15, 0))
+        cpu.mem_write(0x4008, bytes.fromhex("ffff00000093cf00"))
+        cpu.reg_write(x86.UC_X86_REG_EAX, 8)
+        cpu.reg_write(x86.UC_X86_REG_EDI, 0x4100)
+        cpu.mem_write(0x4100, b"\x08\x00")
+        cpu.reg_write(x86.UC_X86_REG_EBX, 0x4200)
+        offset_size = 2 if encoding == "660fb203" else 4
+        cpu.mem_write(0x4200, (0x5678).to_bytes(offset_size, "little") + b"\x08\x00")
+        cpu.reg_write(x86.UC_X86_REG_ECX, 0x1234)
+        cpu.reg_write(x86.UC_X86_REG_EFLAGS, 0x42 if fallthrough else 2)
+        cpu.emu_start(0x1000, 0x4f00, count=24)
+        assert cpu.reg_read(pc) == 0x4f00 and cpu.reg_read(sp) == 0x4ff0 + width
+        enables = fallthrough and encoding in {"fb", "66fb", "48fb"}
+        loads_ss = fallthrough and encoding in {"8ed0", "488e17", "0fb203", "660fb203"}
+        assert bool(cpu.reg_read(x86.UC_X86_REG_EFLAGS) & 0x200) is enables
+        assert cpu.reg_read(x86.UC_X86_REG_SS) == (8 if loads_ss else 0)
+        for offset in range(0, 40, 8):
+            assert cpu.mem_read(0x4100 + offset, 4) == bytes.fromhex("34120000")
+
+
+@pytest.mark.parametrize("name,encoding,safe", [
+    (name, encoding, safe) for name in ("x86", "x86_64") for encoding, safe in (
+        ("fb", False), ("66fb", False), ("8ed0", False), ("8ed8", True),
+        ("b8fb000000", True), ("b80fb20000", True), ("0fb403", True),
+    )
+] + [
+    ("x86", "0fb203", False), ("x86", "660fb203", False),
+    ("x86_64", "488e17", False), ("x86_64", "48fb", False), ("x86_64", "0fb203", True),
+])
+def test_x86_interrupt_and_stack_context(
+    name: str, encoding: str, safe: bool, tmp_path: Path, call_outlining,
+) -> None:
+    """A call must never consume the shadow of STI or MOV SS (SDM vol. 3A §7.8)."""
+    operation = bytes.fromhex(encoding)
+    # JNZ can bypass the operation. Its protected successor starts a new block.
+    prefix = bytes([0x75, len(operation)]) + operation
+    body = bytes.fromhex("890f 894f08 894f10 894f18 894f20")
+    code = prefix + body + b"\xc3"
+    original = (code.ljust(0x100, b"\0") * 3).ljust(0x2100, b"\0")
+    path = tmp_path / "interrupts.bin"
+    path.write_bytes(original)
+    binary = RawBinary(path, [Region(0x1000, 0, len(original), 5)])
+    up = Uplifter(name, binary)
+    for index in range(3):
+        offset = index * 0x100
+        fn = Function(f"f{index}", offset, 0x1000 + offset, len(code))
+        up.uplift_function(fn, require_terminator=True)
+    up.build_xrefs()
+    _, _, block = fn.basic_blocks
+    site = (block, block.instructions, 0, 5)
+    assert up.isa.tail_context(fn) is safe
+    assert up.isa.can_outline_region(fn, *site) is safe
+    assert up.isa.contiguous_outline_limit(fn, block, 0, 5) == (5 if safe else 0)
+    assert up.isa._check_outline_regions({}, [site]) == [safe]
+    result = outliner.run_optimizer(binary, up, up.isa, [FreeSpace(Address.absolute(0x3000), 256, "test")])
+    rewritten = binary.image_bytes()
+    for image in (original, rewritten):
+        _check_x86_interrupt_paths(image, name, encoding)
+    if not safe:
+        assert not result.selected_matches and rewritten == original
+        return
+    match, = result.selected_matches
+    assert not match.is_tail and binary.read(0x3000, len(body) + 1) == body + b"\xc3"
+    for start in (0x1000, 0x1100, 0x1200):
+        assert binary.read(start, len(prefix)) == prefix
+        call = up.isa.decode_flows(binary, start + len(prefix))
+        assert call.type is InstructionType.CALL
+        assert call.flows_to == (Address.absolute(0x3000), Address.absolute(start + len(prefix) + 5))
+        assert binary.read(start + len(prefix) + 5, 1) == b"\xc3"
+
+
 @pytest.mark.parametrize(("prefix", "suffix", "safe"), [
     ("4889e2 48897c24f8", "488b42f8", False),  # RDX = RSP before the store.
     ("48897c24f8 488d5424f8", "488b02", False),  # RDX = RSP-8 after the store.
@@ -358,6 +456,30 @@ def test_x86_64_mov_ss_blocks_whole_function(load, safe):
     ("55 4889e5 31c0 48897c24f8", "488b4428f8 5d", False),  # [RAX+RBP-8].
     ("48c7c0f8ffffff 48897c24f8", "488b0404", False),  # [RSP+RAX].
     ("48897c24f8", "c4e26590448c10", False),  # A gather lane can read RSP-8.
+    # SDM §§2.3.12, 2.6.2. VSIB index 4 names ZMM4. Lane -6 with
+    # scale 4 and disp32=16 addresses RSP-8, the new call's return slot.
+    ("48897c24f8", "62f27d49928ca410000000", False),
+    ("48897c24f8", "62f27d49924ca410", False),  # disp8*N, lane -18
+    ("55 4889e5 48897df8", "62f27d49928ca510000000 5d", False),
+    ("48897c24f8", "62f27d49928ca310000000", True),  # RBX, no stack base
+    # SDM §2.6.4. A zero opmask preserves every old byte. Only an
+    # unconditional store covering the slot can justify a later load.
+    ("48897c24f8", "62f1ff09118c24f8ffffff 488b4424f8", False),  # VMOVSD {k1}
+    ("48897c24f8", "62f1ff08118c24f8ffffff 488b4424f8", True),   # VMOVSD
+    ("48897c24f8", "62f17e097f8c24f0ffffff 488b4424f8", False),  # VMOVDQU32 {k1}
+    ("48897c24f8", "62f17e087f8c24f0ffffff 488b4424f8", True),   # VMOVDQU32
+    ("48897c24f8", "62f27d098a8c24f0ffffff 488b4424f8", False),  # VCOMPRESSPS {k1}
+    ("48897c24f8", "c4e2692e4c24f0 488b4424f8", False),          # VMASKMOVPS
+    ("48897c24f8", "c4e2698e4c24f0 488b4424f8", False),          # VPMASKMOVD
+    # §2.6.5. The byte F8 encodes -64 or -128 here, leaving RSP-8 intact.
+    ("48897c24f8", "62f1ff08114c24f8 488b4424f8", False),
+    ("48897c24f8", "62f17e087f4c24f8 488b4424f8", False),
+    # SDM EXTRACTPS m32, SLDT/SMSW m16. Even with a wide register
+    # alternative the memory form overwrites only part of the slot.
+    ("48897c24f8", "660f3a174c24f803 488b4424f8", False),
+    ("48897c24f8", "480f004424f8 488b4424f8", False),
+    ("48897c24f8", "480f016424f8 488b4424f8", False),
+    ("48897c24f8", "48894424f8 488b4424f8", True),
     ("48897c24f8", "ff14d0", True),  # CALL [RAX+RDX*8] overwrites the slot.
     ("55 4889e5 4883ec10 48897df8", "488b45f8 c9", True),  # Direct allocated local.
 ])

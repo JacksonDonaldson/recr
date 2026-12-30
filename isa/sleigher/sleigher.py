@@ -23,7 +23,7 @@ class Sleigher:
 
     def parse(self, data: bytes, address: int = 0) -> Instruction | None:
         """Return the first instruction in ``data``, or ``None`` if unknown."""
-        payload, resolved = self._resolve_first(data)
+        payload, resolved = self._resolve_first(data, address)
         if resolved is None:
             return None
         return self.spec.make_instruction(
@@ -38,13 +38,13 @@ class Sleigher:
         This skips the state-effect analysis that :meth:`parse` performs; the
         result is identical for the fields it reports.
         """
-        payload, resolved = self._resolve_first(data)
+        payload, resolved = self._resolve_first(data, address)
         if resolved is None:
             return None
         return self.spec.decode_flow(payload, address, resolved)
 
     def _resolve_first(
-        self, data: bytes
+        self, data: bytes, address: int
     ) -> tuple[bytes, ResolvedConstructor | None]:
         """Return the bytes and constructor of the first instruction."""
         if not data:
@@ -60,6 +60,14 @@ class Sleigher:
             return payload, None
         return payload, resolved
 
+    def resolve_instruction(self, instruction: Instruction) -> ResolvedConstructor | None:
+        """Check an existing IR instruction's exact encoding before patching."""
+        data = instruction.original_data
+        _, resolved = self._resolve_first(data, instruction.address)
+        if resolved is None or resolved.length != instruction.length or len(data) != instruction.length:
+            return None
+        return resolved
+
     def reassemble(
         self, instruction: Instruction, new_address: int
     ) -> Instruction | None:
@@ -74,32 +82,20 @@ class Sleigher:
             raise ValueError("new address must be non-negative")
 
         data = bytes(instruction.original_data)
-        resolved = self.spec.resolve(data, self.context)
-        if resolved is not None:
-            relative = self.spec.relative_target(
-                resolved, data, instruction.address
-            )
-            if relative is not None:
-                target, offset, size = relative
-                try:
-                    displacement = self.spec.relative_displacement(resolved, data, target, new_address, size)
-                    encoded = displacement.to_bytes(size, "little", signed=True)
-                except (OverflowError, ValueError):
-                    return None
-                data = (
-                    data[:offset]
-                    + encoded
-                    + data[offset + size :]
-                )
+        resolved = self.resolve_instruction(instruction)
+        if resolved is None:
+            return None
+        relative = self.spec.relative_target(resolved, data, instruction.address)
+        if relative is not None:
+            target, offset, size = relative
+            try:
+                displacement = self.spec.relative_displacement(resolved, data, target, new_address, size)
+                encoded = displacement.to_bytes(size, "little", signed=True)
+            except (OverflowError, ValueError):
+                return None
+            data = data[:offset] + encoded + data[offset + size:]
 
-        flows_to = list(instruction.flows_to)
-        if resolved is not None:
-            flows_to = self.spec.flow_targets(
-                resolved,
-                data,
-                new_address,
-                self.spec.instruction_type(resolved),
-            )
+        flows_to = self.spec.flow_targets(resolved, data, new_address, self.spec.instruction_type(resolved))
 
         return replace(
             instruction,

@@ -190,6 +190,7 @@ HEADER_ELEMENTS = {
 }
 
 # P-code opcodes used for state-space effects.
+OP_COPY = 1
 OP_LOAD = 2
 OP_STORE = 3
 OP_BRANCH = 4
@@ -199,8 +200,10 @@ OP_CALL = 7
 OP_CALLIND = 8
 OP_CALLOTHER = 9
 OP_RETURN = 10
+OP_INT_ZEXT = 17
 OP_INT_AND = 27
 OP_BUILD = 60
+OP_LABEL = 65
 
 FLAG_REGISTERS = {
     "C0",
@@ -1312,6 +1315,7 @@ class SlaSpec:
     _call_argument_registers = _CALL_ARGUMENT_REGISTERS
     _opaque_transfer_mnemonics = _OPAQUE_TRANSFER_MNEMONICS
     conditional_transfer_mnemonics: frozenset[str] = frozenset()
+    _incoming_registers_only = False
 
     # Decoding the same bytes in the same context always yields the same
     # constructor tree and state effects, so both are cached.  The bound keeps
@@ -2299,6 +2303,12 @@ class SlaSpec:
         self._state_effects_cache[key] = effects
         return effects
 
+    def _uses_temporary_copy(
+        self, target: tuple[int, int, int], context: int, source: StateSpace,
+    ) -> bool:
+        """Allow an architecture to identify copies unused in the selected mode."""
+        return True
+
     def _compute_state_effects(
         self,
         data: bytes,
@@ -2319,8 +2329,15 @@ class SlaSpec:
             in self._opaque_transfer_mnemonics
         )
 
+        # A byte of register state first defined within the instruction is
+        # not an incoming dependency. Track byte coverage before folding
+        # aliases. Memory has no equivalent proof in the presence of aliases.
+        defined: set[int] = set()
+        incoming_only = self._incoming_registers_only
         for op, owner in self._semantic_ops(resolved):
             owner_context = owner.context
+            output_register = None
+            temporary_copy = None
             if op.opcode == OP_CALLOTHER and op.inputs:
                 name = self.userop_name(op.inputs[0].offset.value)
                 if name not in _NO_EFFECT_USEROPS and (
@@ -2334,6 +2351,11 @@ class SlaSpec:
                 )
                 if location is not None:
                     state = self._state_space(location)
+                    if incoming_only:
+                        if state is not None and state.kind is not StateSpaceKind.MEMORY:
+                            output_register = location
+                        elif op.opcode in (OP_COPY, OP_INT_ZEXT) and state is None:
+                            temporary_copy = location
                     if state is not None and state not in modified:
                         modified.add(state)
                         modifies.append(state)
@@ -2377,9 +2399,17 @@ class SlaSpec:
                 location = self._resolve_varnode_tpl(
                     input_tpl, owner, data, owner_context, address, memo
                 )
+                readback = None
                 if location is not None:
                     state = self._state_space(location)
-                    if state is not None and state not in depended:
+                    if (temporary_copy is not None and state is not None
+                            and not self._uses_temporary_copy(temporary_copy, owner_context, state)):
+                        continue
+                    if (incoming_only and state is not None and state.kind is not StateSpaceKind.MEMORY
+                            and location[2] > 0 and location[1] in defined
+                            and all(i in defined for i in range(location[1], location[1] + location[2]))):
+                        readback = state
+                    elif state is not None and state not in depended:
                         depended.add(state)
                         depends_on.append(state)
 
@@ -2394,9 +2424,17 @@ class SlaSpec:
                         owner_context,
                         memo,
                     ):
-                        if state not in depended:
+                        if state != readback and state not in depended:
                             depended.add(state)
                             depends_on.append(state)
+
+            # Inputs of the current operation must be processed first. Do
+            # not propagate definitions across control-flow edges in P-code.
+            if op.opcode in (OP_BRANCH, OP_BRANCHIND, OP_CBRANCH, OP_CALL, OP_CALLIND, OP_RETURN, OP_LABEL):
+                defined.clear()
+            elif output_register is not None:
+                _, offset, size = output_register
+                defined.update(range(offset, offset + size))
 
         if opaque:
             # Userop bodies are not present in the SLEIGH file.  Treat an

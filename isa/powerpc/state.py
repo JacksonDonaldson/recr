@@ -63,6 +63,8 @@ def classify(word: int, wide: bool) -> Form:
     t, a, b = word >> 21 & 31, word >> 16 & 31, word >> 11 & 31
     if word == NOP:
         return Form.NOP
+    if word == 0x63FF0000:  # EXSER (ori 31,31,0), Book III §9.2.1
+        return Form.BARRIER
     if op in (3, 17) or op == 31 and xo == 4 or wide and (op == 2 or op == 31 and xo == 68):
         return Form.TRAP
     if op in (16, 18) or op == 19 and not word & 0xE000 and (xo == 16 or xo == 528 and t & 4):
@@ -115,7 +117,7 @@ def classify(word: int, wide: bool) -> Form:
     elif op == 60 and word & 0x7F8 in (0x410, 0x450, 0x490, 0x4D0, 0x510):
         return Form.VSX_LOGIC
     elif op in (59, 63):
-        if (op == 63 and (xo in (0, 12, 14, 15, 32, 40, 72, 136, 264) or wide and xo in (814, 815, 846))
+        if (op == 63 and xo in (0, 12, 14, 15, 32, 40, 72, 136, 264, 814, 815, 846)
                 or xo & 31 in (18, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30, 31)):
             return Form.FLOAT
     raise ValueError(f"invalid or unsupported PowerPC instruction {word:#010x}")
@@ -123,9 +125,10 @@ def classify(word: int, wide: bool) -> Form:
 
 def spr_requires_context(number: int, *, read: bool) -> bool:
     # XER, LR, CTR, VRSAVE, SPRG0-3 and TAR are ordinary register
-    # transfers. Reading TB, TBU or PVR cannot change the fetch context.
+    # transfers. Reading TB, TBU, PVR or either PPR view cannot change
+    # the fetch context.
     return (number not in (1, 8, 9, 256, 272, 273, 274, 275, 815)
-            and not (read and number in (268, 269, 287)))
+            and not (read and number in (268, 269, 287, 896, 898)))
 
 
 class State:
@@ -143,6 +146,7 @@ class State:
         self.pc, self.lr, self.ctr = register("pc"), register("lr"), register("ctr")
         self.cr = StateSpace(StateSpaceKind.FLAG, "cr", 4)
         self.xer = register("xer")
+        self.ppr = register("ppr", 8)
         self.fpscr = register("fpscr", 4)
         self.memory = StateSpace(StateSpaceKind.MEMORY, "memory", 0)
         self.reservation = register("reservation")
@@ -157,6 +161,8 @@ class State:
         return StateSpace(StateSpaceKind.REGISTER, name, 4 if name in ("vrsave", "vscr") else self.pc.size)
 
     def spr(self, number: int) -> StateSpace:
+        if number in (896, 898):  # Book II Fig. 3.1, PPR32 is the upper word.
+            return self.ppr
         if number in (1, 8, 9):
             return {1: self.xer, 8: self.lr, 9: self.ctr}[number]
         names = {
@@ -178,8 +184,12 @@ class State:
         if form is Form.NOP:
             pass
         elif form is Form.TRAP:
-            reads.update((*self.gpr, *self.fpr, *self.vsr, self.pc, *self.clobbers))
+            reads.update((*self.gpr, *self.fpr, *self.vsr, self.pc, self.system_register("msr"), *self.clobbers))
             writes.update(reads)
+            # Book III §§4.3.1, 7.5. SCV saves the return address and MSR
+            # in LR and CTR, already included in the ABI clobbers.
+            if op != 17 or not word & 1:
+                writes.update((self.spr(26), self.spr(27)))
             fixed = True
         elif form is Form.BRANCH:
             writes.add(self.pc)
@@ -273,9 +283,16 @@ class State:
             fixed = spr_requires_context(number, read=xo == 339)
             reads.add(spr if xo == 339 else rt)
             writes.add(rt if xo == 339 else spr)
+            if xo == 467 and spr == self.ppr:
+                # Book III §5.3.5. A denied priority can leave PRI unchanged.
+                reads.add(self.ppr)
         elif form is Form.MOVE_CR:
-            reads.add(self.cr if xo == 19 else rt)
-            writes.add(rt if xo == 19 else self.cr)
+            if xo == 19:
+                reads.add(self.cr)
+                writes.add(rt)
+            elif word >> 12 & 255:  # MTCRF with FXM=0 selects no fields.
+                reads.add(rt)
+                writes.add(self.cr)
         elif form is Form.ARITHMETIC:
             code = xo & 511
             reads.add(ra)
@@ -295,6 +312,20 @@ class State:
                 writes.add(self.xer)
             writes.add(ra)
             record = bool(word & 1)
+            if t == a == b and not record:
+                if xo == 444:  # Book II §§3.2, 4.3.3 and Book III Fig. 5.12
+                    if t == 26:
+                        reads.add(self.memory)  # MISO refers to preceding stores.
+                    else:
+                        # Even unassigned self-ORs may change priority.
+                        writes.add(self.ppr)
+                        # Only these selectors set PRI for every privilege level.
+                        if t not in (31, 1, 6, 2, 5):
+                            reads.add(self.ppr)
+                elif xo == 28 and t in (0, 1):
+                    # Book III §11.3 reserves these ANDs as PMU probes.
+                    reads.add(self.pc)
+                    fixed = True
         elif form is Form.FLOAT:
             code = xo & 31
             if op == 63 and xo in (0, 32):

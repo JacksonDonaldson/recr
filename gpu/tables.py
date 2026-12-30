@@ -12,7 +12,8 @@ descriptions must be kept in step.
 from __future__ import annotations
 
 from array import array
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import AbstractSet
 
 from ir import InstructionType
 from isa.sleigher.sla import (
@@ -154,8 +155,9 @@ class GpuTables:
 
 
 class _Builder:
-    def __init__(self, spec: SlaSpec) -> None:
+    def __init__(self, spec: SlaSpec, scalar_constructors: AbstractSet[int]) -> None:
         self.spec = spec
+        self.scalar_constructors = scalar_constructors
         self.nodes = array("I")
         self.pairs = array("I")
         self.pattern_children = array("I")
@@ -379,6 +381,10 @@ class _Builder:
             )
             constructor_base = len(self.constructors)
             for constructor in subtable.constructors:
+                if subtable is self.spec.root_subtable and constructor.index in self.scalar_constructors:
+                    # A leaf without a type makes both GPU interpreters defer
+                    # the instruction, including any enclosing prefix wrappers.
+                    constructor = replace(constructor, operands=[], print_pieces=[], context_ops=[], template=None)
                 self._add_constructor(constructor)
             self.subtables.extend(
                 (
@@ -504,6 +510,6 @@ class _Builder:
         )
 
 
-def build_tables(spec: SlaSpec) -> GpuTables:
-    """Flatten ``spec`` into the GPU table blob."""
-    return _Builder(spec).build()
+def build_tables(spec: SlaSpec, *, scalar_constructors: AbstractSet[int] = frozenset()) -> GpuTables:
+    """Flatten the tables, deferring selected root constructors to the CPU."""
+    return _Builder(spec, scalar_constructors).build()

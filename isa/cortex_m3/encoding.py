@@ -12,6 +12,11 @@ def sign_extend(value: int, bits: int) -> int:
     return (value ^ sign) - sign
 
 
+def signed_delta(delta: int) -> int:
+    """Return a decoded PC-relative difference in the 32-bit address space."""
+    return sign_extend(delta & 0xFFFFFFFF, 32)
+
+
 @dataclass(frozen=True)
 class Branch:
     width: int

@@ -1,4 +1,8 @@
-"""IA-32 decode, state effects, reference scanning, and relinking."""
+"""IA-32 decode, state effects, reference scanning, and relinking.
+
+Intel SDM vol. 2A Tables 2-1–2-3 and individual Operation and Flags
+Affected entries, projected onto the register aliases in ir.md.
+"""
 
 from __future__ import annotations
 
@@ -10,7 +14,9 @@ import pytest
 from binary.raw import RawBinary, Region
 from ir import Address, InstructionType
 from isa import X86_32ISA
+from isa.isa import DecodedFlow
 from recompiler.target import X86_32
+from test.isa.intel_operands import ARGUMENTS, CALLEE_SAVED, tracked, typed
 
 
 # State pairs are writes and reads, using canonical registers and the width
@@ -28,18 +34,21 @@ STATE_CASES = (
     ("bswap eax", "0fc8", "EAX:4", "EAX:4"),
     ("rep movsb", "f3a4", "ECX:4 EDI:4 ESI:4 ram:1", "ECX:4 EDI:4 ES:2 ESI:4 flags:1 ram:1"),
     ("cmovz eax, ebx", "0f44c3", "EAX:4", "EBX:4 flags:1"),
-    ("addps xmm0, xmm1", "0f58c1", "ZMM0:64", "ZMM0:64 ZMM1:64"),
-    ("paddb mm0, mm1", "0ffcc1", "MM0:8", "MM0:8 MM1:8"),
+    ("addps xmm0, xmm1", "0f58c1", "ZMM0:64 MXCSR:4", "ZMM0:64 ZMM1:64 MXCSR:4"),
+    ("paddb mm0, mm1", "0ffcc1", "MM0:8 FPUStatusWord:2 FPUTagWord:2",
+     "MM0:8 MM1:8 FPUControlWord:2 FPUStatusWord:2"),
     ("paddb xmm0, xmm1", "660ffcc1", "ZMM0:64", "ZMM0:64 ZMM1:64"),
     ("vpaddb xmm0, xmm0, xmm1", "c5f9fcc1", "ZMM0:64", "ZMM0:64 ZMM1:64"),
-    ("vpaddd zmm0, zmm1, zmm2", "62f17548fec2", "ZMM0:64", "ZMM0:64 ZMM1:64 ZMM2:64"),
-    ("fadd st0, st1", "d8c1", "FPUInstructionPointer:4 ST0:10", "ST0:10 ST1:10"),
-    ("fnstsw ax", "dfe0", "EAX:4", "FPUStatusWord:2"),
-    ("fwait", "9b", "", ""),
-    ("mov eax, cr0", "0f20c0", "EAX:4", "CR0:4"),
+    ("vpaddd zmm0, zmm1, zmm2", "62f17548fec2", "ZMM0:64", "ZMM1:64 ZMM2:64"),
+    ("fadd st0, st1", "d8c1", "FPUInstructionPointer:4 FPUDataPointer:4 FPULastInstructionOpcode:2 "
+     "ST0:10 FPUStatusWord:2 FPUTagWord:2 flags:1",
+     "ST0:10 ST1:10 FPUControlWord:2 FPUStatusWord:2 FPUTagWord:2"),
+    ("fnstsw ax", "dfe0", "EAX:4 FPUStatusWord:2 flags:1", "FPUStatusWord:2"),
+    ("fwait", "9b", "FPUStatusWord:2 flags:1", "FPUControlWord:2 FPUStatusWord:2"),
+    ("mov eax, cr0", "0f20c0", "EAX:4 flags:1", "CR0:4"),
     ("lock xadd [eax], ebx", "f00fc118", "EBX:4 flags:1 ram:4", "EAX:4 EBX:4 ram:4"),
     ("seto al", "0f90c0", "EAX:4", "flags:1"),
-    ("imul eax, ebx, 3", "6bc303", "EAX:4 flags:1", "EAX:4 EBX:4 flags:1"),
+    ("imul eax, ebx, 3", "6bc303", "EAX:4 flags:1", "EBX:4"),
     ("enter 16, 0", "c8100000", "EBP:4 ESP:4 ram:1", "EBP:4 ESP:4"),
     ("popa", "61", "EAX:4 EBP:4 EBX:4 ECX:4 EDI:4 EDX:4 ESI:4 ESP:4", "ESP:4 ram:1"),
     ("endbr32", "f30f1efb", "", ""),
@@ -83,20 +92,42 @@ def test_assembled_corpus_state_truncation_and_relocation(isa: X86_32ISA, assemb
         data = bytes.fromhex(raw)
         start, destination = 0x1000, 0x8048001
         original = isa.disassemble(Image(data, start), start)
-        assert original.original_data == data, asm
+        assert original.address == start and original.original_data == data and original.length == len(data), asm
+        assert original.type is InstructionType.ARITHMETIC
+        assert original.flows_to == [Address.absolute(start + len(data))]
+        assert isa.decode_flows(Image(data, start), start) == DecodedFlow(
+            start, len(data), InstructionType.ARITHMETIC, (Address.absolute(start + len(data)),),
+        )
         assert {f"{s.name}:{s.size}" for s in original.modifies} == set(writes.split()), asm
         assert {f"{s.name}:{s.size}" for s in original.depends_on} == set(reads.split()), asm
-        for length in range(1, len(data)):
-            with pytest.raises(ValueError, match="cannot decode"):
-                isa.disassemble(Image(data[:length], start), start)
-        if asm.startswith(("fadd", "fnstsw", "endbr32")):
+        for length in range(len(data)):
+            for decode in (isa.disassemble, isa.decode_flows):
+                with pytest.raises(ValueError, match="cannot decode" if length else "cannot read instruction bytes"):
+                    decode(Image(data[:length], start), start)
+        assert isa.can_encode(original, start)
+        assert isa.required_length(original, start) == len(data)
+        assert isa.relocate_instruction(original, start) == original
+        if asm.startswith("fnstsw"):
+            assert not isa.is_outlinable(original), asm
+        if asm.startswith(("fadd", "endbr32")):
             assert not isa.is_outlinable(original), asm
             assert not isa.can_encode(original, destination), asm
-            with pytest.raises(ValueError, match="cannot move"):
-                isa.relocate_instruction(original, destination)
+            for encode in (isa.required_length, isa.relocate_instruction):
+                with pytest.raises(ValueError, match="cannot move"):
+                    encode(original, destination)
             continue
         assert isa.can_encode(original, destination), asm
-        assert isa.relocate_instruction(original, destination) == isa.disassemble(Image(data, destination), destination)
+        assert isa.required_length(original, destination) == len(data)
+        moved = isa.relocate_instruction(original, destination)
+        assert moved.original_data == data and moved.length == len(data), asm
+        assert moved.address == destination and moved.type is InstructionType.ARITHMETIC, asm
+        assert moved.flows_to == [Address.absolute(destination + len(data))], asm
+        assert {f"{s.name}:{s.size}" for s in moved.modifies} == set(writes.split()), asm
+        assert {f"{s.name}:{s.size}" for s in moved.depends_on} == set(reads.split()), asm
+        assert moved == isa.disassemble(Image(data, destination), destination)
+        assert isa.decode_flows(Image(data, destination), destination) == DecodedFlow(
+            destination, len(data), InstructionType.ARITHMETIC, (Address.absolute(destination + len(data)),),
+        )
 
 
 @pytest.mark.parametrize("data", MALFORMED)
@@ -119,8 +150,10 @@ def test_flow_targets(isa, raw, address, target, fallthrough) -> None:
     image = Image(bytes.fromhex(raw), address)
     flow = isa.decode_flows(image, address)
     instruction = isa.disassemble(image, address)
-    assert tuple(instruction.flows_to) == flow.flows_to
-    assert flow.flows_to[0] == Address.absolute(target)
+    expected = (Address.absolute(target),)
+    if fallthrough is not None:
+        expected += (Address.absolute(fallthrough),)
+    assert tuple(instruction.flows_to) == flow.flows_to == expected
     assert isa.fallthrough_target(instruction) == fallthrough
 
 
@@ -134,20 +167,25 @@ def test_flow_targets(isa, raw, address, target, fallthrough) -> None:
 def test_branch_retarget_matches_nasm(isa, tmp_path, mnemonic, opcode, size, target, destination) -> None:
     template = Image(bytes.fromhex(opcode) + bytes(size), destination)
     original = isa.disassemble(template, destination)
+    length = len(template.data)
+    assert original.length == length
     updated = isa.set_instruction_target(original, Address.absolute(target))
     source, output = tmp_path / "branch.asm", tmp_path / "branch.bin"
     # The NASM comparison uses the signed modular displacement explicitly for
     # wrapped targets, which do not fit NASM's linear absolute-address syntax.
     mask = (1 << (size * 8)) - 1
-    displacement = (target - destination - original.length) & mask
+    displacement = (target - destination - length) & mask
     if displacement > mask // 2:
         displacement -= mask + 1
-    source.write_text(f"bits 32\n{mnemonic} $ + ({original.length + displacement})\n")
+    source.write_text(f"bits 32\n{mnemonic} $ + ({length + displacement})\n")
     subprocess.run(["nasm", "-f", "bin", source, "-o", output], check=True)
     assert updated.original_data == output.read_bytes()
-    assert isa.can_encode(updated, destination + 1) == (size != 1 or displacement != -128)
-    if isa.can_encode(updated, destination + 1):
+    fits = size != 1 or displacement != -128
+    assert isa.can_encode(updated, destination + 1) is fits
+    if fits:
         relocated = isa.relocate_instruction(updated, destination + 1)
+        expected = bytes.fromhex(opcode) + ((displacement - 1) & mask).to_bytes(size, "little")
+        assert relocated.original_data == expected
         assert relocated.flows_to[0] == Address.absolute(target)
     else:
         with pytest.raises(ValueError):
@@ -155,13 +193,13 @@ def test_branch_retarget_matches_nasm(isa, tmp_path, mnemonic, opcode, size, tar
     if size == 1:
         for distance in (-129, 128):
             with pytest.raises(ValueError, match="does not fit"):
-                isa.set_instruction_target(original, Address.absolute(destination + original.length + distance))
+                isa.set_instruction_target(original, Address.absolute(destination + length + distance))
 
 
 def test_call_stack_bias_and_pointer_scan(isa: X86_32ISA, tmp_path: Path) -> None:
     call = isa.disassemble(Image(bytes.fromhex("e801000000")), 0x1000)
-    assert {state.name for state in call.depends_on} >= {"ESP", "EAX", "ECX", "EDX", "ram"}
-    assert not ({state.name for state in call.modifies} & {"EBP", "EBX", "ESI", "EDI"})
+    assert {(s.kind, s.name) for s in call.depends_on} == typed(ARGUMENTS[32])
+    assert {(s.kind, s.name) for s in call.modifies} == typed(tracked(32) - CALLEE_SAVED[32])
     assert not isa.can_encode(call, 0x2000)
     assert X86_32.jump(0x1000, 0xF0001000) == bytes.fromhex("e9fbffffef")
     assert isa.set_instruction_target(isa.make_call_instruction(), Address.absolute(0xF0000000)).flows_to[0] == Address.absolute(0xF0000000)
@@ -265,11 +303,15 @@ def test_modrm_and_sib_addressing_matrix(isa: X86_32ISA) -> None:
 
     def check(encoding: bytes, dependencies: set[str]) -> None:
         instruction = isa.disassemble(Image(encoding), 0x1000)
-        assert instruction.original_data == encoding
-        assert {state.name for state in instruction.modifies} == {"EDX"}
-        assert {state.name for state in instruction.depends_on} == dependencies
         assert isa.can_encode(instruction, 0x2011)
-        assert isa.relocate_instruction(instruction, 0x2011) == isa.disassemble(Image(encoding, 0x2011), 0x2011)
+        moved = isa.relocate_instruction(instruction, 0x2011)
+        for ins, address in ((instruction, 0x1000), (moved, 0x2011)):
+            assert ins.address == address and ins.length == len(encoding)
+            assert ins.original_data == encoding and ins.type is InstructionType.ARITHMETIC
+            assert ins.flows_to == [Address.absolute(address + len(encoding))]
+            assert {(s.kind, s.name) for s in ins.modifies} == typed({"EDX"})
+            assert {(s.kind, s.name) for s in ins.depends_on} == typed(dependencies)
+        assert moved == isa.disassemble(Image(encoding, 0x2011), 0x2011)
 
     for mod in range(3):
         displacement = (b"", b"\x80", bytes.fromhex("00000080"))[mod]
@@ -329,6 +371,31 @@ def test_condition_code_encodings(isa: X86_32ISA) -> None:
     ("895424fc 892500200000", "8b0d00200000 8b51fc", False),  # Spill ESP, then reload it.
     ("89e5 895424fc 892d00200000", "8b0d00200000 8b51fc", False),  # Spill EBP.
     ("895424fc 89542404", "8b5424f8", True),  # Store EDX through ESP.
+    # SDM §2.3.12. VSIB index 4 still consumes ZMM4. With a scale of
+    # four, lane -5 and disp32=16 read the preceding store at ESP-4.
+    ("895424fc", "62f27d49928ca410000000", False),
+    ("895424fc", "62f27d49924ca410", False),  # disp8*N, lane -17
+    ("89e5 895424fc", "62f27d49928ca510000000", False),
+    ("895424fc", "62f27d49928ca310000000", True),  # EBX
+    # SDM §2.6.4-5. A disabled mask lane or a scaled displacement can
+    # leave ESP-4 untouched even when the encoding appears to cover it.
+    ("895424fc", "62f1ff09118c24f8ffffff 8b4424fc", False),
+    ("895424fc", "62f1ff08118c24f8ffffff 8b4424fc", True),
+    ("895424fc", "62f1ff08114c24f8 8b4424fc", False),
+    ("895424fc", "62f17e087f4c24f8 8b4424fc", False),
+    ("895424fc", "c4e2692e4c24f0 8b4424fc", False),
+    ("895424fc", "c4e2698e4c24f0 8b4424fc", False),
+    ("895424fc", "0f004424fc 8b4424fc", False),  # SLDT m16
+    ("895424fc", "0f016424fc 8b4424fc", False),  # SMSW m16
+    ("895424fc", "660f3a174c24fc03 8b4424fc", True),  # EXTRACTPS m32 covers the whole slot
+    ("895424fc", "624424f8", False),   # BOUND EAX, [ESP-8] reads the upper bound at ESP-4.
+    ("895424fc", "624424f4", True),    # Both bounds precede the slot.
+    ("895424fc", "66624424fa", False),  # BOUND AX, [ESP-6] reads the upper bound at ESP-4.
+    ("895424fc", "66624424f8", True),
+    ("895424fc", "628424f8ffffff", False),  # Same with disp32.
+    ("895424fc", "628424f4ffffff", True),
+    ("895424fc", "66628424faffffff", False),
+    ("895424fc", "66628424f8ffffff", True),
     ("e800000000 5b", "", True),  # CALL next and POP EBX restore ESP.
     ("e800000000 5b", "8b4c24fc", False),  # Saved EIP is still live below ESP.
     ("", "e800000000 59", True),  # The original call overwrites the temporary slot.

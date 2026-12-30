@@ -15,13 +15,13 @@ from binary.elf import ELF
 from binary.raw import RawBinary, Region
 from binary.unwind import UnwindInfo
 from ir import Address, BasicBlock, Function, Instruction, InstructionType
-from isa import create_isa
+from isa import DecodedFlow, create_isa
 from parsers.base import ParseResult
 import recr
 from recompiler import patch_sites
 from recompiler.assembly_patches import Binding, read_bindings
 from recompiler.exports import Exports, Segment
-from recompiler.patch_x86 import validate_handler
+from recompiler.patch_x86 import check_reads, validate_handler
 from recompiler.placement import Relocation, Symbol
 from recompiler.raw import read_raw_input
 from recompiler.target import X86_64
@@ -120,6 +120,8 @@ def test_owner_cannot_be_freed(firmware: Path, capsys: pytest.CaptureFixture[str
     (0, "8b 05 fa ff ff ff", "RIP-relative reference"),
     (64, "8b 05 b8 ff ff ff", "RIP-relative reference"),
     (64, "8b 04 25 ff ff 3f 00", "absolute read"),
+    (64, "0f 18 04 25 00 00 40 00", "absolute read"),  # PREFETCHNTA uses the address.
+    (64, "0f 1f 04 25 01 00 40 00", "pointer at"),  # Independent pointer into the window.
     (64, "01 00 40 00", "pointer at"),
     (64, "e9 bc ff ff ff", "enters displaced bytes"),
 ])
@@ -130,6 +132,75 @@ def test_unsafe_window(firmware: Path, capsys: pytest.CaptureFixture[str], offse
     image[offset:offset + len(code)] = code
     path.write_bytes(image)
     _reject(firmware, capsys, _PATCH, error)
+
+
+@pytest.mark.parametrize("isa,raw", [
+    ("x86_64", "0f1f05 00000080"),      # An actual RIP operand could not move forward.
+    ("x86_64", "660f1f05 80000000"),    # The apparent RIP target is inside the only free range.
+    ("x86_64", "670f1f05 80000000"),    # Same apparent address via EIP.
+    ("x86_64", "0f1f0425 00004000"),    # No-base SIB at the first overwritten byte.
+    ("x86", "0f1f05 00004000"),         # IA-32 disp32 is absolute.
+    ("x86", "660f1f0425 80004000"),     # Absolute SIB at the free range.
+])
+def test_modrm_nop_replay(
+    firmware: Path, capsys: pytest.CaptureFixture[str], isa: str, raw: str,
+) -> None:
+    """Intel SDM vol. 2B NOP. No reference, read or displacement fixup is needed."""
+    image, source, output = (firmware.with_name(f) for f in ("image.bin", "a.re.s", "patched"))
+    doc = yaml.safe_load(firmware.read_text())
+    doc["isa"] = isa
+    firmware.write_text(yaml.safe_dump(doc))
+    nop = bytes.fromhex(raw)
+    image.write_bytes(nop + image.read_bytes()[len(nop):])
+    source.write_text(_BINDING + _handler(body=""))
+    args = [str(firmware), str(source), "--codezipless", "-o", str(output)]
+    assert recr.main(["--plan", *args]) == 0
+    patch, = json.loads(capsys.readouterr().out)["assembly_patches"]
+    assert patch["resume_address"] == 0x400000 + len(nop)
+    # Only the five-byte return jump and the image address width limit placement.
+    last = 2**32 - len(nop) - 5 if isa == "x86" else 0x400000 + 2**31 - 5
+    assert patch["trampoline_bounds"] == [0, last]
+    assert recr.main(args) == 0
+    offset = patch["trampoline_address"] - 0x400000
+    assert offset >= 128
+    assert output.read_bytes()[offset:offset + len(nop)] == nop
+
+
+@pytest.mark.parametrize("opcode", ["0f1805", "0f1835", "0f183d", "0f0d0d", "0f1c05", "8d05", "8b05"])
+def test_patch_owner_address_consumers(
+    firmware: Path, capsys: pytest.CaptureFixture[str], opcode: str,
+) -> None:
+    """PREFETCH, PREFETCHIT, PREFETCHW, CLDEMOTE, LEA and MOV address the start of the free range."""
+    image = firmware.with_name("image.bin")
+    head = bytes.fromhex(opcode)
+    # Outside the displaced window so only the owner scan sees the operand.
+    code = head + (128 - 8 - len(head) - 4).to_bytes(4, "little")
+    image.write_bytes(b"\x90" * 8 + code + image.read_bytes()[8 + len(code):])
+    _reject(firmware, capsys, _PATCH, "overlaps data referenced by an assembly patch owner at 0x400080")
+
+
+@pytest.mark.parametrize("opcode,kind,size", [
+    ("0f1f0425", None, 0), ("0f1f0425", InstructionType.NOP, 1),
+    ("0f1f0425", InstructionType.ARITHMETIC, 8), ("8b0425", InstructionType.NOP, 7),
+], ids=["undecodable", "shorter", "isa-not-nop", "capstone-not-nop"])
+def test_speculative_nop_requires_agreement(
+    firmware: Path, monkeypatch: pytest.MonkeyPatch, opcode: str, kind: InstructionType | None, size: int,
+) -> None:
+    """Keep the conservative read unless the ISA and Capstone agree on the exact NOP."""
+    base = 0x400000
+    raw = bytes.fromhex(opcode + "00004000")
+    image = read_raw_input(firmware).binary
+    image.write(base, raw)
+    isa = create_isa("x86_64")
+    site = SimpleNamespace(start=base, target=X86_64, binding=SimpleNamespace(label="test"))
+
+    def disagreement(data: bytes, address: int) -> DecodedFlow | None:
+        assert data == raw and address == base
+        return None if kind is None else DecodedFlow(base, size, kind, (Address.absolute(base + size),))
+
+    monkeypatch.setattr(isa._sleigher, "parse_flow", disagreement)
+    with pytest.raises(ValueError, match="absolute read from 0x400000 overlaps 0x400000"):
+        check_reads(image, isa, base, base + len(raw), {base: site})
 
 
 def test_adjacent_sites_and_boundaries(firmware: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -220,18 +291,22 @@ def test_handler_section(firmware: Path, capsys: pytest.CaptureFixture[str], cod
     _reject(firmware, capsys, code, diagnostic)
 
 
-def test_owner_read_preserved(firmware: Path, capsys: pytest.CaptureFixture[str]) -> None:
+@pytest.mark.parametrize("pad", [b"", bytes.fromhex("f3660f1efa")], ids=["plain", "endbr"])
+def test_owner_read_preserved(firmware: Path, capsys: pytest.CaptureFixture[str], pad: bytes) -> None:
     image, source, output = (firmware.with_name(f) for f in ("image.bin", "a.re.s", "patched"))
     doc = yaml.safe_load(firmware.read_text())
     doc["functions"]["original"]["length"] = 32
     firmware.write_text(yaml.safe_dump(doc))
     data = bytearray(image.read_bytes())
-    data[:7] = bytes.fromhex("0f b6 05 39 00 00 00")  # movzbl spare(%rip), %eax
+    # MOVZX reads spare using the RIP following the seven-byte load.
+    # A prefixed landing pad never masks this read in the owner scan.
+    data[:len(pad) + 7] = pad + bytes.fromhex("0f b6 05") + (64 - len(pad) - 7).to_bytes(4, "little")
     data[31] = 0xc3
     image.write_bytes(data)
     source.write_text(_BINDING + _handler(body=""))
     for _ in range(2):
         assert recr.main([str(firmware), str(source), "-o", str(output)]) == 0
+        assert output.read_bytes().startswith(pad + b"\xe9")
         assert output.read_bytes()[64:128] == data[64:128]
     doc["freed"].append(dict(address=0x400040, length=16, permissions="rx"))
     firmware.write_text(yaml.safe_dump(doc))

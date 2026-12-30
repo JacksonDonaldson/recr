@@ -1,61 +1,91 @@
 # Manual instruction inventories
 
-Run `python -m pytest -q test/isa -k manual` in the project test environment.
-The checked-in text indexes define the cases independently of the decoder.
-The tests expand grouped rows, check fixed totals, compare the resulting
-names with the golden keys and assemble each target. A missing assembler
-fails the test. Each row below counts grouped manual entries separately
-from the concrete cases checked on each applicable target.
+Start with the architecture's instruction index, encoding diagrams and
+operation descriptions. Derive the inputs, outputs, control flow and
+placement rule from the operands and implicit effects. Use the target ABI
+and [IR contract](../../../ir.md) to combine aliases and describe calls,
+memory and status registers. Assemblers supply bytes. The expected effects
+and placement decisions must be independent of the decoder and encoder.
+The [import check](../test_manual_cases.py) loads the operand models in a
+fresh Python process with ISA backends, GPU support, Capstone and Unicorn
+unavailable. Keep backend calls in the tests that consume those models.
 
-| Target | Manual entries | Concrete cases | Test |
-| --- | ---: | ---: | --- |
-| IA-32 | 1,290 | 8,811 | [Intel](../test_x86_manual.py) |
-| Intel 64 | 1,304 | 9,421 | [Intel](../test_x86_manual.py) |
-| RV32 | 203 | 374 | [RISC-V](../test_riscv_manual.py) |
-| RV64 | 257 | 507 | [RISC-V](../test_riscv_manual.py) |
-| Cortex-M3 | 146 | 326 | [Thumb](../test_arm_manual.py) |
-| Cortex-M4 | 215 | 416 | [Thumb](../test_arm_manual.py) |
-| Cortex-M4F | 245 | 485 | [Thumb](../test_arm_manual.py) |
-| Cortex-M7 | 252 | 569 | [Thumb](../test_arm_manual.py) |
-| Cortex-M33 | 265 | 522 | [Thumb](../test_arm_manual.py) |
-| ARMv7-A Thumb | 246 | 504 | [Thumb](../test_arm_manual.py) |
-| ARMv7-A A32 | 266 | 460 | [A32](../test_arm_manual.py) |
-| A64 LP64 | 631 | 1,536 encoding rows plus 390 condition variants | [A64](../test_aarch64_manual.py) |
-| MIPS32 O32, both byte orders | 200 | 293 each | [MIPS](../test_mips_manual.py) |
-| MIPS64 N64, both byte orders | 246 | 339 each plus PAUSE | [MIPS](../test_mips_manual.py) |
-| Power ISA v3.1C, native PPC32 | 1,085 | 1,273 | [Appendix H](../test_powerpc_manual_31.py) |
-| Power ISA v3.1C, PPC64 BE ELFv1 and ELFv2, LE ELFv2 | 1,184 | 1,406 each | [Appendix H](../test_powerpc_manual_31.py) |
-| Additional classic PPC32 operand tests | 162 | 325 | [PowerPC](../test_powerpc_manual.py) |
-| Additional classic PPC64 operand tests | 209 | 404 each | [PowerPC](../test_powerpc_manual.py) |
+Run `python -m pytest -q test/isa` in the [test environment](../../setup.md).
+The [device tests](../../gpu/test_manual_flows.py) and
+[MIPS device tests](../../gpu/test_mips.py) also check the manual targets
+at instruction starts. The [handwritten programs](../../gpu/flow_cases.py)
+include MIPS delay slots and PowerPC transfers in both byte orders.
+Run `python -m pytest -q test/gpu --gpu-backend=vulkan`
+to require a device. Comparisons between the CPU and GPU at arbitrary byte
+offsets check consistency. Strict expected failures for
+[stock specifications](../../../other_peoples_bugs.md) run separately
+from the required positive checks on the packaged decoder.
 
-The existing [MIPS inventory](../mips_manual.txt) has its own tests.
-See [MIPS Volume II editions and counts](../../../isa/mips/README.md#instruction-inventory)
-for the shared PAUSE encoding and the 47 N64-only forms.
+## Coverage by profile
 
-For the other targets and classic PowerPC operand tests, the [shared checks](../manual_cases.py) compare the exact bytes, full
-instruction, flow-only decode, state names, and relocation by 32 bytes.
-A moved instruction must also decode at its destination. In the golden
-files, `+` means fallthrough, `?` and `*` mean unknown local and nonlocal
-destinations, and integers are offsets from the original PC (0x400000).
-`=` preserves the bytes. `fixed` requires both a negative encoding check
-and a relocation error for this move, including when the displacement
-would be out of range. An `@N` references a repeated state set.
+Entries count grouped manual instructions or pages. Cases count their
+expanded examples, including alternate encodings and operands. The three
+placement columns partition those cases. **Copy** retains all bytes at a
+different PC. **Fixup** requires independent replacement bytes of the same
+length. **Fixed** requires a specific reason why the instruction cannot
+move in the tested context. Different operands or surrounding instructions
+can change this decision. Each row is per listed configuration.
 
-The bytes come from the assembly or encoding tables described below.
-The state and relocation columns are regression snapshots of the IR.
-Keep the separate hand-written state and relocation tests when updating
-these snapshots. Review changes to individual rows against the manual and
-those tests. Expected failures on stock Ghidra run separately from all
-positive decoder checks. See [local specification changes](../../../other_peoples_bugs.md).
+| Target | Entries | Cases | Copy | Fixup | Fixed | Test |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| IA-32 | 1,290 | 8,811 | 8,554 | 98 | 159 | [Intel](../test_x86_manual.py) |
+| Intel 64 | 1,304 | 9,421 | 9,335 | 70 | 16 | [Intel](../test_x86_manual.py) |
+| RV32 scalar | 203 | 381 | 358 | 14 | 9 | [RISC-V](../test_riscv_manual.py) |
+| RV64 scalar | 257 | 514 | 492 | 13 | 9 | [RISC-V](../test_riscv_manual.py) |
+| RV32 supplement | 563 | 869 | 848 | 0 | 21 | [Extensions](../test_riscv_extensions.py) |
+| RV64 supplement | 576 | 918 | 897 | 0 | 21 | [Extensions](../test_riscv_extensions.py) |
+| Cortex-M3 | 146 | 331 | 262 | 46 | 23 | [Thumb](../test_arm_manual.py) |
+| Cortex-M4 | 215 | 421 | 352 | 46 | 23 | [Thumb](../test_arm_manual.py) |
+| Cortex-M4F | 245 | 490 | 419 | 48 | 23 | [Thumb](../test_arm_manual.py) |
+| Cortex-M7 | 252 | 574 | 503 | 48 | 23 | [Thumb](../test_arm_manual.py) |
+| Cortex-M33 | 265 | 527 | 456 | 48 | 23 | [Thumb](../test_arm_manual.py) |
+| ARMv7-A Thumb | 248 | 536 | 460 | 48 | 28 | [Thumb](../test_arm_manual.py) |
+| ARMv7-A A32 | 268 | 482 | 414 | 28 | 40 | [A32](../test_arm_manual.py) |
+| A64 LP64 | 631 | 1,926 | 1,841 | 33 | 52 | [A64](../test_aarch64_manual.py) |
+| MIPS32 O32, either byte order | 200 | 293 | 216 | 21 | 56 | [MIPS](../test_mips_manual.py) |
+| MIPS64 N64, either byte order | 246 | 340 | 257 | 21 | 62 | [MIPS](../test_mips_manual.py) |
+| Power ISA v3.1C, native PPC32 | 1,093 | 1,289 | 1,248 | 3 | 38 | [Appendix H](../test_powerpc_manual_31.py) |
+| Power ISA v3.1C, PPC64 BE ELFv1 and ELFv2, LE ELFv2 | 1,184 | 1,406 | 1,350 | 3 | 53 | [Appendix H](../test_powerpc_manual_31.py) |
+| Classic PPC32 operands | 165 | 331 | 278 | 10 | 43 | [PowerPC](../test_powerpc_manual.py) |
+| Classic PPC64 operands, each ABI and byte order above | 209 | 404 | 346 | 10 | 48 | [PowerPC](../test_powerpc_manual.py) |
+
+Counting both MIPS byte orders and all three PPC64 configurations gives
+34,517 cases. Of these, 32,751 copy unchanged, 676 need fixups and 1,090
+stay fixed. The totals count the rows above only. Supplemental operand
+sweeps, boundary cases and repeated device checks can exercise the same
+encodings.
+
+The [shared checks](../manual_cases.py) compare instruction bytes, length,
+kind, successors, state reads and writes. They test each incomplete prefix,
+allowing a shorter complete instruction where specified by the manual.
+Both decode paths must agree with the manual at the original PC and at
+the destination. Each case checks
+`can_encode`, `required_length` and `relocate_instruction` at both addresses.
+Choose a reachable destination for a fixup, such as a page move for AUIPC.
+A range error cannot justify classifying an instruction as fixed. Every
+fixed case must encode at its original PC and refuse all three operations
+at the test destination.
+
+The [MIPS inventory](../mips_manual.txt) uses separate
+[operand and delay-slot rules](../mips_cases.py) and the same placement
+checks. The [Volume II editions](../../../isa/mips/README.md#instruction-inventory)
+explain the shared PAUSE encoding, the 47 N64-only forms and why the N64
+case count includes one instruction from the newer MIPS32 edition.
 
 ## Intel
 
 The [index](intel.txt) uses the opcode and operand tables of the
 [Intel 64 and IA-32 SDM, volume 2, October 2017, 325383-064](https://kib.kiev.ua/x86docs/Intel/SDMs/325383-064.pdf)
-as represented in the project's [x86-csv snapshot](https://github.com/GregoryComer/x86-csv/blob/c638bbbaa17f0c81abaa7e84a968335c985542fa/x86.csv).
+as represented in the pinned [x86-csv transcription](https://github.com/GregoryComer/x86-csv/blob/c638bbbaa17f0c81abaa7e84a968335c985542fa/x86.csv).
 The scope includes 3,595 rows of that transcription, including system
-instructions, plus 31 rows from the SDM condition tables. Separate VMX, SMX and SGX leaf tables and additions after
-the snapshot are outside this count. The first field is the CSV line
+instructions, plus 31 rows from the SDM condition tables. Separate VMX,
+SMX and SGX leaf tables and subsequent additions are outside this count.
+The first field is the CSV line
 number through 3596. Rows 3597–3627 complete CMOVcc, SETcc and Jcc.
 The test checks all 16 condition codes and 30 names for each family,
 including aliases such as P/PE and NP/PO. An entry is a mnemonic, retaining named aliases and condition
@@ -82,6 +112,79 @@ the instruction boundaries of those alternatives. The tests preserve
 individual short, near, far and conditional transfers. Prefix-only entries
 use a complete instruction carrying that prefix.
 
+[Encoding checks](../intel_encodings.py) match the examples to
+[independent bytes](intel.bytes). The [Intel rules](../intel_manual.py)
+combine the SDM's explicit [operands](../intel_operands.py) with the
+[scalar](../intel_scalar.py), [vector](../intel_vector.py) and
+[x87](../intel_x87.py) operations. Relative transfers preserve the absolute
+destination. IA-32 preserves calls that may supply EIP as data. The Intel
+64 counts use a context with no x87 environment save.
+
+The [NOP cases](../test_rip_relative.py) cover 12 IA-32 and 14 Intel 64
+encodings of [0F 1F /0](https://cdrdv2-public.intel.com/782151/253667-sdm-vol-2b.pdf#page=167).
+Near and distant moves must keep the bytes unchanged. LEA and prefetch
+controls exercise real address dependencies. The [split section cases](../../test_recr.py)
+check that a local branch or a separate executable section cannot hide
+an observable x87 instruction pointer.
+
+[Intel SDM vol. 3A, October 2024, 253668-085US, §§7.8.1–7.8.3](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=205)
+explains the protected successor of STI, MOV to SS and POP SS. A
+single-instruction move cannot guarantee that successor. LSS can move.
+MOV to CR0, CR3 or CR4 and WRMSR can change address translation or
+execution permissions for the next instruction (vol. 3A ch. 5).
+The [ordering cases](../test_x86_ordering.py) distinguish these fixed
+instructions from movable fences and check SIMD rounding and exception
+state against vol. 1 §10.2.3 and vol. 2 SIMD Floating-Point Exceptions.
+For x87, vol. 2A FPU Flags Affected supplies the status-word effects and
+vol. 2C WAIT explains the unmasked exception check on waiting forms.
+The [MMX transition cases](../test_x86_ordering.py) derive the x87 tag
+and TOP effects from [vol. 3A §§14.2, 14.5.1 and table 14-2](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=483).
+The [register selector cases](../test_x86_mmx.py) vary MMX and XMM
+independently to expose reversed source and destination fields.
+The [near CALL tests](../test_x86_64_isa.py) apply vol. 2A CALL to both
+the pushed RIP and the shadow stack when a move changes the displacement.
+The [stack tests](../../optimizers/test_x86_barriers.py) exercise POP
+with both register encodings and a memory destination. The
+[device tests](../../gpu/test_gpu_decode.py) check the red-zone examples
+against the eight-byte return slot and both Intel corpora at their
+assembled starts.
+The extra FP16 and BF16 examples follow the
+[later vol. 2C entries](https://cdrdv2-public.intel.com/929355/326018-093-sdm-vol-2c.pdf).
+Additional tests exercise the saved instruction pointer and the
+[Intel and AMD prefix rules](../../../isa/x86_64/README.md).
+The [CET placement cases](../test_x86_ordering.py) keep
+[ENDBR32 and ENDBR64](https://cdrdv2-public.intel.com/782156/325383-sdm-vol-2abcd.pdf#page=456)
+at their original indirect targets in the respective modes. Extra
+prefixes on a decoded landing pad retain this restriction. A MOV with
+the same bytes in an immediate remains movable. The
+[hook tests](../../test_patch_x86.py) exercise an indirect call into
+a replaced function, including a branch back to code before the pad.
+
+The [EVEX cases](../test_x86_evex.py) check the exception conditions
+in [vol. 2A §2.7, including Table 2-50](https://cdrdv2-public.intel.com/782156/325383-sdm-vol-2abcd.pdf)
+for all four values of EVEX.pp. An earlier 66H, F2H, F3H or long-mode
+REX makes the encoding invalid. Memory operands with 67H, FS and GS
+provide positive controls on both CPU and [device](../../gpu/test_manual_flows.py).
+
+The [stack operand tests](../test_x86_memory.py) substitute
+`[ESP-8]` or `[RSP-8]` in 3,225 IA-32 and 3,517 Intel 64 forms. They
+check the exact byte range on 3,186 and 3,465 forms respectively and a
+conservative unknown range for the rest. They check explicit store
+widths in 463 and 613 cases. Packed loads can use several memory reads
+for a single operand. The [stack adjustment tests](../test_stack_space.py)
+exercise another 2,720 Intel 64 addressing variants, including near and
+far Group 5 transfers and VSIB. An incomplete successor after `9B`
+leaves a standalone WAIT. A prefix before WAIT cannot change the
+following FN instruction (vol. 2A §2.1.1 and FSAVE/FNSAVE).
+
+The same tests check address truncation and FS/GS segment bases
+(vol. 1 §§3.3.7 and 3.7.4.1). For BLSI, BLSMSK, BLSR, MULX and
+all three MOVSXD widths, 42 additional 67H memory operands use ESP
+or EBP with and without a segment override. Seven EIP-relative examples
+require new displacements. Five additional [word MOVSXD](https://cdrdv2-public.intel.com/774492/325383-sdm-vol-2abcd.pdf#page=860)
+examples cover registers, base addressing and a RIP-relative operand.
+Register-only controls check the reserved prefix rule in vol. 2A §2.1.1.
+
 ## RISC-V
 
 The [index](riscv.txt) follows the ratified 20260120 editions of the
@@ -105,9 +208,31 @@ ordinary rows, enable it explicitly on C rows, and link with relaxation
 disabled. C.JAL and compressed single-precision transfers are RV32-only.
 RV64 adds C.ADDIW, C.ADDW, C.SUBW and compressed doubleword transfers.
 
-The [supplemental inventory](riscv_extensions.txt) records GNU assembly,
-independently assembled bytes, expected state and relocation policy. Its
-[tests](../test_riscv_extensions.py) exercise 553 RV32 and 562 RV64 cases,
+The [compressed tests](../test_riscv_compressed.py) independently expand
+all 49,152 short encodings for each GC profile using the [C 2.0 field
+diagrams and Tables 3–4](https://docs.riscv.org/reference/isa/v20260120/unpriv/c-st-ext.html).
+GNU as and ld verify every non-HINT encoding and every displaced jump
+and branch. HINTs are included in the copy counts. C.EBREAK stays fixed.
+The [device tests](../../gpu/test_gpu_decode.py) check flow and rejection
+at the start of each short encoding.
+
+| Profile | Copy | Of which HINTs | Fixup | Fixed | Reserved or custom |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RV32GC | 37,014 | 362 | 8,192 | 1 | 3,945 |
+| RV64GC | 40,598 | 394 | 6,144 | 1 | 2,409 |
+
+The [scalar device tests](../../gpu/test_gpu_decode.py) combine the
+[assembled inventory](../riscv_assembly.py) with sampled 32-bit words.
+The [operand rules](../../gpu/riscv_states.py) match each word to a
+manual row and recover the signed immediates and register fields.
+GNU as and ld check the resulting assembly. Each known start must
+produce the expected state and successors or fail as reserved, including
+cases deferred to the CPU. The checks also require device results for
+the selected scalar families.
+
+The [supplemental inventory](riscv_extensions.txt) records XLEN, profile,
+bytes and GNU assembly. Its [tests](../test_riscv_extensions.py) expand
+565 RV32 and 578 RV64 examples with ordering, rounding and MOP variants,
 including 371 and 375 base [V 1.0](https://docs.riscv.org/reference/isa/v20260120/unpriv/v-st-ext.html)
 forms respectively. RV32 excludes four indexed transfers with 64-bit indices.
 Masked, segment and ordering fields can represent additional variants.
@@ -115,10 +240,32 @@ The totals count representative encodings and do not enumerate every
 operand combination. The tests reassemble V with GNU binutils and the
 whole supplement with binutils 2.47 or newer.
 
+The [manual listings](../riscv_listing.py) independently expand the
+mnemonics per profile, including the [V function table](riscv_vector.txt).
+The [operand rules](../riscv_manual.py) model scalar, compressed and
+supplemental operations. They distinguish privilege and restart constraints
+from ordinary ordering barriers. The scalar relocation tests reassemble
+branches and address calculations with adjusted displacements. AUIPC
+writing x0 is a HINT outside Zicfilp. Separate tests cover the LPAD
+interpretation and the exact [semihosting sequence around EBREAK](https://docs.riscv.org/reference/semihosting/v1.0/binary-interface.html).
+An entry marker can start in the second parcel of ADDI, FMADD.S, FLW,
+VMINU.VV or PREFETCH.R and end in C.ADDI4SPN. The [split marker
+cases](../test_riscv_manual.py) verify the original PC and distinguish
+an exact match from a one-bit change in the exit shift. They also derive
+the 16 JAL displacements that can create a service marker before a
+breakpoint. They check retargeting in both directions, a separate C.LW
+entry into the exit word and reads across function and address-space
+boundaries. The [placement tests](../../test_recr_riscv.py) cover
+neighboring valid destinations, split sections, ELF growth and a raw
+image where only the excluded address fits.
+
 The supplement covers [Zc](https://docs.riscv.org/reference/isa/v20260120/unpriv/zc.html),
-Zilsd/Zclsd, Zicond, Zabha/Zacas, Zawrs, cache operations, Q, Zfh, Zfa,
+Zilsd/Zclsd, Zicond, Zabha/Zacas, [Zalasr](https://docs.riscv.org/reference/isa/v20260120/unpriv/zalasr.html),
+Zawrs, cache operations, Q, Zfh, Zfa,
 scalar and vector BF16, Zihintntl, PAUSE, MOPs, Zicfilp, Zicfiss, Svinval
-and Smrnmi. Separate tests exercise Zfinx register mappings and widening
+and Smrnmi. Separate tests exercise
+[Zfinx and related register mappings](https://docs.riscv.org/reference/isa/v20260120/unpriv/zfinx.html),
+FP register widths across profiles and widening
 rounding modes. The supplemental decoder uses the
 [RISC-V International opcode files](https://github.com/riscv/riscv-opcodes/tree/a97ddb2afb310d34f681ef0e41845a4130b5decb/extensions)
 under [BSD-3-Clause](../../../LICENSE-riscv-opcodes). Regenerate from that
@@ -151,7 +298,7 @@ following groups before invoking GNU as for each CPU and FPU.
 The M7 profile includes 252 of 263 A7.7 entries. Generic coprocessor
 instructions (22, 39–40, 72–73, 80–81, 158) are outside the backend.
 CPY, shifted MOV and NEG (30, 78, 87) are aliases of MOV, shifts and RSB.
-The M3 test reconciles 306 examples with the original 5,695-case
+The M3 test reconciles 311 examples with the original 5,695-case
 [Thumb corpus](../cortex_m3_cases.py) and names the 20 supplements.
 M4 and M4F share one decoder. Float calling conventions do not change
 the instruction set. The single-precision assemblers reject the scalar
@@ -161,9 +308,23 @@ and the same bytes assembled for M7.
 ARMv7-A uses the integer, DSP and scalar VFPv4 subset. A32 and Thumb have
 separate assembled cases and include BLX immediate, BLX register and BX.
 A32 covers both H values in BLX and the conditional branch and call
-spellings. The scope excludes NEON, generic coprocessor transfers,
-Jazelle, ThumbEE, virtualization and exception-mode state changes,
+spellings. The [section headings](arm_sections.txt) check the assignment
+of each numbered entry to a profile and mnemonic. The [operand rules](../arm_manual.py)
+cover implicit inputs such as register shifts, partial writes, predicates,
+APSR flags and the special CP15 SCTLR selector. DDI 0406C.c B9.3.1–2
+supplies the mask and mode constraints for CPS. GNU as also assembles
+each adjusted PC-relative operand. The synchronization tests check
+exclusive and acquire/release register combinations against A7.7.52–54
+and 167–169, A8.8.75–78 and 212–215, and C2.4.42–47 and 175–180
+in the respective manuals above. The scope excludes NEON, generic
+coprocessor transfers, Jazelle, ThumbEE, virtualization,
 multiprocessor PLDW and M-profile security transitions.
+
+The [literal read tests](../test_arm_literals.py) use the operand widths
+of LDRB, LDRH, LDRSB, LDRSH, LDR, LDRD and VLDR to identify all halfwords
+a load reads. They cover odd byte addresses, wraparound, and a function
+whose first word supplies the second result of LDRD. PLD and PLI are
+address references without a result loaded from memory.
 
 ## AArch64
 
@@ -176,9 +337,27 @@ Aliases map to the underlying encoding. The scope is the Armv8.5-A
 profile and optional features enumerated in the test's per-feature
 totals. SVE, SME, later revisions and unlisted optional extensions are
 excluded. The additional condition test expands the 26 conditional
-rows to all 16 condition codes. LLVM assembles PSB CSYNC as HINT #17.
+rows to all 16 condition codes, adding 390 cases to the 1,536 index rows.
+LLVM assembles PSB CSYNC as HINT #17.
 The original assembled state and relative cases map to 643 distinct
 rows, choosing the most specific match for named hints.
+
+The [operand model](../aarch64_manual.py) combines assembly with
+[fields](aarch64_fields.txt) extracted from the Execute pseudocode. These
+identify destination reads, partial SIMD writes, conditions and status
+effects. LLVM assembles both placements. Separate tests cover
+[MSR](https://www.scs.stanford.edu/~zyedidia/arm64/msr_reg.html) writes
+to [FPCR](https://support.arm.com/documentation/ddi0601/2025-12/AArch64-Registers/FPCR--Floating-point-Control-Register?lang=en)
+and [FPSR](https://support.arm.com/documentation/ddi0601/2024-03/AArch64-Registers/FPSR--Floating-point-Status-Register?lang=en)
+and the words read by [SIMD and FP literal loads](https://www.scs.stanford.edu/~zyedidia/arm64/ldr_lit_fpsimd.html).
+To check the source page counts
+and reproduce the field list, extract the
+[Arm XML archive](https://developer.arm.com/-/cdn-downloads/permalink/Exploration-Tools-A64-ISA/ISA_A64/ISA_A64_xml_A_profile-2026-03.tar.gz)
+and pass the directory containing `encodingindex.xml`.
+
+```sh
+python test/isa/manual/aarch64_fields.py /path/to/XML > test/isa/manual/aarch64_fields.txt
+```
 
 ## PowerPC
 
@@ -200,9 +379,11 @@ all rows in Power10 mode with `-many`. MFTB uses `.machine ppc` to preserve
 the original encoding. For little-endian LMW, STMW, LSWI, LSWX, STSWI and
 STSWX, GNU as rejects the mnemonic. The test uses the big-endian-verified
 word with `.long`. Prefixed instructions reverse each word independently.
-The [state groups](power31.states) pin register effects and relocation
-as regression snapshots. The test relocates 1,353 of 1,406 PPC64 rows
-and 1,235 of 1,273 PPC32 rows, decodes each at the destination and moves
+The [operand fields](power_fields.txt) name the fields from each cited page.
+The [manual rules](../powerpc_manual.py) interpret the assembly operands,
+record and link bits, register aliases and implicit state. The test
+relocates 1,353 of 1,406 PPC64 rows and 1,251 of 1,289 PPC32 rows,
+decodes each at the destination and moves
 it back. Every fixed row must reject a move. These totals describe the
 indexed operands. Other operands can change relocation eligibility. GNU as
 independently encodes ADDPCIS and the 25 PC-relative prefixed forms
@@ -222,5 +403,6 @@ and `lk` expands linking transfers. BO cases exercise CR and CTR tests,
 their combinations and unconditional branches. Load-reserve tests include
 both hints. The test maps the original assembler table and names its
 supplements. Zig assembles System V and ELFv2. GNU as independently
-assembles big-endian ELFv1. Both PPC64 byte orders share one big-endian
-golden, with each word reversed for little-endian execution.
+assembles big-endian ELFv1. Both PPC64 byte orders share the same
+[instruction words](powerpc.words). Little-endian execution reverses the
+bytes in each word.

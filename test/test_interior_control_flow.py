@@ -20,6 +20,76 @@ from test.test_recr_riscv import _qemu_command
 from uplifter import Uplifter
 
 
+@pytest.mark.parametrize("name", ["aarch64", "ppc64", "ppc64le"])
+def test_local_code_read_and_address(tmp_path: Path, name: str) -> None:
+    """Only the load observes a word of its function. Both instructions name it."""
+    if name == "aarch64":
+        # LDR W1,.+16; ADR X1,.+12; NOP; NOP; RET (DDI 0602).
+        words = (0x18000081, 0x10000061, 0xd503201f, 0xd503201f, 0xd65f03c0)
+    else:
+        # PLBZ r3,16(0),1; PADDI r3,0,8,1; BLR (Power ISA v3.1C).
+        words = (0x06100000, 0x88600010, 0x06100000, 0x38600008, 0x4e800020)
+    order = "big" if name == "ppc64" else "little"
+    path = tmp_path / "code"
+    path.write_bytes(b"".join(word.to_bytes(4, order) for word in words))
+    image = RawBinary(path, [Region(0x1000, 0, 20, 5)])
+    up = Uplifter(name, image)
+    fn = Function("reader", 0, 0x1000, 20)
+    up.uplift_function(fn, require_terminator=True)
+    up.build_xrefs()
+    assert up.accessed_code == {0x1010}
+    assert fn.incoming_references == [Reference(Address.absolute(0x1000), Address.absolute(0x1010))]
+    assert _protected_interiors(up, {}) == {0x1000}
+
+
+@pytest.mark.parametrize("listed", [True, False])
+@pytest.mark.parametrize("opcode", ["6640e9", "66400f80", "66400f8f", "664867e9", "6648e9"])
+def test_long_mode_66h_caller(tmp_path: Path, capsys, listed: bool, opcode: str) -> None:
+    """A caller at the ELF entry must have an unambiguous instruction boundary."""
+    binary, export, output, receipt = (tmp_path / p for p in ("in", "in.yaml", "out", "receipt"))
+    # Intel's rel32 reaches live+1. Without an effective REX.W the AMD
+    # rel16 would reach 0x11f. Even when the decoder already rejects
+    # the bytes, treating that as a generic miss can free live code.
+    op = bytes.fromhex(opcode)
+    length = len(op) + 4
+    source = f"""
+        .global _start
+        _start: .byte {",".join(map(str, op))}
+                .long live+1-.-4
+        .org 0x120
+        live:   nop
+                mov $42,%edi
+                mov $60,%eax
+                syscall
+                ret
+        .org 0x150
+        spare: ret
+        .byte 0x66,0xe9,0x01,0,0,0
+    """
+    subprocess.run(["gcc", "-nostdlib", "-static", "-no-pie", "-Wl,-Ttext=0x410000,--build-id=none,-s",
+                    "-x", "assembler", "-", "-o", binary], input=source, text=True, check=True)
+    functions = dict(live=dict(start_address=0x410120, length=14, file_offset=-1),
+                     spare=dict(start_address=0x410150, length=1, file_offset=-1))
+    if listed:
+        functions["caller"] = dict(start_address=0x410000, length=length, file_offset=-1)
+    export.write_text(yaml.safe_dump(dict(isa="x86_64", functions=functions)))
+    output.write_bytes(b"previous")
+    receipt.write_bytes(b"previous receipt")
+    assert Binary(binary).read(0x410000, length) == op + (0x121 - length).to_bytes(4, "little")
+    result = main([str(binary), str(export), "-o", str(output), "-r", str(receipt)])
+    message = capsys.readouterr().err
+    if opcode != "6648e9":
+        assert result == 1
+        assert all(word in message for word in ("0x410000", "66H", "Intel", "AMD")), message
+        assert (output.read_bytes(), receipt.read_bytes()) == (b"previous", b"previous receipt")
+    else:
+        assert result == 0, message
+        assert "from 0x410000 to 0x410121" in message
+        assert yaml.safe_load(receipt.read_text())["freed"] == [dict(address=0x410150, length=1, permissions="rx")]
+        for path in (binary, output):
+            assert subprocess.run([path], timeout=5).returncode == 42
+
+
 @pytest.mark.parametrize("isa,transfer", [
     (isa, transfer) for isa in ("x86_64", "riscv32", "riscv64")
     for transfer in ("entry", "call", "jump", "non-tail", "lifted")

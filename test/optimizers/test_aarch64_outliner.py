@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from binary.raw import RawBinary, Region
+from codezip import _protected_interiors
 from ir import Address, FreeSpace, Function, InstructionType
 from isa import create_isa
 from optimizers import outliner
@@ -23,6 +24,27 @@ BODY = """
     eor x0,x0,#3
     add x0,x0,#1
 """
+
+
+@pytest.mark.parametrize("op,offset,read", [
+    ("ldr w1", 64, True), ("ldr x1", 60, True),
+    ("ldr q1", 52, True), ("ldr q1", 48, False),
+    ("adr x1", 64, False), ("prfm pldl1keep", 64, False),
+])
+def test_a64_code_read_as_data(tmp_path, op: str, offset: int, read: bool) -> None:
+    # A branch at the same address preserves an entry point but changes
+    # the word observed by a literal load from an unlisted caller.
+    site = section(build(tmp_path, BODY + "\nret", "site.o", "-c"))
+    caller = section(build(tmp_path, f"{op}, #{offset}", "reader.o", "-c"))
+    path = tmp_path / "mapped"
+    path.write_bytes(caller.ljust(64, b"\0") + site)
+    image = RawBinary(path, [Region(BASE, 0, path.stat().st_size, 5)])
+    up = Uplifter("aarch64", image)
+    up.uplift_function(Function("site", 64, BASE + 64, len(site)))
+    up.build_xrefs()
+    expected = {BASE + 64} if read else set()
+    assert up.accessed_code == expected
+    assert _protected_interiors(up, {}) == expected
 
 
 @pytest.mark.parametrize("reachable", [True, False])
@@ -59,6 +81,14 @@ def test_a64_outline_emits_calls_that_reach_a_shared_ret(tmp_path, reachable):
     ("ret", False),
     ("ldp x29,x30,[sp],#16\nret", True),
     ("mov x30,x15\nret", True),
+    ("csel x1,x0,x30,al\nldp x29,x30,[sp],#16\nret", True),
+    ("csel x1,x0,x30,nv\nldp x29,x30,[sp],#16\nret", True),
+    ("csel x1,x0,x30,ne\nldp x29,x30,[sp],#16\nret", False),
+    ("csel x1,x30,x30,al\nldp x29,x30,[sp],#16\nret", False),
+    ("ccmp x0,x30,#0,al\nldp x29,x30,[sp],#16\nret", False),
+    ("pacia x1,x0\nldp x29,x30,[sp],#16\nret", False),
+    ("msr nzcv,x1\nldp x29,x30,[sp],#16\nret", False),
+    ("sev\nldp x29,x30,[sp],#16\nret", False),
     ("bl .+0x10000\nldp x29,x30,[sp],#16\nret", True),
     ("bl .+4\nmov x0,x30\nldp x29,x30,[sp],#16\nret", False),
     ("bl .+8\nnop\nldp x29,x30,[sp],#16\nret", False),
@@ -106,7 +136,9 @@ def test_a64_outline_call_limits_match_assembler(tmp_path):
     call = isa.relocate_instruction(placeholder, source)
     assert call.type is InstructionType.OUTLINE_RESULT_CALL
     assert call.length == isa.call_instruction_length() == isa.ret_instruction_length() == 4
-    lower, upper = isa.outline_call_target_bounds(source, source)
+    # BL sign-extends imm26:'00' from the address of the instruction.
+    lower, upper = source - (1 << 27), source + (1 << 27) - 4
+    assert isa.outline_call_target_bounds(source, source) == (lower, upper)
     for target in (lower, upper):
         patched = isa.set_instruction_target(call, Address.absolute(target))
         expected = section(build(tmp_path, f"bl .{target - source:+d}", "limit"))

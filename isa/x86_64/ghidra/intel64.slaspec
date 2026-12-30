@@ -1,3 +1,37 @@
 @include "x86-64.slaspec"
 @include "hints.sinc"
 @include "sae.sinc"
+
+# SDM vol. 2A Table 2-7. LEA uses addr32 directly, bypassing the
+# Addr32_64 table that already accounts for EIP-relative memory operands.
+addr32: [pcRelSimm32_32] is $(LONGMODE_ON) & mod=0 & r_m=5; pcRelSimm32_32 {
+    export *[const]:4 pcRelSimm32_32;
+}
+
+# SDM vol. 2A §§2.1.1, 2.2.1 and Tables 2-28/29. Ghidra's bit64
+# overlaps addrsize, so 67H clears it while long mode stays active.
+# Extend only memory forms. A 67H prefix on register operands is reserved.
+check_vexVVVV_r32_dest: is $(LONGMODE_ON) & addrsize=1 & mod!=3 & vexVVVV_r64 & vexVVVV_r32 {
+    vexVVVV_r64 = zext(vexVVVV_r32);
+}
+
+with : $(LONGMODE_ON) & addrsize=1 & lockprefx=0 & vexMode=0 {
+:MOVSXD Reg32,m32 is opsize=1 & byte=0x63; m32 & Reg32 ... & check_Reg32_dest ... {
+    Reg32 = m32;
+    build check_Reg32_dest;
+}
+:MOVSXD Reg64,m32 is opsize=2 & byte=0x63; m32 & Reg64 ... {
+    Reg64 = sext(m32);
+}
+}
+
+# SDM vol. 2B MOVSXD (66 63 /r). Copy only the low word, leaving
+# the upper destination bits intact. REX.W selects the r64 form above.
+with : $(LONGMODE_ON) & opsize=0 & lockprefx=0 & vexMode=0 {
+:MOVSXD Reg16,m16 is byte=0x63; m16 & Reg16 ... {
+    Reg16 = m16;
+}
+:MOVSXD Reg16,Rmr16 is addrsize=2 & byte=0x63; mod=3 & Rmr16 & Reg16 {
+    Reg16 = Rmr16;
+}
+}

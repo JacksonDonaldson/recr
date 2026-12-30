@@ -38,6 +38,7 @@ from ir import Address, FreeSpace, Function
 from isa import ISA_REGISTRY, MIPS32ISA
 from isa.powerpc import PPC32ISA, PPC64ISA
 from isa.powerpc.encoding import toc_prologue
+from isa.x86_64 import X86_64ISA
 from optimizers import function_remover, outliner
 from parsers.alignment import join_alignment_gaps
 from parsers.base import ParseResult
@@ -97,6 +98,8 @@ def _protected_interiors(
         for ref in function.incoming_references:
             if ref.to.value in (start, local):
                 continue
+            if ref.to.value in uplifter.accessed_code:
+                protected.add(start)
             confirmed = ref in uplifter.interior_control_flow
             if not (confirmed or include_interior or isa.track_interior_references):
                 continue
@@ -290,6 +293,7 @@ def run_pipeline(
     outline_rewrites: list[outliner.FunctionRewrite] | None = None,
     in_memory_receipt: Receipt | None = None,
     report_space: bool = False,
+    preserve_x87_pointer: bool = False,
 ) -> int:
     """Compact an image and write outputs, or fill a caller's in-memory receipt."""
     diagnostics = diagnostics or Diagnostics("codezip", overrides=CODEZIP_DEFAULTS.copy())
@@ -424,10 +428,13 @@ def run_pipeline(
         states = A_PROFILE if parsed.arm_mixed else (isa_name,)
         lifters = {state: Uplifter(state, binary, noreturn_entries=parsed.noreturn_entries) for state in states}
         uplifter = lifters[isa_name]
+        if isinstance(uplifter.isa, X86_64ISA):
+            uplifter.isa.preserve_x87_pointer = preserve_x87_pointer
         # Both scans must see every destination, including opposite-state interiors.
         for decoder in lifters.values():
             decoder.function_map = uplifter.function_map
             decoder.interior_control_flow = uplifter.interior_control_flow
+            decoder.accessed_code = uplifter.accessed_code
     except (OSError, ValueError) as exc:
         diagnostics.error("cannot initialize ISA %r for %s (export %s). %s", isa_name, args.binary, args.re_file, exc)
         return 1

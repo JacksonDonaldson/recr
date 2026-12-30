@@ -1,5 +1,7 @@
 """Exercise Cortex-M3 ELF and raw firmware through the command-line entry points."""
 
+from __future__ import annotations
+
 from pathlib import Path
 import shutil
 import subprocess
@@ -12,6 +14,7 @@ import yaml
 from binary.binary import Binary
 from binary.permissions import PermissionRange
 import codezip
+from ir import Address
 from isa import create_isa
 from parsers import ghidra_xml
 from recr import Hook, _trampoline_at, _trampoline_window, main
@@ -510,12 +513,17 @@ def test_thumb_conditional_branch_trampoline_bounds_match_the_encoder(tmp_path):
     image = Image(assemble(tmp_path, "nop\nbne.n .+16"), _BASE)
     instructions = tuple(isa.disassemble(image, _BASE + offset) for offset in (0, 2))
     hook = Hook("transform", _BASE, instructions, b"")
-    destination = instructions[-1].flows_to[0]
+    # DDI 0403E.e B T1 adds a signed imm8:0 to the branch PC + 4.
+    destination = Address.absolute(_BASE + 2 + 16)
+    assert instructions[-1].flows_to == [destination, Address.absolute(_BASE + 4)]
     lower, upper = _trampoline_window(hook, isa, CORTEX_M3).bounds
     assert (lower, upper) == (destination.value - 260, destination.value + 250)
-    for address in (lower, upper):
+    for address, displacement in ((lower, 258), (upper, -252)):
         result = _trampoline_at(hook, address, isa, CORTEX_M3)
-        assert isa.decode_flows(Image(result.data, address), address + 2).flows_to[0] == destination
+        assert result.data[:4] == assemble(tmp_path, f"nop\nbne.n .{displacement:+d}")
+        assert isa.decode_flows(Image(result.data, address), address + 2).flows_to == (
+            destination, Address.absolute(address + 4),
+        )
     for address in (lower - 2, upper + 2):
         with pytest.raises(ValueError, match="Thumb branch displacement"):
             _trampoline_at(hook, address, isa, CORTEX_M3)

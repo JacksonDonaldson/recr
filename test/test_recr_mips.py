@@ -333,6 +333,7 @@ def test_raw_jump_region(firmware, tmp_path, capsys):
 @pytest.mark.parametrize("fault,diagnostic", [
     ("slot", "may start in a MIPS delay slot"), ("call", "cannot move MIPS"), ("slot-target", "entry window"),
     ("privileged", "cannot move MIPS"), ("reservation", "cannot move MIPS"), ("truncated", "extends past the function end"),
+    ("forced-indirect", "cannot move MIPS"), ("slot-sync", "cannot move MIPS"), ("slot-trap", "cannot move MIPS"),
 ])
 def test_unsafe_hook(firmware, tmp_path, capsys, fault, diagnostic):
     name, _, _, manifest, records, _ = firmware
@@ -361,6 +362,15 @@ def test_unsafe_hook(firmware, tmp_path, capsys, fault, diagnostic):
         write(off, 0x41626000)  # DI $2
     elif fault == "reservation":
         write(off, 0xc0820000)
+    elif fault == "forced-indirect":
+        # Bypass the unresolved-local-flow check only. The trampoline
+        # must still reject JR even when its bytes can move independently.
+        source.write_text("int @@transform(int value) { return value + 1; }")
+        write(off, 0x03200008)  # jr $25
+        write(off + 4, 0)
+    elif fault in ("slot-sync", "slot-trap"):
+        write(off, 0x10000001)  # b .+8
+        write(off + 4, 0x0000000f if fault == "slot-sync" else 0x00850036)  # sync / tne $4,$5
     elif fault == "slot-target":
         write(4, 0x0c000000 | ((entry + 4) >> 2))
     else:
@@ -458,20 +468,38 @@ def test_fp_branch_trampoline(name, taken, tmp_path):
     assert run(name, output) == expected + 7
 
 
-def test_original_with_slot(firmware, tmp_path):
+@pytest.mark.parametrize("data,expected", [
+    # B .+8 with useful work in the slot, then JR with a shift.
+    ((0x10000001, 0x24820005, 0x03e00008, 0x00021040), 18),
+    # BGEZ $zero,.+8 with a provably false TNE $4,$4, then JR and ADDIU.
+    ((0x04010001, 0x00840036, 0x03e00008, 0x24820005), 10),
+])
+def test_original_with_slot(firmware, tmp_path, data, expected):
     name, elf, xml, _, records, _ = firmware
     image = Binary(elf)
     isa = create_isa(name)
     start = records["transform"]["start_address"]
-    # An entry branch with useful work in its slot must relocate as a unit.
-    data = (0x10000001, 0x24820005, 0x03e00008, 0x00021040)
     image.write(start, b"".join(w.to_bytes(4, isa.byteorder) for w in data))
     elf.write_bytes(image.image_bytes())
-    assert run(name, elf) == 18
+    assert run(name, elf) == expected
     source, output = tmp_path / "hook.re.c", tmp_path / "out"
     source.write_text("int @transform(int x) { return transform(x) + 7; }")
     assert main([str(elf), str(xml), str(source), "--cc", shlex.join(compiler(name)), "-o", str(output)]) == 0
-    assert run(name, output) == 25
+    assert run(name, output) == expected + 7
+
+
+@pytest.mark.parametrize("name", TARGETS)
+def test_fccr_trampoline(name: str, tmp_path: Path) -> None:
+    # FCCR projects the eight condition bits of FCSR. The caller supplies
+    # 3, the two control transfers must return 3, and indirect then adds 2.
+    program = _PROGRAM.replace("addiu $2,$4,5\n    sll $2,$2,1", "ctc1 $4,$25\n    cfc1 $2,$25")
+    program = program.replace("addiu $2,$2,1", "nop")
+    _, elf, xml, _, _, _ = _firmware(tmp_path, name, program=program)
+    assert run(name, elf) == 5
+    source, output = tmp_path / "hook.re.c", tmp_path / "out"
+    source.write_text("int @transform(int x) { return transform(x) + 7; }")
+    assert main([str(elf), str(xml), str(source), "--cc", shlex.join(compiler(name)), "-o", str(output)]) == 0
+    assert run(name, output) == 12
 
 
 @pytest.mark.parametrize("offset", [0, 4])
@@ -717,7 +745,7 @@ def test_missing_gp_record(firmware, monkeypatch):
 
 @pytest.mark.parametrize("name", TARGETS)
 def test_extended_user_code(name: str, tmp_path: Path) -> None:
-    # Keep the fixed operations after the two relocated entry instructions.
+    # The possible TEQI trap must follow the two relocated entry instructions.
     body = """
     pref 0,0($sp)
     teqi $2,0

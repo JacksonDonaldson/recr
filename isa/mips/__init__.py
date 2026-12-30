@@ -73,8 +73,12 @@ class MIPS32ISA(WordScanISA, LinkRegisterISA):
             return DecodedFlow(address, 4, Kind.ARITHMETIC if word else Kind.NOP, (following,))
 
         slot = int.from_bytes(data[4:], self.byteorder)
-        if enc.delayed(slot) or classify(slot, self.bits == 64).fixed:
+        # WAIT and PAUSE explicitly forbid a delay slot. The IR also has
+        # only one transfer per bundle. A legal barrier (e.g. EHB) makes
+        # the bundle fixed without making the instruction undecodable.
+        if self._may_transfer(slot) or slot == 0x140 or slot & 0xfe00003f == 0x42000020:
             raise ValueError(f"unsupported MIPS delay slot at {address + 4:#x}")
+        classify(slot, self.bits == 64)
         if op == 0:
             if word >> 11 & 31:
                 return DecodedFlow(address, 8, Kind.CALL_INDIRECT, (Address.unknown_nonlocal(), following))
@@ -84,19 +88,20 @@ class MIPS32ISA(WordScanISA, LinkRegisterISA):
         target = Address.absolute(enc.destination(word, address, self.bits))
         if op == 3 or op == 1 and word >> 16 & 16:
             return DecodedFlow(address, 8, Kind.CALL, (target, following))
-        unconditional = op == 2 or op in (4, 20) and (word >> 21 & 31) == (word >> 16 & 31)
-        return DecodedFlow(address, 8, Kind.BRANCH, (target,) if unconditional else (target, following))
+        return DecodedFlow(address, 8, Kind.BRANCH, (target,) if enc.always_taken(word) else (target, following))
 
     def _decode(self, data: bytes, address: int) -> Instruction:
         flow = self._decode_flow(data, address)
         effects = self.state.effects(int.from_bytes(data[:4], self.byteorder))
         reads, writes = list(effects.reads), list(effects.writes)
+        fixed = effects.fixed
         if flow.length == 8:
             extra = self.state.effects(int.from_bytes(data[4:], self.byteorder))
+            fixed |= extra.fixed
             reads.extend(r for r in extra.reads if r not in reads)
             writes.extend(r for r in extra.writes if r not in writes)
         return Instruction(data, flow.type, flow.length, address, depends_on=reads, modifies=writes,
-                           flows_to=list(flow.flows_to), context_dependent=effects.fixed)
+                           flows_to=list(flow.flows_to), context_dependent=fixed)
 
     def _read(self, binary: Binary, address: int, word: int | None = None) -> bytes:
         if word is None:
@@ -119,12 +124,13 @@ class MIPS32ISA(WordScanISA, LinkRegisterISA):
 
     def call_may_be_skipped(self, instruction: Instruction) -> bool:
         word = self._word(instruction)
-        return word >> 26 == 1 and word >> 16 != 0x411
+        return word >> 26 == 1 and not enc.always_taken(word)
 
     def fallthrough_target(self, instruction: Instruction) -> int | None:
         if instruction.type is Kind.BRANCH and len(instruction.flows_to) == 1:
             return None
-        return super().fallthrough_target(instruction)
+        following = (instruction.address + instruction.length) & self.mask
+        return following if Address.absolute(following) in instruction.flows_to else None
 
     def _flows(self, binary: Binary, words: Iterable[tuple[int, int]]) -> Iterator[DecodedFlow]:
         for address, word in words:
@@ -157,8 +163,7 @@ class MIPS32ISA(WordScanISA, LinkRegisterISA):
                 if target in targets:
                     yield address, target
                 op = word >> 26
-                unconditional = op in (4, 20) and (word >> 21 & 31) == (word >> 16 & 31)
-                if not unconditional and op not in (2, 3, 29) and not (op == 1 and word >> 16 & 16):
+                if not enc.always_taken(word) and op != 29 and not (op == 1 and word >> 16 & 16):
                     following = (address + 8) & self.mask
                     if following in targets and following != target:
                         yield address, following
@@ -376,6 +381,10 @@ class MIPS32ISA(WordScanISA, LinkRegisterISA):
                 if word == 15:  # SYNC
                     continue
                 if item.length != 8 or item.type not in (Kind.CALL, Kind.CALL_INDIRECT):
+                    return False
+                # A fixed call alone can be skipped. In particular a
+                # reservation or hazard in its slot still bars outlining.
+                if classify(int.from_bytes(item.original_data[4:], self.byteorder), self.bits == 64).fixed:
                     return False
                 if item.type is Kind.CALL and item.flows_to[0].value in by_address:
                     if item.flows_to[0].value != function.start_address:

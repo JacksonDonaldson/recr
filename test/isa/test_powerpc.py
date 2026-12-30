@@ -10,6 +10,7 @@ from ir import Address, BasicBlock, Function, InstructionType as Kind
 from isa import create_isa
 from isa.isa import DecodedFlow
 from isa.powerpc.state import classify
+from test.isa.manual_state import check_views
 from test.powerpc_toolchain import TARGETS, assemble
 
 
@@ -33,17 +34,19 @@ def isa(request):
     return create_isa(request.param)
 
 
-# Handwritten operand templates and expected canonical reads and writes.
-# Mnemonics in a group share both the operand roles and the state effects.
+# Power ISA v3.1C Book I §§2.5, 3.3, 4.6 and 7.6, Book II §4.6.
+# The operands below exercise different registers from Appendix H's
+# examples in manual/power31.txt. Those entries give the instruction
+# pages for each mnemonic. Book I Appendix C covers the aliases.
 _GROUPS = [
     ("li lis", "3,17", "", "r3"),
     ("addi addis mulli", "3,4,-17", "r4", "r3"),
     ("subfic addic", "3,4,15", "r4", "r3 xer"),
-    ("addic.", "3,4,-2", "r4 xer", "r3 xer cr"),
-    ("cmpwi cmplwi", "4,23", "r4 xer", "cr"),
-    ("cmpw cmplw", "4,5", "r4 r5 xer", "cr"),
+    ("addic.", "3,4,-2", "r4 xer cr", "r3 xer cr"),
+    ("cmpwi cmplwi", "4,23", "r4 xer cr", "cr"),
+    ("cmpw cmplw", "4,5", "r4 r5 xer cr", "cr"),
     ("ori oris xori xoris", "3,4,17", "r4", "r3"),
-    ("andi. andis.", "3,4,9", "r4 xer", "r3 cr"),
+    ("andi. andis.", "3,4,9", "r4 xer cr", "r3 cr"),
     ("add subf mullw mulhw mulhwu divw divwu and andc or orc xor nand nor eqv slw srw",
      "3,4,5", "r4 r5", "r3"),
     ("addc subfc sraw", "3,4,5", "r4 r5", "r3 xer"),
@@ -81,10 +84,11 @@ _GROUPS = [
     ("fmadd fmsub fnmadd fnmsub fmadds fmsubs fnmadds fnmsubs fsel",
      "3,4,5,6", "f4 f5 f6 fpscr", "f3 fpscr"),
     ("fneg fmr fabs fnabs frsp fctiw fctiwz fsqrt fsqrts fres frsqrte", "3,4", "f4 fpscr", "f3 fpscr"),
-    ("fcmpu fcmpo", "1,4,5", "f4 f5 fpscr", "cr fpscr"),
+    ("fcmpu fcmpo", "1,4,5", "f4 f5 fpscr cr", "cr fpscr"),
+    ("fcfid fctid fctidz", "3,4", "f4 fpscr", "f3 fpscr"),
     ("lwarx", "3,4,5", "r4 r5 memory", "r3 reservation"),
     ("lwarx", "6,1,4,1", "r1 r4 memory", "r6 reservation"),
-    ("stwcx.", "3,4,5", "r3 r4 r5 xer reservation", "cr memory reservation"),
+    ("stwcx.", "3,4,5", "r3 r4 r5 xer cr reservation", "cr memory reservation"),
     ("sync isync eieio", "", "memory", "memory"),
 ]
 _WIDE = [
@@ -98,7 +102,7 @@ _WIDE = [
     ("stdux", "3,4,5", "r3 r4 r5", "memory r4"),
     ("ldarx", "3,4,5", "r4 r5 memory", "r3 reservation"),
     ("ldarx", "3,1,4,1", "r1 r4 memory", "r3 reservation"),
-    ("stdcx.", "3,4,5", "r3 r4 r5 xer reservation", "cr memory reservation"),
+    ("stdcx.", "3,4,5", "r3 r4 r5 xer cr reservation", "cr memory reservation"),
     ("mulld mulhd mulhdu divd divdu sld srd", "3,4,5", "r4 r5", "r3"),
     ("srad", "3,4,5", "r4 r5", "r3 xer"),
     ("sradi", "3,4,5", "r4", "r3 xer"),
@@ -106,9 +110,8 @@ _WIDE = [
     ("rldicl rldicr rldic", "3,4,39,40", "r4", "r3"),
     ("rldimi", "3,4,39,40", "r3 r4", "r3"),
     ("rldcl rldcr", "3,4,5,40", "r4 r5", "r3"),
-    ("cmpdi cmpldi", "4,23", "r4 xer", "cr"),
-    ("cmpd cmpld", "4,5", "r4 r5 xer", "cr"),
-    ("fcfid fctid fctidz", "3,4", "f4 fpscr", "f3 fpscr"),
+    ("cmpdi cmpldi", "4,23", "r4 xer cr", "cr"),
+    ("cmpd cmpld", "4,5", "r4 r5 xer cr", "cr"),
     ("xxland xxlandc xxlor xxlxor xxlnor", "35,4,37", "vs4 vs37", "vs35"),
     ("lxvw4x lxvd2x", "35,4,5", "r4 r5 memory", "vs35"),
     ("stxvw4x stxvd2x", "35,4,5", "r4 r5 vs35", "memory"),
@@ -124,9 +127,9 @@ def cases(wide):
         yield f"mf{reg} 3", reg, "r3"
         yield f"mt{reg} 3", "r3", reg
     for mnemonic in ("add", "addc", "adde", "subf", "subfc", "subfe", "mullw", "divw", "divwu"):
-        yield f"{mnemonic}o. 3,4,5", "r4 r5 xer", "r3 xer cr"
+        yield f"{mnemonic}o. 3,4,5", "r4 r5 xer cr", "r3 xer cr"
     for mnemonic in ("and", "or", "xor", "nor", "add", "subf", "slw", "srw"):
-        yield f"{mnemonic}. 3,4,5", "r4 r5 xer", "r3 cr"
+        yield f"{mnemonic}. 3,4,5", "r4 r5 xer cr", "r3 cr"
     for i in range(32):
         yield f"addi {i},{i},-32768", f"r{i}" if i else "", f"r{i}"
         yield f"ori {i},{i},65535", f"r{i}", f"r{i}"
@@ -136,9 +139,10 @@ def cases(wide):
 
 
 def test_assembled_state_inventory_and_relocation(isa, tmp_path):
-    wide = isa.bits == 64
+    wide = isa.name != "ppc32"
+    assert isa.bits == (64 if wide else 32)
     inventory = list(cases(wide))
-    assert len(inventory) == (354 if wide else 304)
+    assert len(inventory) == (354 if wide else 307)
     data = assemble(tmp_path, isa.name, "\n".join(row[0] for row in inventory))
     assert len(data) == 4 * len(inventory)
     assert len(set(row[0] for row in inventory)) == len(inventory)
@@ -147,30 +151,46 @@ def test_assembled_state_inventory_and_relocation(isa, tmp_path):
         return {"vs" + name[1:] if wide and name.startswith("f") and name[1:].isdigit() else name
                 for name in names.split()}
 
-    for i, (assembly, reads, writes) in enumerate(inventory):
-        address = BASE + 4 * i
-        item = isa.disassemble(Image(data), address)
+    def check_item(item, image, address):
+        assert item.address == address and item.original_data == raw and item.length == 4, assembly
         assert {s.name for s in item.depends_on} == expected(reads), assembly
         assert {s.name for s in item.modifies} == expected(writes), assembly
-        assert item.type == (Kind.NOP if assembly == "nop" else Kind.ARITHMETIC)
+        check_views(item.depends_on, isa.name, "", assembly)
+        check_views(item.modifies, isa.name, "", assembly)
+        assert item.type is kind and item.context_dependent == fixed, assembly
         assert item.flows_to == [Address.absolute(address + 4)]
-        assert isa.decode_flows(Image(data), address) == DecodedFlow(address, 4, item.type, tuple(item.flows_to))
-        for n in range(4):
-            with pytest.raises(ValueError):
-                isa.disassemble(Image(item.original_data[:n]), BASE)
+        assert isa.decode_flows(image, address) == DecodedFlow(address, 4, kind, (Address.absolute(address + 4),))
+
+    destination = BASE + 0x4000
+    image = Image(data)
+    for i, (assembly, reads, writes) in enumerate(inventory):
+        address = BASE + 4 * i
+        raw = data[4 * i:4 * i + 4]
+        kind = Kind.NOP if assembly == "nop" else Kind.ARITHMETIC
+        # Keep ordering and reservation instructions at their original PCs.
         fixed = assembly.split()[0] in {"sync", "isync", "eieio", "lwarx", "stwcx.", "ldarx", "stdcx."}
-        assert item.context_dependent == fixed, assembly
-        assert isa.can_encode(item, BASE + 0x4000) != fixed
+        item = isa.disassemble(image, address)
+        check_item(item, image, address)
+        for n in range(4):
+            for decode in (isa.disassemble, isa.decode_flows):
+                with pytest.raises(ValueError):
+                    decode(Image(raw[:n]), BASE)
+        assert isa.can_encode(item, address) and isa.required_length(item, address) == 4
+        assert isa.relocate_instruction(item, address) == item
+        assert isa.can_encode(item, destination) != fixed
         if fixed:
             assert not isa.is_outlinable(item)
-            with pytest.raises(ValueError):
-                isa.relocate_instruction(item, BASE + 0x4000)
+            for encode in (isa.required_length, isa.relocate_instruction):
+                with pytest.raises(ValueError):
+                    encode(item, destination)
         else:
-            moved = isa.relocate_instruction(item, BASE + 0x4000)
-            assert moved.original_data == item.original_data
-            assert moved.length == isa.required_length(item, moved.address) == 4
-            assert moved.modifies == item.modifies and moved.depends_on == item.depends_on
-            assert moved.flows_to == [Address.absolute(moved.address + 4)]
+            assert isa.required_length(item, destination) == 4
+            moved = isa.relocate_instruction(item, destination)
+            assert moved.address == destination and moved.original_data == raw, assembly
+            assert moved.flows_to == [Address.absolute(destination + 4)], assembly
+            placed = Image(raw, destination)
+            check_item(moved, placed, destination)
+            assert moved == isa.disassemble(placed, destination), assembly
 
 
 @pytest.mark.parametrize(("branch", "limit"), [("b ", 1 << 25), ("bc 12,2,", 1 << 15)])
@@ -179,19 +199,23 @@ def test_relative_limits(isa, tmp_path, branch, limit):
     raw = assemble(tmp_path, isa.name, f"{branch}.+16\n{branch}.-{limit}\n{branch}.+{limit - 4}")
     item = isa.disassemble(Image(raw), BASE)
     target = BASE + 16
+    assert isa.can_encode(item, BASE) and isa.required_length(item, BASE) == 4
+    assert isa.relocate_instruction(item, BASE) == item
     assert item.type is Kind.BRANCH and item.flows_to[0] == Address.absolute(target)
     for index, displacement in enumerate((-limit, limit - 4), 1):
         location = target - displacement
-        assert isa.can_encode(item, location)
+        assert isa.can_encode(item, location) and isa.required_length(item, location) == 4
         moved = isa.relocate_instruction(item, location)
+        assert moved.address == location
         assert moved.original_data == raw[4 * index:4 * index + 4]
-        assert moved.flows_to[0] == item.flows_to[0]
+        assert moved.flows_to[0] == Address.absolute(target)
         assert isa.fallthrough_target(moved) == (None if branch == "b " else location + 4)
         assert isa.set_instruction_target(item, Address.absolute(BASE + displacement)).original_data == moved.original_data
     for bad in (-limit - 4, limit, 2):
         assert not isa.can_encode(item, target - bad)
-        with pytest.raises(ValueError):
-            isa.relocate_instruction(item, target - bad)
+        for encode in (isa.required_length, isa.relocate_instruction):
+            with pytest.raises(ValueError):
+                encode(item, target - bad)
         with pytest.raises(ValueError):
             isa.set_instruction_target(item, Address.absolute(BASE + bad))
     with pytest.raises(ValueError):
@@ -199,6 +223,8 @@ def test_relative_limits(isa, tmp_path, branch, limit):
 
 
 def test_control_flow_and_call_state(isa, tmp_path):
+    # Power ISA v3.1C Book I §2.4. AA selects a signed absolute
+    # address. The other direct targets are relative to CIA.
     cases = [
         ("b .+4", Kind.BRANCH, "pc", "pc", False),
         ("ba 256", Kind.BRANCH, "", "pc", False),
@@ -215,6 +241,8 @@ def test_control_flow_and_call_state(isa, tmp_path):
         ("bctrl", Kind.CALL_INDIRECT, "ctr pc", "", True),
     ]
     data = assemble(tmp_path, isa.name, "\n".join(row[0] for row in cases))
+    fixups = assemble(tmp_path, isa.name, "b .-4\nbdnz .-16")
+    moved_bytes = {"b .+4": fixups[:4], "bdnz .-8": fixups[4:]}
     inputs = {"cr", "memory", *(f"r{i}" for i in range(1, 11))}
     clobbers = {"pc", "lr", "ctr", "xer", "cr", "fpscr", "reservation", "memory", "r0",
                 *(f"r{i}" for i in range(3, 13))}
@@ -225,32 +253,55 @@ def test_control_flow_and_call_state(isa, tmp_path):
         inputs.update(f"f{i}" for i in range(1, 14))
         clobbers.update(f"f{i}" for i in range(14))
     image = Image(data)
+    expected = []
     for i, (asm, kind, reads, writes, fallthrough) in enumerate(cases):
         address = BASE + i * 4
+        raw = data[4 * i:4 * i + 4]
         item = isa.disassemble(image, address)
+        assert item.address == address and item.original_data == raw and item.length == 4
         assert item.type == kind and not isa.is_outlinable(item)
         call = kind in (Kind.CALL, Kind.CALL_INDIRECT)
         assert {s.name for s in item.depends_on} == set(reads.split()) | (inputs if call else set()), asm
         assert {s.name for s in item.modifies} == set(writes.split()) | (clobbers if call else set()), asm
+        if kind is Kind.RET:
+            targets = []
+        elif kind is Kind.CALL_INDIRECT:
+            targets = [Address.unknown_nonlocal()]
+        elif "." in asm:
+            targets = [Address.absolute(address + int(asm.split(".")[1]))]
+        elif asm.endswith("256"):
+            targets = [Address.absolute(256)]
+        else:
+            targets = [Address.unknown_local()]
+        flows = targets + ([Address.absolute(address + 4)] if fallthrough else [])
+        expected.append(DecodedFlow(address, 4, kind, tuple(flows)))
+        assert item.flows_to == flows and isa.decode_flows(image, address) == expected[-1], asm
         assert isa.fallthrough_target(item) == (address + 4 if fallthrough else None)
+        assert isa.can_encode(item, address) and isa.required_length(item, address) == 4
+        assert isa.relocate_instruction(item, address) == item
+        destination = address + 8
         if call:
-            assert not isa.can_encode(item, address + 8)
-            with pytest.raises(ValueError):
-                isa.relocate_instruction(item, address + 8)
-            if kind is Kind.CALL_INDIRECT:
-                assert item.flows_to[0] == Address.unknown_nonlocal()
-        elif asm in ("ba 256", "bca 12,2,256"):
-            assert isa.can_encode(item, address + 8)
-            moved = isa.relocate_instruction(item, address + 8)
-            assert moved.flows_to[0] == Address.absolute(256)
-            assert moved.original_data == item.original_data
-        elif kind is Kind.RET:
-            assert not item.flows_to
-        elif "ctr" in asm or "clr" in asm:
-            assert item.flows_to[0] == Address.unknown_local()
+            # LK exposes the original CIA + 4 in LR.
+            assert not isa.can_encode(item, destination)
+            for encode in (isa.required_length, isa.relocate_instruction):
+                with pytest.raises(ValueError):
+                    encode(item, destination)
+            continue
+        assert isa.can_encode(item, destination) and isa.required_length(item, destination) == 4
+        moved = isa.relocate_instruction(item, destination)
+        encoded = moved_bytes.get(asm, raw)
+        placed = Image(encoded, destination)
+        assert moved.address == destination and moved.original_data == encoded, asm
+        next_flows = targets + ([Address.absolute(destination + 4)] if fallthrough else [])
+        assert moved.flows_to == next_flows, asm
+        assert isa.decode_flows(placed, destination) == DecodedFlow(destination, 4, kind, tuple(next_flows))
+        assert moved == isa.disassemble(placed, destination)
+        assert {s.name for s in moved.depends_on} == set(reads.split()), asm
+        assert {s.name for s in moved.modifies} == set(writes.split()), asm
     start, end = BASE - 2, BASE + len(data) + 1
     flows = list(isa.decode_range(image, start, end))
-    assert [f for f in flows if f] == list(isa.decode_control_flow_range(image, start, end))
+    assert [f for f in flows if f] == expected
+    assert list(isa.decode_control_flow_range(image, start, end)) == expected
     assert len(flows) == end - start and sum(f is not None for f in flows) == len(cases)
 
 

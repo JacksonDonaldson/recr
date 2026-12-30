@@ -15,6 +15,7 @@ class Operand(Enum):
     PC = auto()
     CP0 = auto()
     CP2 = auto()
+    FIR = auto()
     FCSR = auto()
     USERLOCAL = auto()
     MEMORY = auto()
@@ -44,8 +45,9 @@ def classify(word: int, wide: bool) -> Form:
     if delayed(word):
         if op == 0 and not t and sa in (0, 16) and (fn == 9 and d != s or fn == 8 and not d):
             if fn == 9 and d:
-                return Form((rs, Operand.ARGUMENTS), (rd, Operand.VOLATILE), fixed=True)
-            return Form((rs,), (Operand.PC,), fixed=s != 31 or bool(sa))
+                return Form((rs, Operand.PC, Operand.ARGUMENTS), (rd, Operand.VOLATILE), fixed=True)
+            # A non-linking JR or JALR reads its entire target from rs.
+            return Form((rs,), (Operand.PC,), fixed=bool(sa))
         if op == 17:  # BC1F, BC1T and their likely forms
             return Form((Operand.FCSR, Operand.PC), (Operand.PC,))
         if op == 18:  # BC2, including the branch-likely variants
@@ -62,9 +64,11 @@ def classify(word: int, wide: bool) -> Form:
     elif op == 0:
         if fn in (0, 2, 3) or wide and fn in (56, 58, 59, 60, 62, 63):
             if not s or s == 1 and fn in (2, 58, 62):
-                # SSNOP, EHB and PAUSE are execution barriers.
-                barrier = not d and not t and not fn and bool(sa)
-                return Form((rt,), (rd,), fixed=barrier, pure=not barrier)
+                if word == 0x140:  # PAUSE may save PC + 4 to EPC and deschedule.
+                    return Form((Operand.RESERVATION, Operand.PC), (Operand.CP0,), fixed=True)
+                if word in (0x40, 0xc0):  # SSNOP, EHB
+                    return Form((), fixed=True)
+                return Form((rt,), (rd,), pure=True)
         elif fn in (4, 6, 7) or wide and fn in (20, 22, 23):
             if not sa or sa == 1 and fn in (6, 22):
                 return Form((rs, rt), (rd,), pure=True)
@@ -85,10 +89,13 @@ def classify(word: int, wide: bool) -> Form:
         elif not sa and (32 <= fn <= 39 or fn in (42, 43) or wide and 44 <= fn <= 47):
             return Form((rs, rt), (rd,), pure=fn not in (32, 34, 44, 46))
         elif fn in (48, 49, 50, 51, 52, 54):
-            return Form((rs, rt), fixed=True)
+            # TLT, TLTU and TNE are false on equal inputs. Unsigned
+            # comparisons also cannot be less than the zero register.
+            never = (rs == rt and fn in (50, 51, 54)) or (fn == 51 and not rt)
+            return Form((rs, rt), fixed=not never)
     elif op == 1:
         if t in (8, 9, 10, 11, 12, 14):  # Immediate traps
-            return Form((rs,), fixed=True)
+            return Form((rs,), fixed=_may_trap(rs, t, word & 0xffff))
         if t == 31:  # SYNCI
             return Form((rs, Operand.MEMORY), (Operand.MEMORY,), fixed=True)
     elif op == 16:
@@ -112,10 +119,16 @@ def classify(word: int, wide: bool) -> Form:
         if t >> 2 == 2:  # Index Store Tag
             return Form((rs, memory, cp0), (memory,), fixed=True)
         return Form((rs, memory, cp0), (memory, cp0), fixed=True)
-    elif op in (47, 51):  # CACHE, PREF
+    elif op == 47:  # CACHE
         return Form((rs, Operand.MEMORY), (Operand.MEMORY,), fixed=True)
-    elif op == 19 and fn == 15 and not sa:  # PREFX
-        return Form((rs, rt, Operand.MEMORY), (Operand.MEMORY,), fixed=True)
+    elif op == 51 or op == 19 and fn == 15 and not sa:  # PREF, PREFX
+        hint = t if op == 51 else d
+        if hint in (0, 1, 4, 5, 6, 7) or hint >= 21:
+            # PrepareForStore can zero a cache line on a miss. The remaining
+            # unassigned hints have implementation-specific effects.
+            fixed = hint >= 21 and hint != 25
+            base = (rs,) if op == 51 else (rs, rt)
+            return Form((*base, Operand.MEMORY), (Operand.MEMORY,), fixed=fixed)
     elif op == 28 and fn == 63:  # SDBBP
         return Form((Operand.SYSTEM,), (Operand.SYSTEM,), fixed=True)
     elif op == 15 and not s:
@@ -134,8 +147,13 @@ def classify(word: int, wide: bool) -> Form:
             return Form((rt,), (rd,), pure=True)
         if wide and fn == 36 and not s and sa in (2, 5):  # DSBH, DSHD
             return Form((rt,), (rd,), pure=True)
-        if fn == 59 and not s and not sa and d == 29:  # RDHWR UserLocal
-            return Form((Operand.USERLOCAL,), (rt,))
+        if fn == 59 and not s and not sa:  # RDHWR, Volume II table 3.31
+            if d == 29:
+                return Form((Operand.USERLOCAL,), (rt,))
+            if d <= 3 or d >= 30:
+                # CPUNum and CC alias EBase and Count. Keep implementation-
+                # defined registers in their original execution context.
+                return Form((Operand.CP0,), (rt,), fixed=d >= 30)
         # DEXTM adds 32 to size, DEXTU to position. DEXT can
         # cross the low-word boundary without either adjustment.
         if (fn == 0 and d + sa < 32) or wide and (fn == 3 or fn in (1, 2) and d + sa < 32):
@@ -157,6 +175,21 @@ def classify(word: int, wide: bool) -> Form:
     elif op == 56 or wide and op == 60:
         return Form((rs, rt, Operand.RESERVATION), (rt, Operand.MEMORY, Operand.RESERVATION), fixed=True)
     raise ValueError(f"invalid or unsupported MIPS instruction {word:#010x}")
+
+
+def _may_trap(rs: int, op: int, immediate: int) -> bool:
+    if op == 11:  # TLTIU: no unsigned input can be less than zero.
+        return immediate != 0
+    if rs:
+        return True
+    # Only the sign and zero tests survive comparison with the zero GPR.
+    if op == 8:  # TGEI
+        return immediate == 0 or immediate >= 0x8000
+    if op == 10:  # TLTI
+        return 0 < immediate < 0x8000
+    if op == 14:  # TNEI
+        return immediate != 0
+    return immediate == 0  # TGEIU and TEQI
 
 
 def _coprocessor_zero(word: int, wide: bool, s: int, rt: int, rd: int, fn: int) -> Form:
@@ -228,8 +261,13 @@ def _floating_point(
         if fmt in (0, 4) or wide and fmt in (1, 5):
             value = fp(fs, False)
             return (value, (rt,)) if fmt < 4 else ((rt,), value)
-        if fmt in (2, 6) and fs == 31:
-            return ((flags,), (rt,)) if fmt == 2 else ((rt,), (flags,))
+        if fmt == 2 and fs == 0:  # CFC1 FIR (read-only)
+            return (Operand.FIR,), (rt,)
+        if fmt in (2, 6) and fs in (25, 26, 28, 31):
+            if fmt == 2:
+                return (flags,), (rt,)
+            # FCCR, FEXR and FENR write disjoint views of FCSR.
+            return ((rt,) if fs == 31 else (rt, flags)), (flags,)
         if fmt in (3, 7):
             # The high word aliases the adjacent O32 register in FR=0
             # and the parent FPR in FR=1. MTHC1 preserves its low word.

@@ -10,7 +10,11 @@ import pytest
 from binary.raw import RawBinary, Region
 from ir import Address, InstructionType
 from isa import create_isa
-from isa.isa import ISA
+from isa.armv7a import arm_jump
+from isa.cortex_m3.encoding import jump as thumb_jump
+from isa.cortex_m3.isa import _valid_cps
+from isa.isa import DecodedFlow
+from test.isa.manual_cases import BASE, Expectation, check_encoding
 from test.isa.test_cortex_m3 import Image, assemble
 
 
@@ -30,7 +34,12 @@ _EXTENSIONS = [
     ("vmov s1,r0", "r0 d0 fpscr", "d0 fpscr"),
     ("vstr s1,[r0,#4]", "r0 d0 fpscr", "fpscr mem"),
     ("vpush {d8,d9}", "d8 d9 fpscr sp", "sp fpscr mem"),
-    ("vpop {d8,d9}", "d8 d9 fpscr sp mem", "sp d8 d9 fpscr"),
+    ("vpop {d8,d9}", "fpscr sp mem", "sp d8 d9 fpscr"),
+    ("vpop {s1-s4}", "d0 d2 fpscr sp mem", "sp d0 d1 d2 fpscr"),
+    ("vcmp.f32 s0,s2", "d0 d1 fpscr", "fpscr"),
+    ("vmrs apsr_nzcv,fpscr", "xpsr fpscr", "xpsr fpscr"),
+    ("smlsd r0,r1,r2,r3", "r1 r2 r3 xpsr", "r0 xpsr"),
+    ("qadd16 r0,r1,r2", "r1 r2", "r0"),
 ]
 _A32 = [
     ("adds r0,r1,r2", "r1 r2 xpsr", "r0 xpsr"),
@@ -38,6 +47,10 @@ _A32 = [
     ("movw r0,#0x1234", "", "r0"),
     ("movt r0,#0x5678", "r0", "r0"),
     ("mul r0,r1,r2", "r1 r2", "r0"),
+    ("rrx r0,r1", "r1 xpsr", "r0"),
+    ("swp r0,r1,[r2]", "r1 r2 mem", "r0 mem"),
+    ("smulls r0,r1,r2,r3", "r2 r3 xpsr", "r0 r1 xpsr"),
+    ("smlals r0,r1,r2,r3", "r0 r1 r2 r3 xpsr", "r0 r1 xpsr"),
     ("str r0,[sp,#8]", "r0 sp", "mem"),
     ("ldr r1,[sp,#16]", "sp mem", "r1"),
     ("push {r4,lr}", "r4 lr sp", "sp mem"),
@@ -49,21 +62,14 @@ _A32 = [
 @pytest.mark.parametrize("name,source,reads,writes",
     [(name, *case) for name in _PROFILES for case in _EXTENSIONS] + [("armv7a", *case) for case in _A32])
 def test_profile_corpus(tmp_path, name, source, reads, writes):
+    """DDI 0406C.c A8.8 and 0403E.e A7.7 with the register aliases in ir.md."""
     isa = create_isa(name)
     raw = _assemble(tmp_path, name, source)
-    original = isa.disassemble(Image(raw), 0x1000)
-    assert original.original_data == raw and original.length == len(raw)
-    assert {s.name for s in original.depends_on} == set(reads.split())
-    assert {s.name for s in original.modifies} == set(writes.split())
     ret = source in ("bx lr", "pop {r4,pc}")
-    assert original.type is (InstructionType.RET if ret else InstructionType.ARITHMETIC)
-    assert original.flows_to == ([] if ret else [Address.absolute(0x1000 + len(raw))])
-    assert isa.can_encode(original, 0x1800)
-    assert isa.relocate_instruction(original, 0x1800) == replace(
-        original, address=0x1800, flows_to=[] if ret else [Address.absolute(0x1800 + len(raw))])
-    for end in range(len(raw)):
-        with pytest.raises(ValueError):
-            isa.decode_flows(Image(raw[:end]), 0x1000)
+    kind = InstructionType.RET if ret else InstructionType.ARITHMETIC
+    expected = Expectation(raw, kind, "-" if ret else "+", "=",
+                           ",".join(sorted(reads.split())) or "-", ",".join(sorted(writes.split())), move=0x800)
+    check_encoding(isa, source, raw, expected)
 
 
 @pytest.mark.parametrize("mnemonic", ["b", "bne", "bl"])
@@ -89,6 +95,101 @@ def test_arm_branch_limits(tmp_path, mnemonic):
             isa.set_instruction_target(instruction, Address.absolute(base + bad))
     with pytest.raises(ValueError, match="word aligned"):
         isa.set_instruction_target(instruction, Address.absolute(base + 2))
+
+
+@pytest.mark.parametrize(("name", "branch", "width"), [
+    ("armv7a", "b", 4), ("armv7a", "bne", 4),
+    ("armv7a_thumb", "b.n", 2), ("armv7a_thumb", "bne.w", 4),
+    ("cortex_m3", "b.w", 4), ("cortex_m3", "cbz r0,", 2),
+])
+def test_arm_branch_wrap(tmp_path: Path, name: str, branch: str, width: int) -> None:
+    """DDI 0406C.c A8.8.18, .29 and DDI 0403E.e A7.7.12, .21."""
+    isa = create_isa(name)
+    for start, delta in [(0xffffffe0, 64), (0x20, -64)]:
+        if delta < 0 and branch.startswith("cbz"):
+            continue  # CBZ has a forward-only displacement.
+        target = (start + delta) % (1 << 32)
+        raw = _assemble(tmp_path, name, f"{branch} .{delta:+}")
+        fixup = _assemble(tmp_path, name, f"{branch} .{delta + 4:+}")
+        assert len(raw) == len(fixup) == width
+        item = isa.disassemble(Image(raw, start), start)
+        assert item.flows_to[0] == Address.absolute(target)
+        site = start - 4
+        assert isa.can_encode(item, site)
+        assert isa.required_length(item, site) == width
+        moved = isa.relocate_instruction(item, site)
+        assert moved.original_data == fixup and moved.flows_to[0] == Address.absolute(target)
+        assert moved == isa.disassemble(Image(fixup, site), site)
+        assert isa.set_instruction_target(item, Address.absolute(target + 4)).original_data == fixup
+        for invalid in (-4, 1 << 32, target + 1):
+            with pytest.raises(ValueError):
+                isa.set_instruction_target(item, Address.absolute(invalid))
+            damaged = replace(item, flows_to=[Address.absolute(invalid), *item.flows_to[1:]])
+            assert not isa.can_encode(damaged, site)
+        assert not isa.can_encode(item, 0x80000000)
+
+
+@pytest.mark.parametrize("name", ["armv7a", "armv7a_thumb", "cortex_m3"])
+def test_arm_generated_transfers_are_linear(name: str) -> None:
+    isa = create_isa(name)
+    call = replace(isa.make_call_instruction(), address=0xffffffe0)
+    with pytest.raises(ValueError):
+        isa.set_instruction_target(call, Address.absolute(0x20))
+    with pytest.raises(ValueError):
+        (arm_jump if name == "armv7a" else thumb_jump)(call.address, 0x20)
+
+
+@pytest.mark.parametrize(("name", "asm", "continues"), [
+    ("armv7a", "nop", True), ("armv7a", "bne .+8", True), ("armv7a", "b .+4", False),
+    ("cortex_m3", "nop", True), ("cortex_m3", "bne.n .+8", True),
+    ("armv7a_thumb", "b.w .+4", False), ("armv7a_thumb", "bl .+8", True),
+])
+def test_arm_last_instruction_fallthrough(tmp_path: Path, name: str, asm: str, continues: bool) -> None:
+    raw = _assemble(tmp_path, name, asm)
+    start = (1 << 32) - len(raw)
+    isa = create_isa(name)
+    item = isa.disassemble(Image(raw, start), start)
+    assert item.flows_to[-1] == Address.absolute(0)
+    assert isa.fallthrough_target(item) == (0 if continues else None)
+
+
+def test_thumb_it_last_return_fallthrough() -> None:
+    # IT EQ, BX LR. The skipped return resumes at address zero.
+    isa = create_isa("cortex_m3")
+    image = Image(bytes.fromhex("08bf7047"), 0xfffffffc)
+    items = [isa.disassemble(image, address) for address in (0xfffffffc, 0xfffffffe)]
+    isa.apply_decode_context(items)
+    assert items[-1].flows_to == [Address.absolute(0)]
+    assert isa.fallthrough_target(items[-1]) == 0
+
+
+@pytest.mark.parametrize(("name", "asm", "offset", "width"), [
+    ("armv7a", "ldrh r0,[pc,#{:d}]", 16, 2), ("armv7a", "ldr r1,[pc,#{:d}]", 8, 4),
+    ("armv7a", "vldr s2,[pc,#{:d}]", 12, 4), ("armv7a", "add r3,pc,#{:d}", 0, 0),
+    ("armv7a", "add r3,pc,#{:d}", 0x80000000, 0),
+    ("armv7a_thumb", "ldr.n r0,[pc,#{:d}]", 0, 4),
+    ("cortex_m3", "ldr.w r2,[pc,#{:d}]", 12, 4), ("cortex_m3", "adr.w r2,.+{:d}", 16, 0),
+])
+def test_arm_pc_operand_wrap(tmp_path: Path, name: str, asm: str, offset: int, width: int) -> None:
+    """A8.3–4. Data processing uses 32-bit arithmetic. Thumb literals align PC first."""
+    isa = create_isa(name)
+    first = _assemble(tmp_path, name, asm.format(offset))
+    # GAS treats a PC-relative constant as a signed addend. Use the
+    # explicit rotation for 0x80000004 = ROR(0x12, 2) (A5.2.4).
+    fixup = "add r3,pc,#18,2" if offset == 0x80000000 else asm.format(offset + 4)
+    second = _assemble(tmp_path, name, fixup)
+    target = offset + (8 if name == "armv7a" else 0 if asm.startswith("adr") else 4)
+    for start, raw, site, expected in ((0, first, 0xfffffffc, second), (0xfffffffc, second, 0, first)):
+        item = isa.disassemble(Image(raw, start), start)
+        assert isa.can_encode(item, site)
+        assert isa.required_length(item, site) == len(raw)
+        moved = isa.relocate_instruction(item, site)
+        assert moved.original_data == expected and moved == isa.disassemble(Image(expected, site), site)
+        image = Image(expected, site)
+        assert (site, target) in isa.iter_address_references(image, site, site + 1, {target})
+        if width:
+            assert isa.literal_span(item) == isa.literal_span(moved) == (target, target + width)
+            assert not isa.can_encode(item, 0x80000000)
 
 
 @pytest.mark.parametrize("name", _PROFILES)
@@ -117,21 +218,23 @@ def test_arm_pc_data(tmp_path, mnemonic):
     original = isa.disassemble(Image(raw), 0x1000)
     assert original.type is InstructionType.PC_RELATIVE
     assert list(isa.iter_address_references(Image(raw), 0x1000, 0x1001, {0x1020})) == [(0x1000, 0x1020)]
-    if mnemonic.startswith(("ldrd", "ldrsh")):
-        assert not isa.can_encode(original, 0x1020)
-    else:
-        expected = _assemble(tmp_path, isa.name, "sub r3,pc,#8" if adr else mnemonic + "[pc,#-8]")
-        assert isa.can_encode(original, 0x1020)
-        assert isa.relocate_instruction(original, 0x1020).original_data == expected
-        assert not isa.can_encode(original, 0x201C)
+    expected = _assemble(tmp_path, isa.name, "sub r3,pc,#8" if adr else mnemonic + "[pc,#-8]")
+    assert isa.can_encode(original, 0x1020)
+    assert isa.relocate_instruction(original, 0x1020).original_data == expected
+    assert not isa.can_encode(original, 0x201C)
 
 
-@pytest.mark.parametrize("word", [0xE3A0F00D, 0xE1A0F10E, 0xE12FFF10])
-def test_arm_unknown_jump_is_not_return(word):
+@pytest.mark.parametrize(("word", "reads"), [
+    (0xE3A0F00D, "-"),   # MOV pc,#13
+    (0xE1A0F10E, "lr"),  # MOV pc,lr,LSL #2
+    (0xE12FFF10, "r0"),  # BX r0
+])
+def test_arm_unknown_jump_is_not_return(word: int, reads: str) -> None:
+    """A8.8.27, .102, .105. Each writes PC and uses no PC-relative operand."""
     isa = create_isa("armv7a")
-    item = isa.disassemble(Image(word.to_bytes(4, "little")), 0x1000)
-    assert item.type is InstructionType.BRANCH and item.flows_to == [Address.unknown_local()]
-    assert not isa.can_encode(item, 0x1004)
+    data = word.to_bytes(4, "little")
+    check_encoding(isa, hex(word), data, Expectation(data, InstructionType.BRANCH, "?", "=", reads, "pc", move=4))
+    assert not isa.is_outlinable(isa.disassemble(Image(data, BASE), BASE))
 
 
 @pytest.mark.parametrize("word", [0xE1B0F00E, 0xE12FFF3F, 0xE8B00003, 0xE4900004, 0xE300F000, 0xFFFFFFFF])
@@ -141,12 +244,16 @@ def test_arm_illegal_or_exception_return(word):
 
 
 @pytest.mark.parametrize("source", ["lda r0,[r1]", "stl r0,[r1]"])
-def test_acquire_release_requires_m33_and_stays_fixed(tmp_path, source):
+def test_acquire_release_requires_m33_and_preserves_order(tmp_path, source):
     raw = _assemble(tmp_path, "cortex_m33", source)
     isa = create_isa("cortex_m33")
     item = isa.disassemble(Image(raw), 0x1000)
-    assert {"system", "mem"} <= {s.name for s in item.depends_on}
-    assert not isa.is_outlinable(item) and not isa.can_encode(item, 0x2000)
+    load = source.startswith("lda")
+    assert {s.name for s in item.depends_on} == {"system", "mem", "r1"} | (set() if load else {"r0"})
+    assert {s.name for s in item.modifies} == {"system", "r0" if load else "mem"}
+    assert not isa.is_outlinable(item) and not isa.can_reorder_across(item)
+    assert isa.can_encode(item, 0x2000)
+    assert isa.relocate_instruction(item, 0x2000).original_data == raw
     with pytest.raises(ValueError):
         create_isa("cortex_m7").disassemble(Image(raw), 0x1000)
 
@@ -162,7 +269,12 @@ def test_arm_range_and_mapping_edges(tmp_path):
     isa = create_isa("armv7a")
     data = _assemble(tmp_path, isa.name, "bne .+64\nbl .+32\nblx .+18\n.word 0xffffffff")
     image = Image(data)
-    assert list(isa.decode_range(image, 0xFFF, 0x1013)) == list(ISA.decode_range(isa, image, 0xFFF, 0x1013))
+    expected = [None] * (0x1013 - 0xFFF)
+    for pc, kind, dest in ((0x1000, InstructionType.BRANCH, 0x1040),
+                           (0x1004, InstructionType.CALL, 0x1024),
+                           (0x1008, InstructionType.CALL, 0x101A)):
+        expected[pc - 0xFFF] = DecodedFlow(pc, 4, kind, (Address.absolute(dest), Address.absolute(pc + 4)))
+    assert list(isa.decode_range(image, 0xFFF, 0x1013)) == expected
     targets = {0x1004, 0x1040, 0x1024, 0x101A}
     assert list(isa.iter_control_flow_references(image, 0xFFF, 0x1009, targets)) == [
         (0x1000, 0x1040), (0x1000, 0x1004), (0x1004, 0x1024), (0x1008, 0x101A)]
@@ -184,7 +296,7 @@ def test_m7_double_and_m33_stack_limit(tmp_path):
             create_isa(name).disassemble(Image(raw), 0x1000)
     data = Image(bytes.fromhex("eff30a80"))
     isa = create_isa("cortex_m33")
-    assert not isa.can_encode(isa.disassemble(data, data.base), 0x1004)
+    assert isa.can_encode(isa.disassemble(data, data.base), 0x1004)
     with pytest.raises(ValueError):
         create_isa("cortex_m4").disassemble(data, data.base)
 
@@ -195,7 +307,10 @@ def test_a32_rotated_constants_and_conditional_link(tmp_path):
     assert list(isa.iter_address_references(Image(code), 0x1000, 0x100C, {0x10000, 0xFFFFFF00})) == [
         (0x1000, 0x10000), (0x1004, 0xFFFFFF00)]
     conditional = isa.disassemble(Image(code), 0x1008)
-    assert conditional.context_dependent and not isa.can_encode(conditional, 0x2000)
+    assert not conditional.context_dependent and isa.can_encode(conditional, 0x2000)
+    assert {s.name for s in conditional.depends_on} == {"r1", "xpsr"}
+    assert not isa.is_call_outlinable(conditional)
+    assert isa.relocate_instruction(conditional, 0x2000).original_data == code[8:]
 
 
 @pytest.mark.parametrize(("source", "value"), [
@@ -288,3 +403,176 @@ def test_thumb_blx_calls_arm_and_stays_fixed(tmp_path):
     assert item.type is InstructionType.CALL and item.flows_to == [Address.absolute(0x1010), Address.absolute(0x1006)]
     assert not isa.can_encode(item, 0x1008)
     assert list(isa.iter_control_flow_references(image, image.base, image.base + 1, {0x1010})) == [(0x1002, 0x1010)]
+
+
+@pytest.mark.parametrize(("source", "limit", "size"), [
+    ("ldrd r0,r1,", 252, 8), ("ldrh r0,", 254, 2), ("ldrsb r0,", 255, 1),
+    ("ldrshne r2,", 254, 2), ("ldr pc,", 4092, 4), ("pli ", 4095, 0),
+])
+def test_a32_literal_fixups(tmp_path: Path, source: str, limit: int, size: int) -> None:
+    """A8.8.64, .73, .81, .85, .89, .129 use PC+8 and U:imm12 or U:imm4H:imm4L."""
+    isa = create_isa("armv7a")
+    for sign in (-1, 1):
+        # Keep the effective address congruent to the largest aligned offset.
+        offset = sign * limit
+        target = 0x8001000 + (offset % 4)
+        site = target - 8 - offset
+        start = site + sign * 16
+        raw = _assemble(tmp_path, isa.name, f"{source}[pc,#{offset - sign * 16}]")
+        item = isa.disassemble(Image(raw, start), start)
+        assert item.type is (InstructionType.BRANCH if "pc," in source else InstructionType.PC_RELATIVE)
+        assert isa.can_encode(item, site) and isa.required_length(item, site) == 4
+        moved = isa.relocate_instruction(item, site)
+        expected = _assemble(tmp_path, isa.name, f"{source}[pc,#{offset}]")
+        assert moved.original_data == expected
+        assert isa.literal_span(moved) == ((target, target + size) if size else None)
+        assert list(isa.iter_address_references(Image(expected, site), site, site + 1, {target & ~1})) == [
+            (site, target & ~1)]
+        for bad in (site - sign * 4, site + 2):
+            assert not isa.can_encode(item, bad)
+            with pytest.raises(ValueError):
+                isa.required_length(item, bad)
+            with pytest.raises(ValueError):
+                isa.relocate_instruction(item, bad)
+
+
+@pytest.mark.parametrize("source", ("strh r0,", "strd r0,r1,"))
+def test_a32_legacy_pc_store_references(tmp_path: Path, source: str) -> None:
+    """A8.8 STRH and STRD use split imm8. Keep address scanning conservative."""
+    isa = create_isa("armv7a")
+    for offset in (-24, 24):
+        raw = _assemble(tmp_path, isa.name, f"{source}[pc,#{offset}]")
+        image = Image(raw)
+        target = image.base + 8 + offset
+        assert list(isa.iter_address_references(image, image.base, image.base + 1, {target})) == [
+            (image.base, target)]
+
+
+@pytest.mark.parametrize("name", ("cortex_m3", "cortex_m4", "cortex_m7", "cortex_m33", "armv7a_thumb"))
+def test_thumb_literal_pc_is_a_branch(tmp_path: Path, name: str) -> None:
+    """A7.7.44 LDR T2 may write PC. The memory access still uses Align(PC,4)."""
+    isa = create_isa(name)
+    raw = _assemble(tmp_path, name, "ldr.w pc,[pc,#4]")
+    for start in (0x1000, 0x1002):
+        item = isa.disassemble(Image(raw, start), start)
+        assert item.type is InstructionType.BRANCH
+        assert not isa.is_outlinable(item)
+        for dest in (0x1020, 0x1022):
+            assert isa.can_encode(item, dest) and isa.required_length(item, dest) == 4
+            moved = isa.relocate_instruction(item, dest)
+            assert moved.original_data == _assemble(tmp_path, name, "ldr.w pc,[pc,#-28]")
+            assert moved.flows_to == [Address.unknown_local()]
+            assert isa.literal_span(moved) == (0x1008, 0x100C)
+        assert not isa.can_encode(item, 0x2004)
+
+
+@pytest.mark.parametrize(("name", "raw"), [
+    ("armv7a", "10ff11ee"),  # CP15 Rt == PC, A8.7.
+    ("armv7a", "100f14ee"),  # Reserved CP15 CRn == 4.
+    ("armv7a", "100e11ee"),  # CP14 does not select SCTLR.
+    *((m, "11ee100f") for m in ("cortex_m3", "cortex_m4", "cortex_m7", "cortex_m33")),
+    ("armv7a_thumb", "11ee10df"),  # SP in T1 is unpredictable.
+    ("armv7a_thumb", "11ee10ff"),
+    ("armv7a_thumb", "60b6"),  # B9.3.1 CPS with no mask.
+    ("armv7a_thumb", "aff30086"),  # T2 with no mask.
+    ("armv7a_thumb", "aff34186"),  # M == 0 but mode != 0.
+    ("armv7a_thumb", "aff34082"),  # Reserved imod == 01.
+    ("armv7a_thumb", "aff34087"),  # M == 1 but mode 0 is unallocated (B1-1, B9.1.2).
+    ("armv7a_thumb", "aff31187"),  # CPSID T2 with a mode but no interrupt mask.
+    ("armv7a_thumb", "aff35181"),  # CPS T2 with A:I:F populated but imod == 00.
+    ("armv7a_thumb", "aff35183"),  # Reserved imod with a valid mode.
+    ("armv7a_thumb", "aff30181"),  # Unallocated mode.
+    *((m, "aff35387") for m in ("cortex_m3", "cortex_m4", "cortex_m7", "cortex_m33")),
+    ("armv7a", "00000cf1"),  # B9.3.2. CPSID with no mask.
+    ("armv7a", "81000cf1"),  # M == 0 but mode != 0.
+    ("armv7a", "800004f1"),  # Reserved imod == 01.
+    ("armv7a", "80000ef1"),  # M == 1 with an unallocated mode.
+    ("armv7a", "010002f1"),  # CPS #1 also selects an unallocated mode.
+])
+def test_system_operand_constraints(name: str, raw: str) -> None:
+    image = Image(bytes.fromhex(raw))
+    isa = create_isa(name)
+    for decode in (isa.disassemble, isa.decode_flows):
+        with pytest.raises(ValueError):
+            decode(image, image.base)
+
+
+@pytest.mark.parametrize(("raw", "thumb", "m_class", "valid"), [
+    ("72b6", True, True, True), ("70b6", True, True, False),
+    ("74b6", True, True, False), ("74b6", True, False, True),
+    ("aff35387", True, True, False), ("aff35387", True, False, True),
+    ("aff34186", True, False, False),  # T2 M == 0 with nonzero mode.
+    ("aff31383", True, False, False),  # T2 imod == 01, M == 1.
+    ("81000cf1", False, False, False),  # A1 M == 0 with nonzero mode.
+    ("130006f1", False, False, False),  # A1 imod == 01, M == 1.
+    ("000000f1", False, False, False),  # A1 neither a mask nor a mode.
+])
+def test_cps_operand_validation(raw: str, thumb: bool, m_class: bool, valid: bool) -> None:
+    # DDI 0403E.e A7.7.29 and DDI 0406C.c B9.3.1–2. Capstone versions
+    # can independently filter these encodings before the operand check.
+    assert _valid_cps(bytes.fromhex(raw), thumb=thumb, m_class=m_class) == valid
+
+
+@pytest.mark.parametrize("name", ["armv7a", "armv7a_thumb"])
+def test_armv7a_cps_mode_fields(name: str) -> None:
+    """DDI 0406C.c B1-1 and B9.3.1–2. Decode even if privileged execution might trap."""
+    isa = create_isa(name)
+    for mode in range(32):
+        for imod, mask in [(0, 0), *((imod, mask) for imod in (2, 3) for mask in range(1, 8))]:
+            if name == "armv7a":
+                word = 0xf1020000 | imod << 18 | mask << 6 | mode
+            else:
+                word = 0x8100f3af | imod << 25 | mask << 21 | mode << 16
+            raw = word.to_bytes(4, "little")
+            if mode in (16, 17, 18, 19, 22, 23, 26, 27, 31):
+                case = Expectation(raw, InstructionType.ARITHMETIC, "+", "fixed", "system", "system",
+                                   "A change of processor mode may change which register bank is visible.")
+                check_encoding(isa, f"CPS mode {mode}, imod {imod}, mask {mask}", raw, case)
+                assert isa.disassemble(Image(raw), 0x1000).context_dependent
+            else:
+                for decode in (isa.disassemble, isa.decode_flows):
+                    with pytest.raises(ValueError):
+                        decode(Image(raw), 0x1000)
+
+
+@pytest.mark.parametrize("name", ["armv7a_thumb", "cortex_m3"])
+def test_thumb_it_rejects_cps(name: str) -> None:
+    """CPS is not permitted in IT, even in the final slot (B9.3.1, A7.7.29)."""
+    isa = create_isa(name)
+    for raw in (["72b6", "aff35387"] if name == "armv7a_thumb" else ["72b6"]):
+        image = Image(bytes.fromhex("08bf" + raw))
+        items = [isa.disassemble(image, pc) for pc in (0x1000, 0x1002)]
+        with pytest.raises(ValueError, match="CPS.*IT"):
+            isa.apply_decode_context(items)
+
+
+@pytest.mark.parametrize(("name", "source"), [
+    ("armv7a", "cps #19"),
+    ("armv7a", "msr cpsr_c,r0"),
+    ("armv7a_thumb", "msr cpsr_c,r0"),
+])
+def test_armv7a_mode_changes_require_original_context(tmp_path: Path, name: str, source: str) -> None:
+    """DDI 0406C.c B9.3. Writes to CPSR.M can switch the visible bank of registers."""
+    isa = create_isa(name)
+    raw = _assemble(tmp_path, name, source)
+    item = isa.disassemble(Image(raw), 0x1000)
+    assert item.context_dependent and not isa.is_outlinable(item)
+    assert "system" in {state.name for state in item.modifies}
+    assert isa.can_encode(item, 0x1000) and not isa.can_encode(item, 0x1020)
+    with pytest.raises(ValueError):
+        isa.relocate_instruction(item, 0x1020)
+
+
+@pytest.mark.parametrize(("name", "source"), [
+    ("armv7a", "mov r1,pc"), ("armv7a", "mov pc,pc"), ("armv7a", "add pc,pc,r1"),
+    ("armv7a", "ldr pc,[pc,r1]"), ("armv7a_thumb", "add.n pc,r1"),
+    ("cortex_m3", "tbh [r1,r0,lsl #1]"),
+])
+def test_unadjustable_pc_input_retains_its_address(tmp_path: Path, name: str, source: str) -> None:
+    isa = create_isa(name)
+    raw = _assemble(tmp_path, name, source)
+    item = isa.disassemble(Image(raw), 0x1000)
+    assert "pc" in {s.name for s in item.depends_on}
+    assert isa.can_encode(item, 0x1000) and not isa.can_encode(item, 0x1020)
+    with pytest.raises(ValueError):
+        isa.relocate_instruction(item, 0x1020)

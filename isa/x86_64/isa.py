@@ -13,13 +13,15 @@ from collections import deque
 from dataclasses import dataclass, replace
 from enum import IntEnum
 from functools import partial
+from itertools import chain
 import re
-from typing import TYPE_CHECKING, AbstractSet, Callable, Iterator, Sequence
+from typing import TYPE_CHECKING, AbstractSet, Callable, Iterable, Iterator, Sequence
 from weakref import ReferenceType, ref
 
 from binary.binary import Binary
-from binary.elf import ELF
+from binary.elf import ELF, reference_ranges
 from binary.pe import PE
+from binary.raw import RawBinary
 from ir import (
     Address,
     AddressKind,
@@ -32,12 +34,18 @@ from ir import (
 from isa.isa import DecodedFlow, ISA
 from isa.sleigher import X86Sleigher
 from isa.sleigher.sla import ResolvedConstructor, ResolvedOperand
+from isa.sleigher.x86_sleigher import ambiguous_near_transfer, conditional_debug_move
+from isa.sleigher.x86_vsib import decode_vsib
 
 if TYPE_CHECKING:
     from ir import BasicBlock, Function
     # ``gpu`` is imported lazily inside the range methods: it pulls in the
     # SLEIGH parser, which imports this package.
     import gpu
+
+
+class AmbiguousNearTransfer(ValueError):
+    """A known x86-64 instruction boundary admits vendor-dependent control flow."""
 
 
 class _NotAdjustable(ValueError):
@@ -120,6 +128,7 @@ class X86ISA(ISA):
     stack_register = "RSP"
     frame_register = "RBP"
     sleigher_type = X86Sleigher
+    _ENDBR = "ENDBR64"
 
     # x86 instructions are at most 15 bytes.
     _MAX_INSTRUCTION_LENGTH = 15
@@ -177,6 +186,14 @@ class X86ISA(ISA):
             "XABORT",
         }
     )
+    # SDM vol. 2 INT, HLT, UD and SYSCALL expose the current or following
+    # PC in a trap frame or RCX. Also keep opaque privilege, VM and SMM
+    # transitions fixed. XABORT takes its fallback address from XBEGIN.
+    _FIXED_TRANSFERS = frozenset({
+        "HLT", "INT", "INT1", "INT3", "INTO", "UD0", "UD1", "UD2", "SYSCALL",
+        "SYSENTER", "SYSEXIT", "SYSRET", "UIRET", "GETSEC", "RSM", "SKINIT",
+        "VMCALL", "VMLAUNCH", "VMMCALL", "VMRESUME", "VMRUN",
+    })
 
     _LEGACY_PREFIXES = frozenset(
         {
@@ -212,18 +229,24 @@ class X86ISA(ISA):
         self._stack_operation_cache: dict[tuple[bytes, bool], tuple[_StackOp, int]] = {}
         self._near_returns: dict[bytes, bool] = {}
 
+    def _decode_error(self, data: bytes, address: int) -> ValueError:
+        message = f"cannot decode instruction at {address:#x} as {self.display_name}"
+        if self.pointer_size == 8 and ambiguous_near_transfer(data, address):
+            return AmbiguousNearTransfer(f"{message}. 66H near transfer differs between Intel and AMD")
+        return ValueError(f"{message}. Available bytes are {data.hex(' ') or '<none>'}")
+
     def disassemble(self, binary: "Binary", address: int) -> Instruction:
         data = self._read_instruction_bytes(binary, address)
         instruction = self._sleigher.parse(data, address)
         if instruction is None:
-            raise ValueError(f"cannot decode instruction at {address:#x} as {self.display_name}. Available bytes are {data.hex(' ') or '<none>'}")
+            raise self._decode_error(data, address)
         return instruction
 
     def decode_flows(self, binary: "Binary", address: int) -> DecodedFlow:
         data = self._read_instruction_bytes(binary, address)
         flow = self._sleigher.parse_flow(data, address)
         if flow is None:
-            raise ValueError(f"cannot decode instruction at {address:#x} as {self.display_name}. Available bytes are {data.hex(' ') or '<none>'}")
+            raise self._decode_error(data, address)
         return flow
 
     def fallthrough_target(self, instruction: Instruction) -> int | None:
@@ -245,7 +268,8 @@ class X86ISA(ISA):
         import gpu
 
         if self._gpu_tables is None:
-            self._gpu_tables = gpu.build_tables(self._sleigher.spec)
+            spec = self._sleigher.spec
+            self._gpu_tables = gpu.build_tables(spec, scalar_constructors=spec.scalar_constructors(self._sleigher.context))
         return self._gpu_tables
 
     def device(self, binary: "Binary") -> gpu.Device | None:
@@ -454,16 +478,26 @@ class X86ISA(ISA):
             return
         yield from self.iter_rip_references(binary, start, end, targets)
 
+    @staticmethod
+    def _executable_ranges(binary: Binary) -> list[tuple[int, int]]:
+        """An instruction can straddle adjacent executable mappings."""
+        ranges = []
+        for region in sorted(binary.file_backed_permissions(), key=lambda r: r.start):
+            if not region.flags & 1 or not region.size:
+                continue
+            if ranges and ranges[-1][1] == region.start:
+                ranges[-1] = ranges[-1][0], region.end
+            else:
+                ranges.append((region.start, region.end))
+        return ranges
+
     def iter_rip_references(
         self, binary: "Binary", start: int, end: int, targets: AbstractSet[int],
     ) -> Iterator[tuple[int, int]]:
         """Find RIP-relative operands in executable bytes, including fixed-address images."""
         spec = self._sleigher.spec
-        for region in binary.file_backed_permissions():
-            if not region.flags & 1:
-                continue
-            base = max(region.start, start)
-            hi = region.end
+        for lo, hi in self._executable_ranges(binary):
+            base = max(lo, start)
             limit = min(hi, end)
             if base >= limit:
                 continue
@@ -477,7 +511,8 @@ class X86ISA(ISA):
                 # An immediate can follow the displacement. Check its possible
                 # lengths before resolving candidate instruction starts.
                 first_target = base + displacement_end + displacement
-                if not any(first_target + length in targets for length in (0, 1, 2, 4)):
+                if not any(first_target + length in targets or (first_target + length) & 0xffffffff in targets
+                           for length in (0, 1, 2, 4)):
                     continue
                 for at in range(max(0, displacement_end - self._MAX_INSTRUCTION_LENGTH), min(offset - 1, limit - base)):
                     raw = data[at:at + self._MAX_INSTRUCTION_LENGTH]
@@ -489,18 +524,7 @@ class X86ISA(ISA):
                         yield base + at, relative[0]
 
     def tail_context(self, function: "Function") -> bool:
-        # A transfer inserted in an interrupt shadow changes which instruction
-        # executes with interrupts inhibited. Look past legacy and REX prefixes.
-        for block in function.basic_blocks:
-            for item in block.instructions:
-                data = item.original_data
-                if self._blocks_outlining(item):
-                    return False
-                if b"\xfb" in data or b"\x0f\xb2" in data:
-                    info = self._opcode_info(data)
-                    if info and (info[-1] == 0xfb or data[info[-2]:].startswith(b"\x0f\xb2")):
-                        return False
-        return True
+        return not any(self._blocks_outlining(item) for b in function.basic_blocks for item in b.instructions)
 
     def is_tail_return(self, item: Instruction) -> bool:
         return item.original_data == b"\xc3" or (item.length == 3 and item.original_data[0] == 0xc2)
@@ -551,6 +575,8 @@ class X86ISA(ISA):
             resolved = self._resolve(instruction)
             mnemonic = self._sleigher.spec.mnemonic(resolved).upper()
             if mnemonic in self._NON_OUTLINABLE_MNEMONICS or mnemonic in self._MPX:
+                return False
+            if self._vsib_stack_address(mnemonic, instruction.original_data):
                 return False
             if self._uses_rsp_as_value(resolved, instruction.original_data):
                 return False
@@ -634,6 +660,10 @@ class X86ISA(ISA):
         in the red zone even though they are addressed through RBP, so checking
         only explicit RSP operands is not enough.
         """
+        return self._scan_stack(function, check_slot=False)
+
+    def _scan_stack(self, function: "Function", *, check_slot: bool) -> bool:
+        """Find red-zone accesses and, for outlining, changes that can expose the slot."""
         blocks = function.basic_blocks
         if not blocks:
             return False
@@ -672,6 +702,16 @@ class X86ISA(ISA):
                 )
                 if effect is None:
                     return True
+                if check_slot and effect != (current_rsp, current_rbp):
+                    # SUB RSP,8 / POP can read an earlier link without a
+                    # negative memory operand. LEAVE pops from RBP before
+                    # advancing RSP. A full PUSH writes the bytes it exposes.
+                    operation, amount = self._stack_operation(instruction)
+                    if operation is _StackOp.ADJUST and amount < 0:
+                        return True
+                    if (operation in (_StackOp.RESTORE_STACK, _StackOp.LEAVE)
+                            and current_rbp is not None and current_rbp < current_rsp):
+                        return True
                 current_rsp, current_rbp = effect
 
             last = block.instructions[-1]
@@ -697,28 +737,118 @@ class X86ISA(ISA):
         walks = self._stack_walks(function, block, instructions, window_start, window_length)
         return walks is not None and all(self._region_stays_clear(function, walk) for walk in walks)
 
-    def _loads_ss(self, instruction: Instruction) -> bool:
+    # Intel SDM vol. 1 §8.1.8. The x87 control instructions can read,
+    # restore or clear the saved FIP without recording their own address.
+    # SLEIGH also combines the waiting forms with the FWAIT prefix.
+    _X87_CONTROLS = frozenset({
+        "FCLEX", "FNCLEX", "FINIT", "FNINIT", "FLDCW", "FLDENV", "FRSTOR",
+        "FSAVE", "FNSAVE", "FSTCW", "FNSTCW", "FSTENV", "FNSTENV", "FSTSW",
+        "FNSTSW", "FWAIT", "WAIT",
+    })
+
+    def _is_x87(self, instruction: Instruction) -> bool:
+        opcode = self._opcode_info(instruction.original_data)
+        return opcode is not None and (0xD8 <= opcode[-1] <= 0xDF or opcode[-1] == 0x9B)
+
+    # Intel SDM vol. 3A §§10.2.5 and 10.3. Keep fences, serializing
+    # instructions and cache operations in program order. The IR has no
+    # dependency key for outstanding transactions, translations or timing.
+    _ORDERED = frozenset({
+        "LFENCE", "MFENCE", "SFENCE", "INVD", "WBINVD", "CPUID", "SERIALIZE",
+        "INVEPT", "INVLPG", "INVPCID", "INVVPID", "LGDT", "LIDT", "LLDT", "LTR",
+        "CLFLUSH", "CLFLUSHOPT", "CLWB", "RDTSC", "RDTSCP", "RDPMC", "XEND",
+        # XGETBV with ECX = 1 can observe which state components are
+        # still initial. XINUSE is outside our register vocabulary.
+        "WRPKRU", "CLTS", "LMSW", "XSETBV", "XGETBV",
+        # Vol. 1 §§8.1, 10.2.3. Changes to rounding, exception masks
+        # and status must stay ordered even when FIP cannot be observed.
+        "LDMXCSR", "STMXCSR", "VLDMXCSR", "VSTMXCSR",
+    })
+
+    def _ordering_barrier(self, instruction: Instruction) -> bool:
         data = instruction.original_data
-        if b"\x8e" not in data and b"\x17" not in data:
+        info = self._opcode_info(data)
+        if info is None:
+            return False
+        _, _, rex_r, _, offset, opcode = info
+        # IRET, port I/O, LOCK and implicitly locked memory XCHG.
+        if (opcode == 0xCF or 0x6C <= opcode <= 0x6F or 0xE4 <= opcode <= 0xE7
+                or 0xEC <= opcode <= 0xEF or 0xF0 in data[:offset]):
+            return True
+        if opcode in (0x86, 0x87):
+            return offset + 1 < len(data) and data[offset + 1] < 0xC0
+        if opcode == 0x9B or 0xD8 <= opcode <= 0xDF:
+            return self._mnemonic(instruction) in self._X87_CONTROLS
+        if opcode not in (0x0F, 0xC4, 0xC5):
+            return False
+        if opcode == 0x0F and offset + 2 < len(data):
+            # Vol. 2 MOV CR* note 1 excepts CR8 in both directions.
+            if data[offset + 1] in (0x20, 0x22):
+                return not (rex_r and data[offset + 2] & 0x38 == 0)
+            if data[offset + 1] == 0x23:  # MOV to DRn
+                return True
+        return self._mnemonic(instruction) in self._ORDERED
+
+    def _changes_fetch(self, data: bytes) -> bool:
+        # SDM vol. 3A ch. 5. A paging or fetch-permission change can
+        # unmap the instruction following the write at a trampoline PC.
+        # WRMSR can select IA32_EFER.NXE through ECX.
+        if b"\x0f\x22" not in data and b"\x0f\x30" not in data:
+            return False
+        info = self._opcode_info(data)
+        if info is None:
+            return False
+        _, _, rex_r, _, offset, _ = info
+        op = data[offset:]
+        return op == b"\x0f\x30" or (
+            len(op) == 3 and op[:2] == b"\x0f\x22" and not rex_r and op[2] & 0x38 in (0, 0x18, 0x20)
+        )
+
+    def is_landing_pad(self, instruction: Instruction) -> bool:
+        """Recognize a mode-matching CET target even with extra prefixes."""
+        # SDM vol. 2A ENDBR32/64. The opcode bytes can also occur inside an immediate.
+        return b"\x0f\x1e" in instruction.original_data and self._mnemonic(instruction) == self._ENDBR
+
+    def _fixed_system_instruction(self, instruction: Instruction) -> bool:
+        # Relocating a single instruction cannot guarantee that a trampoline
+        # jump will leave the protected successor immediately after it.
+        # With CR4.DE set, #UD saves the address of the DR4/DR5 access.
+        if (self.is_landing_pad(instruction) or self._interrupt_shadow(instruction)
+                or self._changes_fetch(instruction.original_data)
+                or conditional_debug_move(instruction.original_data)):
+            return True
+        if instruction.type is not InstructionType.ARITHMETIC:
+            return False
+        opcode = self._opcode_info(instruction.original_data)
+        return (opcode is not None and opcode[-1] in (0x0F, 0xCC, 0xCD, 0xCE, 0xF1, 0xF4)
+                and self._mnemonic(instruction) in self._FIXED_TRANSFERS)
+
+    def _interrupt_shadow(self, instruction: Instruction) -> bool:
+        # Intel SDM vol. 3A §§7.8.1, 7.8.3. STI can start with IF clear.
+        # MOV and POP to SS protect the next instruction. LSS does not.
+        data = instruction.original_data
+        if b"\xfb" not in data and b"\x8e" not in data and b"\x17" not in data:
             return False
         opcode = self._opcode_info(data)
         if opcode is None:
             return False
         offset, byte = opcode[-2:]
+        if byte == 0xFB:
+            return True
         if byte == 0x17:  # POP SS is invalid in 64-bit mode.
             return self.pointer_size == 4
         return byte == 0x8E and offset + 1 < len(data) and (data[offset + 1] & 0x38) == 0x10
 
     def _blocks_outlining(self, item: Instruction) -> bool:
-        # MOV/POP SS inhibit interrupts across an instruction boundary.
+        # A new CALL or JMP could consume the shadow in a successor block.
         # An inserted transfer without a BND prefix can clear bounds registers.
         data = item.original_data
-        return self._loads_ss(item) or (
+        return self._interrupt_shadow(item) or self._changes_fetch(data) or (
             (b"\x0f\x1a" in data or b"\x0f\x1b" in data) and self._mnemonic(item) in self._MPX
         )
 
     def _needs_outline_stack_walk(self, function: "Function") -> bool:
-        return self.uses_red_zone(function)
+        return self._scan_stack(function, check_slot=True)
 
     def _stack_walks(
         self,
@@ -1236,11 +1366,37 @@ class X86ISA(ISA):
             reads = self._reads_memory(instruction)
             writes = self._writes_memory(instruction)
             ranges = None if self._has_stack_alias(instruction) else self._stack_memory_accesses(instruction)
+            if reads and writes and ranges and self._stack_operation(instruction)[0] is _StackOp.POP:
+                # POP reads the old stack top before its destination write.
+                # Both walks check that read separately, unless a covering
+                # write ends the walk first. Allow this only for disjoint ranges.
+                base, offset, _ = ranges[0]
+                if base == self.stack_register and abs(offset) >= self.pointer_size:
+                    reads = False
+            # Only a definite write can make the return slot dead. A
+            # masked store with every lane disabled leaves all bytes intact.
+            # Keep the possible access range for both scalar and GPU walks.
+            if ranges and writes and self._conditional_store(instruction):
+                writes = False
             access = _StackAccess(ranges, reads, writes)
             if len(self._stack_access_cache) >= 8192:
                 self._stack_access_cache.clear()
             self._stack_access_cache[key] = access
         return access
+
+    def _conditional_store(self, instruction: Instruction) -> bool:
+        # SDM vol. 2A §2.6.4 and VMASKMOV / VPMASKMOV. EVEX.aaa
+        # selects an opmask. The older instructions use a vector mask.
+        data = instruction.original_data
+        opcode = self._opcode_info(data)
+        if opcode is None:
+            return True
+        offset, byte = opcode[-2:]
+        if byte == 0x62:
+            return len(data) <= offset + 3 or bool(data[offset + 3] & 7)
+        return byte == 0xC4 and self._mnemonic(instruction) in {
+            "VMASKMOVPS", "VMASKMOVPD", "VPMASKMOVD", "VPMASKMOVQ",
+        }
 
     def _is_near_return(self, instruction: Instruction) -> bool:
         data = instruction.original_data
@@ -1297,9 +1453,8 @@ class X86ISA(ISA):
             ):
                 try:
                     base = self._base_register(operand, data)
-                    displacement = self._address_displacement(
-                        operand, data
-                    )
+                    if base in (self.stack_register, self.frame_register):
+                        displacement = self._address_displacement(operand, data, base)
                 except _NotAdjustable:
                     unknown = True
                     return
@@ -1387,6 +1542,16 @@ class X86ISA(ISA):
             last = by_start[start].instructions[-1]
             pending.extend(t.value for t in last.flows_to if t.kind is AddressKind.ABSOLUTE)
 
+    def _vsib_stack_address(self, mnemonic: str, data: bytes) -> bool | None:
+        """Identify stack-based vector addressing, or None for ordinary SIB."""
+        if not mnemonic.startswith(self._sleigher.spec._vsib_prefixes):
+            return None
+        # A signed lane can select any offset, including the new return
+        # slot. VSIB index 4 is a vector, even if the ordinary SIB table
+        # omitted its index operand. Index 5 never means the frame pointer.
+        fields = decode_vsib(data, self.pointer_size == 4)
+        return fields is None or self.stack_register in fields.address or self.frame_register in fields.address
+
     def _has_stack_alias(self, instruction: Instruction) -> bool:
         """Detect an escaped or indexed stack address the slot walk cannot track."""
         tracked = (self.stack_register, self.frame_register)
@@ -1398,8 +1563,12 @@ class X86ISA(ISA):
         except _NotAdjustable:
             return True
         # LEA takes an address, including when the frame pointer is a SIB index.
-        if self._sleigher.spec.mnemonic(resolved).upper() == "LEA":
+        mnemonic = self._sleigher.spec.mnemonic(resolved).upper()
+        if mnemonic == "LEA":
             return True
+        vsib = self._vsib_stack_address(mnemonic, instruction.original_data)
+        if vsib is not None:
+            return vsib
         for operand in self._address_operands(resolved):
             assert operand.resolved is not None
             names = (child.operand.name.lower() for child in operand.resolved.operands)
@@ -1469,7 +1638,7 @@ class X86ISA(ISA):
             )
 
         data = bytearray(instruction.original_data)
-        resolved = self._sleigher.spec.resolve(bytes(data), self._sleigher.context)
+        resolved = self._sleigher.resolve_instruction(instruction)
         if resolved is None:
             raise ValueError(f"instruction {data.hex(' ')} at {instruction.address:#x} cannot be resolved for retargeting")
         relative = self._sleigher.spec.relative_target(
@@ -1673,6 +1842,11 @@ class X86ISA(ISA):
         data: bytes,
         pointer_size: int,
     ) -> list[_StackDisplacement]:
+        vsib = self._vsib_stack_address(self._sleigher.spec.mnemonic(resolved).upper(), data)
+        if vsib is False:
+            return []
+        if vsib and self.pointer_size == 4:
+            raise _NotAdjustable("indexed stack address")
         displacements: list[_StackDisplacement] = []
         for operand in self._address_operands(resolved):
             base = self._base_register(operand, data)
@@ -1745,7 +1919,7 @@ class X86ISA(ISA):
                 if base not in (self.stack_register, self.frame_register):
                     continue
                 displacement = self._address_displacement(
-                    operand, instruction.original_data
+                    operand, instruction.original_data, base
                 )
                 if base == self.stack_register:
                     if rsp_delta + displacement < rsp_delta:
@@ -1760,16 +1934,39 @@ class X86ISA(ISA):
         return False
 
     def _address_displacement(
-        self, operand: ResolvedOperand, data: bytes
+        self, operand: ResolvedOperand, data: bytes, base: str
     ) -> int:
-        """Return the ModRM displacement of an address operand."""
+        """Return a displacement usable as a linear offset from SP or BP."""
+        # SDM vol. 1 §§3.3.7, 3.7.4.1. In long mode 67H truncates
+        # the offset to 32 bits before FS/GS add their full base.
+        # Biasing an encoded displacement can still preserve the address,
+        # but the slot walk cannot compare it with the call's stack write.
+        info = self._opcode_info(data)
+        if info is None or any(byte in (0x64, 0x65, 0x67) for byte in data[:info[-2]]):
+            raise _NotAdjustable("unknown linear stack address")
+        # SDM vol. 2B POP 8F /0. An SP-based destination is addressed
+        # after the increment. Express it relative to the incoming SP.
+        advance = 0
+        if info[-1] == 0x8F and base == self.stack_register:
+            advance = self._pop_width(info[0], info[3])
         field = self._modrm_displacement(data, operand.offset)
         if field is None:
-            return 0
+            return advance
         size, offset = field
+        if size == 1 and self._starts_with_evex(data):
+            # SDM vol. 2A §2.6.5. The encoded byte is a multiplier.
+            # Neither a load nor a covering store has a proven address
+            # until the instruction-specific tuple size is known.
+            raise _NotAdjustable("unknown EVEX compressed stack displacement")
         if offset + size > len(data):
             raise _NotAdjustable("displacement extends past instruction")
-        return int.from_bytes(data[offset : offset + size], "little", signed=True)
+        return advance + int.from_bytes(data[offset : offset + size], "little", signed=True)
+
+    def _pop_width(self, full_width: bool, has_66: bool) -> int:
+        """Return the operand size of POP r/m or POP register. REX.W overrides 66H."""
+        if has_66 and (self.pointer_size == 4 or not full_width):
+            return 2
+        return self.pointer_size
 
     def _stack_effect(
         self,
@@ -1832,7 +2029,17 @@ class X86ISA(ISA):
                 return _StackOp.UNKNOWN, 0
             return _StackOp.PUSH, -self.pointer_size
         if mnemonic in ("POP", "POPF", "POPFD", "POPFQ"):
-            if has_66 or (self.pointer_size == 4 and opcode == 0x8F):
+            if opcode == 0x8F:
+                if self.pointer_size == 4 or opcode_index + 1 >= len(data):
+                    return _StackOp.UNKNOWN, 0
+                modrm = data[opcode_index + 1]
+                if modrm >= 0xC0:
+                    # SDM POP. 8F /0 with mod=11 names the same register
+                    # as 58+rd, including REX.B for R8 through R15.
+                    opcode = 0x58 + (modrm & 7)
+            if has_66 and not (opcode == 0x8F or 0x58 <= opcode <= 0x5F):
+                return _StackOp.UNKNOWN, 0
+            if self._pop_width(full_width, has_66) != self.pointer_size:
                 return _StackOp.UNKNOWN, 0
             if opcode == 0x5C and not rex_b:
                 # pop rsp takes its new value from memory.
@@ -1997,10 +2204,14 @@ class X86ISA(ISA):
         EVEX may follow legacy prefixes such as 0x67 or 0x64, so the check
         must skip them before looking for 0x62.
         """
-        for byte in data:
+        for offset, byte in enumerate(data):
             if byte in cls._LEGACY_PREFIXES:
                 continue
-            return byte == 0x62
+            # SDM vol. 2A §2.6. In 32-bit mode 62h with ModR/M.mod
+            # below 11b is BOUND, whose disp8 is measured in bytes.
+            return byte == 0x62 and (
+                cls.pointer_size == 8 or offset + 1 >= len(data) or data[offset + 1] >= 0xc0
+            )
         return False
 
     @staticmethod
@@ -2084,10 +2295,14 @@ class X86_64ISA(X86ISA):
     """x86-64 long mode."""
 
     name = "x86_64"
-    # FNSTENV (D9 /6), FNSAVE (DD /6) and candidates for FXSAVE (0F AE /0).
-    # Match only two bytes here. The FXSAVE ModRM can be in zero-filled memory.
-    _ENV_STORE_PREFIX = re.compile(rb"[\xd9\xdd][\x30-\x37\x70-\x77\xb0-\xb7]|\x0f\xae")
-    _ENV_MNEMONICS = frozenset({"FNSTENV", "FSTENV", "FNSAVE", "FSAVE", "FXSAVE", "FXSAVE64"})
+    # SDM vol. 1 §13.5.1. All four XSAVE variants can save component 0
+    # (x87). Resolve their ModR/M bytes separately, even in zero-fill.
+    _ENV_STORE_PREFIX = re.compile(rb"[\xd9\xdd][\x30-\x37\x70-\x77\xb0-\xb7]|\x0f[\xae\xc7]")
+    _ENV_MNEMONICS = frozenset({
+        "FNSTENV", "FSTENV", "FNSAVE", "FSAVE", "FXSAVE", "FXSAVE64",
+        "XSAVE", "XSAVE64", "XSAVEOPT", "XSAVEOPT64",
+        "XSAVEC", "XSAVEC64", "XSAVES", "XSAVES64",
+    })
     _SHADOW_STACK = frozenset({
         "RDSSPD", "RDSSPQ", "INCSSPD", "INCSSPQ", "RSTORSSP", "SAVEPREVSSP",
         "WRSSD", "WRSSQ", "WRUSSD", "WRUSSQ", "SETSSBSY", "CLRSSBSY",
@@ -2099,6 +2314,9 @@ class X86_64ISA(X86ISA):
         self._env_functions: Sequence[Function] = ()
         self._embedded_env_opcodes: set[int] = set()
         self._has_env_store: bool | None = None
+        # An observer from another input remains relevant while the
+        # decoder switches between the original image and object sections.
+        self.preserve_x87_pointer = False
 
     def prepare_disassembly(self, binary: Binary, functions: Sequence["Function"]) -> None:
         self._env_image = binary
@@ -2111,6 +2329,13 @@ class X86_64ISA(X86ISA):
         resolved = spec.resolve(data, self._sleigher.context)
         return (resolved is not None and resolved.length <= len(data)
                 and spec.mnemonic(resolved).upper() in self._ENV_MNEMONICS)
+
+    def contains_possible_x87_save(self, data: bytes) -> bool:
+        """Check for environment saves even at starts inside another instruction."""
+        return any(
+            self._stores_x87_environment(data[match.start():match.start() + self._MAX_INSTRUCTION_LENGTH])
+            for match in self._ENV_STORE_PREFIX.finditer(data)
+        )
 
     def disassemble(self, binary: Binary, address: int) -> Instruction:
         if binary is not self._env_image:
@@ -2133,52 +2358,143 @@ class X86_64ISA(X86ISA):
         # Standalone lifters can omit prepare_disassembly. Retain boundaries
         # only after decoding the complete extent, never on a speculative read.
         if not self._env_functions and not self._has_env_store:
-            self._embedded_env_opcodes.update(self._env_opcode_addresses(instructions))
+            if not any(Address.unknown_local() in item.flows_to for item in instructions):
+                self._embedded_env_opcodes.update(self._env_opcode_addresses(instructions))
 
-    def _unlisted_env_store(self) -> bool:
+    def _env_entries(self, binary: Binary, start: int, opcode: int) -> set[int]:
+        """Find alternate starts from which execution can reach a save by falling through."""
+        entries = {opcode}
+        first = opcode
+        at = opcode - 1
+        while at >= start and first - at <= self._MAX_INSTRUCTION_LENGTH:
+            raw = self._read_instruction_bytes(binary, at)
+            flow = self._sleigher.parse_flow(raw, at)
+            if flow is not None:
+                following = at + flow.length
+                # A prefixed save contains the opcode. Other instructions
+                # must reach a known start on the alternate path.
+                if ((following > opcode and self._stores_x87_environment(raw))
+                        or (following in entries and Address.absolute(following) in flow.flows_to)):
+                    entries.add(at)
+                    first = at
+            at -= 1
+        return entries
+
+    def _unlisted_env_store(
+        self, *, known_entries: Iterable[int] = (),
+        verify: Callable[[AbstractSet[int]], Iterator[Function]] | None = None,
+    ) -> bool:
         """Find stores of the x87 instruction pointer outside lifted code."""
         binary = self._env_image
         if not isinstance(binary, Binary):
             return False
         candidates: set[int] = set()
-        previous = None
-        for region in sorted(binary.file_backed_permissions(), key=lambda r: r.start):
-            if not region.flags & 1 or not region.size:
-                continue
-            # The first two bytes can straddle adjacent executable mappings.
-            start = region.start - 1 if previous == region.start else region.start
-            data = binary.read(start, region.end - start)
+        ranges = self._executable_ranges(binary)
+        for start, end in ranges:
+            data = binary.read(start, end - start)
             for match in self._ENV_STORE_PREFIX.finditer(data):
                 address = start + match.start()
                 raw = self._read_instruction_bytes(binary, address)
                 if self._stores_x87_environment(raw):
                     candidates.add(address)
-            previous = region.end
-        candidates.difference_update(self._embedded_env_opcodes)
         if not candidates:
             return False
-        # Only a successful lift can rule out hits inside another instruction.
-        # A speculative decode past a rejected extent proves no boundaries.
-        for function in self._env_functions:
+        # A verified lift rules out embedded opcodes only on the ordinary
+        # path. An unresolved local branch can also enter an operand.
+        unverified = candidates - self._embedded_env_opcodes
+        functions = iter(self._env_functions)
+        if verify is not None and unverified:
+            functions = chain(functions, verify(frozenset(unverified)))
+        for function in functions:
+            if function.has_unk_local_reference():
+                continue
             for block in function.basic_blocks:
-                candidates.difference_update(self._env_opcode_addresses(block.instructions))
-        return bool(candidates)
+                # A verification lift can use a separate decoder. Check for
+                # actual saves before discarding opcode bytes in its operands.
+                if verify is not None and any(
+                    self._ENV_STORE_PREFIX.search(item.original_data)
+                    and self._stores_x87_environment(item.original_data)
+                    for item in block.instructions
+                ):
+                    return True
+                unverified.difference_update(self._env_opcode_addresses(block.instructions))
+        if unverified:
+            return True
+        entries = set()
+        for start, end in ranges:
+            for address in candidates:
+                if start <= address < end:
+                    entries.update(self._env_entries(binary, start, address))
+        if isinstance(binary, RawBinary) and entries.intersection(binary.entry_points):
+            return True
+        if isinstance(binary, (ELF, PE)) and entries.intersection(binary.loader_metadata.targets):
+            return True
+        if entries.intersection(known_entries):
+            return True
+        for start, end in reference_ranges(binary):
+            if any(self.iter_pointer_references(binary, start, end, entries)):
+                return True
+        for start, end in ranges:
+            # A conditional fallthrough within an alternate stream is not
+            # evidence of an independent entry into that stream.
+            for source, _ in self.iter_control_flow_references(binary, start, end, entries):
+                if source not in entries:
+                    return True
+            if any(self.iter_rip_references(binary, start, end, entries)):
+                return True
+        return False
 
-    def _fixed_x87(self, instruction: Instruction) -> bool:
-        if self._has_env_store is False:
-            return False
-        opcode = self._opcode_info(instruction.original_data)
-        # SLEIGH can combine FWAIT with the following x87 operation.
-        if opcode is None or not (0xD8 <= opcode[-1] <= 0xDF or opcode[-1] == 0x9B):
-            return False
+    def image_saves_x87_pointer(
+        self, binary: Binary, *, known_entries: Iterable[int] = (),
+        verify: Callable[[AbstractSet[int]], Iterator[Function]] | None = None,
+    ) -> bool:
+        """Determine whether the original image itself can save the x87 pointer."""
+        if binary is not self._env_image:
+            self.prepare_disassembly(binary, ())
+        if not self._has_env_store:
+            self._has_env_store = self._unlisted_env_store(known_entries=known_entries, verify=verify)
+        return self._has_env_store
+
+    def _local_x87_observer(self) -> bool:
         if self._has_env_store is None:
             self._has_env_store = self._unlisted_env_store()
         return self._has_env_store
 
-    def can_reorder_across(self, instruction: Instruction) -> bool:
-        if self._fixed_x87(instruction) or self._loads_ss(instruction):
+    def _x87_barrier(self, instruction: Instruction) -> bool:
+        if not self.preserve_x87_pointer and self._has_env_store is False:
+            return False
+        return self._is_x87(instruction) and (self.preserve_x87_pointer or self._local_x87_observer())
+
+    def x87_requires_original_pc(self, instruction: Instruction) -> bool:
+        """Whether another instruction can observe the PC this operation records."""
+        return self._x87_barrier(instruction) and self._mnemonic(instruction) not in self._X87_CONTROLS
+
+    def _calls_next(self, instruction: Instruction, destination: int | None = None) -> bool:
+        """Does a decoded CALL target its continuation here or after relocation?"""
+        if instruction.type is not InstructionType.CALL:
             return False
         data = instruction.original_data
+        info = self._opcode_info(data)
+        if info is None or info[-1] != 0xe8:
+            return False
+        # SDM vol. 2A CALL. A zero rel32 pushes the next RIP as data and
+        # skips the CET shadow-stack push. A move must not create one either.
+        displacement = int.from_bytes(data[-4:], "little", signed=True)
+        return displacement == 0 or instruction.address + displacement == destination
+
+    def _stack_operation(self, instruction: Instruction) -> tuple[_StackOp, int]:
+        if self._calls_next(instruction):
+            # There is no intervening callee to restore RSP.
+            return _StackOp.PUSH, -self.pointer_size
+        return super()._stack_operation(instruction)
+
+    def can_reorder_across(self, instruction: Instruction) -> bool:
+        if (self._x87_barrier(instruction) or self._fixed_system_instruction(instruction)
+                or self._ordering_barrier(instruction) or self._calls_next(instruction)):
+            return False
+        data = instruction.original_data
+        if b"\xc6" in data and self._mnemonic(instruction) == "XABORT":
+            return False
         if b"\x0f" not in data:
             return True
         # SLEIGH can render RDSSPD as a multi-byte NOP in long mode.
@@ -2205,9 +2521,7 @@ class X86_64ISA(X86ISA):
         return bounds
 
     def is_call_outlinable(self, instruction: Instruction) -> bool:
-        return (self.can_reorder_across(instruction)
-                and not self._sleigher.is_eip_relative_lea(instruction.original_data)
-                and super().is_call_outlinable(instruction))
+        return self.can_reorder_across(instruction) and super().is_call_outlinable(instruction)
 
     def outline_key(self, instruction: Instruction) -> bytes:
         data = instruction.original_data
@@ -2222,18 +2536,27 @@ class X86_64ISA(X86ISA):
 
     def can_encode(self, instruction: Instruction, address: int) -> bool:
         # Shrinking a preceding block can move x87 even outside the match.
-        if address != instruction.address and self._fixed_x87(instruction):
+        if address != instruction.address and (
+            self.x87_requires_original_pc(instruction) or self._fixed_system_instruction(instruction)
+            or self._calls_next(instruction, address)
+        ):
             return False
         return super().can_encode(instruction, address)
 
-    def _check_x87_address(self, instruction: Instruction, address: int) -> None:
-        if address != instruction.address and self._fixed_x87(instruction):
+    def _check_address(self, instruction: Instruction, address: int) -> None:
+        if address == instruction.address:
+            return
+        if self.x87_requires_original_pc(instruction):
             raise ValueError(f"an FPU state save can observe the x87 instruction at {instruction.address:#x}")
+        if self._fixed_system_instruction(instruction):
+            raise ValueError(f"cannot move {self._mnemonic(instruction)} at {instruction.address:#x}")
+        if self._calls_next(instruction, address):
+            raise ValueError(f"cannot move CALL at {instruction.address:#x} to or from a zero displacement")
 
     def required_length(self, instruction: Instruction, address: int) -> int:
-        self._check_x87_address(instruction, address)
+        self._check_address(instruction, address)
         return super().required_length(instruction, address)
 
     def relocate_instruction(self, instruction: Instruction, new_base_address: int) -> Instruction:
-        self._check_x87_address(instruction, new_base_address)
+        self._check_address(instruction, new_base_address)
         return super().relocate_instruction(instruction, new_base_address)
