@@ -44,7 +44,7 @@ def tracked(bits: int) -> frozenset[str]:
     }
     if bits == 64:
         names |= {*(f"R{i}" for i in range(8, 16)), *registers("DR", 16), *registers("CR", 16),
-                  "LDTR_Attributes", "TR_Attributes"}
+                  "LDTR_Attributes", "TR_Attributes", "TILECFG", *registers("TMM", 8)}
     else:
         names |= {"CR0", "CR2", "CR3", "CR4", *registers("TR", 8), *registers("DR", 8)}
     return frozenset(names)

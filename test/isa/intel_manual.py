@@ -94,8 +94,6 @@ def _position(op: Operands, length: int) -> str:
             return "ir.md, an IA-32 PC thunk may consume the pushed EIP"
         if op.name.startswith("F") and op.name not in CONTROL and op.name not in {"FXRSTOR", "FXSAVE"}:
             return "SDM vol. 1 §8.1.8, x87 updates the saved instruction pointer"
-        if op.name == "XBEGIN":
-            return "IA-32 preserves the start of the transactional region"
     return ""
 
 

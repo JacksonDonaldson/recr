@@ -18,6 +18,7 @@ from test.gpu.flow_cases import mips_words, transfer_references, word_range
 from test.gpu.test_gpu_decode import _ImageBinary, _compare_builds
 from test.isa.mips_cases import MANUAL, cases, fp_cases
 from test.isa.test_mips_manual import _expected_flow
+from test.isa.test_mips_slots import EXCEPTIONS, TRANSFERS, exception_flow
 from test.mips_toolchain import TARGETS, assemble, compiler, run
 from test.test_recr_mips import firmware
 from test.test_unwind import _unwind_firmware
@@ -50,16 +51,29 @@ def test_mips_vulkan_manual(vulkan, name: str) -> None:
     base = 0x400000
     bits = 64 if "64" in name else 32
     order = "little" if name.endswith("le") else "big"
-    data = b"".join(row.word.to_bytes(4, order) + bytes(4) for row in MANUAL)
-    image = _ImageBinary(data, base)
-    end = base + len(data)
+    data = bytearray()
     words = []
     for i, row in enumerate(MANUAL):
         pc = base + i * 8
+        data.extend(row.word.to_bytes(4, order) + bytes(4))
         words.append(_expected_flow(row, pc) if row.supported(bits) else None)
         # Vol II pp. 192 / 275. The zero slot is independently a NOP,
         # even when the preceding instruction is unsupported on O32.
         words.append(DecodedFlow(pc + 4, 4, InstructionType.NOP, (Address.absolute(pc + 8),)))
+    for slot in EXCEPTIONS:
+        for transfer in TRANSFERS:
+            pc = base + len(data)
+            data.extend(transfer.word.to_bytes(4, order))
+            data.extend((slot.word | 0x03ffffc0).to_bytes(4, order))
+            words.extend((exception_flow(transfer, pc), _expected_flow(slot, pc + 4)))
+        # BNEL zero,zero annuls the slot but an independent entry still sees it.
+        pc = base + len(data)
+        data.extend((0x54000003).to_bytes(4, order) + slot.word.to_bytes(4, order))
+        targets = (Address.absolute(pc + 16), Address.absolute(pc + 8))
+        words.append(DecodedFlow(pc, 8, InstructionType.BRANCH, targets))
+        words.append(_expected_flow(slot, pc + 4))
+    image = _ImageBinary(bytes(data), base)
+    end = base + len(data)
     expected = word_range(words)
     assert list(ISA.decode_range(isa, image, base, end)) == expected
     transfers = [flow for flow in words

@@ -5,6 +5,9 @@ I both jal | zero,.+64 | 0400006f
 I both jal | ra,.+64 | 040000ef
 I both jal | t0,.+64 | 040002ef
 I both jal | t1,.+64 | 0400036f
+I both jal | zero,.+4 | 0040006f
+I both jal | ra,.+4 | 004000ef
+I both jal | t0,.+4 | 004002ef
 I both jalr | zero,0(ra) | 00008067
 I both jalr | zero,0(t0) | 00028067
 I both jalr | zero,8(a1) | 00858067
@@ -91,6 +94,7 @@ C 64 c.ld c.sd | a0,8(a1) | 6588 e588
 C both c.nop | - | 0001
 C both c.addi c.li c.andi | a0,-11 | 1555 5555 9955
 C 32 c.jal | .+64 | 2081
+C 32 c.jal | .+2 | 2009
 C 64 c.addiw | a0,-11 | 3555
 C both c.addi16sp | sp,-128 | 7119
 C both c.lui | a0,7 | 651d
@@ -99,6 +103,7 @@ C 64 c.srli c.srai | a0,63 | 917d 957d
 C both c.sub c.xor c.or c.and | a0,a1 | 8d0d 8d2d 8d4d 8d6d
 C 64 c.subw c.addw | a0,a1 | 9d0d 9d2d
 C both c.j | .+64 | a081
+C both c.j | .+2 | a009
 C both c.beqz c.bnez | a0,.+64 | c121 e121
 C both c.slli | a0,31 | 057e
 C 64 c.slli | a0,63 | 157e

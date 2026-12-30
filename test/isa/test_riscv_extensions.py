@@ -9,10 +9,12 @@ import pytest
 
 from ir import Address, InstructionType
 from isa import create_isa
-from isa.isa import DecodedFlow
+from isa.isa import DecodedFlow, ISA
 from test.isa.manual_cases import Expectation, check_encoding, check_names, check_placements, lines
 from test.isa.riscv_assembly import binutils, text_bytes
-from test.isa.riscv_listing import supplement_listing
+from test.isa.riscv_listing import (
+    VECTOR_FP_PROFILES, ZVE_PROFILES, ZVKB, ZVKB_COMPOSITES, supplement_listing, vector_fp_cases, zve_cases,
+)
 from test.isa.riscv_manual import extension_case, extension_variants, scalar_case
 from test.isa.test_riscv import Image
 
@@ -73,7 +75,7 @@ def _examples(bits: int) -> list[tuple[str, str, bytes]]:
     return result
 
 
-@pytest.mark.parametrize("bits,total,expanded,vector_forms", [(32, 565, 869, 371), (64, 578, 918, 375)])
+@pytest.mark.parametrize("bits,total,expanded,vector_forms", [(32, 590, 1233, 371), (64, 603, 1282, 375)])
 def test_extension_inventory(bits: int, total: int, expanded: int, vector_forms: int) -> None:
     examples = _examples(bits)
     assert len(examples) == total
@@ -82,6 +84,7 @@ def test_extension_inventory(bits: int, total: int, expanded: int, vector_forms:
     for arch, entries in listing.items():
         check_names(entries, {asm.split()[0] for group, asm, _ in examples if group == arch})
     assert len(listing["gcv"]) == vector_forms
+    assert len(listing["i_zvbb"]) == 16 and len(listing["i_zvkb"]) == 9
     profiles = {arch: create_isa(f"riscv{bits}", march=f"rv{bits}{arch}") for arch in listing}
     cases = {}
     for arch, asm, pin in examples:
@@ -89,7 +92,7 @@ def test_extension_inventory(bits: int, total: int, expanded: int, vector_forms:
             assert (arch, raw) not in cases, assembly
             cases[arch, raw] = assembly, extension_case(bits, arch, assembly, raw)
     assert len(cases) == expanded
-    check_placements((case for _, case in cases.values()), (848, 0, 21) if bits == 32 else (897, 0, 21))
+    check_placements((case for _, case in cases.values()), (1212, 0, 21) if bits == 32 else (1261, 0, 21))
     for (arch, raw), (assembly, expected) in cases.items():
         isa = profiles[arch]
         check_encoding(isa, assembly, raw, expected, profile=arch)
@@ -110,6 +113,21 @@ def test_gnu_extension_encodings(bits: int, tmp_path: Path) -> None:
             continue
         for assembly, raw in extension_variants(asm, pin):
             batches[arch, len(raw)].append((raw, assembly))
+    if subset := batches.get(("i_zvkb", 4)):
+        for extension, _ in ZVKB_COMPOSITES:
+            batches[f"i_{extension}", 4] = subset
+    if (major, minor) >= (2, 47):
+        for extensions, width in ZVE_PROFILES:
+            # GNU as 2.47 needs the implied integer vector profile spelled out.
+            for label, raw, legal in zve_cases(bits, extensions, width):
+                if legal:
+                    batches[f"i_zve{width}x_{extensions}", 4].append((raw, label))
+        for arch in VECTOR_FP_PROFILES:
+            # GNU as 2.47 needs Zvfbfwma's Zvfbfmin dependency spelled out.
+            march = "i_zvfbfmin_zvfbfwma" if arch == "i_zvfbfwma" else arch
+            for label, raw, legal in vector_fp_cases(arch):
+                if legal:
+                    batches[march, 4].append((raw, label))
     for (arch, size), rows in batches.items():
         src, obj = tmp_path / "input.s", tmp_path / "input.o"
         src.write_text((".option norvc\n" if size == 4 else "") + "".join(f"{asm}\n" for _, asm in rows))
@@ -414,6 +432,226 @@ def test_vector_groups(profile, encoding):
     moved = isa.relocate_instruction(item, image.base + 4)
     assert moved.original_data == image.data
     assert not isa.is_outlinable(item) and not isa.can_reorder_across(item)
+
+
+def _reserved_vector(isa: ISA, data: bytes) -> None:
+    image = Image(data)
+    for decode in (isa.disassemble, isa.decode_flows):
+        with pytest.raises(ValueError):
+            decode(image, image.base)
+    assert list(isa.decode_range(image, image.base, image.base + 1)) == [None], data.hex()
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+def test_vector_bitmanip_profiles(bits: int) -> None:
+    """Zvbb includes Zvkb. Neither V alone nor the default profile includes either."""
+    name = f"riscv{bits}"
+    full = create_isa(name, march=f"rv{bits}gcv_zvbb1p0")
+    subset = create_isa(name, march=f"rv{bits}i_zvkb1p0")
+    base = create_isa(name)
+    for arch, asm, pin in _examples(bits):
+        if arch != "i_zvbb":
+            continue
+        for label, raw in extension_variants(asm, pin):
+            item = full.disassemble(Image(raw), 0x1000)
+            assert item.context_dependent and not full.is_outlinable(item), label
+            assert not full.can_reorder_across(item), label
+            # V0 as a destination is valid only when vm=1.
+            if label.endswith(",v0.t"):
+                _reserved_vector(full, (int.from_bytes(raw, "little") & ~(31 << 7)).to_bytes(4, "little"))
+            disabled = [base]
+            if label.split()[0] not in ZVKB:
+                disabled.append(subset)
+            for isa in disabled:
+                _reserved_vector(isa, raw)
+                assert not isa.can_encode(item, 0x1010), label
+                with pytest.raises(ValueError):
+                    isa.required_length(item, 0x1010)
+                with pytest.raises(ValueError):
+                    isa.relocate_instruction(item, 0x1010)
+
+    # A minimal profile implies Zve32x. Its scalar x0 operands have no
+    # state, and the vector destination may coincide with its source.
+    for extension in ("zvkb", "zvbb"):
+        arch = "i_" + extension
+        isa = create_isa(name, march=f"rv{bits}{arch}")
+        for label, encoding in (("vadd.vv v8,v24,v16", "57048803"), ("vror.vx v0,v0,zero", "57400052")):
+            raw = bytes.fromhex(encoding)
+            check_encoding(isa, label, raw, extension_case(bits, arch, label, raw), profile=arch)
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("extension,wide", ZVKB_COMPOSITES)
+def test_vector_bitmanip_composites(bits: int, extension: str, wide: bool) -> None:
+    """Check the implied Zvkb forms and element widths with and without versions."""
+    for version in ("", "1p0"):
+        arch = f"i_{extension}{version}"
+        isa = create_isa(f"riscv{bits}", march=f"rv{bits}{arch}")
+        for profile, asm, pin in _examples(bits):
+            if profile != "i_zvbb":
+                continue
+            for label, raw in extension_variants(asm, pin):
+                if label.split()[0] in ZVKB:
+                    check_encoding(isa, label, raw, extension_case(bits, arch, label, raw), profile=arch)
+                else:
+                    _reserved_vector(isa, raw)
+        raw = bytes.fromhex("07740802")
+        if wide:
+            label = "vle64.v v8,(a6)"
+            check_encoding(isa, label, raw, extension_case(bits, arch, label, raw), profile=arch)
+        else:
+            _reserved_vector(isa, raw)
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("arch,wide", [
+    ("i_zve32x", False), ("i_zve32f", False), ("i_zvbb", False), ("i_zvkb", False),
+    ("i_zve64x", True), ("i_zve64f", True), ("i_zve64d", True), ("i_zvkb_zve64x", True),
+])
+def test_vector_integer_extension_width(bits: int, arch: str, wide: bool) -> None:
+    """V §29.11.3 and Table 19. The smallest VF8 source has eight bits."""
+    isa = create_isa(f"riscv{bits}", march=f"rv{bits}{arch}")
+    full = create_isa(f"riscv{bits}", march=f"rv{bits}gcv")
+    for _, asm, pin in _examples(bits):
+        if not asm.startswith(("vzext.", "vsext.")):
+            continue
+        for mask in (False, True):
+            raw = (int.from_bytes(pin, "little") & ~(mask << 25)).to_bytes(4, "little")
+            label = asm + (",v0.t" if mask else "")
+            if ".vf8" not in asm or wide:
+                check_encoding(isa, label, raw, extension_case(bits, arch, label, raw), profile=arch)
+                continue
+            _reserved_vector(isa, raw)
+            item = full.disassemble(Image(raw), 0x1000)
+            assert not isa.can_encode(item, 0x1010)
+            with pytest.raises(ValueError):
+                isa.required_length(item, 0x1010)
+            with pytest.raises(ValueError):
+                isa.relocate_instruction(item, 0x1010)
+
+
+def _check_vector_profile(
+    bits: int, arch: str, full: ISA, cases: list[tuple[str, bytes, bool]],
+) -> None:
+    isa = create_isa(f"riscv{bits}", march=f"rv{bits}{arch}")
+    for label, raw, legal in cases:
+        if legal:
+            check_encoding(isa, label, raw, extension_case(bits, arch, label, raw), profile=arch)
+            continue
+        _reserved_vector(isa, raw)
+        item = full.disassemble(Image(raw), 0x1000)
+        for pc in (0x1000, 0x1010):
+            assert not isa.can_encode(item, pc), label
+            with pytest.raises(ValueError):
+                isa.required_length(item, pc)
+            with pytest.raises(ValueError):
+                isa.relocate_instruction(item, pc)
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("extensions,width", ZVE_PROFILES)
+def test_vector_integer_dependencies(bits: int, extensions: str, width: int) -> None:
+    full = create_isa(f"riscv{bits}", march=f"rv{bits}gcv_zvbb")
+    cases = zve_cases(bits, extensions, width)
+    versioned = "_".join(name + "1p0" for name in extensions.split("_"))
+    for arch in (f"i_{extensions}", f"i2p1_{versioned}"):
+        _check_vector_profile(bits, arch, full, cases)
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("arch", VECTOR_FP_PROFILES)
+def test_vector_fp_widths(bits: int, arch: str) -> None:
+    # Match the scalar register width so a FLEN mismatch cannot mask a
+    # missing profile check in the encoder for .vf and .wf instructions.
+    base = "gcv" if arch in ("i_zve64x", "id_zve64f", "i_zve64d", "gcv") else "i_zvfh"
+    full = create_isa(f"riscv{bits}", march=f"rv{bits}{base}_zvfbfwma")
+    _check_vector_profile(bits, arch, full, vector_fp_cases(arch))
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("arch", ["i_zvfhmin", "i_zvfh"])
+def test_zvfh_dependencies(bits: int, arch: str) -> None:
+    """Both imply Zve32f. Only Zvfh also implies scalar Zfhmin."""
+    for version in ("", "1p0"):
+        isa = create_isa(f"riscv{bits}", march=f"rv{bits}{arch}{version}")
+        for label, encoding in (
+            ("vadd.vv v8,v24,v16", "57048803"), ("vfadd.vf v8,v24,fa6", "57548803"),
+            ("flh fs0,-488(a6)", "071488e1"), ("fmv.x.h s0,fa6", "530408e4"),
+        ):
+            raw = bytes.fromhex(encoding)
+            if arch == "i_zvfhmin" and label.startswith("f"):
+                _reserved_vector(isa, raw)
+            else:
+                check_encoding(isa, label, raw, extension_case(bits, arch, label, raw), profile=arch)
+        _reserved_vector(isa, bytes.fromhex("53048805"))  # FADD.H needs full scalar Zfh.
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("mask", [False, True])
+def test_vector_widening_overlap(bits: int, mask: bool) -> None:
+    """V §30.1.5.2 permits a narrower source only at the high end of a wider group."""
+    arch = "gcv_zvbb_zvfbfmin_zvfbfwma"
+    isa = create_isa(f"riscv{bits}", march=f"rv{bits}{arch}")
+    for group, asm, pin in _examples(bits):
+        op, _, operands = asm.partition(" ")
+        if not op.startswith(("vw", "vfw", "vsext.", "vzext.")):
+            continue
+        # The pins use v8 for vd, v24 for vs2 and v16 for vector vs1.
+        # A scalar reduction result can alias either source. The .w
+        # forms use the result width for vs2.
+        assert operands.startswith("v8,") and "v24" in operands
+        word = int.from_bytes(pin, "little")
+        if mask:
+            word &= ~(1 << 25)
+        for position, register in ((20, "v24"), (15, "v16")):
+            if register not in operands:
+                continue
+            template = word & ~(31 << position)
+            source = 8
+            if not op.endswith(".vs") and not (register == "v24" and ".w" in op):
+                _reserved_vector(isa, (template | 8 << position).to_bytes(4, "little"))
+                # For EMUL=1 an extension by four or eight places the
+                # high end of the destination at v11 or v15.
+                factor = int(op[-1]) if op.startswith(("vzext.", "vsext.")) else 2
+                source += factor - 1
+            raw = (template | source << position).to_bytes(4, "little")
+            label = asm.replace(register, f"v{source}") + (",v0.t" if mask else "")
+            check_encoding(isa, label, raw, extension_case(bits, group, label, raw), profile=arch)
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("op,valid,reserved", [
+    # A single register cannot supply two different EEWs. A mask reads
+    # one bit per element. Equal scalar and vector register numbers are OK.
+    ("vwadd.wv v8,v24,v16", "572488d7", "57248cd7"),
+    ("vnclip.wv v8,v24,v16", "570488bf", "57048cbf"),
+    ("vwredsum.vs v8,v24,v16", "570488c7", "57048cc7"),
+    ("vfwredosum.vs v8,v24,v16", "571488cf", "57148ccf"),
+    ("vcompress.vm v8,v24,v16", "5724885f", "57248c5f"),
+    ("vwsll.vv v8,v24,v16,v0.t", "570488d5", "570480d5"),
+    ("vandn.vx v8,v24,zero,v0.t", "57448005", "57440004"),
+    ("vse8.v v8,(a6),v0.t", "27040800", "27000800"),
+    ("vmerge.vvm v8,v24,v16,v0", "5704885d", "5704085c"),
+    ("vadc.vvm v8,v24,v16,v0", "57048841", "57048041"),
+])
+def test_vector_source_widths(bits: int, op: str, valid: str, reserved: str) -> None:
+    arch = "gcv_zvbb"
+    isa = create_isa(f"riscv{bits}", march=f"rv{bits}{arch}")
+    raw = bytes.fromhex(valid)
+    check_encoding(isa, op, raw, extension_case(bits, arch, op, raw), profile=arch)
+    _reserved_vector(isa, bytes.fromhex(reserved))
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+def test_vector_legal_aliases(bits: int) -> None:
+    isa = create_isa(f"riscv{bits}", march=f"rv{bits}gcv")
+    for op, encoding in (
+        ("vcpop.m s0,v0,v0.t", "57240840"),  # Both uses of v0 read mask bits.
+        ("vredsum.vs v8,v24,v24", "57248c03"),
+        ("vwaddu.wx v8,v8,s0", "576484d2"),
+    ):
+        raw = bytes.fromhex(encoding)
+        check_encoding(isa, op, raw, extension_case(bits, "gcv", op, raw), profile="gcv")
 
 
 @pytest.mark.parametrize("profile,encoding", [

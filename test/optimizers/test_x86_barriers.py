@@ -13,6 +13,7 @@ from binary.elf import ELF
 from binary.raw import RawBinary, Region
 from ir import Address, FreeSpace, Function
 from optimizers import outliner
+from test.isa.intel_extensions import extensions
 from uplifter import Uplifter
 
 
@@ -82,9 +83,13 @@ def _execute(name: str, image: bytes, pc: int) -> tuple[int, list[str]]:
         (SET, "f30f58dc", ADDSS, False),  # ADDSS xmm3, xmm4 can set sticky exception flags
         (SET, "0f57d2", ADDSS, True),     # XORPS xmm2, xmm2
         (SET, MOV, ADDSS, True),
+        (SET, "f30f1ec9", ADDSS, False),  # RDSSPD ECX
+        (SET, "0f38f90b", ADDSS, False),  # MOVDIRI [RBX], ECX
     )
 ] + [("x86_64", SET, gap, "d8c1", safe) for gap, safe in (
     ("d92f", False), ("d93f", False), ("9bd93f", False), (MOV, True),  # FADD, FLDCW or (F)STCW
+)] + [("x86_64", SET, gap, ADDSS, False) for gap in (
+    "c4e27b4b0c0a", "c4e26a5cc1", "c4e27849c0",  # TILELOADD, TDPBF16PS, TILERELEASE
 )])
 def test_gap_ordering(tmp_path: Path, name: str, first: str, gap: str, last: str, safe: bool) -> None:
     gaps = [bytes.fromhex(raw) for raw in (gap, "bb01000000", "bb02000000")]
@@ -124,6 +129,70 @@ def test_gap_ordering(tmp_path: Path, name: str, first: str, gap: str, last: str
             call = b"\xe8" + (SHARED - pc - 5).to_bytes(4, "little")
             expected = call + gaps[i] + ends[i]
             assert binary.read(pc, len(expected)) == expected
+
+
+@pytest.mark.parametrize("name,prefix,suffix", [
+    ("x86", "f30f1eca", "8b42fc"), ("x86", "", "f30f1eca 8b42fc"),
+    ("x86_64", "f3480f1eca", "488b42f8"), ("x86_64", "", "f3480f1eca 488b42f8"),
+    ("x86_64", "f30f1eca", "488b42f8"), ("x86_64", "", "f30f1eca 488b42f8"),
+] + [(name, prefix, suffix) for name in ("x86", "x86_64") for prefix, suffix in (
+    ("0f38f603", "8b03"),  # WRSSD [RBX],EAX and a read through the same base
+    ("f30fae37", "f30f01e8"),  # CLRSSBSY clears SSP before SETSSBSY
+)])
+def test_shadow_stack_outline_call(
+    tmp_path: Path, name: str, prefix: str, suffix: str,
+) -> None:
+    """SDM vol. 2 CALL and RET. A popped shadow-stack slot retains its contents."""
+    body = "83c101 83c102 83c103 83c104 83c105" if prefix == "0f38f603" else "83c301 83c302 83c303 83c304 83c305"
+    programs = [bytes.fromhex(prefix + body + suffix + f"83c0{n} c3") for n in (10, 20, 30)]
+    binary, up = _lift(tmp_path, name, programs)
+    original = binary.image_bytes()
+    result = outliner.run_optimizer(binary, up, up.isa, [FreeSpace(Address.absolute(SHARED), 256)])
+    assert not result.selected_matches
+    assert binary.image_bytes() == original
+    for fn in up.function_map.values():
+        block, = fn.basic_blocks
+        start = int(bool(prefix))
+        region = block, block.instructions, start, 5
+        assert not up.isa.can_outline_region(fn, *region)
+        assert up.isa._check_outline_regions({}, [region]) == [False]
+        assert up.isa.contiguous_outline_limit(fn, block, start, start + 5) == start
+
+
+@pytest.mark.parametrize("name,read,load", [
+    ("x86", "f30f1eca", "8b42fc"), ("x86_64", "f3480f1eca", "488b42f8"),
+])
+@pytest.mark.parametrize("early", [True, False])
+def test_shadow_stack_other_block(tmp_path: Path, name: str, read: str, load: str, early: bool) -> None:
+    """The address can escape before the candidate or be recovered in its successor."""
+    branch = bytes.fromhex("7501 90")
+    prefix = bytes.fromhex(read) + branch if early else b""
+    suffix = bytes.fromhex(load) if early else branch + bytes.fromhex(read + load)
+    program = prefix + ADDITIONS + suffix + b"\xc3"
+    _, up = _lift(tmp_path, name, [program] * 3)
+    for fn in up.function_map.values():
+        block = next(b for b in fn.basic_blocks if b.start_location.value == fn.start_address + len(prefix))
+        assert not up.isa.can_outline_region(fn, block, block.instructions, 0, 3)
+
+
+@pytest.mark.parametrize("bits,opcode", [
+    (bits, case.data) for bits in (32, 64) for label, case in extensions(bits)
+    if label.startswith(("RDSSP", "INCSSP", "WRSS", "WRUSS", "RSTORSSP", "SAVEPREVSSP", "SETSSBSY", "CLRSSBSY"))
+])
+def test_shadow_stack_nonlinking_tail(tmp_path: Path, bits: int, opcode: bytes) -> None:
+    """Every explicit SSP interaction excludes CALL. A JMP preserves both stacks."""
+    program = opcode + ADDITIONS + b"\xc3"
+    binary, up = _lift(tmp_path, "x86" if bits == 32 else "x86_64", [program] * 3)
+    for fn in up.function_map.values():
+        block, = fn.basic_blocks
+        assert not up.isa.can_outline_region(fn, block, block.instructions, 1, 3)
+        assert up.isa.tail_context(fn)
+    result = outliner.run_optimizer(binary, up, up.isa, [FreeSpace(Address.absolute(SHARED), 256)])
+    match, = result.selected_matches
+    assert match.is_tail
+    for pc in SITES:
+        assert binary.read(pc, len(opcode)) == opcode
+        assert binary.read(pc + len(opcode), 1) == (b"\x83" if pc == SITES[1] else b"\xe9")
 
 
 @pytest.mark.parametrize("name", ["x86", "x86_64"])

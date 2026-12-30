@@ -38,8 +38,7 @@ class MIPS32ISA(WordScanISA, LinkRegisterISA):
         return int.from_bytes(item.original_data[:4], self.byteorder)
 
     def _may_transfer(self, word: int) -> bool:
-        return (enc.delayed(word) or word >> 26 == 0 and word & 63 in (12, 13)
-                or word >> 26 == 28 and word & 63 == 63 or word in (0x42000018, 0x4200001f))
+        return enc.delayed(word) or enc.exception_call(word) or word in (0x42000018, 0x4200001f)
 
     def in_delay_slot(self, binary: Binary, address: int) -> bool:
         try:
@@ -68,34 +67,38 @@ class MIPS32ISA(WordScanISA, LinkRegisterISA):
         if length == 4:
             if word in (0x42000018, 0x4200001f):
                 return DecodedFlow(address, 4, Kind.RET, ())
-            if self._may_transfer(word):
+            if enc.exception_call(word):
                 return DecodedFlow(address, 4, Kind.CALL_INDIRECT, (Address.unknown_nonlocal(), following))
             return DecodedFlow(address, 4, Kind.ARITHMETIC if word else Kind.NOP, (following,))
 
         slot = int.from_bytes(data[4:], self.byteorder)
-        # WAIT and PAUSE explicitly forbid a delay slot. The IR also has
-        # only one transfer per bundle. A legal barrier (e.g. EHB) makes
-        # the bundle fixed without making the instruction undecodable.
-        if self._may_transfer(slot) or slot == 0x140 or slot & 0xfe00003f == 0x42000020:
+        # Nested branches, ERET, DERET, PAUSE and WAIT are forbidden even
+        # when the condition would annul the slot. Validate both words.
+        if enc.delayed(slot) or slot in (0x42000018, 0x4200001f, 0x140) or slot & 0xfe00003f == 0x42000020:
             raise ValueError(f"unsupported MIPS delay slot at {address + 4:#x}")
         classify(slot, self.bits == 64)
+        # The handler can resume the delayed transfer. Keep its normal
+        # targets first. An indirect call already has the nonlocal edge.
+        handler = (Address.unknown_nonlocal(),) if enc.exception_call(slot) and not enc.annulled_slot(word) else ()
         if op == 0:
             if word >> 11 & 31:
                 return DecodedFlow(address, 8, Kind.CALL_INDIRECT, (Address.unknown_nonlocal(), following))
             if word >> 21 & 31 == 31:
-                return DecodedFlow(address, 8, Kind.RET, ())
-            return DecodedFlow(address, 8, Kind.BRANCH, (Address.unknown_local(),))
+                return DecodedFlow(address, 8, Kind.RET, handler)
+            return DecodedFlow(address, 8, Kind.BRANCH, (Address.unknown_local(), *handler))
         target = Address.absolute(enc.destination(word, address, self.bits))
         if op == 3 or op == 1 and word >> 16 & 16:
-            return DecodedFlow(address, 8, Kind.CALL, (target, following))
-        return DecodedFlow(address, 8, Kind.BRANCH, (target,) if enc.always_taken(word) else (target, following))
+            return DecodedFlow(address, 8, Kind.CALL, (target, following, *handler))
+        targets = (target,) if enc.always_taken(word) else (target, following)
+        return DecodedFlow(address, 8, Kind.BRANCH, (*targets, *handler))
 
     def _decode(self, data: bytes, address: int) -> Instruction:
         flow = self._decode_flow(data, address)
-        effects = self.state.effects(int.from_bytes(data[:4], self.byteorder))
+        word = int.from_bytes(data[:4], self.byteorder)
+        effects = self.state.effects(word)
         reads, writes = list(effects.reads), list(effects.writes)
         fixed = effects.fixed
-        if flow.length == 8:
+        if flow.length == 8 and not enc.annulled_slot(word):
             extra = self.state.effects(int.from_bytes(data[4:], self.byteorder))
             fixed |= extra.fixed
             reads.extend(r for r in extra.reads if r not in reads)
@@ -124,10 +127,13 @@ class MIPS32ISA(WordScanISA, LinkRegisterISA):
 
     def call_may_be_skipped(self, instruction: Instruction) -> bool:
         word = self._word(instruction)
-        return word >> 26 == 1 and not enc.always_taken(word)
+        if word >> 26 == 1 and not enc.always_taken(word):
+            return True
+        # A slot handler can resume at PC + 8 even for a no-return callee.
+        return enc.exception_call(int.from_bytes(instruction.original_data[4:], self.byteorder))
 
     def fallthrough_target(self, instruction: Instruction) -> int | None:
-        if instruction.type is Kind.BRANCH and len(instruction.flows_to) == 1:
+        if instruction.type is Kind.BRANCH and enc.always_taken(self._word(instruction)):
             return None
         following = (instruction.address + instruction.length) & self.mask
         return following if Address.absolute(following) in instruction.flows_to else None
@@ -384,7 +390,8 @@ class MIPS32ISA(WordScanISA, LinkRegisterISA):
                     return False
                 # A fixed call alone can be skipped. In particular a
                 # reservation or hazard in its slot still bars outlining.
-                if classify(int.from_bytes(item.original_data[4:], self.byteorder), self.bits == 64).fixed:
+                slot = int.from_bytes(item.original_data[4:], self.byteorder)
+                if not enc.annulled_slot(word) and classify(slot, self.bits == 64).fixed:
                     return False
                 if item.type is Kind.CALL and item.flows_to[0].value in by_address:
                     if item.flows_to[0].value != function.start_address:

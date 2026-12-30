@@ -551,11 +551,8 @@ def test_relocation_against_gnu_assembler(
     instruction = backend.disassemble(image, image.base)
     kind = InstructionType.CALL if asm in ("jal ra,", "jal t0,", "c.jal") else InstructionType.BRANCH
     assert instruction.type is kind
-    for displacement in (-reach, -2, 2, reach - 2):
+    for displacement in (-reach, -2, 2, 4, reach - 2):
         origin = image.base - displacement
-        assert backend.can_encode(instruction, origin)
-        assert backend.required_length(instruction, origin) == length
-        relocated = backend.relocate_instruction(instruction, origin)
         obj = assemble(tmp_path, xlen, f".option {mode}\n{asm} .{displacement:+d}")
         linked = tmp_path / "fixture.elf"
         binutils(
@@ -563,15 +560,26 @@ def test_relocation_against_gnu_assembler(
             f"-Ttext={origin:#x}", "-e", "0", "-o", str(linked), str(obj),
         )
         expected = Image(text_bytes(linked), origin)
-        assert relocated.original_data == expected.data
         targets = [Address.absolute(image.base)]
         if fallthrough and displacement != length:
             targets.append(Address.absolute(origin + length))
-        assert relocated.type is kind and relocated.flows_to == targets
         assert backend.decode_flows(expected, origin) == DecodedFlow(origin, length, kind, tuple(targets))
         retargeted = backend.set_instruction_target(instruction, Address.absolute(image.base + displacement))
-        assert retargeted.original_data == relocated.original_data
+        assert retargeted.original_data == expected.data
         assert retargeted.flows_to == [Address.absolute(target.value + displacement) for target in targets]
+        if kind is InstructionType.CALL and displacement == length:
+            # This placement would make a normal return re-enter the callee.
+            assert not backend.can_encode(instruction, origin)
+            with pytest.raises(ValueError):
+                backend.required_length(instruction, origin)
+            with pytest.raises(ValueError):
+                backend.relocate_instruction(instruction, origin)
+            continue
+        assert backend.can_encode(instruction, origin)
+        assert backend.required_length(instruction, origin) == length
+        relocated = backend.relocate_instruction(instruction, origin)
+        assert relocated.original_data == expected.data
+        assert relocated.type is kind and relocated.flows_to == targets
 
     for displacement in (-reach - 2, reach):
         origin = image.base - displacement

@@ -37,6 +37,45 @@ Zcmt conflict with Zcd. On RV32, Zclsd conflicts with Zcf. Incompatible
 declarations fail at profile selection. Base encodings used as hints can
 retain their base meaning when the hint extension is absent.
 
+On both XLENs, [Zvbb and its Zvkb subset, §§31.2.1 and 31.2.3](https://docs.riscv.org/reference/isa/v20250508/unpriv/vector-crypto.html)
+enable vector bit manipulation. Zvkb provides VANDN, VBREV8, VREV8,
+VROL and VROR. Zvbb adds VBREV, VCLZ, VCTZ, VCPOP.V and VWSLL.
+Either implies Zve32x. A plain V declaration leaves these forms disabled.
+The [supplemental tests](../../test/isa/test_riscv_extensions.py) check
+masked and unmasked forms, all six bits of VROR.VI and all five bits of
+VWSLL.VI against independent encodings.
+
+Under [Vector Crypto §31.2](https://docs.riscv.org/reference/isa/v20250508/unpriv/vector-crypto.html),
+Zvbc and Zvknhb imply Zve64x on either XLEN. Zvkg, Zvkned, Zvknha,
+Zvksed, Zvksh and Zvkt imply Zve32x. These individual declarations
+enable ordinary integer vector instructions. Adding Zvbb or Zvkb keeps
+the wider element support, so RV32I_Zvbb_Zvbc permits VLE64.V.
+
+The composite extensions in §§31.2.9–14 also include Zvkb. Zvkn,
+Zvknc, Zvkng and Zvksc require Zve64x. Zvks and Zvksg require Zve32x.
+These profile implications cover the supported vector and bit-manipulation
+instructions. Other opcodes of the listed extensions remain unsupported.
+
+The [profile tests](../../test/isa/test_riscv_extensions.py) check all
+371 RV32 and 375 RV64 V examples under each individual declaration and
+four combinations with Zvbb or Zvkb. Zve32x admits 259 of those examples
+on either XLEN. Zve64x admits 270 on RV32 and 274 on RV64, where 64-bit
+vector indices are available. GNU as 2.47 requires the implied Zve
+extension to be named explicitly for the byte comparison. The decoder
+tests use the individual declarations directly, with and without versions.
+
+[V §§29.18.2–5](https://docs.riscv.org/reference/isa/v20250508/unpriv/v-st-ext.html)
+define the vector floating-point widths. Zvfhmin and Zvfh both imply
+Zve32f. Zvfh also implies scalar Zfhmin. Widening arithmetic, widening
+reductions and round-to-odd narrowing need an FP16/FP32 pair (Zvfh) or
+an FP32/FP64 pair (Zve64d, including V). Zvfhmin alone adds the ordinary
+VFWCVT.F.F.V and VFNCVT.F.F.W conversions between FP16 and FP32.
+Zve32f can convert between 16-bit integers and FP32. Converting between
+a wider integer and a narrower float needs 64-bit integer elements
+(Zve64x with Zve32f) or FP16 arithmetic (Zvfh). Scalar D and scalar
+Zfh alone do not add any vector formats. The tests exercise both mask
+settings of all 35 width-changing V floating-point forms on both XLENs.
+
 ## Decoding and relocation
 
 The decoder reads one 16-bit or 32-bit instruction at a time. It rejects
@@ -64,9 +103,18 @@ widening conversions. FMIN and FMAX can set floating-point status flags.
 V instructions conservatively account for the whole vector register file
 when register groups depend on runtime state. They track scalar operands,
 CSR state and memory direction separately. Decoding checks static field
-constraints including register pairs, whole-register alignment and the
-RV32 index width. Runtime SEW, LMUL, vector length, privilege and CSR
-availability remain execution-time conditions.
+constraints including register pairs, whole-register alignment, the RV32
+index width and [register overlap in V §29.5.2](https://docs.riscv.org/reference/isa/v20250508/unpriv/v-st-ext.html).
+A narrow source cannot start at the first register of a wider result.
+An already wide source may share that start, and reductions have a scalar
+destination. Reading one register with two different element widths in a
+single instruction is reserved, including use as a predicate and as data.
+VZEXT.VF8 and VSEXT.VF8 require Zve64x on either XLEN. Even an eight-bit
+source needs a 64-bit result under [V §29.11.3 and Table 19](https://docs.riscv.org/reference/isa/v20250508/unpriv/v-st-ext.html).
+The [Vulkan tests](../../test/gpu/test_riscv_vectors.py) check reserved
+overlaps alongside legal uses of the same instruction families.
+Group sizes and any overlap that depends on SEW or LMUL remain runtime
+conditions, as do vector length, privilege and CSR availability.
 
 Relocation in the same execution context preserves the bytes of vector,
 register-pair and Zalasr memory operations, atomics, cache operations,
@@ -89,9 +137,19 @@ scalar CPU decoder handles other forms and keeps running during a cold CUDA
 build. Per-address decode diagnostics are preserved for malformed inputs.
 
 Relocation preserves the absolute destinations of direct jumps and branches.
-It preserves the value of an AUIPC result when the new PC leaves that value
-encodable in the original instruction width. The encoder rejects relocation
-that would require editing a separate low-immediate instruction.
+The [local PC idiom in RV32I §1.1.4.1](https://docs.riscv.org/reference/isa/v20260120/unpriv/rv32.html)
+uses JAL to the next instruction. The link register can supply the address
+of that instruction as data. JAL writing x1 or x5 with displacement `+4`
+and RV32 C.JAL with displacement `+2` therefore stay fixed. Moving an
+ordinary call so its new return address equals the callee entry would
+make the return enter the callee again. Both checks also apply to JALR
+through x0, whose target is the sign-extended displacement with bit zero
+cleared. Return addresses wrap at XLEN. JAL x0 and C.J can still move
+when the destination is reachable.
+
+An AUIPC can move when its original result remains encodable in the
+original instruction width. The encoder rejects relocation that would
+require editing a separate low-immediate instruction.
 An AUIPC with destination x0 discards its result. Outside Zicfilp this
 [RV32I Table 4 HINT](https://docs.riscv.org/reference/isa/v20260120/unpriv/rv32.html)
 can move unchanged at any instruction-aligned address, including in a
@@ -160,6 +218,12 @@ choose any integer register except `zero`, `sp`, `gp` and `tp`. It prefers
 `t0` and then `ra` when savings tie. A function that saved `ra` can borrow it
 if the original code restores or overwrites it before any read. Under
 Zicfilp only x1, x5 and x7 can return to a continuation without an LPAD.
+
+A function that contains NTL or C.NTL keeps its original transfers so that
+inserting a call or branch cannot displace a hint's immediate consumer.
+Enabling Zihintntl alone leaves unrelated sequences eligible for outlining.
+The [outlining tests](../../test/optimizers/test_riscv_outliner.py) run
+both cases under QEMU with a vector result live across the shared body.
 
 A backward analysis tracks all candidates together. The shared instructions
 must neither read nor write the chosen register. The reordered continuation

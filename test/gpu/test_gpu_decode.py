@@ -1527,6 +1527,10 @@ def test_gpu_outline_stack_slots_match_cpu(
         ("e800100000 eb00 488926 c3", True),  # A call kills the slot before the spill.
         ("488d4424f8 c3", False),           # LEA lets the stack address escape.
         ("48894424f8 488b4424f8 c3", True),  # Covering write kills the slot.
+        ("c4e27a4b4c24f8 488b4424f8 c3", False),  # TILESTORED width is dynamic.
+        ("c4e27b4b4c0c10 c3", False),  # TILELOADD with negative stride can read the slot.
+        ("c4e27b4b0c0a c3", True),  # No stack register supplies a tile row address.
+        ("480f38f64424f8 488b4424f8 c3", False),  # WRSSQ cannot kill a normal slot.
         ("66fb 90 c3", False),              # STI protects the next instruction.
         ("b8fb000000 c3", True),            # FB inside an immediate.
         ("480fb203 c3", True),              # LSS has no interrupt shadow.

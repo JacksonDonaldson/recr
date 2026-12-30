@@ -552,9 +552,9 @@ def test_pretty_print_summarizes_large_state_lists(
     _function(parsed, "_init").pretty_print()
     output = capsys.readouterr().out
 
-    assert "mod=152 states (RSP, ram, RAX, RCX" in output
-    assert "mod=152 states (RIP, RSP, RAX, RCX" in output
-    assert "+144)" in output
+    # The conservative call and return sets include TILECFG and TMM0 through TMM7.
+    assert "mod=161 states (RSP, ram, RAX, RCX, RDX, RSI, RDI, R8, ... +153)" in output
+    assert "mod=161 states (RIP, RSP, RAX, RCX, RDX, RSI, RDI, R8, ... +153)" in output
     assert "TR_Attributes" not in output
 
 

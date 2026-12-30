@@ -37,7 +37,10 @@ PROFILES = ("cortex_m4", "cortex_m7", "cortex_m33", "armv7a", "armv7a_thumb")
 @pytest.mark.parametrize("direct", [False, True], ids=["c", "assembly"])
 @pytest.mark.parametrize(("isa", "operation", "allowed"), [
     *((state, operation, allowed) for state in ("cortex_m3", "armv7a", "armv7a_thumb")
-      for operation, allowed in (("dmb sy", False), ("mrs r1,apsr", True), ("movw r1,#5", True))),
+      for operation, allowed in (("dmb sy", False), ("mrs r1,apsr", state == "cortex_m3"), ("movw r1,#5", True))),
+    *((state, operation, False) for state in ("armv7a", "armv7a_thumb")
+      for operation in ("mrc p15,0,r1,c13,c0,3", "mcr p15,0,r1,c13,c0,2", "srsdb sp!,#19",
+                        "mrc p14,0,r1,c0,c0,0", "stc p14,c5,[r1]")),
     ("cortex_m3", "msr primask,r1", False),
     ("cortex_m3", "mrs r1,primask", False),
 ])
@@ -77,6 +80,18 @@ def test_arm_trampoline_system_state(
         assert result == 1
         assert "cannot move ARM system" in capsys.readouterr().err
         assert output.read_bytes() == b"old image" and receipt.read_bytes() == b"old receipt"
+
+
+@pytest.mark.parametrize("state", ("armv7a", "armv7a_thumb"))
+def test_arm_neon_trampoline(tmp_path: Path, state: str) -> None:
+    """The entry writes Q0, whose S0 alias is read after resuming the function."""
+    source = _FIRMWARE.replace("ldr.n r1, literal", ".fpu neon\n    veor q0,q0,q0\n    vmov r1,s0")
+    elf, xml, *_ = arm_firmware(tmp_path, state, source=source)
+    hook, output, receipt = (tmp_path / name for name in ("hook.re.c", "output", "receipt"))
+    hook.write_text("int @transform(int x) { return transform(x) + 1; }")
+    assert _run(elf) == 6
+    assert main([str(elf), str(xml), str(hook), "-o", str(output), "-r", str(receipt)]) == 0
+    assert _run(output) == 7
 
 
 @pytest.mark.parametrize(("name", "branch"), [
@@ -176,20 +191,62 @@ def test_arm_adr_intersect_placements(tmp_path: Path) -> None:
     assert start - 1036 not in window.allowed_starts
 
 
-def test_arm_split_literal_trampoline_bounds(tmp_path: Path) -> None:
-    """DDI 0406C.c A8.8.85. LDRSB A1 has two unsigned nibbles and a direction bit."""
+def test_arm_adr_pc_trampoline() -> None:
+    """ADDNE pc,pc,#0 can use SUBNE #1040. The adjacent offsets do not fit."""
+    target, start = arm_target("armv7a"), 0x400000
+    isa = create_isa(target.isa)
+    item = isa.disassemble(Image(bytes.fromhex("00f08f12"), start), start)
+    hook = Hook("transform", start, (item,), b"")
+    window = _trampoline_window(hook, isa, target)
+    assert window.allowed_starts is not None
+    at = start + 1040
+    assert at in window.allowed_starts
+    assert not {at - 4, at + 4}.intersection(window.allowed_starts)
+    space = Space([PermissionRange(at - 4, at + 12, 5)])
+    fragment = _trampoline(hook, space, isa, target)
+    assert fragment.address == at
+    assert fragment.data[:4] == bytes.fromhex("41fe4f12")
+
+
+@pytest.mark.parametrize("word,movable", [
+    (0xEC9F0A01, True), (0xEC8F0B03, True), (0xEC9F0A02, False), (0xEC8F0B04, False),
+])
+def test_arm_fp_list_trampoline(word: int, movable: bool) -> None:
+    target, start = arm_target("armv7a"), 0x400000
+    isa = create_isa(target.isa)
+    item = isa.disassemble(Image(word.to_bytes(4, "little"), start), start)
+    hook = Hook("transform", start, (item,), b"")
+    window = _trampoline_window(hook, isa, target)
+    limit = 1020 if movable else 0
+    assert window.bounds == (start - limit, start + limit)
+    for delta in (-1024, -1020, 1020, 1024):
+        space = Space([PermissionRange(start + delta, start + delta + 8, 5)])
+        assert (_trampoline_space_error(hook, space, isa, target) is None) == (abs(delta) <= limit)
+
+
+@pytest.mark.parametrize("op,offset,limit", [
+    ("ldrsb r1", 3, 255), ("strh r1", 3, 255), ("strd r2,r3", 3, 255),
+    ("vstr s0", 4, 1020), ("vstr d0", 4, 1020),
+])
+def test_arm_split_literal_trampoline_bounds(tmp_path: Path, op: str, offset: int, limit: int) -> None:
+    """DDI 0406C.c A8.8.85, .210, .217 and .413. Split and scaled offsets have different ranges."""
     target = arm_target("armv7a")
     isa = create_isa("armv7a")
     start = 0x8001000
-    raw = _assemble(tmp_path, isa.name, "ldrsb r1,[pc,#3]")
+
+    def assemble(imm: int) -> bytes:
+        return _assemble(tmp_path, isa.name, f".fpu vfpv3-d16\n{op},[pc,#{imm}]")
+
+    raw = assemble(offset)
     instruction = isa.disassemble(Image(raw, start), start)
     hook = Hook("transform", start, (instruction,), b"")
     window = _trampoline_window(hook, isa, target)
-    assert window.bounds == (start + 3 - 255, start + 3 + 255)
-    for delta in (-252, 256):
+    assert window.bounds == (start + offset - limit, start + offset + limit)
+    low, high = offset - limit, (offset + limit) & ~3
+    for delta in (low, high):
         trampoline = _trampoline_at(hook, start + delta, isa, target)
-        assert trampoline.data[:4] == _assemble(tmp_path, isa.name, f"ldrsb r1,[pc,#{3 - delta}]")
-    for delta in (-256, 260):
+        assert trampoline.data[:4] == assemble(offset - delta)
+    for delta in (low - 4, high + 4):
         with pytest.raises(ValueError, match="offset does not fit"):
             _trampoline_at(hook, start + delta, isa, target)
 
@@ -286,6 +343,45 @@ def test_arm_hook_and_pointers(tmp_path, isa, raw_input):
     freed = {r["address"] for r in yaml.safe_load(receipt.read_text())["freed"]}
     assert freed == {records[name]["start_address"] for name in ("spare", "helper")}
     assert _run(output) == 16
+
+
+@pytest.mark.parametrize("operation,distance", [
+    ("subs pc,pc,#4", 4), ("adds pc,pc,#16", 24), ("adcs pc,pc,#15", 24),
+    ("movs pc,pc", 8), ("adds pc,pc,pc,lsr #24", 16),
+])
+def test_codezip_preserves_static_return(tmp_path: Path, operation: str, distance: int) -> None:
+    """The exception handler is absent from the export and the normal program never enters it."""
+    base = 0x08000000
+    handler = 0x40
+    live = handler + distance
+    elf = build(tmp_path, f"""
+        .syntax unified
+        .arm
+        .text
+        .global _start
+    _start:
+        mov r0,#17
+        mov r7,#1
+        svc #0
+        bx lr  @ Stop the entry walk before the unlisted handler.
+        .org {handler}
+        {operation}
+        .org {live}
+        bx lr
+        .org 0x80
+        bx lr
+    """, "cortex-a9", state="arm", base=base)
+    metadata, output, receipt = (tmp_path / name for name in ("functions.yaml", "out", "receipt.yaml"))
+    metadata.write_text(yaml.safe_dump({"isa": "armv7a", "functions": {
+        "live": dict(start_address=base + live, length=4, file_offset=-1),
+        "unused": dict(start_address=base + 0x80, length=4, file_offset=-1),
+    }}))
+    assert codezip.main([str(elf), str(metadata), "-o", str(output), "-r", str(receipt)]) == 0
+    assert _run(elf) == _run(output) == 17
+    assert Binary(output).read(base + live, 4) == bytes.fromhex("1eff2fe1")
+    assert yaml.safe_load(receipt.read_text())["freed"] == [
+        dict(address=base + 0x80, length=4, permissions="rx"),
+    ]
 
 
 @pytest.mark.parametrize("transfer", ["blx r3", "adr lr, done; bx r3"])
@@ -918,10 +1014,11 @@ def test_mixed_movt_bypass(tmp_path, transfer):
     assert inputs == ({base + 4: 0x6d00} if transfer == "nop" else {})
 
 
-def test_mixed_literal_in_another_hook(tmp_path, capsys):
+@pytest.mark.parametrize("op,verb", [("ldr", "reads"), ("str", "writes")])
+def test_mixed_literal_in_another_hook(tmp_path, capsys, op: str, verb: str):
     source = _FIRMWARE.replace("start transform", "literal_entry:\nstart transform")
     source = source.replace("start helper", ".balign 4\n.arm\n.type helper,%function\nhelper:")
-    source = source.replace("adds r0,#4", "ldr r0, literal_entry").replace("end helper", "end helper\n.thumb")
+    source = source.replace("adds r0,#4", f"{op} r0, literal_entry").replace("end helper", "end helper\n.thumb")
     elf, xml, _, _, _, _ = arm_firmware(tmp_path, "armv7a_thumb", source=source)
     hook, output, receipt = (tmp_path / name for name in ("hook.re.c", "output", "receipt"))
     args = [str(elf), str(xml), str(hook), "-o", str(output), "-r", str(receipt)]
@@ -930,7 +1027,7 @@ def test_mixed_literal_in_another_hook(tmp_path, capsys):
     before = output.read_bytes(), receipt.read_bytes()
     hook.write_text("int @helper(int x) { return helper(x); } int @@transform(int x) { return x; }")
     assert main(args) == 1
-    assert "literal overlapping the entry window of 'transform'" in capsys.readouterr().err
+    assert f"{verb} a literal overlapping the entry window of 'transform'" in capsys.readouterr().err
     assert before == (output.read_bytes(), receipt.read_bytes())
 
 

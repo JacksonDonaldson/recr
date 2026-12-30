@@ -18,12 +18,20 @@ covers prefix wrappers such as REX, VEX, and EVEX, and propagates the updated
 context into nested constructors. Registers, flags, and memory effects are
 derived from the constructor's P-code template.
 
+The reader checks handle selectors when parsing a template and again
+when evaluating it, including templates loaded from a cache.
+Space, offset, size and the shifted or offset form use selectors 0–3.
+An unknown selector raises `SlaError` even if the operand has no varnode.
+
 Both x86 modes limit decoding to 15 bytes and report the abort target
 and success fallthrough of `XBEGIN`. In long mode, the address-size
 override on a relative address operand selects EIP. The local table marks
 the displacement of `LEA`, loads and stores. Reassembly uses the next
 instruction address and 32-bit wrapping arithmetic. Near branches have
 [separate operand-size rules](../x86_64/README.md#near-transfers-in-long-mode).
+The ENCLU constructor defers to the CPU during device scans because its
+run-time leaf can select either a transfer or a normal continuation.
+Both paths report an unresolved local edge and the next PC.
 
 Registers are canonicalized before they reach the IR. GPR subregisters map to
 their mode's full-width parent, vector views and XMM/YMM registers map to ZMM, MM views map
@@ -31,6 +39,12 @@ to MM, x87 high words map to ST, and flags/eflags/rflags as well as the x87
 condition codes C0-C3 map to the single flag state. SLEIGH scratch registers
 (for example `XmmResult`, `xmmTmp*`, and `BCST*`) are excluded rather than
 leaked as machine state.
+
+In long mode, AMX palette 1 adds TILECFG and TMM0 through TMM7 to
+the register vocabulary. These registers also participate in opaque
+effects and unknown transfer clobbers. The [AMX constructors](../x86_64/ghidra/amx.sinc)
+record reads and writes at the register level. They leave numerical
+results and dynamically sized memory rows to userops.
 
 The x86 reader tracks register bytes already defined by the current
 instruction within each straight-line P-code sequence. Reading a result

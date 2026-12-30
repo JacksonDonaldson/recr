@@ -198,6 +198,28 @@ k0, reserve vvvv and V′, and preserve the stock mask handling and P-code usero
 and [operand tests](test/isa/test_x86_manual.py) distinguish the original
 specifications from the production results.
 
+The [stock constructor checks](test/isa/test_x86_sleigh.py) and
+[extension matrix](test/isa/test_x86_extensions.py) also cover these
+Ghidra 12.2 issues, using the [Intel SDM 325462-090US](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf)
+and [TDX 343754-002, chapter 2](https://cdrdv2-public.intel.com/733582/intel-tdx-cpu-architectural-specification.pdf#page=25).
+
+| Stock bytes and behavior | Local correction |
+| --- | --- |
+| `0f 01 cf`, `0f 01 c0` and `0f 01 d7` lack IA-32 SGX constructors | Decode ENCLS, ENCLV and ENCLU in both modes. Treat their dynamic leaves as opaque. |
+| Stock misses `66 0f 01 cc` through `66 0f 01 cf` or selects ENCLS for the last form | Distinguish TDCALL from long-mode SEAMRET, SEAMOPS and SEAMCALL. GNU as checks these opcodes. |
+| `f3 0f 1e c8` selects NOP | Give RDSSPD priority. Use REX.B for both RDSSP widths and preserve the old destination when CET is inactive. |
+| `f3 41 0f ae e8` reads EAX. `f3 0f ae 28` selects a register despite Mod=00. `0f 38 f6 c0` and `66 0f 38 f5 c0` allow a register destination | Use REX.B and require a register for INCSSP. Require a memory destination for WRSS and WRUSS. |
+| `0f 38 f9 03` only decodes in IA-32 | Allow a dword MOVDIRI store in long mode and keep REX.W for qwords. |
+| `8e c8` and `8e 08` load CS. `8e 30` and `8c f8` select absent segment registers. `0f c7 c8` selects a compatibility pseudo-instruction | Reject both MOV-to-CS alternatives and segment selectors 6 and 7. Require memory for CMPXCHG8B and CMPXCHG16B. |
+| `c4 e2 78 49 00`, `c4 e2 6b 5e c1`, `c4 e2 6a 5c c1` and `c4 e2 6b 5c c1` lack AMX constructors | Add [AMX tile, INT8, BF16 and FP16 constructors](isa/x86_64/ghidra/amx.sinc), including the operand restrictions in SDM vol. 2A Table 1-67. |
+
+Capstone 6.0.0a11 also rejects all 13 [AMX examples](test/isa/intel_extensions.py),
+including the RIP-relative LDTILECFG `c4 e2 78 49 05 00 00 00 80` and
+STTILECFG `c4 e2 79 49 05 00 00 00 80` variants. It rejects TDCALL,
+SEAMRET and SEAMOPS and reports SEAMCALL as ENCLS. The
+[replay tests](test/test_patch_x86.py) check these results, the AMX-only
+SLEIGH displacement fallback and both signed boundaries.
+
 To rebuild `ia32.sla` and `intel64.sla`, set `GHIDRA_HOME` to a stock
 Ghidra 12.2 installation, make JDK 25 available and run
 `isa/x86_64/ghidra/build.sh` from the repository root. Both stock binaries
@@ -407,6 +429,42 @@ writes to both `x5` and `x6`. The post-index operation reads `x6` and adds
 it to `x5`, so it writes the memory destination and `x5`. Capstone 5.0.9
 produces the same result. All eight AArch64 state checks pass on 6.0.0
 Alpha 11.
+
+## Capstone 6.0.0 Alpha 11 ARM and Thumb coprocessor writeback
+
+GNU Arm assembler 2.45 and DDI 0406C.c A8.8.55 and .198 agree on
+the following P=0 encodings. Bit W distinguishes the two addressing modes.
+
+| Source | A32 bytes | Thumb bytes | W |
+| --- | --- | --- | --- |
+| `ldc p14,c5,[r2],{41}` | `29 5e 92 ec` | `92 ec 29 5e` | 0 |
+| `stc p14,c5,[r2],#4` | `01 5e a2 ec` | `a2 ec 01 5e` | 1 |
+
+Capstone reports R2 writeback on the first transfer and omits it on
+the second, in both `writeback` and `regs_access()`. For an unindexed
+PC base this can look like a branch. The [CP14 tests](test/isa/test_armv7a_cp14.py)
+check the upstream behavior separately and require the backend to use W.
+
+## Capstone 6.0.0 Alpha 11 A32 shifted exception returns
+
+GNU Arm assembler 2.45 emits `6f f0 b0 e1` for `rrxs pc,pc` and
+`6d f0 b0 e1` for `rrxs pc,sp`. DDI 0406C.c B9.3.20 A2 deprecates
+both operand choices and defines their operation in exception modes.
+Capstone decodes the registers but sets `illegal` for both instructions.
+The [return tests](test/isa/test_armv7a_exception_return.py) check these
+flags separately from the backend and exercise every immediate shift
+field for both source registers.
+
+## Capstone 6.0.0 Alpha 11 ThumbEE transitions in Thumb state
+
+DDI 0406C.c A9.3.1 T1 defines ENTERX (`bf f3 1f 8f`) and LEAVEX
+(`bf f3 0f 8f`). They are valid in ordinary Thumb state on processors
+implementing the ThumbEE extension. Capstone's ARM Thumb decoder returns
+no instruction for either byte sequence. GNU Arm assembler 2.45 targeting
+Cortex-A15 and Clang 23.1.8 targeting armv7a-none-eabi also reject both
+mnemonics. The [transition cases](test/isa/test_armv7a_transitions.py)
+derive the two halfwords from the encoding diagram and check the stock
+decoder separately from the backend.
 
 ## Capstone 6.0.0 Alpha 11 Thumb MSR state
 

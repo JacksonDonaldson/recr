@@ -426,7 +426,8 @@ def test_recr_hooks_multiple_elf_plt_imports(
             int length = (int)strlen("abc");
             return length + observed;
         }
-        __asm__(".text\n.globl _start\n_start:\ncall main\nmov %eax,%edi\nmov $60,%eax\nsyscall\n"
+        /* Keep spare unreachable even if the syscall returns. */
+        __asm__(".text\n.globl _start\n_start:\ncall main\nmov %eax,%edi\nmov $60,%eax\nsyscall\n1: jmp 1b\n"
                 ".type spare,@function\nspare:\n.fill 160,1,0x90\nret\n.size spare,.-spare\n");
     """)
     subprocess.run([

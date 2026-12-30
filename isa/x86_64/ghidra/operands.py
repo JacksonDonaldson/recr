@@ -53,11 +53,12 @@ def memory_widths(source: str) -> str:
                    .replace("Sreg = m64;", "Sreg = m64:2;") + "\n@endif")
     # An untyped *Mem hides the width of an otherwise precise store.
     def typed_store(match: re.Match[str]) -> str:
-        target = {"PEXTRB": "m8", "PEXTRD": "m32", "PEXTRQ": "m64",
-                  "MOVNTI": "m64" if "Reg64" in match[0] else "m32"}[match[1]]
+        target = {"PEXTRB": "m8", "PEXTRD": "m32", "PEXTRQ": "m64"}.get(
+            match[1], "m64" if "Reg64" in match[0] else "m32",
+        )
         return match[0].replace("*Mem", target).replace("Mem", target)
 
-    return patch(source, r"^:(MOVNTI|PEXTR[BDQ]) Mem,[^}]+\}", typed_store, 5)
+    return patch(source, r"^:(MOVNTI|MOVDIRI|PEXTR[BDQ]) Mem,[^}]+\}", typed_store, 7)
 
 
 def system_move(match: re.Match[str]) -> str:
@@ -76,13 +77,26 @@ def system_move(match: re.Match[str]) -> str:
 
 def scalar(source: str) -> str:
     # SDM vol. 2A §2.7. A preceding 66H, F2H or F3H causes #UD for
-    # every EVEX.pp value. Record presence separately because Ghidra
+    # every EVEX.pp value. AMX and NP constructors exclude these bytes
+    # too. Record presence separately because Ghidra
     # toggles the operand-size bit on each 66H. REX already ends prefix
     # parsing. Segment and address-size overrides remain legal.
-    source = patch(source, r"reservedHigh=\(48,63\)", "legacyBeforeEVEX=(48,48)\n  reservedHigh=(49,63)")
+    source = patch(source, r"reservedHigh=\(48,63\)", "legacyMandatory=(48,48)\n  reservedHigh=(49,63)")
     source = patch(source, r"^(:\^instruction is .*over=0x(?:66|f[23])[^;]*; instruction +\[)",
-                   r"\1 legacyBeforeEVEX=1;", 4)
-    source = patch(source, r"mandover & byte=0x62;", "legacyBeforeEVEX=0 & byte=0x62;", 8)
+                   r"\1 legacyMandatory=1;", 4)
+    source = patch(source, r"mandover & byte=0x62;", "legacyMandatory=0 & byte=0x62;", 8)
+    # AMX uses a three-bit tile name in the low bits of inverted VEX.vvvv.
+    source = patch(source, r"  vexVVVV_ZmmReg=", "  tileV=(26,28)\n  vexVVVV_ZmmReg=")
+    source = patch(source, r"^define token modrm \(8\)", r"\g<0>\n  tileD=(3,5) tileM=(0,2)")
+    # SDM MOVDIRI. The default in both modes is m32, with REX.W
+    # promoting the transfer to m64. No register destination exists.
+    source = patch(source, r"^(:MOVDIRI Mem,Reg32 .*is )\$\(LONGMODE_OFF\)", r"\1rexWprefix=0")
+    source = patch(source, r"^(:MOVDIRI .*is .*?vexMode=0)", r"\1 & legacyMandatory=0", 2)
+    # CMPXCHG8B/16B require memory. MOV cannot load CS, though 8C /1
+    # may still read it. Apply before widening the REX.W memory form.
+    source = patch(source, r"^:bad_CMPXCHG8B [^}]+\}", "")
+    source = patch(source, r"^(:MOV Sreg,[^;]+; [^{]+)Sreg", r"\1(reg_opcode<6 & reg_opcode!=1 & Sreg)", 4)
+    source = patch(source, r"^(:MOV \w+,Sreg[^;]+; [^{]+)Sreg", r"\1(reg_opcode<6 & Sreg)", 4)
     source = patch(source, r"^:MOV .*; byte=0x2[0-3];.*$", system_move, 12)
     # DR4 and DR5 access DR6 and DR7 when CR4.DE is clear. The backend
     # also records the dependency on CR4 and preserves the possible #UD PC.
@@ -190,8 +204,38 @@ def evex(source: str) -> str:
                  masked_move, 18)
 
 
+def cet(source: str) -> str:
+    # RDSSP has priority over the generic 0F 1E NOP. With shadow
+    # stacks disabled the old destination survives. RDSSP and INCSSP
+    # both require a register, extended by REX.B.
+    source = patch(source, r"^:RDSSPD r32 is vexMode=0",
+                   r"define pcodeop read_ssp;\n:RDSSPD r32 is vexMode=0 & (opsize=0 | opsize=1)")
+    source = patch(source, r"^(:INCSSP[DQ] .+; )reg_opcode=5", r"\1mod=3 & reg_opcode=5", 2)
+    source = patch(source, r"^:(?:RD|INC)SSP[DQ] r(32|64) [^}]+\}",
+                   lambda m: m[0].replace("r" + m[1], "Rmr" + m[1]), 4)
+    source = patch(source, r"(Rmr(?:32|64)) = SSP(?::4)?;", r"\1 = read_ssp(CR4, SSP, \1);", 2)
+    # Token operations read CR4.CET. Only RSTORSSP and SAVEPREVSSP
+    # consume the old SSP. Keep both sides of each explicit m64 update
+    # and give the implicit operations a result instead of an opaque call.
+    source = patch(source, r"^(:SAVEPREVSSP .*\{)[^}]+",
+                   r"\1\n    SSP = ShadowStackPush8B(CR4, SSP, CF);\n")
+    source = patch(source, r"^(:RSTORSSP .*\{)[^}]+",
+                   r"define pcodeop previous_ssp;\n\1\n    local token:8 = m64;\n"
+                   r"    m64 = previous_ssp(CR4, SSP);\n    SSP = (token - 8) & ~0x7;\n")
+    source = patch(source, r"markShadowStackBusy\(IA32_PL0_SSP\)", "markShadowStackBusy(CR4, IA32_PL0_SSP)")
+    source = patch(source, r"clearShadowStackBusy\(m64\);", "m64 = clearShadowStackBusy(CR4, m64);")
+    # WRSS and WRUSS only write memory. The 66/F3 alternatives
+    # to WRSS are ADCX and ADOX. CR4.CET controls the access.
+    source = patch(source, r"^(:WRSS[DQ] .+vexMode=0)", r"\1 & legacyMandatory=0", 2)
+    source = patch(source, r"^(:WRUSS[DQ] .+)\$\(PRE_66\)", r"\1mandover=1", 2)
+    source = patch(source, r"^:WRU?SS[DQ] rm(32|64),[^}]+\}",
+                   lambda m: m[0].replace("rm" + m[1], "m" + m[1]), 4)
+    return patch(source, r"(writeTo(?:User)?ShadowStack)\((m\d+), (Reg\d+)\);",
+                 r"\2 = \1(CR4, \3);", 4)
+
+
 def main(directory: Path) -> None:
-    for file, transform in (("ia", scalar), ("avx", avx), ("avx2", str), ("avx512", evex)):
+    for file, transform in (("ia", scalar), ("cet", cet), ("avx", avx), ("avx2", str), ("avx512", evex)):
         path = directory / (file + ".sinc")
         source = transform(path.read_text())
         if file in {"ia", "avx"}:
@@ -209,6 +253,9 @@ def main(directory: Path) -> None:
     path.write_text(patch(path.read_text(), "check_Reg32_dest", "check_Rmr32_dest", 2))
     path = directory / "avx512_manual.sinc"
     path.write_text(patch(path.read_text(), r"KReg_reg\[0,32\] << imm8", "KReg_rm[0,32] << imm8"))
+    path = directory / "sgx.sinc"
+    path.write_text(patch(path.read_text(), r"^(:ENCL[SUV] +is vexMode=0)",
+                          r"\1 & $(PRE_NO) & legacyMandatory=0", 3))
 
 
 if __name__ == "__main__":

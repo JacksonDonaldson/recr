@@ -150,14 +150,14 @@ def test_manual_form(isa: MIPS32ISA, row: ManualForm) -> None:
         assert isa.call_may_be_skipped(item) == (op != "bal")
 
     slot = Image((0x03e00008).to_bytes(4, isa.byteorder) + image.data[:4])
-    # WAIT and PAUSE forbid a delay slot. The IR cannot describe a second
-    # transfer inside one bundle, including a separate exception call.
-    if flow.length == 8 or flow.type in (Kind.RET, Kind.CALL_INDIRECT) or op in ("wait", "pause"):
+    # WAIT, PAUSE, exception returns and other branches forbid a delay slot.
+    if flow.length == 8 or flow.type is Kind.RET or op in ("wait", "pause"):
         for decode in (isa.disassemble, isa.decode_flows):
             with pytest.raises(ValueError, match="delay slot"):
                 decode(slot, BASE)
     else:
-        _check_encoding(isa, slot, DecodedFlow(BASE, 8, Kind.RET, ()), reads | {"ra"}, writes | {"pc"},
+        handlers = (Address.unknown_nonlocal(),) if op in ("syscall", "break", "sdbbp") else ()
+        _check_encoding(isa, slot, DecodedFlow(BASE, 8, Kind.RET, handlers), reads | {"ra"}, writes | {"pc"},
                         "jr $ra + " + row.assembly, reason=reason)
 
 

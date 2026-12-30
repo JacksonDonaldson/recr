@@ -1,4 +1,4 @@
-"""Arm DDI 0406C.c A8.3–4 and DDI 0403E.e A7.7, literal reads of code."""
+"""Arm DDI 0406C.c A8.3–4 and DDI 0403E.e A7.7, literal accesses to code."""
 
 from __future__ import annotations
 
@@ -27,6 +27,19 @@ STATES = ("armv7a", "armv7a_thumb")
 ])
 def test_arm_literal_halfwords(tmp_path: Path, name: str, op: str, offset: int, size: int) -> None:
     """Check every overlapping halfword, even for an odd start or a wrapped effective address."""
+    _check_literal_halfwords(tmp_path, name, op, offset, size)
+
+
+@pytest.mark.parametrize("op,offset,size", [
+    ("str r0,", 3, 4), ("str pc,", 4, 4), ("strb r0,", -5, 1), ("strh r0,", 1, 2),
+    ("strd r0,r1,", -8, 8), ("vstr s2,", 4, 4), ("vstr d3,", -4, 8),
+])
+def test_arm_store_halfwords(tmp_path: Path, op: str, offset: int, size: int) -> None:
+    """A32 stores through PC must protect every halfword that a store can overwrite."""
+    _check_literal_halfwords(tmp_path, "armv7a", op, offset, size)
+
+
+def _check_literal_halfwords(tmp_path: Path, name: str, op: str, offset: int, size: int) -> None:
     isa = create_isa(name)
     state = ".thumb" if isa.thumb else ".arm"
     raw = assemble(tmp_path, f"{state}\n.fpu vfpv3-d16\n{op}[pc,#{offset}]", "cortex-a9")
@@ -56,15 +69,40 @@ def test_arm_literal_halfwords(tmp_path: Path, name: str, op: str, offset: int, 
 @pytest.mark.parametrize("listed", [True, False])
 def test_arm_compaction_preserves_literal(tmp_path: Path, state: str, listed: bool) -> None:
     """The second word of LDRD can be the first word of the next function."""
+    # A32 PC+8 with -4 or 0. T32 Align(PC+4,4) with 0 or +4.
+    loads = ("d4004fe1", "d000cfe1") if state == "armv7a" else ("dfe90001", "dfe90101")
+    _check_compaction(tmp_path, state, listed, loads)
+
+
+@pytest.mark.parametrize("listed", [True, False])
+@pytest.mark.parametrize("stores", [
+    ("f4004fe1", "f000cfe1"), ("010b0fed", "000b8fed"), ("010a8fec", "020a8fec"),
+])
+def test_a32_compaction_preserves_store(
+    tmp_path: Path, listed: bool, stores: tuple[str, str],
+) -> None:
+    """STRD, VSTR D and VSTMIA can overwrite the start of a function via the second stored word."""
+    _check_compaction(tmp_path, "armv7a", listed, stores)
+
+
+@pytest.mark.parametrize("listed", [True, False])
+@pytest.mark.parametrize("state,accesses", [
+    ("armv7a", ("005e9fed", "015e9fed")),  # LDC from PC+8 or PC+12.
+    ("armv7a", ("005e8fed", "015e8fed")),  # STC to PC+8 or PC+12.
+    ("armv7a_thumb", ("9fed015e", "9fed025e")),
+])
+def test_cp14_compaction(tmp_path: Path, listed: bool, state: str, accesses: tuple[str, str]) -> None:
+    _check_compaction(tmp_path, state, listed, accesses)
+
+
+def _check_compaction(tmp_path: Path, state: str, listed: bool, accesses: tuple[str, str]) -> None:
     arm = state == "armv7a"
     path = tmp_path / "image"
     args = codezip.build_arg_parser().parse_args([str(path), str(tmp_path / "functions.yaml")])
     ret = bytes.fromhex("1eff2fe1" if arm else "7047")
     site = bytes.fromhex("0000a0e1" if arm else "4fea0000") + ret  # MOV r0,r0
     for overlap in (False, True):
-        # A32 PC+8 with -4 or 0. T32 Align(PC+4,4) with 0 or +4.
-        loads = ("d4004fe1", "d000cfe1") if arm else ("dfe90001", "dfe90101")
-        caller = bytes.fromhex(loads[overlap]) + ret
+        caller = bytes.fromhex(accesses[overlap]) + ret
         raw = caller.ljust(12, b"\0") + site
         path.write_bytes(raw)
         image = RawBinary(path, [Region(BASE, 0, len(raw), 5)])
@@ -136,12 +174,14 @@ def test_mixed_arm_literal_entry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert image.image_bytes() == raw
 
 
-@pytest.mark.parametrize("state", STATES)
-def test_arm_literal_wrap(state: str) -> None:
-    """LDRD reads the last and first words in the 32-bit address space."""
+@pytest.mark.parametrize("state,raw", [
+    ("armv7a_thumb", "dfe90001"), ("armv7a", "d000cfe1"), ("armv7a", "f000cfe1"), ("armv7a", "000b8fed"),
+])
+def test_arm_literal_wrap(state: str, raw: str) -> None:
+    """LDRD, STRD and VSTR D can span the last and first words of the 32-bit address space."""
     isa = create_isa(state)
     pc = (1 << 32) - (8 if isa.thumb else 12)
-    image = Image(bytes.fromhex("dfe90001" if isa.thumb else "d000cfe1"), pc)
+    image = Image(bytes.fromhex(raw), pc)
     for at in (0xFFFFFFFC, 0xFFFFFFFE, 0, 2):
         assert list(isa.iter_literal_references(image, pc, pc + 1, {at})) == [(pc, at)]
 

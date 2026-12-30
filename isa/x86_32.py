@@ -284,8 +284,6 @@ class X86_32ISA(X86ISA):
             return True
         if self._is_x87(instruction):
             return self._mnemonic(instruction) not in self._X87_CONTROLS
-        if instruction.type is InstructionType.BRANCH:
-            return self._mnemonic(instruction) == "XBEGIN"
         # Trap and interrupt handlers can inspect the saved EIP. Keep
         # opaque transfers pinned even if the IR omits their effects.
         return self._fixed_system_instruction(instruction)

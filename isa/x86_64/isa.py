@@ -193,6 +193,7 @@ class X86ISA(ISA):
         "HLT", "INT", "INT1", "INT3", "INTO", "UD0", "UD1", "UD2", "SYSCALL",
         "SYSENTER", "SYSEXIT", "SYSRET", "UIRET", "GETSEC", "RSM", "SKINIT",
         "VMCALL", "VMLAUNCH", "VMMCALL", "VMRESUME", "VMRUN",
+        "TDCALL", "SEAMCALL", "SEAMRET",
     })
 
     _LEGACY_PREFIXES = frozenset(
@@ -493,8 +494,9 @@ class X86ISA(ISA):
 
     def iter_rip_references(
         self, binary: "Binary", start: int, end: int, targets: AbstractSet[int],
+        *, include_state_areas: bool = False,
     ) -> Iterator[tuple[int, int]]:
-        """Find RIP-relative operands in executable bytes, including fixed-address images."""
+        """Find RIP-relative operands, optionally including candidates for large state transfers."""
         spec = self._sleigher.spec
         for lo, hi in self._executable_ranges(binary):
             base = max(lo, start)
@@ -511,8 +513,15 @@ class X86ISA(ISA):
                 # An immediate can follow the displacement. Check its possible
                 # lengths before resolving candidate instruction starts.
                 first_target = base + displacement_end + displacement
-                if not any(first_target + length in targets or (first_target + length) & 0xffffffff in targets
-                           for length in (0, 1, 2, 4)):
+                # FNSAVE/FRSTOR, FX* and X* can extend beyond the ordinary
+                # 64-byte lookbehind. The caller checks the decoded form.
+                state = include_state_areas and (
+                    data[offset - 2] == 0xdd or data[offset - 3:offset - 1] in (b"\x0f\xae", b"\x0f\xc7")
+                )
+                if not state and not any(
+                    first_target + length in targets or (first_target + length) & 0xffffffff in targets
+                    for length in (0, 1, 2, 4)
+                ):
                     continue
                 for at in range(max(0, displacement_end - self._MAX_INSTRUCTION_LENGTH), min(offset - 1, limit - base)):
                     raw = data[at:at + self._MAX_INSTRUCTION_LENGTH]
@@ -520,7 +529,7 @@ class X86ISA(ISA):
                     if resolved is None or resolved.length > len(raw):
                         continue
                     relative = spec.relative_target(resolved, raw, base + at)
-                    if relative is not None and relative[1:] == (offset - at, 4) and relative[0] in targets:
+                    if relative is not None and relative[1:] == (offset - at, 4) and (state or relative[0] in targets):
                         yield base + at, relative[0]
 
     def tail_context(self, function: "Function") -> bool:
@@ -753,6 +762,15 @@ class X86ISA(ISA):
     # Intel SDM vol. 3A §§10.2.5 and 10.3. Keep fences, serializing
     # instructions and cache operations in program order. The IR has no
     # dependency key for outstanding transactions, translations or timing.
+    _SHADOW_WRITES = frozenset({"WRSSD", "WRSSQ", "WRUSSD", "WRUSSQ", "RSTORSSP", "CLRSSBSY"})
+    _SHADOW_STACK = frozenset({
+        *_SHADOW_WRITES, "RDSSPD", "RDSSPQ", "INCSSPD", "INCSSPQ", "SAVEPREVSSP", "SETSSBSY",
+    })
+    _TILE_ROWS = frozenset({"TILELOADD", "TILELOADDT1", "TILESTORED"})
+    AMX_MNEMONICS = frozenset({
+        "LDTILECFG", "STTILECFG", "TILERELEASE", "TILEZERO", *_TILE_ROWS,
+        "TDPBF16PS", "TDPFP16PS", "TDPBSSD", "TDPBSUD", "TDPBUSD", "TDPBUUD",
+    })
     _ORDERED = frozenset({
         "LFENCE", "MFENCE", "SFENCE", "INVD", "WBINVD", "CPUID", "SERIALIZE",
         "INVEPT", "INVLPG", "INVPCID", "INVVPID", "LGDT", "LIDT", "LLDT", "LTR",
@@ -763,6 +781,10 @@ class X86ISA(ISA):
         # Vol. 1 §§8.1, 10.2.3. Changes to rounding, exception masks
         # and status must stay ordered even when FIP cannot be observed.
         "LDMXCSR", "STMXCSR", "VLDMXCSR", "VSTMXCSR",
+        # Direct stores are weakly ordered. Enclave transitions, shadow
+        # stack operations and restartable AMX state need execution order.
+        "MOVDIRI", "ENCLS", "ENCLV", "SEAMOPS",
+        *_SHADOW_STACK, *AMX_MNEMONICS,
     })
 
     def _ordering_barrier(self, instruction: Instruction) -> bool:
@@ -771,6 +793,8 @@ class X86ISA(ISA):
         if info is None:
             return False
         _, _, rex_r, _, offset, opcode = info
+        if opcode == 0xC7 and instruction.type is InstructionType.BRANCH:
+            return True  # XBEGIN starts a transaction even when its fallback moves.
         # IRET, port I/O, LOCK and implicitly locked memory XCHG.
         if (opcode == 0xCF or 0x6C <= opcode <= 0x6F or 0xE4 <= opcode <= 0xE7
                 or 0xEC <= opcode <= 0xEF or 0xF0 in data[:offset]):
@@ -817,6 +841,9 @@ class X86ISA(ISA):
                 or self._changes_fetch(instruction.original_data)
                 or conditional_debug_move(instruction.original_data)):
             return True
+        if instruction.type is InstructionType.BRANCH:
+            # ENCLU[EENTER] exposes the following EIP/RIP via ECX/RCX.
+            return instruction.original_data.endswith(b"\x0f\x01\xd7") and self._mnemonic(instruction) == "ENCLU"
         if instruction.type is not InstructionType.ARITHMETIC:
             return False
         opcode = self._opcode_info(instruction.original_data)
@@ -867,7 +894,15 @@ class X86ISA(ISA):
             aliases = self._stack_alias_blocks(function)
             # None skips the walk. An empty map rejects every site.
             states = None
-            if any(self._blocks_outlining(item) for b in function.basic_blocks for item in b.instructions):
+            # RET restores SSP but leaves the extra return address in
+            # memory. An earlier RDSSP can supply an alias, or CLRSSBSY
+            # can clear SSP before the site. Nonlinking tail jumps leave
+            # the shadow stack untouched.
+            if any(
+                self._blocks_outlining(item)
+                or b"\x0f" in item.original_data and self._mnemonic(item) in self._SHADOW_STACK
+                for b in function.basic_blocks for item in b.instructions
+            ):
                 states = {}
             elif aliases or self._needs_outline_stack_walk(function):
                 states = self._block_entry_states(function) or {}
@@ -1564,7 +1599,14 @@ class X86ISA(ISA):
             return True
         # LEA takes an address, including when the frame pointer is a SIB index.
         mnemonic = self._sleigher.spec.mnemonic(resolved).upper()
-        if mnemonic == "LEA":
+        # A tile transfer may address multiple rows with a register
+        # stride and a dynamic row width. Even a zero stride leaves
+        # the size of a possible overwrite unknown.
+        if mnemonic == "LEA" or mnemonic in self._TILE_ROWS:
+            return True
+        # A shadow stack store cannot prove that an ordinary return
+        # slot has been overwritten, even at the same displacement.
+        if mnemonic in self._SHADOW_WRITES:
             return True
         vsib = self._vsib_stack_address(mnemonic, instruction.original_data)
         if vsib is not None:
@@ -1909,6 +1951,12 @@ class X86ISA(ISA):
         try:
             resolved = self._resolve(instruction)
         except _NotAdjustable:
+            return True
+
+        if (self._sleigher.spec.mnemonic(resolved) in self._TILE_ROWS
+                and self._has_stack_alias(instruction)):
+            # The SIB index is a signed stride. Any later row can reach
+            # below the stack pointer even with positive displacement.
             return True
 
         try:
@@ -2303,10 +2351,6 @@ class X86_64ISA(X86ISA):
         "XSAVE", "XSAVE64", "XSAVEOPT", "XSAVEOPT64",
         "XSAVEC", "XSAVEC64", "XSAVES", "XSAVES64",
     })
-    _SHADOW_STACK = frozenset({
-        "RDSSPD", "RDSSPQ", "INCSSPD", "INCSSPQ", "RSTORSSP", "SAVEPREVSSP",
-        "WRSSD", "WRSSQ", "WRUSSD", "WRUSSQ", "SETSSBSY", "CLRSSBSY",
-    })
 
     def __init__(self) -> None:
         super().__init__()
@@ -2495,16 +2539,6 @@ class X86_64ISA(X86ISA):
         data = instruction.original_data
         if b"\xc6" in data and self._mnemonic(instruction) == "XABORT":
             return False
-        if b"\x0f" not in data:
-            return True
-        # SLEIGH can render RDSSPD as a multi-byte NOP in long mode.
-        opcode = self._opcode_info(data)
-        if opcode is not None and opcode[-1] == 0x0F:
-            offset = opcode[-2]
-            if (data[offset:offset + 2] == b"\x0f\x1e" and b"\xf3" in data[:offset]
-                    and len(data) > offset + 2 and data[offset + 2] & 0xF8 == 0xC8):
-                return False
-            return self._mnemonic(instruction) not in self._SHADOW_STACK
         return True
 
     def outline_tail(self, block: "BasicBlock") -> tuple[int, int] | None:

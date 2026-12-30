@@ -165,6 +165,51 @@ def test_codezip_mips(firmware, tmp_path):
     ]
 
 
+@pytest.mark.parametrize("name", TARGETS)
+@pytest.mark.parametrize("mode", ["annulled", "returning", "exiting"])
+def test_unlisted_mips_call_continuation(name: str, mode: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Keep the PC + 8 entry when only the ELF loader identifies the caller."""
+    getpid = 5038 if "64" in name else 4020
+    call = ("bltzall $zero,indirect\n    break" if mode == "annulled"
+            else f"li $2,{getpid}\n    jal indirect\n    syscall")
+    callee = ("li $4,99\n    li $2,EXIT\n    syscall\n    b .\n    nop" if mode == "exiting"
+              else "jr $ra\n    nop")
+    program = _PROGRAM[:_PROGRAM.index("begin _start")] + f"""
+begin _start
+    {call}
+end _start
+begin transform
+    li $4,42
+    li $2,EXIT
+    syscall
+    b .
+    nop
+end transform
+begin indirect
+    {callee}
+end indirect
+""" + _PROGRAM[_PROGRAM.index(".p2align 12"):]
+    _, elf, xml, _, records, _ = _firmware(tmp_path, name, program=program)
+    tree = ET.parse(xml)
+    functions = tree.find("FUNCTIONS")
+    functions.remove(functions.find("FUNCTION[@NAME='_start']"))
+    tree.write(xml)
+    start = records["transform"]["start_address"]
+    assert start == records["_start"]["start_address"] + records["_start"]["length"]
+    expected = 99 if mode == "exiting" else 42
+    assert run(name, elf) == expected
+    output, receipt = tmp_path / "out", tmp_path / "receipt.yaml"
+    assert codezip.main([str(elf), str(xml), "-o", str(output), "-r", str(receipt)]) == 0
+    assert "[-Winterior-control-flow]" not in capsys.readouterr().err
+    assert output.stat().st_size == elf.stat().st_size
+    freed = yaml.safe_load(receipt.read_text())["freed"]
+    assert [(r["address"], r["length"]) for r in freed] == [
+        (records["spare"]["start_address"], records["spare"]["length"])
+    ]
+    assert Binary(output).read(start, 20) == Binary(elf).read(start, 20)
+    assert run(name, output) == expected
+
+
 @pytest.mark.parametrize("name", ["mips32", "mips32le"])
 def test_sll_indirect_destination(name: str, tmp_path: Path) -> None:
     script = tmp_path / "fixture.ld"
@@ -334,6 +379,7 @@ def test_raw_jump_region(firmware, tmp_path, capsys):
     ("slot", "may start in a MIPS delay slot"), ("call", "cannot move MIPS"), ("slot-target", "entry window"),
     ("privileged", "cannot move MIPS"), ("reservation", "cannot move MIPS"), ("truncated", "extends past the function end"),
     ("forced-indirect", "cannot move MIPS"), ("slot-sync", "cannot move MIPS"), ("slot-trap", "cannot move MIPS"),
+    ("slot-break", "cannot move MIPS"), ("slot-entry", "entry window"),
 ])
 def test_unsafe_hook(firmware, tmp_path, capsys, fault, diagnostic):
     name, _, _, manifest, records, _ = firmware
@@ -371,6 +417,13 @@ def test_unsafe_hook(firmware, tmp_path, capsys, fault, diagnostic):
     elif fault in ("slot-sync", "slot-trap"):
         write(off, 0x10000001)  # b .+8
         write(off + 4, 0x0000000f if fault == "slot-sync" else 0x00850036)  # sync / tne $4,$5
+    elif fault in ("slot-break", "slot-entry"):
+        # BNEL $4,$5 can execute BREAK. BNEL $4,$4 annuls it but an
+        # independent incoming call to the slot still protects the bytes.
+        write(off, 0x54850001 if fault == "slot-break" else 0x54840001)
+        write(off + 4, 0x0000000d)
+        if fault == "slot-entry":
+            write(4, 0x0c000000 | ((entry + 4) >> 2))
     elif fault == "slot-target":
         write(4, 0x0c000000 | ((entry + 4) >> 2))
     else:
@@ -473,6 +526,9 @@ def test_fp_branch_trampoline(name, taken, tmp_path):
     ((0x10000001, 0x24820005, 0x03e00008, 0x00021040), 18),
     # BGEZ $zero,.+8 with a provably false TNE $4,$4, then JR and ADDIU.
     ((0x04010001, 0x00840036, 0x03e00008, 0x24820005), 10),
+    # BNEL with equal registers skips even an unconditional trap or breakpoint.
+    ((0x54000001, 0x00000034, 0x03e00008, 0x24820005), 10),
+    ((0x54840001, 0x0000000d, 0x03e00008, 0x24820005), 10),
 ])
 def test_original_with_slot(firmware, tmp_path, data, expected):
     name, elf, xml, _, records, _ = firmware
@@ -486,6 +542,81 @@ def test_original_with_slot(firmware, tmp_path, data, expected):
     source.write_text("int @transform(int x) { return transform(x) + 7; }")
     assert main([str(elf), str(xml), str(source), "--cc", shlex.join(compiler(name)), "-o", str(output)]) == 0
     assert run(name, output) == expected + 7
+
+
+@pytest.mark.parametrize("name", TARGETS)
+def test_live_syscall_slot(name: str, tmp_path: Path) -> None:
+    # Exit with transform's result from a live slot. Missing the slot would
+    # instead execute the branch target and report the sentinel status 99.
+    program = _PROGRAM.replace("    syscall", """    b 1f
+    syscall
+1:  li $4,99
+    li $2,EXIT
+    syscall""")
+    _, elf, xml, _, records, _ = _firmware(tmp_path, name, program=program)
+    assert run(name, elf) == 19
+    hook, output = tmp_path / "hook.re.c", tmp_path / "out"
+    hook.write_text("int @transform(int x) { return transform(x) + 7; }")
+    assert main([str(elf), str(xml), str(hook), "--cc", shlex.join(compiler(name)), "-o", str(output)]) == 0
+    start, size = records["_start"]["start_address"], records["_start"]["length"]
+    assert Binary(output).read(start, size) == Binary(elf).read(start, size)
+    assert run(name, output) == 26
+
+
+@pytest.mark.parametrize("name", TARGETS)
+@pytest.mark.parametrize("mode", ["annulled", "possible", "slot-entry"])
+def test_annulled_slot_outline(name: str, mode: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """The direct and indirect calls both contribute to the process exit status."""
+    # Equal values at runtime keep BREAK inactive in all fixtures. Only a
+    # same-register comparison proves that from the branch word alone.
+    second = 5 if mode == "possible" else 4
+    body = "addiu $2,$4,1\n" + "".join(f"    addiu $2,$2,{i}\n" for i in range(2, 9))
+    program = _PROGRAM[:_PROGRAM.index("begin transform")]
+    if mode == "slot-entry":
+        program = program.replace("    jal transform", "    bne $0,$0,transform_slot\n    nop\n    jal transform")
+    for symbol in ("transform", "indirect"):
+        program += f"""begin {symbol}
+    move $5,$4
+    move $8,$ra
+    {body}
+    bnel $4,${second},.+8
+{symbol}_slot:
+    break
+    move $ra,$8
+    jr $ra
+    nop
+end {symbol}
+"""
+    program += _PROGRAM[_PROGRAM.index(".p2align 12"):]
+    _, elf, xml, _, records, _ = _firmware(tmp_path, name, program=program)
+    assert run(name, elf) == 75  # 3 + 2 * sum(1..8)
+    output, receipt = tmp_path / "out", tmp_path / "receipt"
+    assert codezip.main([str(elf), str(xml), "-o", str(output), "-r", str(receipt)]) == 0
+    warnings = capsys.readouterr().err
+    assert warnings.count("[-Winterior-control-flow]") == int(mode == "slot-entry")
+    if mode == "slot-entry":
+        assert f"to {records['transform']['start_address'] + 44:#x}" in warnings
+    assert output.stat().st_size == elf.stat().st_size
+    assert run(name, output) == 75
+    before, after = Binary(elf), Binary(output)
+    order = MIPS_TARGETS[name].byteorder
+    calls = set()
+    for symbol in ("transform", "indirect"):
+        start, length = records[symbol]["start_address"], records[symbol]["length"]
+        original = before.read(start, length)
+        bundle = (0x54800001 | second << 16).to_bytes(4, order) + (13).to_bytes(4, order)
+        assert length == 60 and original[40:48] == bundle
+        if mode != "annulled":
+            assert after.read(start, length) == original
+            continue
+        word = int.from_bytes(after.read(start + 8, 4), order)
+        assert word >> 26 == 3 and after.read(start + 12, 4) == bytes(4)  # JAL and NOP
+        target = ((start + 12) & ~0x0fffffff) | ((word & 0x03ffffff) << 2)
+        calls.add(target)
+        assert after.read(target, 32) == original[8:40]
+        assert after.read(target + 32, 8) == (0x03e00008).to_bytes(4, order) + bytes(4)
+        assert after.read(start + 16, 20) == original[40:]
+    assert len(calls) == (1 if mode == "annulled" else 0)
 
 
 @pytest.mark.parametrize("name", TARGETS)

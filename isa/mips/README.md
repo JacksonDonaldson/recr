@@ -34,6 +34,10 @@ target arithmetic and the PC + 8 continuation wrap at the native width.
 The instruction and its slot must fit in the address space. Trampoline
 bounds retain the branch destination on the source side of a wrap because
 the return J must reach the original continuation.
+The execution walk through unlisted callers records a reachable PC + 8
+as a reference when it enters a listed function. A conditional link can
+skip the call. Even an unconditional link to a non-returning callee can
+resume at PC + 8 through an exception in its slot.
 
 Each extension section requires contiguous space. Recr uses static
 direct calls and disables small-data addressing. Supported fixups are
@@ -73,6 +77,18 @@ also lists PAUSE, which both targets accept. The combined corpus contains
 tests vary registers, condition fields, trap predicates, shifts, prefetch
 hints and delay slots. This inventory excludes later releases, MIPS16e
 interworking, microMIPS and separate extension manuals.
+
+The [delay-slot tests](../../test/isa/test_mips_slots.py) pair each of
+the 32 delayed transfer examples with SYSCALL, BREAK and SDBBP at both
+ends of the 20-bit code field. They assemble both limits in a BNEL
+slot, including the two 10-bit operands of BREAK. They check the
+eight-byte bundle and the independent four-byte instruction at its
+second word. Vulkan checks the same transfer and exception combinations
+with the largest code.
+The [QEMU tests](../../test/test_recr_mips.py) run a live exit SYSCALL
+in a slot, move a branch with an annulled trap into a trampoline and
+check that two functions share an outlined body only when the slot
+is always annulled and no other transfer enters it.
 
 Set `MIPS_AS=mips64-linux-gnu-as` to check every example against GNU
 binutils with 64-bit FPRs enabled. With the default Zig toolchain, the
@@ -171,11 +187,25 @@ See MIPS32 Volume II pp. 258–275 and MIPS64 pp. 355–373.
 
 SLL with both registers zero has special meanings at shifts 1 (SSNOP),
 3 (EHB) and 5 (PAUSE). PAUSE tests the reservation bit and may save PC + 4
-in EPC. WAIT and PAUSE forbid execution in a delay slot. EHB and SYNC
-are legal there and keep the whole bundle fixed. A fixed slot on a call
-also prevents outlining in that function. The IR excludes nested transfers
-and a separate exception call in a slot (SYSCALL, BREAK or SDBBP).
-See MIPS32 Volume II pp. 120, 197–198, 226, 237 and 278.
+in EPC. A delay slot cannot contain a branch, jump, ERET, DERET, WAIT
+or PAUSE. EHB and SYNC are legal there. An executable fixed slot keeps
+the whole bundle fixed, including on calls, and prevents outlining in
+that function. See MIPS32 Volume II pp. 85, 120, 197–198, 226, 237 and 278.
+
+SYSCALL, BREAK and SDBBP can execute in a delay slot. The saved
+[EPC](https://faculty.kfupm.edu.sa/COE/mudawar/coe501/tools_manuals/MIPS64_Vol3.pdf#page=157)
+or [DEPC](https://faculty.kfupm.edu.sa/COE/mudawar/coe501/tools_manuals/MIPS64_Vol3.pdf#page=199)
+can expose the branch PC to the handler. The bundle retains its ordinary
+successors and includes one unknown nonlocal edge for the handler.
+The handler can resume after a call even when the callee never returns.
+
+BNEL with identical registers, BGTZL with a zero source and BLTZL with
+a zero source always annul their slot. The decoder validates the slot
+but omits its effects. Relocation preserves its bytes and fixes up the
+branch displacement. BLTZALL with a zero source also annuls its slot
+but still writes PC + 8 to ra and stays fixed. Ordinary branches
+execute their slot even on the untaken path. See MIPS32 Volume II
+pp. 76, 81–85 and MIPS64 Volume II pp. 74, 81–86.
 
 Only independent non-trapping integer operations that leave the stack,
 link and reserved registers alone can enter a shared subroutine. Each
@@ -230,6 +260,11 @@ the two scan paths and the resulting builds.
 | `test_control_selectors`, `test_reserved_operands` | Legal and reserved RDHWR selectors, opaque hardware registers, read-only FIR and partial FCSR writes |
 | `test_zero_shift_aliases`, `test_prefetch_hints`, `test_paired_fields` | Barrier aliases, PAUSE dependencies and EPC, prefetch fields, implementation-defined hints and PrepareForStore |
 | `test_manual_form`, `test_invalid`, `test_link_proof`, `test_unsafe_hook` | Nested transfers, WAIT and PAUSE, fixed slots on returns and calls, unsafe trampoline slots and forced indirect jumps |
+| `test_exception_slots`, `test_slot_continuation`, `test_exception_call_extent` | Exception opcode and code fields, system state, separate slot scans, handler edges, jump fallthrough and no-return call metadata |
+| `test_unlisted_mips_call_continuation`, `test_unlisted_mips_noreturn_entry`, `test_unlisted_mips_continuation_wrap` | Reachable continuations through omitted callers, conditional and unconditional links, handler paths, native-width wrap and function removal under QEMU |
+| `test_annulled_slot_moves`, `test_annulled_slot_effects`, `test_executable_trap_slot` | Branch-likely predicates, register equality, zero sources, REGIMM selectors, slot effects, handler suppression and preservation of relocated slot bytes |
+| `test_annulled_slot_legality`, `test_link_proof`, `test_unsafe_hook` | Validation of skipped words, fixed calls with active or annulled slots and moving an executable BREAK into a trampoline |
+| `test_annulled_slot_outline` | Equal and different BNEL operand registers, and protection of an independent entry at PC + 4 |
 | `test_system_fields`, `test_manual_form` | CP0 selectors and reserved fields, TLB and exception opcodes, CP2 width and operation fields, immediate traps and cache barriers |
 | `test_extended_operands`, `test_manual_form` | CP0 UserLocal alias, cache tag loads and stores, shadow register aliases, ERET reservation, SDBBP flow, FPR width and paired conditional writes |
 | `test_paired_fields`, `test_fp_opcode_matrix`, `test_reserved_operands` | Even paired FCCs, conversion formats, unused operands, PREFX and unaligned indexed memory fields |

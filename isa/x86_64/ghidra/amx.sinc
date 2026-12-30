@@ -1,0 +1,82 @@
+# Intel SDM vol. 1, AMX palette 1. Expose complete register effects
+# to the IR. The userops abstract row geometry and numeric results.
+define register offset=0x4000 size=1024 [ TMM0 TMM1 TMM2 TMM3 TMM4 TMM5 TMM6 TMM7 ];
+define register offset=0x6000 size=64 [ TILECFG ];
+attach variables [ tileD tileM tileV ] [ TMM0 TMM1 TMM2 TMM3 TMM4 TMM5 TMM6 TMM7 ];
+
+define pcodeop tile_load;
+define pcodeop tile_store;
+define pcodeop tile_dot;
+define pcodeop tile_zero;
+define pcodeop clear_start_row;
+
+macro clear_tiles() {
+    TMM0 = 0; TMM1 = 0; TMM2 = 0; TMM3 = 0;
+    TMM4 = 0; TMM5 = 0; TMM6 = 0; TMM7 = 0;
+}
+
+macro dot_product(dst, src1, src2) {
+    dst = tile_dot(dst, src1, src2, TILECFG);
+    TILECFG = clear_start_row(TILECFG);
+}
+
+# SDM vol. 2A Table 1-67, AMX-E3. The SIB index selects a stride.
+# Use the shared memory alias for variable-width, non-contiguous rows.
+tileRows: Mem is (mod!=3 & r_m=4) ... & Mem { export *:1 Mem; }
+
+with : $(LONGMODE_ON) & lockprefx=0 & legacyMandatory=0 & vexMode=1 & vexL=0 & $(VEX_W0) & $(VEX_0F38) {
+with : vexVVVV=0 {
+:LDTILECFG m512 is $(VEX_PRE_NONE); byte=0x49; reg_opcode=0 ... & m512 {
+    TILECFG = m512;
+    clear_tiles();
+}
+:STTILECFG m512 is $(VEX_PRE_66); byte=0x49; reg_opcode=0 ... & m512 {
+    m512 = TILECFG;
+}
+:TILERELEASE is $(VEX_PRE_NONE); byte=0x49; byte=0xc0 {
+    TILECFG = 0;
+    clear_tiles();
+}
+with : rexRprefix=0 {
+:TILEZERO tileD is $(VEX_PRE_F2); byte=0x49; mod=3 & tileD & r_m=0 {
+    tileD = tile_zero(TILECFG);
+    TILECFG = clear_start_row(TILECFG);
+}
+:TILELOADD tileD,tileRows is $(VEX_PRE_F2); byte=0x4b; tileD ... & tileRows {
+    tileD = tile_load(tileD, TILECFG, tileRows);
+    TILECFG = clear_start_row(TILECFG);
+}
+:TILELOADDT1 tileD,tileRows is $(VEX_PRE_66); byte=0x4b; tileD ... & tileRows {
+    tileD = tile_load(tileD, TILECFG, tileRows);
+    TILECFG = clear_start_row(TILECFG);
+}
+:TILESTORED tileRows,tileD is $(VEX_PRE_F3); byte=0x4b; tileD ... & tileRows {
+    tileRows = tile_store(tileD, TILECFG);
+    TILECFG = clear_start_row(TILECFG);
+}
+}
+}
+
+# AMX-E4. All three tile operands must have distinct valid names.
+with : rexRprefix=0 & rexBprefix=0 & vexVVVV<8 {
+dotTiles: is mod=3 & reg_opcode!=r_m & reg_opcode!=vexVVVV & r_m!=vexVVVV {}
+:TDPBF16PS tileD,tileM,tileV is $(VEX_PRE_F3) & tileV; byte=0x5c; dotTiles & tileD & tileM {
+    dot_product(tileD, tileM, tileV);
+}
+:TDPFP16PS tileD,tileM,tileV is $(VEX_PRE_F2) & tileV; byte=0x5c; dotTiles & tileD & tileM {
+    dot_product(tileD, tileM, tileV);
+}
+:TDPBSSD tileD,tileM,tileV is $(VEX_PRE_F2) & tileV; byte=0x5e; dotTiles & tileD & tileM {
+    dot_product(tileD, tileM, tileV);
+}
+:TDPBSUD tileD,tileM,tileV is $(VEX_PRE_F3) & tileV; byte=0x5e; dotTiles & tileD & tileM {
+    dot_product(tileD, tileM, tileV);
+}
+:TDPBUSD tileD,tileM,tileV is $(VEX_PRE_66) & tileV; byte=0x5e; dotTiles & tileD & tileM {
+    dot_product(tileD, tileM, tileV);
+}
+:TDPBUUD tileD,tileM,tileV is $(VEX_PRE_NONE) & tileV; byte=0x5e; dotTiles & tileD & tileM {
+    dot_product(tileD, tileM, tileV);
+}
+}
+}

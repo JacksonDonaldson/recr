@@ -119,6 +119,8 @@ def _control(effect: Effects, profile: str, source: str, op: str, operands: str)
             effect.targets = f"{int(operands[1:])},+"
             if profile == "arm" or base == "blx":
                 effect.fixed = "Preserve the original A32 or interworking call's LR value (ir.md)."
+            elif int(operands[1:]) == 4:
+                effect.fixed = "BL to the next instruction can expose the original return address through LR."
             else:
                 _relative(effect, source)
     elif base == "bx":
@@ -386,6 +388,9 @@ def effects(profile: str, source: str) -> Effects:
     elif op in ("mrs", "msr", "mrc", "mcr", "cps", "cpsid", "cpsie", "setend", "wfe", "wfi", "sev",
                 "dmb", "dsb", "ssbb", "pssbb", "isb", "csdb"):
         _system(effect, op, operands)
+        if op == "mrs" and profile in ("arm", "thumb"):
+            # B9.3.8. APSR and CPSR use the same encoding. At PL1 this also reads control bits.
+            effect.reads.add("system")
     else:
         _integer(effect, op, operands)
     return effect

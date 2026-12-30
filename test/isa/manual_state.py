@@ -15,11 +15,14 @@ def _intel_width(name: str, native: int) -> int | None:
         return native
     if name in {"FPUInstructionPointer", "FPUDataPointer"}:
         return native
-    if re.fullmatch(r"ZMM\d+", name):
+    # SDM vol. 1, Intel AMX palette 1.
+    if re.fullmatch(r"TMM[0-7]", name):
+        return 1024
+    if re.fullmatch(r"ZMM\d+", name) or name == "TILECFG":
         return 64
     if re.fullmatch(r"ST[0-7]", name):
         return 10
-    if re.fullmatch(r"(?:MM|K)[0-7]", name) or name == "XCR0":
+    if re.fullmatch(r"(?:MM|K)[0-7]", name) or name in {"XCR0", "SSP", "IA32_PL0_SSP"}:
         return 8
     if name == "MXCSR":
         return 4
@@ -51,7 +54,8 @@ def _shape(target: str, profile: str, name: str) -> tuple[Kind, int | None]:
                 return Kind.REGISTER, 16
             if set(base) & {"g", "d", "v"} or set(extensions) & {"zcd", "zve64d"}:
                 return Kind.REGISTER, 8
-            single = {"zfa", "zcf", "zfh", "zfhmin", "zfbfmin", "zve32f", "zve64f", "zvfbfmin", "zvfbfwma"}
+            single = {"zfa", "zcf", "zfh", "zfhmin", "zfbfmin", "zve32f", "zve64f", "zvfbfmin", "zvfbfwma",
+                      "zvfh", "zvfhmin"}
             if "f" in base or set(extensions) & single:
                 return Kind.REGISTER, 4
             return Kind.REGISTER, 8  # Default ILP32D/LP64D ABI state.

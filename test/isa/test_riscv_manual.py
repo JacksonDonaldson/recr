@@ -7,8 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from ir import Address, BasicBlock, Function
+from ir import Address, BasicBlock, Function, Instruction, InstructionType
 from isa import create_isa
+from isa.isa import DecodedFlow, ISA
 from isa.sleigher import SlaSpec
 from test.isa.manual_cases import BASE, Image, check_encoding, check_placements
 from test.isa.riscv_assembly import assembled_cases
@@ -20,9 +21,117 @@ from uplifter import Uplifter
 def test_riscv_manual_encodings(xlen: int, tmp_path: Path) -> None:
     isa = create_isa(f"riscv{xlen}")
     cases = list(assembled_cases(tmp_path, xlen))
-    check_placements((case for _, case in cases), (358, 14, 9) if xlen == 32 else (492, 13, 9))
+    check_placements((case for _, case in cases), (358, 16, 12) if xlen == 32 else (492, 15, 11))
     for label, case in cases:
         check_encoding(isa, label, case.data, case)
+
+
+def _reject_link_move(isa: ISA, item: Instruction, destination: int) -> None:
+    assert isa.can_encode(item, item.address)
+    assert isa.required_length(item, item.address) == item.length
+    assert isa.relocate_instruction(item, item.address) == item
+    assert not isa.can_encode(item, destination)
+    with pytest.raises(ValueError):
+        isa.required_length(item, destination)
+    with pytest.raises(ValueError):
+        isa.relocate_instruction(item, destination)
+
+
+@pytest.mark.parametrize("bits,encoding,link", [
+    (32, "ef004000", "ra"), (32, "ef024000", "t0"), (32, "0920", "ra"),
+    (64, "ef004000", "ra"), (64, "ef024000", "t0"),
+])
+def test_link_to_continuation_wraps(bits: int, encoding: str, link: str) -> None:
+    """RV32I §1.1.4.1 permits obtaining the local PC with JAL +4."""
+    isa = create_isa(f"riscv{bits}")
+    raw = bytes.fromhex(encoding)
+    pc = (1 << bits) - len(raw)
+    image = Image(raw, pc)
+    item = isa.disassemble(image, pc)
+    assert link in {s.name for s in item.modifies}
+    assert item.flows_to == [Address.absolute(0)]
+    assert isa.decode_flows(image, pc) == DecodedFlow(pc, len(raw), InstructionType.CALL, tuple(item.flows_to))
+    # Both possible moves would still reach address zero.
+    for destination in (pc - 4, 4):
+        _reject_link_move(isa, item, destination)
+
+
+@pytest.mark.parametrize("bits,encoding,nearby", [
+    (32, "ef000004", "ef008000"), (32, "ef020004", "ef028000"), (32, "8120", "1920"),
+    (64, "ef000004", "ef008000"), (64, "ef020004", "ef028000"),
+])
+def test_move_call_onto_continuation(bits: int, encoding: str, nearby: str) -> None:
+    """A direct call to PC+64 must not return to its own entry after a move."""
+    isa = create_isa(f"riscv{bits}")
+    raw = bytes.fromhex(encoding)
+    for target in (0x1040, 1 << bits):
+        pc = target - 64
+        item = isa.disassemble(Image(raw, pc), pc)
+        collision = target - len(raw)
+        _reject_link_move(isa, item, collision)
+        dest = collision - 4
+        assert isa.can_encode(item, dest)
+        assert isa.required_length(item, dest) == len(raw)
+        moved = isa.relocate_instruction(item, dest)
+        assert moved.original_data == bytes.fromhex(nearby)
+        assert moved.flows_to == [Address.absolute(target % (1 << bits)), Address.absolute(dest + len(raw))]
+        assert moved == isa.disassemble(Image(moved.original_data, dest), dest)
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("link", [1, 5])
+@pytest.mark.parametrize("immediate,target", [(260, 260), (261, 260), (1, 0), (-7, -8), (-2048, -2048)])
+def test_jalr_zero_base_continuation(bits: int, link: int, immediate: int, target: int) -> None:
+    """RV32I §1.1.5.1. JALR sign-extends the displacement then clears bit zero."""
+    isa = create_isa(f"riscv{bits}")
+    word = (immediate & 0xfff) << 20 | link << 7 | 0x67
+    raw = word.to_bytes(4, "little")
+    collision = (target - 4) % (1 << bits)
+    callee = Address.absolute(target % (1 << bits))
+    for pc, dest in ((collision, 0x3000), (0x3000, collision)):
+        image = Image(raw, pc)
+        item = isa.disassemble(image, pc)
+        flows = (callee,) if pc == collision else (callee, Address.absolute(pc + 4))
+        assert item.flows_to == list(flows)
+        assert isa.decode_flows(image, pc) == DecodedFlow(pc, 4, InstructionType.CALL_INDIRECT, flows)
+        _reject_link_move(isa, item, dest)
+
+    # An adjacent placement preserves the target while moving the return.
+    item = isa.disassemble(Image(raw, 0x3000), 0x3000)
+    nearby = collision - 4
+    assert isa.can_encode(item, nearby)
+    assert isa.required_length(item, nearby) == 4
+    moved = isa.relocate_instruction(item, nearby)
+    assert moved.original_data == raw
+    assert moved.flows_to == [callee, Address.absolute(collision)]
+    assert moved == isa.disassemble(Image(raw, nearby), nearby)
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("encoding,kind", [
+    ("67005010", InstructionType.BRANCH),         # jalr zero,261(zero)
+    ("e7005510", InstructionType.CALL_INDIRECT),  # jalr ra,261(a0)
+    ("e7025510", InstructionType.CALL_INDIRECT),  # jalr t0,261(a0)
+    ("8295", InstructionType.CALL_INDIRECT),      # c.jalr a1
+])
+def test_jalr_unlinked_or_unknown(bits: int, encoding: str, kind: InstructionType) -> None:
+    isa = create_isa(f"riscv{bits}")
+    raw = bytes.fromhex(encoding)
+    # A wrapped continuation is zero. An unknown target also has a
+    # zero placeholder in the IR, which does not prove a collision.
+    last = (1 << bits) - len(raw)
+    for pc, dest in ((0x100, 0x200), (0x200, 0x100), (last, 0x200), (0x200, last)):
+        item = isa.disassemble(Image(raw, pc), pc)
+        assert item.type is kind
+        assert isa.can_encode(item, dest)
+        assert isa.required_length(item, dest) == len(raw)
+        moved = isa.relocate_instruction(item, dest)
+        assert moved == isa.disassemble(Image(raw, dest), dest)
+        if kind is InstructionType.BRANCH:
+            assert moved.flows_to == [Address.absolute(0x104)]
+        else:
+            continuation = (dest + len(raw)) % (1 << bits)
+            assert moved.flows_to == [Address.unknown_nonlocal(), Address.absolute(continuation)]
 
 
 FENCES = {"fence.tso": 0x8330000F, "hfence.vvma": 0x22B50073, "hfence.gvma": 0x62B50073}

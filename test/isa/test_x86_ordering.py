@@ -33,6 +33,9 @@ ORDERED = {
     "invpcid": "660f388207", "xsetbv": "0f01d1", "xgetbv": "0f01d0", "clts": "0f06", "lmsw": "0f01f0",
     "wrpkru": "0f01ef", "rdtsc": "0f31", "rdtscp": "0f01f9", "rdpmc": "0f33",
     "xend": "0f01d5",
+    # CET operations can consume, expose or change shadow stack state.
+    "incsspd": "f30faee8", "rstorssp": "f30f0128", "saveprevssp": "f30f01ea",
+    "wrssd": "0f38f607", "wrussd": "660f38f507", "setssbsy": "f30f01e8", "clrssbsy": "f30fae37",
     # Vol. 1 §§8.1.8, 10.2.3. Keep x87 and SIMD control/status transfers
     # in place relative to arithmetic, even in a context with no FIP save.
     "ldmxcsr": "0fae17", "stmxcsr": "0fae1f", "vldmxcsr": "c5f8ae17", "vstmxcsr": "c5f8ae1f",

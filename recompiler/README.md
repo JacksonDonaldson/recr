@@ -117,6 +117,12 @@ function list. Reading any byte of an entry window blocks both `@` and
 also prevents reuse of the replacement body. In mixed ARM/Thumb images
 both instruction states can read either kind of entry. Verified state
 ranges and ELF mapping symbols distinguish code from inline data.
+On ARMv7-A an A32 exception return can resume at an exact entry
+without making a call. Recr checks each known return target, including
+the first byte of the window, for every possible incoming carry and
+restored ARM or Thumb alignment. An overlap blocks both `@` and `@@`.
+A confirmed exception return from outside the function also prevents
+reuse of the replaced body, even when the handler is absent from the export.
 See the [ARM](../isa/cortex_m3/README.md) and
 [AArch64](../isa/aarch64/README.md) reference rules.
 

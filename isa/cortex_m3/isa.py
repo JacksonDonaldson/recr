@@ -15,9 +15,14 @@ from capstone import arm
 import gpu
 from binary.elf import reference_ranges
 from ir import Address, AddressKind, Instruction, InstructionType, JumpRange, StateSpace, StateSpaceKind
+from isa.cortex_m3.armv7a_cp14 import cp14_read_changes_state, unindexed_pc, valid_cp14
+from isa.cortex_m3.armv7a_system import (
+    PROCESSOR_MODES, RFE, SRS, a32_exception_return, cp15_write_effects, user_multiple, valid_cp15,
+    valid_fp_status_transfer, valid_status_transfer, word32,
+)
 from isa.cortex_m3.encoding import (
     B16, B32, BC16, BC32, BL, BLX_REGISTER, CB, JUMP_RANGE, MOVT, MOVW, address_move, adr_offset,
-    branch_encoding, check_address, encode_pc_data, it_mask, jump, pc_data_offset, signed_delta,
+    branch_encoding, check_address, dcc_literal, encode_pc_data, it_mask, jump, pc_data_offset, signed_delta,
 )
 from isa.isa import DecodedFlow, ISA
 from isa.link_liveness import LinkRegisterISA, TailOperation, arm_needs_outline_skip
@@ -33,6 +38,7 @@ _SYSTEM = StateSpace(StateSpaceKind.REGISTER, "system", 4)
 _RESERVATION = StateSpace(StateSpaceKind.REGISTER, "reservation", 4)
 _NO_M3_GROUPS = {
     arm.ARM_FEATURE_ISNOTMCLASS, arm.ARM_FEATURE_HASDSP, arm.ARM_FEATURE_HASV8,
+    arm.ARM_FEATURE_HASVIRTUALIZATION,
     # HasV8MBaseline also labels v7-M instructions such as MOVW and CBZ.
     arm.ARM_FEATURE_HASV8MMAINLINE, arm.ARM_FEATURE_HASV8_1MMAINLINE,
     arm.ARM_FEATURE_HASTRUSTZONE, arm.ARM_FEATURE_HAS8MSECEXT, arm.ARM_FEATURE_HASACQUIRERELEASE,
@@ -48,8 +54,14 @@ _NO_M3_GROUPS.update(_FP_GROUPS)
 _FP_STATUS = StateSpace(StateSpaceKind.REGISTER, "fpscr", 4)
 _FP_REGS = tuple(StateSpace(StateSpaceKind.REGISTER, f"d{i}", 8) for i in range(32))
 _FP_ARGUMENTS = {*_FP_REGS[:8], _FP_STATUS}
+_NEON_LOADS = {arm.ARM_INS_VLD1, arm.ARM_INS_VLD2, arm.ARM_INS_VLD3, arm.ARM_INS_VLD4}
+_NEON_STORES = {arm.ARM_INS_VST1, arm.ARM_INS_VST2, arm.ARM_INS_VST3, arm.ARM_INS_VST4}
+_NEON_LISTS = _NEON_LOADS | _NEON_STORES | {arm.ARM_INS_VTBL, arm.ARM_INS_VTBX}
+_FP_MULTIPLE_LOADS = {arm.ARM_INS_VLDMIA, arm.ARM_INS_VLDMDB, arm.ARM_INS_FLDMIAX, arm.ARM_INS_FLDMDBX}
+_FP_MULTIPLE_STORES = {arm.ARM_INS_VSTMIA, arm.ARM_INS_VSTMDB, arm.ARM_INS_FSTMIAX, arm.ARM_INS_FSTMDBX}
+_FP_MULTIPLE = _FP_MULTIPLE_LOADS | _FP_MULTIPLE_STORES
 _EXCEPTIONS = {
-    arm.ARM_INS_SVC, arm.ARM_INS_BKPT, arm.ARM_INS_UDF,
+    arm.ARM_INS_SVC, arm.ARM_INS_BKPT, arm.ARM_INS_UDF, arm.ARM_INS_HVC, arm.ARM_INS_SMC,
     arm.ARM_INS___BRKDIV0,  # Capstone's ID for the Thumb UDF #249 encoding.
 }
 _FLAG_READERS = {arm.ARM_INS_ADC, arm.ARM_INS_SBC, arm.ARM_INS_RSC, arm.ARM_INS_RRX, arm.ARM_INS_SEL}
@@ -87,6 +99,18 @@ _SYNCHRONIZATION = _EXCLUSIVE_STORES | {
     arm.ARM_INS_LDA, arm.ARM_INS_LDAB, arm.ARM_INS_LDAH, arm.ARM_INS_STL, arm.ARM_INS_STLB, arm.ARM_INS_STLH,
 }
 _MULTIPLE = {arm.ARM_INS_LDM, arm.ARM_INS_LDMDB, arm.ARM_INS_STM, arm.ARM_INS_STMDB}
+_SINGLE_TRANSFER = {
+    arm.ARM_INS_LDR, arm.ARM_INS_LDRB, arm.ARM_INS_LDRH, arm.ARM_INS_LDRSB, arm.ARM_INS_LDRSH,
+    arm.ARM_INS_STR, arm.ARM_INS_STRB, arm.ARM_INS_STRH,
+}
+_SINGLE_WITH_UNPRIVILEGED = _SINGLE_TRANSFER | {
+    arm.ARM_INS_LDRT, arm.ARM_INS_LDRBT, arm.ARM_INS_LDRHT, arm.ARM_INS_LDRSBT, arm.ARM_INS_LDRSHT,
+    arm.ARM_INS_STRT, arm.ARM_INS_STRBT, arm.ARM_INS_STRHT,
+}
+_LITERAL_TRANSFERS = _SINGLE_TRANSFER | _FP_MULTIPLE | {
+    arm.ARM_INS_LDRD, arm.ARM_INS_STRD, arm.ARM_INS_VLDR, arm.ARM_INS_VSTR,
+    arm.ARM_INS_LDC, arm.ARM_INS_STC,
+}
 _SPECIAL_REGISTER_NUMBERS = {0, 1, 2, 3, 5, 6, 7, 8, 9, 16, 17, 18, 19, 20}
 _SP_OR_PC = {arm.ARM_REG_SP, arm.ARM_REG_PC}
 _COPROCESSOR = {
@@ -103,6 +127,9 @@ _CALL_INPUTS = {_REGISTERS[i] for i in (0, 1, 2, 3, 13)}
 _SP = _REGISTERS[13]
 _LR = _REGISTERS[14]
 _PC = _REGISTERS[15]
+# DDI 0406C.c A9.3.1 T1, with the leading halfword in the low 16 bits.
+_ENTERX = 0x8F1FF3BF
+_LEAVEX = 0x8F0FF3BF
 _ADDRESS_MASK = 0xFFFFFFFF
 _SCAN_CHUNK = 1 << 18
 _WORD = Struct("<I")
@@ -129,6 +156,18 @@ def _state(insn, reg: int) -> StateSpace:
     if name in ("apsr", "apsr_nzcv", "cpsr", "spsr", "itstate"):
         return _FLAGS
     return _SYSTEM
+
+
+def _states(insn, registers: Sequence[int]) -> set[StateSpace]:
+    result = set()
+    for reg in registers:
+        if arm.ARM_REG_Q0 <= reg <= arm.ARM_REG_Q15:
+            # A2.6. Every Q register aliases two consecutive D registers.
+            low = 2 * (reg - arm.ARM_REG_Q0)
+            result.update((_FP_REGS[low], _FP_REGS[low + 1]))
+        else:
+            result.add(_state(insn, reg))
+    return result
 
 
 def _thumb32_prefix(halfword: int) -> bool:
@@ -168,6 +207,8 @@ def _scan_halfwords(binary: Binary, start: int, end: int) -> Iterator[tuple[int,
 
 def _is_return(insn) -> bool:
     operands = insn.operands
+    if insn.id in RFE or insn.id == arm.ARM_INS_SUBS:  # T32 SUBS PC,LR,#imm, including ERET
+        return True
     if insn.id == arm.ARM_INS_BX:
         return operands[0].reg == arm.ARM_REG_LR
     if insn.id == arm.ARM_INS_MOV:
@@ -192,15 +233,67 @@ def _valid_cps(data: bytes, *, thumb: bool, m_class: bool) -> bool:
     else:
         imod, change_mode = (word >> 18) & 3, bool(word & (1 << 17))
         mode, mask = word & 31, (word >> 6) & 7
-    if change_mode and mode not in (16, 17, 18, 19, 22, 23, 26, 27, 31):  # B1-1
+    if change_mode and mode not in PROCESSOR_MODES:
         return False
     return ((change_mode or mode == 0) and imod != 1 and (change_mode or imod != 0)
             and bool(mask) == (imod >= 2))
 
 
+def _fp_instruction(insn) -> bool:
+    # The deprecated FLDMX and FSTMX listings retain their pre-UAL names.
+    return insn.mnemonic.startswith("v") or insn.id in _FP_MULTIPLE
+
+
+def _fp_list_bytes(word: int) -> int:
+    # DDI 0406C.c A8.8.50, .332 and .412. For a doubleword list the
+    # odd low bit counts toward writeback but transfers no extra word.
+    return 4 * (word & (0xFE if word & 0x100 else 0xFF))
+
+
+def _valid_single_transfer(insn, thumb: bool) -> bool:
+    """DDI 0406C.c A8.8.62–92, .203–209, .216–220. Include single-register PUSH and POP."""
+    word = word32(insn.bytes, thumb)
+    base, data = (word >> 16) & 15, (word >> 12) & 15
+    # The aliases can omit the SP base from the operand list.
+    if insn.writeback and base in (15, data):
+        return False
+    if thumb:
+        return (insn.id == arm.ARM_INS_LDR or data not in (13, 15)
+                or insn.id == arm.ARM_INS_STR and data == 13)
+    if data == 15 and insn.id not in (arm.ARM_INS_LDR, arm.ARM_INS_STR, arm.ARM_INS_STRT):
+        return False
+    if word & 0x04000000:  # Word and byte transfers use bit 25 for register offsets.
+        return not word & 0x02000000 or word & 15 != 15
+    # The split encoding uses bit 22 for immediate offsets. In the register
+    # form bits 11:8 are reserved and Rm cannot be PC.
+    return bool(word & 0x400000) or not word & 0xF00 and word & 15 != 15
+
+
 def _valid_common_operands(insn, *, thumb: bool, m_class: bool) -> bool:
+    if insn.size == 4 and insn.id in _SINGLE_WITH_UNPRIVILEGED:
+        return _valid_single_transfer(insn, thumb)
     if insn.id == arm.ARM_INS_CPS:
         return _valid_cps(insn.bytes, thumb=thumb, m_class=m_class)
+    if insn.id in RFE:
+        # B9.3.13–14, D16.2.1. Capstone accepts reserved RFE and SMC bits.
+        word = word32(insn.bytes, thumb)
+        return not m_class and (word >> 16) & 15 != 15 and word & 0xFFFF == (0xC000 if thumb else 0x0A00)
+    if insn.id == arm.ARM_INS_SMC:
+        return not m_class and (not thumb or not word32(insn.bytes, thumb) & 0xFFF)
+    if insn.id in SRS:
+        # B9.3.15–16. The target must select a real mode other than Hyp.
+        mode = word32(insn.bytes, thumb) & 31
+        return not m_class and mode in PROCESSOR_MODES and mode != 26
+    if insn.id in (arm.ARM_INS_MRS, arm.ARM_INS_MSR) and not m_class:
+        return valid_status_transfer(insn, thumb)
+    if insn.id in (arm.ARM_INS_VMRS, arm.ARM_INS_VMSR):
+        return valid_fp_status_transfer(insn, thumb, m_class)
+    if insn.id == arm.ARM_INS_BXJ:
+        return not m_class and insn.operands[0].reg not in (_SP_OR_PC if thumb else {arm.ARM_REG_PC})
+    if insn.id == arm.ARM_INS_PLDW:
+        mem = insn.operands[0].mem
+        return (not m_class and mem.base != arm.ARM_REG_PC
+                and mem.index not in (_SP_OR_PC if thumb else {arm.ARM_REG_PC}))
     if insn.id in _SYNCHRONIZATION:
         # DDI 0406C.c A8.8.75–78, .212–215 and DDI 0553A.e C2.4.42–47,
         # .175–180. Capstone checks A32 pair alignment and supplies both
@@ -219,15 +312,35 @@ def _valid_common_operands(insn, *, thumb: bool, m_class: bool) -> bool:
         low, high, *sources = insn.operands
         return low.reg != high.reg and all(op.reg != arm.ARM_REG_PC for op in (low, high, *sources))
     if insn.id in _COPROCESSOR:
-        # DDI 0406C.c A8.7, A8.8.98, .107 and B4 SCTLR. Other selectors
-        # can denote entirely different operations or be unallocated.
-        if m_class or insn.id not in (arm.ARM_INS_MRC, arm.ARM_INS_MCR):
+        return not m_class and (valid_cp15(insn, thumb) or valid_cp14(insn, thumb))
+    if insn.id in _FP_MULTIPLE:
+        # VLDM/VSTM allow PC only for A32 increment-after without writeback.
+        word = word32(insn.bytes, thumb)
+        if (word >> 16) & 15 == 15 and (thumb or insn.writeback):
             return False
-        word = int.from_bytes(insn.bytes, "little")
-        if thumb:
-            word = (word >> 16) | ((word & 0xffff) << 16)
-        rt = (word >> 12) & 15
-        return word & 0x0FEF0FFF == 0x0E010F10 and rt != 15 and not (thumb and rt == 13)
+        if word & 0x101 == 0x101:  # Deprecated FLDMX/FSTMX cannot reach D16.
+            first = ((word >> 18) & 16) | ((word >> 12) & 15)
+            return first + _fp_list_bytes(word) // 8 <= 16
+        return True
+    if insn.id in _NEON_LISTS:
+        # A8.8.320–331, .404–411 and .419. An overflowing list can
+        # appear as D31 followed by D0 or by unrelated system registers.
+        operands = insn.operands
+        if insn.id in (arm.ARM_INS_VTBL, arm.ARM_INS_VTBX):
+            registers = operands[1:-1]
+        else:
+            registers, address = operands[:-1], operands[-1]
+            if address.mem.base == arm.ARM_REG_PC:
+                return False
+        return (registers[-1].reg <= arm.ARM_REG_D31
+                and all(left.reg < right.reg for left, right in pairwise(registers)))
+    if insn.id in (arm.ARM_INS_VMOV, arm.ARM_INS_VDUP):
+        # A8.8.314, .341–345. Core registers exclude PC, plus SP in T32.
+        word = word32(insn.bytes, thumb)
+        if word & 0x0FF00000 == 0x0C500000 and (word >> 12) & 15 == (word >> 16) & 15:
+            return False  # VMOV with two core destinations requires Rt != Rt2.
+        forbidden = _SP_OR_PC if thumb else {arm.ARM_REG_PC}
+        return all(op.reg not in forbidden for op in insn.operands if op.type == arm.ARM_OP_REG)
     return True
 
 
@@ -245,11 +358,14 @@ def _valid_operands(insn, *, m_class: bool) -> bool:
         insn.size == 4 and int.from_bytes(insn.bytes[:2], "little") & 0xFBF0 == MOVW
     ):
         return operands[0].reg not in _SP_OR_PC
-    if kind == arm.ARM_INS_LDRD:
+    if kind == arm.ARM_INS_VSTR:
+        return insn.bytes[0] & 15 != 15  # A8.8.413 permits PC only in A32.
+    if kind in (arm.ARM_INS_LDRD, arm.ARM_INS_STRD):
         left, right, address = operands[:3]
         return (
-            left.reg != right.reg and not _SP_OR_PC.intersection((left.reg, right.reg))
-            and (not insn.writeback or address.mem.base not in (left.reg, right.reg))
+            (left.reg != right.reg if kind == arm.ARM_INS_LDRD else address.mem.base != arm.ARM_REG_PC)
+            and not _SP_OR_PC.intersection((left.reg, right.reg))
+            and (not insn.writeback or address.mem.base not in (left.reg, right.reg, arm.ARM_REG_PC))
         )
     if kind in _MULTIPLE and insn.size == 4:
         # The PUSH/POP aliases omit SP from their operand list.
@@ -266,11 +382,97 @@ def _valid_operands(insn, *, m_class: bool) -> bool:
         # The encoded most-significant bit must be at or above the LSB.
         lsb = ((insn.bytes[3] >> 4) & 7) * 4 + (insn.bytes[2] >> 6)
         return lsb <= insn.bytes[2] & 31
-    if kind in (arm.ARM_INS_MRS, arm.ARM_INS_MSR):
+    if m_class and kind in (arm.ARM_INS_MRS, arm.ARM_INS_MSR):
         return insn.bytes[2] in _SPECIAL_REGISTER_NUMBERS
     if kind in _TABLE_BRANCHES:
         return operands[0].mem.index not in _SP_OR_PC
-    return kind not in (arm.ARM_INS_PLDW, arm.ARM_INS_SG)
+    return kind != arm.ARM_INS_SG
+
+
+def _a_profile_effects(
+    insn, thumb: bool, flow: DecodedFlow, depends: set[StateSpace], modifies: set[StateSpace],
+) -> bool:
+    """Add banked and system state and report changes to the sequential execution context."""
+    if insn.id in _COPROCESSOR:
+        depends.add(_SYSTEM)
+        word = word32(insn.bytes, thumb)
+        if (word >> 8) & 15 == 14:
+            if insn.id in (arm.ARM_INS_LDC, arm.ARM_INS_STC):
+                # C8.3.3–4. Both update DCC status. Capstone interchanges
+                # unindexed and post-indexed writeback, so use W directly.
+                modifies.add(_SYSTEM)
+                (depends if insn.id == arm.ARM_INS_LDC else modifies).add(_MEMORY)
+                base = _REGISTERS[(word >> 16) & 15]
+                if word & 0x200000:
+                    modifies.add(base)
+                else:
+                    modifies.discard(base)
+            elif insn.id == arm.ARM_INS_MCR or insn.id == arm.ARM_INS_MRC and cp14_read_changes_state(word):
+                modifies.add(_SYSTEM)
+            if _FLAGS in modifies:
+                depends.add(_FLAGS)  # MRC APSR_nzcv preserves the remaining flags.
+            return False
+        if insn.id in (arm.ARM_INS_MCR, arm.ARM_INS_MCRR):
+            modifies.add(_SYSTEM)
+            orders_memory, changes_fetch = cp15_write_effects(insn, thumb)
+            if orders_memory:
+                depends.add(_MEMORY)
+                modifies.add(_MEMORY)
+            return changes_fetch
+    elif insn.id in (arm.ARM_INS_MRS, arm.ARM_INS_MSR):
+        write = insn.id == arm.ARM_INS_MSR
+        if insn.group(arm.ARM_FEATURE_HASVIRTUALIZATION):
+            # The explicit bank belongs to a different mode (B9.2).
+            depends.add(_SYSTEM)
+            if write:
+                modifies.add(_SYSTEM)
+            return False
+        word = word32(insn.bytes, thumb)
+        saved = (word >> (20 if thumb else 22)) & 1
+        control = (word >> (8 if thumb else 16)) & 3
+        depends.add(_FLAGS)
+        if write:
+            modifies.add(_FLAGS)
+        # B9.3.8. The encoding also spelled MRS APSR can read the
+        # privileged CPSR control fields, including E, I and F.
+        if not write or saved or control:
+            depends.add(_SYSTEM)
+            if write:
+                modifies.add(_SYSTEM)
+        return write and not saved and bool(control & 1)  # CPSR.M can switch the active bank.
+    elif insn.id == arm.ARM_INS_VMSR and (word32(insn.bytes, thumb) >> 16) & 15 != 1:
+        depends.add(_SYSTEM)
+        if (word32(insn.bytes, thumb) >> 16) & 15 == 0:
+            modifies.discard(_SYSTEM)  # FPSID is read-only (B9.3.22).
+    elif insn.id in SRS:
+        # B9.3.15–16. SP is banked and can alias this mode's SP. Decoders
+        # disagree about implicit SP effects, so use W from the instruction.
+        depends.update((_LR, _SP, _FLAGS, _SYSTEM))
+        modifies.discard(_SP)
+        modifies.add(_MEMORY)
+        if word32(insn.bytes, thumb) & 0x200000:
+            modifies.update((_SP, _SYSTEM))
+    elif insn.id == arm.ARM_INS_BXJ:
+        depends.update((_FLAGS, _SYSTEM))
+        modifies.update((_FLAGS, _SYSTEM))
+    elif flow.type == InstructionType.RET:
+        word = word32(insn.bytes, thumb)
+        if insn.id in RFE or insn.id in (arm.ARM_INS_SUBS, arm.ARM_INS_ERET) or (
+                not thumb and a32_exception_return(word)):
+            # B9.3.3, .5, .13 and .19–20 restore CPSR with the return PC.
+            depends.update((_FLAGS, _SYSTEM))
+            modifies.update((_FLAGS, _SYSTEM))
+            if insn.id in RFE:
+                depends.add(_MEMORY)
+                if word & 0x200000:
+                    modifies.add(_REGISTERS[(word >> 16) & 15])
+            elif insn.id in (arm.ARM_INS_SUBS, arm.ARM_INS_ERET):
+                depends.add(_LR)  # ERET uses ELR_hyp in Hyp and LR in PL1.
+    elif not thumb and user_multiple(int.from_bytes(insn.bytes, "little")):
+        depends.add(_SYSTEM)
+        if _MEMORY in depends:
+            modifies.add(_SYSTEM)  # LDM into the User bank (B9.3.6).
+    return False
 
 
 class ArmISA(LinkRegisterISA):
@@ -307,6 +509,15 @@ class ArmISA(LinkRegisterISA):
             if len(data) >= length:
                 # An IT decode mutates the handle. The uplifter applies IT context after decoding.
                 word = int.from_bytes(data[:length], "little")
+                if not self.m_class and word in (_ENTERX, _LEAVEX):
+                    # Capstone omits these two instructions available in ordinary Thumb state.
+                    following = Address.absolute((address + 4) & _ADDRESS_MASK)
+                    if word == _LEAVEX:
+                        return Instruction(data[:4], InstructionType.NOP, 4, address, flows_to=[following])
+                    return Instruction(
+                        data[:4], InstructionType.BRANCH, 4, address, flows_to=[following],
+                        depends_on=[_PC, _SYSTEM, _FLAGS], modifies=[_PC, _SYSTEM, _FLAGS], context_dependent=True,
+                    )
                 decoder = self._new_decoder() if it_mask(word, length) else self._decoder
                 insn = next(decoder.disasm(data[:length], address, 1), None)
                 # Whole-image scans also encounter VPT/VPST encodings in
@@ -322,8 +533,9 @@ class ArmISA(LinkRegisterISA):
                         if not self.m_class:
                             return insn
                         raise ValueError(f"{self.architecture} cannot switch to ARM state at {address:#x}")
-                    if insn.mnemonic.startswith("v") and (
-                        self.name == "cortex_m3" or not _FP_GROUPS.intersection(insn.groups)
+                    if _fp_instruction(insn) and (
+                        self.name == "cortex_m3"
+                        or not (_FP_GROUPS.intersection(insn.groups) or insn.group(arm.ARM_FEATURE_HASNEON))
                         or self.name in ("cortex_m4", "cortex_m33") and ".f64" in insn.mnemonic
                         or self.m_class and any(arm.ARM_REG_D16 <= r <= arm.ARM_REG_D31
                                                  for r in chain(*insn.regs_access()))
@@ -345,6 +557,8 @@ class ArmISA(LinkRegisterISA):
 
     @staticmethod
     def _flow(insn) -> DecodedFlow:
+        if isinstance(insn, Instruction):
+            return DecodedFlow(insn.address, insn.length, insn.type, tuple(insn.flows_to))
         address = insn.address
         next_address = Address.absolute((address + insn.size) & 0xFFFFFFFF)
         word = int.from_bytes(insn.bytes, "little")
@@ -419,7 +633,7 @@ class ArmISA(LinkRegisterISA):
             decoded = self._decode(word.to_bytes(length, "little"), address)
         except ValueError:
             return None
-        if kind and decoded.id in _DIRECT_BRANCHES:
+        if kind and not isinstance(decoded, Instruction) and decoded.id in _DIRECT_BRANCHES:
             destinations = (Address.absolute(target),)
             if kind != 3:
                 destinations += (continuation,)
@@ -449,10 +663,12 @@ class ArmISA(LinkRegisterISA):
         yield from super().decode_range(binary, start, end)
 
     def _instruction(self, insn) -> Instruction:
+        if isinstance(insn, Instruction):
+            return insn
         flow = self._flow(insn)
         reads, writes = insn.regs_access()
-        depends = {_state(insn, reg) for reg in reads}
-        modifies = {_state(insn, reg) for reg in writes}
+        depends = _states(insn, reads)
+        modifies = _states(insn, writes)
         operands = insn.operands
         if not self.thumb:
             # A8.4.2. Capstone stores Rs on the shifted operand but can
@@ -486,12 +702,12 @@ class ArmISA(LinkRegisterISA):
         ):
             depends.add(_FLAGS)
         mnemonic = insn.mnemonic
-        if mnemonic.startswith("v"):
+        if _fp_instruction(insn):
             depends.add(_FP_STATUS)
             modifies.add(_FP_STATUS)
-            if mnemonic.startswith(("vldr", "vldm", "vpop")):
+            if insn.id == arm.ARM_INS_VLDR or insn.id in _FP_MULTIPLE_LOADS or insn.id in _NEON_LOADS:
                 depends.add(_MEMORY)
-            if mnemonic.startswith(("vstr", "vstm", "vpush")):
+            if insn.id == arm.ARM_INS_VSTR or insn.id in _FP_MULTIPLE_STORES or insn.id in _NEON_STORES:
                 modifies.add(_MEMORY)
             # Dn is a partial write only when one of its two halves survives.
             singles = {r - arm.ARM_REG_S0 for r in writes if arm.ARM_REG_S0 <= r <= arm.ARM_REG_S31}
@@ -540,23 +756,7 @@ class ArmISA(LinkRegisterISA):
             if self.name != "cortex_m3":
                 depends.update(_FP_REGS[:16] if self.m_class else _FP_REGS)
             modifies.update(depends)
-        elif insn.id in (arm.ARM_INS_MRC, arm.ARM_INS_MCR):
-            depends.add(_SYSTEM)
-            if insn.id == arm.ARM_INS_MCR:
-                modifies.add(_SYSTEM)
-        elif insn.id in (arm.ARM_INS_MRS, arm.ARM_INS_MSR) and not self.m_class:
-            # A8.8.109, .111–112. The A-profile mask is not M-profile SYSm.
-            depends.add(_FLAGS)
-            if insn.id == arm.ARM_INS_MSR:
-                modifies.add(_FLAGS)
-            word = int.from_bytes(insn.bytes, "little")
-            saved = word & (1 << (4 if self.thumb else 22))
-            control = (word >> (24 if self.thumb else 16)) & 3
-            if saved or insn.id == arm.ARM_INS_MSR and control:
-                depends.add(_SYSTEM)
-                if insn.id == arm.ARM_INS_MSR:
-                    modifies.add(_SYSTEM)
-        elif insn.id in (arm.ARM_INS_MRS, arm.ARM_INS_MSR):
+        elif self.m_class and insn.id in (arm.ARM_INS_MRS, arm.ARM_INS_MSR):
             sysm = insn.bytes[2]
             state = _FLAGS if sysm < 8 else _SYSTEM
             depends.add(state)
@@ -573,12 +773,10 @@ class ArmISA(LinkRegisterISA):
             if insn.id in (arm.ARM_INS_DMB, arm.ARM_INS_DSB):
                 depends.add(_MEMORY)
                 modifies.add(_MEMORY)
-        # A write to SCTLR can remap subsequent instruction fetches. Changes
-        # of mode can also select different banked registers (B9.3).
+        system_context = not self.m_class and _a_profile_effects(insn, self.thumb, flow, depends, modifies)
         context = (
             insn.id == arm.ARM_INS_BLX and operands[0].type == arm.ARM_OP_IMM
-            or insn.id == arm.ARM_INS_MCR
-            or not self.m_class and insn.id == arm.ARM_INS_MSR and _SYSTEM in modifies
+            or system_context
             or insn.id == arm.ARM_INS_CPS and insn.size == 4
             and (insn.bytes[3] & 1 if self.thumb else insn.bytes[2] & 2) != 0
         )
@@ -594,12 +792,20 @@ class ArmISA(LinkRegisterISA):
         return self._instruction(self._read(binary, address))
 
     def literal_span(self, instruction: Instruction) -> tuple[int, int] | None:
-        """Locate a PC-based memory operand that could read patched entry bytes."""
-        if _PC not in instruction.depends_on or _MEMORY not in instruction.depends_on:
+        """Locate a PC-based memory operand that could access patched entry bytes."""
+        if _PC not in instruction.depends_on or (
+                _MEMORY not in instruction.depends_on and _MEMORY not in instruction.modifies):
             return None
         return self._literal_span(self._decode(instruction.original_data, instruction.address))
 
     def _literal_span(self, insn) -> tuple[int, int] | None:
+        if not self.thumb and unindexed_pc(int.from_bytes(insn.bytes, "little")):
+            start = (insn.address + 8) & _ADDRESS_MASK
+            return start, start + 4
+        # A8.8.332 and .412 encode a base register instead of a memory operand.
+        if insn.id in _FP_MULTIPLE and insn.operands[0].reg == arm.ARM_REG_PC:
+            start = (insn.address + 8) & _ADDRESS_MASK
+            return start, start + _fp_list_bytes(int.from_bytes(insn.bytes, "little"))
         for operand in insn.operands:
             if operand.type != arm.ARM_OP_MEM or operand.mem.base != arm.ARM_REG_PC or operand.mem.index:
                 continue
@@ -607,40 +813,45 @@ class ArmISA(LinkRegisterISA):
             offset = -abs(operand.mem.disp) if operand.subtracted else operand.mem.disp
             start = (base + offset) & _ADDRESS_MASK
             size = 4
-            if insn.id == arm.ARM_INS_LDRD or insn.id == arm.ARM_INS_VLDR and insn.op_str.startswith("d"):
+            if insn.id in (arm.ARM_INS_LDRD, arm.ARM_INS_STRD) or (
+                    insn.id in (arm.ARM_INS_VLDR, arm.ARM_INS_VSTR) and insn.op_str.startswith("d")):
                 size = 8
-            elif insn.id in (arm.ARM_INS_LDRB, arm.ARM_INS_LDRSB):
+            elif insn.id in (arm.ARM_INS_LDRB, arm.ARM_INS_LDRSB, arm.ARM_INS_STRB):
                 size = 1
-            elif insn.id in (arm.ARM_INS_LDRH, arm.ARM_INS_LDRSH):
+            elif insn.id in (arm.ARM_INS_LDRH, arm.ARM_INS_LDRSH, arm.ARM_INS_STRH):
                 size = 2
             return start, start + size
         return None
 
-    def predicated_call(self, binary: Binary, pc: int, decoded: Mapping[int, int]) -> bool:
-        """Check a direct call on a flow-only walk outside lifted functions."""
-        if not self.thumb:
-            return int.from_bytes(binary.read(pc, 4), "little") >> 28 < 14
-        # A call can be the last of up to four instructions under IT.
-        # Use only decoded starts so a wide instruction's upper half cannot
-        # supply a spurious predicate.
-        for start in range(pc - 2, pc - 15, -2):
-            if decoded.get(start) != 2:
-                continue
-            mask = it_mask(int.from_bytes(binary.read(start, 2), "little"), 2)
-            if not mask:
-                continue
-            address = start + 2
-            for _ in range(4 - (mask & -mask).bit_length()):
-                if address not in decoded:
-                    break
-                address += decoded[address]
-            else:
-                if address == pc:
-                    return True
-        return False
+    def predicated_call(self, raw: bytes, itstate: int) -> bool:
+        """Test the call's A32 predicate or the current Thumb IT condition."""
+        return 0 < itstate < 0xE0 if self.thumb else raw[3] >> 4 < 14
+
+    def call_may_be_skipped(self, instruction: Instruction) -> bool:
+        # Only a predicate makes a direct call read the flags. IT AL and
+        # unconditional BLX still require their original execution context.
+        return _FLAGS in instruction.depends_on
+
+    @staticmethod
+    def apply_flow_context(binary: Binary, flow: DecodedFlow, itstate: int) -> tuple[DecodedFlow, int]:
+        """Follow ITSTATE on one execution path through unlisted Thumb code."""
+        if itstate:
+            if itstate < 0xE0 and flow.type in (InstructionType.BRANCH, InstructionType.RET):
+                skipped = Address.absolute((flow.address + flow.length) & _ADDRESS_MASK)
+                flow = replace(flow, flows_to=(*flow.flows_to, skipped))
+            # ITAdvance shifts the condition's low bit and mask once per
+            # instruction, regardless of its width. A final slot clears ITSTATE.
+            state = (itstate & 0xE0) | ((itstate << 1) & 0x1F) if itstate & 7 else 0
+            return flow, state
+        if flow.length == 2:
+            word = int.from_bytes(binary.read(flow.address, 2), "little")
+            if it_mask(word, 2):
+                return flow, word & 255
+        return flow, 0
 
     def apply_decode_context(self, instructions: Sequence[Instruction]) -> None:
         remaining = 0
+        conditional = False
         for instruction in instructions:
             word = int.from_bytes(instruction.original_data, "little")
             mask = it_mask(word, instruction.length)
@@ -648,14 +859,19 @@ class ArmISA(LinkRegisterISA):
                 if remaining:
                     raise ValueError(f"nested Thumb IT at {instruction.address:#x}")
                 remaining = 5 - (mask & -mask).bit_length()
+                conditional = (word >> 4) & 15 < 14
                 continue
             if remaining:
                 remaining -= 1
-                if (_SYSTEM in instruction.modifies
-                        and self._decode(instruction.original_data, instruction.address).id == arm.ARM_INS_CPS):
-                    raise ValueError(f"CPS inside a Thumb IT block at {instruction.address:#x}")
+                if word in (_ENTERX, _LEAVEX):
+                    name = "ENTERX" if word == _ENTERX else "LEAVEX"
+                    raise ValueError(f"{name} inside a Thumb IT block at {instruction.address:#x}")
+                if _SYSTEM in instruction.modifies:
+                    operation = self._decode(instruction.original_data, instruction.address)
+                    if operation.id in (arm.ARM_INS_CPS, arm.ARM_INS_HVC, arm.ARM_INS_SETEND):
+                        raise ValueError(f"{operation.mnemonic.upper()} inside a Thumb IT block at {instruction.address:#x}")
                 instruction.context_dependent = True
-                if _FLAGS not in instruction.depends_on:
+                if conditional and _FLAGS not in instruction.depends_on:
                     instruction.depends_on.append(_FLAGS)
                 branch = branch_encoding(word, instruction.length)
                 if branch in (BC16, BC32, CB):
@@ -669,7 +885,7 @@ class ArmISA(LinkRegisterISA):
                     InstructionType.BRANCH, InstructionType.RET, InstructionType.CALL, InstructionType.CALL_INDIRECT,
                 ):
                     raise ValueError(f"control transfer before the final instruction of a Thumb IT block at {instruction.address:#x}")
-                if instruction.type in (InstructionType.BRANCH, InstructionType.RET):
+                if conditional and instruction.type in (InstructionType.BRANCH, InstructionType.RET):
                     continuation = Address.absolute((instruction.address + instruction.length) & _ADDRESS_MASK)
                     instruction.flows_to.append(continuation)
         if remaining:
@@ -848,10 +1064,15 @@ class ArmISA(LinkRegisterISA):
             return relocated
         raw = instruction.original_data
         word = int.from_bytes(raw, "little")
+        if word == BL:
+            # BL .+4 can materialize PC through a subsequent read of LR.
+            raise ValueError("Thumb BL to its continuation requires its original PC")
         branch = branch_encoding(word, instruction.length)
         if branch is not None:
             check_address(instruction.flows_to[0].value)
             displacement = signed_delta(instruction.flows_to[0].value - (new_base_address + 4))
+            if instruction.type is InstructionType.CALL and displacement == 0:
+                raise ValueError("cannot move a Thumb BL so its target becomes its continuation")
             raw = branch.encode(word, displacement)
         elif instruction.type is InstructionType.PC_RELATIVE or (
                 instruction.type is InstructionType.BRANCH and _PC in instruction.depends_on):
@@ -978,12 +1199,14 @@ class ArmISA(LinkRegisterISA):
             flow = self._flow(self._decode(word.to_bytes(length, "little"), address))
         except ValueError:
             return
-        if flow.type not in (InstructionType.ARITHMETIC, InstructionType.NOP):
-            # BL can explicitly target its own continuation.
-            if flow.type is InstructionType.CALL and flow.flows_to[0].value == address + length:
-                if address + length in targets:
-                    yield address, address + length
+        if flow.type is InstructionType.BRANCH:
             yield from flow.references(targets)
+        elif flow.type is InstructionType.CALL and branch_encoding(word, length) == B32:
+            # BL can explicitly target its own continuation, including
+            # when it wraps to zero. The A-profile scan handles BLX.
+            target = flow.flows_to[0].value
+            if target in targets:
+                yield address, target
 
     @staticmethod
     def _movt_candidates(binary: Binary, function: Function) -> Iterator[tuple[int, int]]:
@@ -1064,30 +1287,27 @@ class ArmISA(LinkRegisterISA):
 
     def _pc_references(
         self, address: int, word: int, length: int, offset: int, targets: AbstractSet[int],
-        *, address_only: bool = False,
+        *, address_only: bool = False, max_width: int = 8,
     ) -> Iterator[tuple[int, int, bool]]:
-        """Report every halfword read, or the single address formed by an ADR or hint."""
+        """Report every halfword accessed, or the single address formed by an ADR or hint."""
         base = (address + 4) & ~3 if self.thumb else address + 8
         target = (base + offset) & _ADDRESS_MASK
         if address_only:
             # Retain the original conservative address match for a possible
-            # pointer. Only an executable load observes the rest of the span.
+            # pointer. Only an executable transfer accesses the rest of the span.
             if (target & ~1) in targets:
                 yield address, target & ~1, False
             return
-        # A doubleword is the widest literal. Keep a possible odd first byte
-        # until after computing the upper bound of an unaligned load.
-        if not any((at & _ADDRESS_MASK) in targets for at in range(target & ~1, target + 8, 2)):
+        # A32 register lists can transfer 128 bytes. Preserve odd starts
+        # until after computing the upper bound of an unaligned access.
+        if not any((at & _ADDRESS_MASK) in targets for at in range(target & ~1, target + max_width, 2)):
             return
         try:
             insn = self._decode(word.to_bytes(length, "little"), address)
         except ValueError:
             # The scan also visits data and starts within wide instructions.
             insn = None
-        if insn is not None and insn.id in (
-            arm.ARM_INS_LDR, arm.ARM_INS_LDRB, arm.ARM_INS_LDRSB, arm.ARM_INS_LDRH,
-            arm.ARM_INS_LDRSH, arm.ARM_INS_LDRD, arm.ARM_INS_VLDR,
-        ):
+        if insn is not None and insn.id in _LITERAL_TRANSFERS:
             span = self._literal_span(insn)
             if span is not None:
                 for at in range(span[0] & ~1, span[1], 2):
@@ -1100,8 +1320,8 @@ class ArmISA(LinkRegisterISA):
     def iter_literal_references(
         self, binary: Binary, start: int, end: int, targets: AbstractSet[int],
     ) -> Iterator[tuple[int, int]]:
-        for source, target, read in self.iter_data_references(binary, start, end, targets):
-            if read:
+        for source, target, access in self.iter_data_references(binary, start, end, targets):
+            if access:
                 yield source, target
 
     def iter_address_references(
@@ -1109,10 +1329,10 @@ class ArmISA(LinkRegisterISA):
         *, movt_inputs: Mapping[int, int] | None = None, memory_references: set[tuple[int, int]] | None = None,
         excluded_literals: AbstractSet[int] = frozenset(),
     ) -> Iterator[tuple[int, int]]:
-        for source, target, read in self.iter_data_references(
+        for source, target, access in self.iter_data_references(
             binary, start, end, targets, movt_inputs=movt_inputs, excluded_literals=excluded_literals,
         ):
-            if read and memory_references is not None:
+            if access and memory_references is not None:
                 memory_references.add((source, target))
             yield source, target
 
@@ -1137,7 +1357,7 @@ class ArmISA(LinkRegisterISA):
         ):
             if address < end:
                 offset = pc_data_offset(word, length)
-                if offset is not None:
+                if offset is not None and not (self.m_class and dcc_literal(word)):
                     yield from self._pc_references(
                         address, word, length, offset, targets, address_only=address in excluded_literals,
                     )
@@ -1199,16 +1419,36 @@ class ARMv7AThumbISA(ArmISA):
     name = "armv7a_thumb"
     architecture = "ARMv7-A Thumb"
     m_class = False
-    excluded = CortexM4ISA.excluded - {arm.ARM_FEATURE_ISNOTMCLASS}
+    excluded = CortexM4ISA.excluded - {
+        arm.ARM_FEATURE_ISNOTMCLASS, arm.ARM_FEATURE_HASNEON, arm.ARM_FEATURE_HASTRUSTZONE,
+        arm.ARM_FEATURE_HASVIRTUALIZATION,
+    }
+
+    def check_execution_state(self, binary: Binary, item: Instruction | DecodedFlow) -> None:
+        """Do not consume ThumbEE instructions as ordinary Thumb on a known execution path."""
+        if self.thumb and item.type is InstructionType.BRANCH and item.length == 4:
+            insn = item if isinstance(item, Instruction) else self.disassemble(binary, item.address)
+            if int.from_bytes(insn.original_data, "little") == _ENTERX:
+                raise ValueError(f"ENTERX at {item.address:#x} enters an unsupported ThumbEE instruction stream")
+
+    @staticmethod
+    def _exchanges(
+        binary: Binary, start: int, end: int, targets: AbstractSet[int],
+    ) -> Iterator[tuple[int, int]]:
+        # The M-profile scan omits BLX immediate and ENTERX. It already
+        # reports a transfer to zero when the next address wraps.
+        for address, word, length in _scan_halfwords(binary, start, end):
+            if word == _ENTERX and address + 4 <= _ADDRESS_MASK:
+                target = address + 4
+            elif length == 4 and word & 0xD001F800 == 0xC000F000:
+                target = (((address + 4) & ~3) + B32.displacement(word)) & _ADDRESS_MASK
+            else:
+                continue
+            if target in targets:
+                yield address, target
 
     def iter_control_flow_references(
         self, binary: Binary, start: int, end: int, targets: AbstractSet[int],
     ) -> Iterator[tuple[int, int]]:
-        # M-profile candidate scans omit BLX immediate, whose PC is word aligned.
-        exchanges = (
-            (address, target)
-            for address, word, length in _scan_halfwords(binary, start, end)
-            if length == 4 and word & 0xD001F800 == 0xC000F000
-            and (target := (((address + 4) & ~3) + B32.displacement(word)) & _ADDRESS_MASK) in targets
-        )
+        exchanges = self._exchanges(binary, start, end, targets)
         yield from merge(super().iter_control_flow_references(binary, start, end, targets), exchanges)

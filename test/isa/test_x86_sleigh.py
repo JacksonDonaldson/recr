@@ -309,3 +309,38 @@ def test_memory_operand_width(specs, bits: int, raw: str, width: int, store: boo
     item = spec.make_instruction(data, BASE, resolved, context)
     states = item.modifies if store else item.depends_on
     assert [s.size for s in states if s.name == "ram"] == [width]
+
+
+@pytest.mark.parametrize("bits,raw,name", [
+    (32, "0f01cf", "ENCLS"), (32, "0f01c0", "ENCLV"), (32, "0f01d7", "ENCLU"),
+    (32, "f30f1ec8", "RDSSPD"), (64, "f30f1ec8", "RDSSPD"),
+    (64, "0f38f903", "MOVDIRI"), (64, "c4e2784900", "LDTILECFG"),
+    (64, "c4e26b5ec1", "TDPBSSD"), (64, "c4e26a5cc1", "TDPBF16PS"), (64, "c4e26b5cc1", "TDPFP16PS"),
+    (32, "660f01cc", "TDCALL"), (64, "660f01cc", "TDCALL"), (64, "660f01cd", "SEAMRET"),
+    (64, "660f01ce", "SEAMOPS"), (64, "660f01cf", "SEAMCALL"),
+])
+def test_extension_constructor(specs, bits: int, raw: str, name: str) -> None:
+    spec, context = specs[bits]
+    data = bytes.fromhex(raw)
+    resolved = spec.resolve(data, context)
+    assert resolved is not None and resolved.length == len(data)
+    assert spec.mnemonic(resolved) == name
+
+
+@pytest.mark.parametrize("bits", TARGETS)
+@pytest.mark.parametrize("raw", [
+    "8ec8", "8e08", "8e30", "8cf8", "0fc7c8", "0f38f6c0", "660f38f5c0", "f30fae28",
+])
+def test_prohibited_segment_exchange_and_shadow_forms(specs, bits: int, raw: str) -> None:
+    spec, context = specs[bits]
+    assert spec.resolve(bytes.fromhex(raw), context) is None
+
+
+@pytest.mark.parametrize("raw", ["f3410faee8", "f3490faee8"])
+def test_incssp_register_extension(specs, raw: str) -> None:
+    spec, context = specs[64]
+    data = bytes.fromhex(raw)
+    resolved = spec.resolve(data, context)
+    assert resolved is not None
+    item = spec.make_instruction(data, BASE, resolved, context)
+    assert {s.name for s in item.depends_on} == {"CR4", "R8", "SSP", "ram"}

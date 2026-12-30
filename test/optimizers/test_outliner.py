@@ -13,6 +13,7 @@ import pytest
 from binary.raw import RawBinary, Region
 from ir import (
     Address,
+    AddressKind,
     BasicBlock,
     FreeSpace,
     Function,
@@ -860,6 +861,119 @@ def test_no_free_space_leaves_functions_unchanged(x86_64_isa) -> None:
             InstructionType.ARITHMETIC,
             InstructionType.RET,
         ]
+
+
+@pytest.mark.parametrize("name", ["x86", "x86_64"])
+@pytest.mark.parametrize("distance,second", [(123, False), (124, False), (127, False), (127, True)])
+def test_short_branch_to_moving_label(name: str, distance: int, second: bool) -> None:
+    """A rel8 and its target move back together, optionally across a second site."""
+    import unicorn
+    from unicorn import x86_const as x86
+
+    binary = _MemoryBinary()
+    up = Uplifter(name, binary)
+    starts = (0x1000, 0x1100, 0x1200)
+    # EAX = (EDI + ESI)**2. Skip the increment when zero.
+    body = bytes.fromhex("89f8 01f0 0fafc0 85c0")
+    # A second site shortens only the taken displacement. The return
+    # label must still skip all the increments on the zero path.
+    adds = bytes.fromhex("83c001 83c002 83c003") if second else bytes.fromhex("83c001")
+    ending = b"\x90" * (distance - len(adds)) + b"\xc3"
+    code = body + bytes((0x74, distance)) + adds + ending
+    for start in starts:
+        binary.write(start, code)
+        up.uplift_function(Function(str(start), -1, start, len(code)), require_terminator=True)
+    original = bytes(binary.data)
+    result = outliner.run_optimizer(binary, up, up.isa, [FreeSpace(Address.absolute(0x3000), 0x100)])
+    # The three ADDs and one NOP form a ten-byte body plus a return.
+    savings = sorted(match.estimated_savings for match in result.selected_matches)
+    assert savings == ([2, 4] if second else [2])
+    displacement = distance - 5 if second else distance
+    shared = 0x300b if second else 0x3000
+    for start in starts:
+        assert binary.read(start + 5, 2) == bytes((0x74, displacement))
+        flow = up.isa.decode_flows(binary, start + 5)
+        assert flow.flows_to == (Address.absolute(start + 7 + displacement), Address.absolute(start + 7))
+        assert up.isa.decode_flows(binary, start).flows_to == (Address.absolute(shared), Address.absolute(start + 5))
+        if second:
+            assert up.isa.decode_flows(binary, start + 7).flows_to == (
+                Address.absolute(0x3000), Address.absolute(start + 12),
+            )
+        for data in (original, bytes(binary.data)):
+            width = up.isa.pointer_size
+            cpu = unicorn.Uc(unicorn.UC_ARCH_X86, unicorn.UC_MODE_64 if width == 8 else unicorn.UC_MODE_32)
+            cpu.mem_map(0x1000, 0x3000)
+            cpu.mem_write(0x1000, data[0x1000:])
+            cpu.mem_write(0x2f00, (0x2f80).to_bytes(width, "little"))
+            for value, expected in ((0, 0), (1, 7 if second else 2)):
+                cpu.reg_write(x86.UC_X86_REG_ESP, 0x2f00)
+                cpu.reg_write(x86.UC_X86_REG_EDI, value)
+                cpu.emu_start(start, 0x2f80, count=160)
+                assert cpu.reg_read(x86.UC_X86_REG_EIP) == 0x2f80
+                assert cpu.reg_read(x86.UC_X86_REG_EAX) == expected
+
+
+@pytest.mark.parametrize("name", ["x86", "x86_64"])
+def test_short_branch_retry_scope(name: str) -> None:
+    """Only a direct forward branch whose original label belongs to this function."""
+    isa = create_isa(name)
+    fn = Function("site", -1, 0x1000, 0x8a)
+    image = _MemoryBinary()
+    image.write(0x1009, b"\xeb\x7e")  # Last byte in the original extent.
+    jump = isa.disassemble(image, 0x1009)
+    assert outliner._can_defer_branch(isa, jump, fn)
+    assert not outliner._can_defer_branch(create_isa("aarch64"), jump, fn)
+    assert not outliner._can_defer_branch(isa, replace(jump, flows_to=[]), fn)
+    unknown = Address(AddressKind.UNK_LOCAL, 0x1089)
+    assert not outliner._can_defer_branch(isa, replace(jump, flows_to=[unknown]), fn)
+    for data in ("eb7f", "ebfe", "e801000000"):  # External, self-loop and local CALL.
+        image.write(0x1009, bytes.fromhex(data))
+        assert not outliner._can_defer_branch(isa, isa.disassemble(image, 0x1009), fn)
+
+
+@pytest.mark.parametrize("name", ["x86", "x86_64"])
+@pytest.mark.parametrize("reason", ["encoding", "context", "width", "missing"])
+def test_short_branch_requires_checked_move(monkeypatch, name: str, reason: str) -> None:
+    binary = _MemoryBinary()
+    up = Uplifter(name, binary)
+    body = bytes.fromhex("89f8 01f0 0fafc0 85c0")
+    code = body + b"\x74\x7f" + b"\x90" * 127 + b"\xc3"
+    starts = (0x1000, 0x1100, 0x1200)
+    for start in starts:
+        binary.write(start, code)
+        fn = Function(str(start), -1, start, len(code))
+        up.uplift_function(fn, require_terminator=True)
+        if reason == "context":
+            fn.basic_blocks[0].instructions[-1].context_dependent = True
+        if reason == "missing":
+            # Simulate a layout that lost a label inside the extent.
+            fn.basic_blocks[-1].instructions[0].address -= 1
+
+    checks = set()
+    can_encode = up.isa.can_encode
+    relocate = up.isa.relocate_instruction
+
+    def check_label(item, pc):
+        if item.original_data == b"\x74\x7b" and pc == item.address - 4:
+            checks.add((item.address, pc))
+            if reason == "encoding":
+                return False
+        return can_encode(item, pc)
+
+    def move(item, pc):
+        if item.original_data == b"\x74\x7b" and pc == item.address - 4:
+            assert (item.address, pc) in checks and reason != "encoding"
+            if reason == "width":
+                return replace(relocate(item, pc), length=6)
+        return relocate(item, pc)
+
+    monkeypatch.setattr(up.isa, "can_encode", check_label)
+    monkeypatch.setattr(up.isa, "relocate_instruction", move)
+    before = bytes(binary.data)
+    result = outliner.run_optimizer(binary, up, up.isa, [FreeSpace(Address.absolute(0x3000), 0x100)])
+    assert bool(checks) == (reason in ("encoding", "width"))
+    assert result.matches and not result.selected_matches
+    assert not result.modified_ranges and bytes(binary.data) == before
 
 
 @pytest.mark.parametrize("count", [2, 3])

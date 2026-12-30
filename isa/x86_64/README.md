@@ -83,6 +83,22 @@ Full state-space access is available through the Ghidra `Language` API:
 - `Language.getRegisters()` / `Language.getContextRegisters()`
 - `Language.parse(...)` for the matched `InstructionPrototype`
 
+## Forward branches in both x86 modes
+
+Outlining can move a short branch and its local label together. A branch
+with a displacement of +127 still fits when both move back four bytes.
+If the original label is out of reach, the [outliner](../../optimizers/outliner.py)
+reserves the branch width until the new label address is known. It retargets
+the branch at the original PC, then checks `can_encode` before moving that
+instruction. Both encodings must fit the original width. A missing label,
+a rejected move or a new label too far from the original PC prevents
+the rewrite. Calls, context-dependent instructions and branches to other
+functions cannot use this retry.
+
+The [branch tests](../../test/optimizers/test_outliner.py) exercise both
+outcomes of a conditional jump in Unicorn, including a second shared
+sequence between the branch and its target.
+
 ## Near transfers in long mode
 
 The `x86_64` target has no CPU vendor setting.
@@ -134,9 +150,34 @@ function entry keeps that function live even if the subsequent call is
 indirect. The decoder checks the displacement against the end of the
 whole instruction, including any trailing immediate.
 
-The instruction must fit in one file-backed executable mapping. In fixed-address
-ELF images, the RIP-relative scan checks function entries for removal and
-candidate endings for outlining. In raw images it protects shared endings only.
+An instruction can straddle adjacent file-backed executable mappings.
+In fixed-address ELF images, the RIP-relative scan checks function entries
+for removal and candidate endings for outlining. In raw images it also
+protects shared endings and C hook windows.
+
+C hooks check executable code for RIP- and EIP-relative loads and stores,
+including the displaced instructions and callers missing from the export.
+The [entry tests](../../test/test_patch_x86.py) cover scalar, vector and
+tile configuration transfers beginning before the first overwritten
+byte. A load or store reaching the jump or its
+padding blocks both `@` and `@@`. A reference confined to a preserved
+ENDBR64, a direct call or a LEA of the entry remains valid. An alternate
+start after an address-size override can still access the window if a
+branch or address reference reaches that start.
+
+For C hooks and direct assembly patches, the PC-relative check uses
+the state-area sizes in [Intel SDM vol. 2](https://kib.kiev.ua/x86docs/Intel/SDMs/325383-064.pdf).
+SLEIGH exposes only a one-byte memory token for these operands.
+FLDENV and F[N]STENV use 28 bytes, or 14 with an effective `66H`
+override. FRSTOR and F[N]SAVE add 80 bytes for the x87 registers.
+FXSAVE and FXRSTOR reserve the full 512-byte area, including bytes the
+processor may leave untouched. For XSAVE, XSAVEOPT, XSAVEC, XSAVES,
+XRSTOR and XRSTORS, the target CPU and enabled components are unknown.
+The scanner conservatively checks up to `0xffffffff` bytes, the largest
+size representable by CPUID leaf 0DH, subleaves 0 and 1. This can reject
+a patch beyond the state area of a particular machine. An ambiguous
+start also matters here. Skipping the F3H prefix of CLRSSBSY yields
+XSAVEOPT, so the shorter access alone cannot clear an unlisted caller.
 
 Direct calls and branches have a separate check. An external transfer into a
 function's interior preserves the entire function, even in fixed-address ELF
@@ -194,6 +235,57 @@ admitted and rejected call sites, tail sharing and the result of an
 ADDSS that depends on the rounding mode. They also check the caller's
 saved tag word when EMMS separates two parts of a candidate outline.
 
+## Intel extensions
+
+The [extension tests](../../test/isa/test_x86_extensions.py) cover the
+following encodings from the [Intel SDM 325462-090US](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
+
+- In both modes the SGX opcode selects ENCLS, ENCLV or ENCLU and EAX
+  selects the leaf. All three have opaque effects. ENCLS and ENCLV can
+  move within the original execution context. ENCLU can transfer through
+  enclave state or a register, or continue locally. It stays fixed because
+  EENTER places the following instruction address in ECX or RCX.
+- The mandatory 66H prefix on `0F 01 CF` selects SEAMCALL in long
+  mode. [Intel TDX chapter 2](https://cdrdv2-public.intel.com/733582/intel-tdx-cpu-architectural-specification.pdf#page=25)
+  defines TDCALL for both modes and SEAMRET, SEAMOPS and SEAMCALL
+  for long mode. The VM transfers follow the same fixed-position,
+  opaque trap model as VMCALL and VMRESUME. SEAMOPS can move.
+- RDSSPD and RDSSPQ use REX.B to select extended destinations.
+  The IR reads CR4, SSP and the old destination because disabling shadow
+  stacks leaves the register unchanged. INCSSP checks CR4.CET and uses
+  the low byte of the register selected by r/m and REX.B. It reads the
+  first and, for a nonzero count, last shadow-stack elements, discarding
+  their values. WRSS and WRUSS use a memory
+  destination. A shadow stack write cannot establish that an ordinary
+  return slot was overwritten. MOVDIRI writes four bytes by default and
+  eight with REX.W. The direct store is weakly ordered. Both instruction
+  families can move while retaining their ordering barriers.
+- Both modes treat shadow stack token operations as ordering barriers.
+  Each checks CR4.CET, accesses an eight-byte token and updates SSP.
+  RSTORSSP exchanges the restore token for one containing the old SSP.
+  SAVEPREVSSP reads CF and pops that token. In IA-32 it may also pop
+  four bytes of padding. It stores a zero dword and an aligned restore
+  token on the previous stack. SETSSBSY reads IA32_PL0_SSP to locate
+  the supervisor token. CLRSSBSY clears the busy bit and zeroes SSP.
+  RSTORSSP and CLRSSBSY both set CF according to the token and clear
+  the other arithmetic flags.
+- AMX-TILE, AMX-INT8, AMX-BF16 and AMX-FP16 use the eight 1,024-byte
+  tile registers and 64-byte configuration of palette 1. LDTILECFG and
+  TILERELEASE clear the tile data. Row transfers use a SIB stride and
+  can restart with earlier rows intact. The IR tracks TILECFG updates
+  to the restart row. A stack-based row transfer cannot establish a
+  definite overwrite of the temporary return slot. The decoder checks
+  register selectors and distinctness. Actual tile shapes and processor
+  enablement are run-time conditions.
+
+These instructions stay out of shared bodies. MOVDIRI, WRSS, WRUSS,
+RSTORSSP, CLRSSBSY, LDTILECFG and STTILECFG with RIP-relative operands
+require signed disp32 fixups. The 67H override selects wrapping EIP-relative
+addressing. The [C hook window checks](../../test/test_patch_x86.py) intersect
+RIP reach with return-jump reach, accounting for every byte of a copied
+ENDBR64. They use SLEIGH for instructions missing from the secondary
+decoder. Direct assembly patches still require a verified scalar window.
+
 ## Outlining and stack-relative operands
 
 `X86_64ISA.is_outlinable` rejects control-flow instructions, anything that
@@ -227,8 +319,17 @@ LSS creates no shadow. In 64-bit mode the stack pointer
 [remains 64 bits](https://cdrdv2-public.intel.com/671110/325383-sdm-vol-2abcd.pdf#page=1133),
 so LSS follows the usual register and stack checks.
 
-Shadow stack instructions cannot enter shared bodies. Interrupts, traps
-and HLT can expose a saved PC. SYSCALL puts its return PC in RCX.
+An explicit shadow stack instruction excludes call-based outlining
+throughout its function. A new CALL also writes a shadow return slot.
+RET restores SSP and leaves the slot contents in memory. A pointer from
+RDSSP can expose that write even when the pointer was acquired before the
+call. CLRSSBSY can also leave SSP zero at a candidate site. The
+[nonlinking tail checks](../../test/optimizers/test_x86_barriers.py)
+still allow a shared suffix after the instruction because JMP leaves
+both stacks untouched.
+
+Interrupts, traps and HLT can expose a saved PC. SYSCALL puts its
+return PC in RCX.
 These instructions and opaque privilege, VM and system-management
 transfers stay at their original addresses, including during trampoline
 placement. XABORT retains the ordering restriction but gets its fallback

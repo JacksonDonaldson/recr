@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from functools import lru_cache
 
-from isa.mips.encoding import delayed
+from isa.mips.encoding import delayed, exception_call
 
 
 class Operand(Enum):
@@ -42,6 +42,8 @@ def classify(word: int, wide: bool) -> Form:
     op, s, t, d = word >> 26, word >> 21 & 31, word >> 16 & 31, word >> 11 & 31
     sa, fn = word >> 6 & 31, word & 63
     rs, rt, rd = s, t, d
+    if exception_call(word):
+        return Form((Operand.SYSTEM,), (Operand.SYSTEM,), fixed=True)
     if delayed(word):
         if op == 0 and not t and sa in (0, 16) and (fn == 9 and d != s or fn == 8 and not d):
             if fn == 9 and d:
@@ -72,8 +74,6 @@ def classify(word: int, wide: bool) -> Form:
         elif fn in (4, 6, 7) or wide and fn in (20, 22, 23):
             if not sa or sa == 1 and fn in (6, 22):
                 return Form((rs, rt), (rd,), pure=True)
-        elif fn in (12, 13):
-            return Form((Operand.SYSTEM,), (Operand.SYSTEM,), fixed=True)
         elif fn == 15 and not (s or t or d):
             return Form((Operand.MEMORY,), (Operand.MEMORY,), fixed=True)
         elif fn == 1 and not sa and not (t & 2):  # MOVF / MOVT
@@ -129,8 +129,6 @@ def classify(word: int, wide: bool) -> Form:
             fixed = hint >= 21 and hint != 25
             base = (rs,) if op == 51 else (rs, rt)
             return Form((*base, Operand.MEMORY), (Operand.MEMORY,), fixed=fixed)
-    elif op == 28 and fn == 63:  # SDBBP
-        return Form((Operand.SYSTEM,), (Operand.SYSTEM,), fixed=True)
     elif op == 15 and not s:
         return Form((), (rt,), pure=True)
     elif 8 <= op <= 14 or wide and op in (24, 25):

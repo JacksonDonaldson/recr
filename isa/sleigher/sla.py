@@ -1191,6 +1191,12 @@ def _parse_decision(element: SlaElement) -> DecisionNode:
     return node
 
 
+def _handle_selector(value: object) -> int:
+    if type(value) is not int or value not in (0, 1, 2, 3):
+        raise SlaError(f"unknown handle selector {value}")
+    return value
+
+
 def _parse_const(element: SlaElement, interner: "_Interner") -> ConstTpl:
     a = element.attributes
     if element.id == E_CONST_REAL:
@@ -1199,7 +1205,7 @@ def _parse_const(element: SlaElement, interner: "_Interner") -> ConstTpl:
         const = ConstTpl(
             "handle",
             int(a[A_VAL]),
-            int(a[A_S]),
+            _handle_selector(a.get(A_S)),
             int(a.get(A_PLUS, 0)),
         )
     elif element.id == E_CONST_SPACEID:
@@ -1994,25 +2000,25 @@ class SlaSpec:
         if const.kind == "real":
             return const.value
         if const.kind == "handle":
+            # Check even when an operand, such as an immediate, has no
+            # varnode. Cached and synthetic templates bypass the parser.
+            selector = _handle_selector(const.select)
             varnode = self._handle_varnode(
                 const.value, resolved, data, context, address, memo
             )
             if varnode is None:
                 return None
-            if const.select == 0:
+            if selector == 0:
                 return varnode.space_index
-            if const.select == 1:
+            if selector == 1:
                 return varnode.offset + const.plus
-            if const.select == 2:
+            if selector == 2:
                 return varnode.size
-            if const.select == 3:
-                if varnode.space_index != 0:
-                    # Low 16 bits are a byte delta from the handle offset.
-                    return varnode.offset + (const.plus & 0xFFFF)
-                # Constant handles are shifted instead: high 16 bits are
-                # the byte count to discard.
-                return varnode.offset >> (8 * (const.plus >> 16))
-            raise SlaError(f"unknown handle selector {const.select}")
+            # Selector 3. Low 16 bits are a byte delta from the handle
+            # offset. For constants the high 16 bits count bytes to discard.
+            if varnode.space_index != 0:
+                return varnode.offset + (const.plus & 0xFFFF)
+            return varnode.offset >> (8 * (const.plus >> 16))
         if const.kind == "spaceid":
             return const.value
         if const.kind == "start":

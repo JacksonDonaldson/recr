@@ -70,7 +70,7 @@ def test_compressed_fields_against_gnu(bits: int, tmp_path: Path) -> None:
     assert totals == {
         0: 14328, 1: 15584 if bits == 32 else 16160, 2: 15295 if bits == 32 else 16255,
         "invalid": 3945 if bits == 32 else 2409, "hints": 362 if bits == 32 else 394,
-        "fixed": 1, "fixups": 8192 if bits == 32 else 6144,
+        "fixed": 2 if bits == 32 else 1, "fixups": 8191 if bits == 32 else 6144,
     }
     try:
         obj = assemble(tmp_path, bits, ".option rvc\n" + "\n".join(lines) + "\n")

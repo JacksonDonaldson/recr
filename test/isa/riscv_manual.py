@@ -11,7 +11,7 @@ import re
 
 from ir import InstructionType as Kind
 from test.isa.manual_cases import MOVE, Expectation
-from test.isa.riscv_listing import vector_listing
+from test.isa.riscv_listing import ZVBB, vector_listing
 
 
 def _bank(prefix: str, count: int) -> set[str]:
@@ -87,7 +87,7 @@ def moved_assembly(assembly: str) -> str:
         return f"{prefix},{(int(immediate, 0) - 1) & 0xfffff:#x}"
     if ".+" in assembly:
         prefix, offset = assembly.split(".+")
-        return f"{prefix}.+{int(offset) - MOVE}"
+        return f"{prefix}.{int(offset) - MOVE:+d}"
     return assembly
 
 
@@ -122,6 +122,9 @@ def scalar_case(assembly: str, data: bytes, moved: bytes) -> Expectation:
         if mnemonic in _BRANCHES:
             return _case(data, regs, set(), Kind.BRANCH, target + ",+", fixup=moved)
         if mnemonic == "c.jal" or dest in ("ra", "t0"):
+            if int(target) == len(data):
+                return _case(data, _ARGUMENTS, _VOLATILE, Kind.CALL, target + ",+",
+                             reason="a link to the next instruction can materialize the local PC")
             return _case(data, _ARGUMENTS, _VOLATILE, Kind.CALL, target + ",+", fixup=moved)
         if mnemonic == "jal" and dest != "zero":
             return _case(data, set(), rd, Kind.BRANCH, target,
@@ -221,7 +224,7 @@ def parcel_references(data: bytes, pc: int, bits: int) -> tuple[int, ...]:
 
 
 def _vector_case(mnemonic: str, operands: str, data: bytes) -> Expectation:
-    """V §§3–8 and 10–17, plus Zvfbfmin and Zvfbfwma.
+    """V §§3–8 and 10–17, plus Zvbb, Zvkb, Zvfbfmin and Zvfbfwma.
 
     Scalar operands keep their ABI names. vtype, vl, vstart, masks and the
     tail policy are dynamic, so the IR keeps the vector bank live even on
@@ -258,7 +261,15 @@ def extension_variants(assembly: str, data: bytes) -> Iterator[tuple[str, bytes]
     """Expand selector fields using their architectural positions before assembly."""
     mnemonic, separator, operands = assembly.partition(" ")
     word = int.from_bytes(data, "little")
-    if mnemonic in ("mop.r.0", "mop.rr.0"):
+    if mnemonic in ZVBB:
+        # OP-V integer immediates occupy vs1. VROR adds bit 26 on both XLENs.
+        shifts = {"vror.vi": 64, "vwsll.vi": 32}.get(mnemonic, 1)
+        for n in range(shifts):
+            label = assembly if shifts == 1 else f"{assembly.rsplit(',', 1)[0]},{n}"
+            shifted = word | (n & 31) << 15 | (n >> 5) << 26
+            yield label, shifted.to_bytes(4, "little")
+            yield label + ",v0.t", (shifted & ~(1 << 25)).to_bytes(4, "little")
+    elif mnemonic in ("mop.r.0", "mop.rr.0"):
         # Zimop §9.1, split n across bit 30, bits 27:26 and (R only) 21:20.
         single = mnemonic == "mop.r.0"
         for n in range(32 if single else 8):

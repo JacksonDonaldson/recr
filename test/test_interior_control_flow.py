@@ -380,6 +380,122 @@ def test_mixed_arm_requires_known_caller_state(tmp_path: Path, lifted: bool) -> 
     assert up.interior_control_flow == ({edge} if lifted else set())
 
 
+@pytest.mark.parametrize("root,noreturn", [(False, False), (True, True), (True, False)])
+@pytest.mark.parametrize("isa,call,ret", [
+    ("mips32", "0c000410 00000000", "03e00008 00000000"),  # JAL, NOP
+    ("mips64le", "1004000c 00000000", "0800e003 00000000"),
+    ("armv7a", "0e0000eb", "1eff2fe1"),
+    ("armv7a_thumb", "00f01ef8", "7047"),
+    ("riscv32", "ef000004", "67800000"),
+    ("riscv64", "ef000004", "67800000"),
+    ("x86", "e83b000000", "c3"),
+    ("x86_64", "e83b000000", "c3"),
+])
+def test_unlisted_call_ends_at_entry(
+    tmp_path: Path, isa: str, call: str, ret: str, root: bool, noreturn: bool,
+) -> None:
+    # Each call at 0x1000 targets 0x1040. An execution root distinguishes
+    # its continuation from unrelated bytes before live.
+    prefix, body = bytes.fromhex(call), bytes.fromhex(ret)
+    path = tmp_path / "raw"
+    path.write_bytes(prefix + body)
+    binary = RawBinary(path, [Region(0x1000, 0, len(prefix) + len(body), 5)])
+    if root:
+        binary.entry_points = frozenset({0x1000})
+    up = Uplifter(isa, binary, noreturn_entries=frozenset({0x1040}) if noreturn else frozenset())
+    entry = 0x1000 + len(prefix)
+    live = Function("live", -1, entry, len(body))
+    up.uplift_function(live)
+    ref = Reference(Address.absolute(0x1000), Address.absolute(entry))
+    expected = [ref] if root and not noreturn else []
+    if isa.startswith("riscv"):
+        # The independent address scan also finds the link value from
+        # JAL and its use by RET, even in bytes with no execution root.
+        expected = [ref, Reference(ref.to, ref.to)]
+    for _ in range(2):
+        up.build_xrefs()
+        assert live.incoming_references == expected
+        assert not up.interior_control_flow
+
+
+@pytest.mark.parametrize("call,slot,reachable", [
+    (0x0c000410, 0x0000000c, True),  # A SYSCALL handler can bypass JAL.
+    (0x0411000f, 0x0000000d, True),  # BAL, BREAK
+    (0x0413000f, 0x7000003f, True),  # BGEZALL zero, SDBBP
+    (0x0412000f, 0x0000000d, True),  # BLTZALL zero annuls BREAK and skips the callee.
+    (0x0320f809, 0x00000000, True),  # JALR t9 has an unknown callee.
+    (0x0411000f, 0x00000000, False),
+    (0x0413000f, 0x00000000, False),
+])
+def test_unlisted_mips_noreturn_entry(tmp_path: Path, call: int, slot: int, reachable: bool) -> None:
+    path = tmp_path / "raw"
+    path.write_bytes(b"".join(w.to_bytes(4, "big") for w in (call, slot, 0x03e00008, 0)))
+    image = RawBinary(path, [Region(0x1000, 0, 16, 5)])
+    image.entry_points = frozenset({0x1000})
+    up = Uplifter("mips32", image, noreturn_entries=frozenset({0x1040}))
+    live = Function("live", -1, 0x1008, 8)
+    up.uplift_function(live)
+    up.build_xrefs()
+    edge = Reference(Address.absolute(0x1000), Address.absolute(0x1008))
+    assert live.incoming_references == ([edge] if reachable else [])
+    assert not up.interior_control_flow
+
+
+@pytest.mark.parametrize("at_end", [False, True])
+@pytest.mark.parametrize("wide", [False, True])
+def test_unlisted_mips_continuation_wrap(tmp_path: Path, wide: bool, at_end: bool) -> None:
+    # BAL .-8 followed by BREAK. The PC + 8 continuation can be address zero.
+    pc = (1 << (64 if wide else 32)) - 8 if at_end else 0x1000
+    entry = 0 if at_end else pc + 8
+    path = tmp_path / "raw"
+    path.write_bytes(bytes.fromhex("0411fffd 0000000d 03e00008 00000000"))
+    image = RawBinary(path, [Region(pc, 0, 8, 5), Region(entry, 8, 8, 5)])
+    image.entry_points = frozenset({pc})
+    up = Uplifter("mips64" if wide else "mips32", image, noreturn_entries=frozenset({pc - 8}))
+    live = Function("live", -1, entry, 8)
+    up.uplift_function(live)
+    up.build_xrefs()
+    assert Reference(Address.absolute(pc), Address.absolute(entry)) in live.incoming_references
+    assert not up.interior_control_flow
+
+
+@pytest.mark.parametrize("root,executable", [(False, True), (True, False), (True, True)])
+def test_unlisted_fallthrough_into_entry(tmp_path: Path, root: bool, executable: bool) -> None:
+    # The same NOP is alignment padding without a path from a code entry.
+    path = tmp_path / "raw"
+    path.write_bytes(bytes.fromhex("90 c3"))
+    image = RawBinary(path, [Region(0x1000, 0, 1, 5 if executable else 4), Region(0x1001, 1, 1, 5)])
+    if root:
+        image.entry_points = frozenset({0x1000})
+    up = Uplifter("x86_64", image)
+    live = Function("live", -1, 0x1001, 1)
+    up.uplift_function(live)
+    up.build_xrefs()
+    edge = Reference(Address.absolute(0x1000), Address.absolute(0x1001))
+    assert live.incoming_references == ([edge] if root and executable else [])
+    assert not up.interior_control_flow
+
+
+@pytest.mark.parametrize("root", [False, True])
+def test_unlisted_fallthrough_into_interior(tmp_path: Path, root: bool) -> None:
+    # Starting at the preceding MOV consumes the NOPs as its immediate
+    # and reaches the RET directly. At live's own entry all NOPs execute.
+    path = tmp_path / "raw"
+    path.write_bytes(bytes.fromhex("b8 90909090 c3"))
+    image = RawBinary(path, [Region(0x1000, 0, 6, 5)])
+    if root:
+        image.entry_points = frozenset({0x1000})
+    up = Uplifter("x86_64", image)
+    live = Function("live", -1, 0x1001, 5)
+    up.uplift_function(live)
+    up.build_xrefs()
+    edge = Reference(Address.absolute(0x1000), Address.absolute(0x1005))
+    fetch = Reference(Address.absolute(0x1000), Address.absolute(0x1001))
+    assert live.incoming_references == ([fetch, edge] if root else [])
+    assert up.accessed_code == ({0x1001} if root else set())
+    assert up.interior_control_flow == ({edge} if root else set())
+
+
 @pytest.mark.parametrize("lifted", [False, True])
 def test_noreturn_call_does_not_seed_inline_data(tmp_path: Path, lifted: bool) -> None:
     path = tmp_path / "raw"
@@ -434,6 +550,196 @@ def test_only_active_thumb_it_can_skip_noreturn_call(tmp_path: Path, mask: str) 
     up.uplift_function(Function("live", -1, 0x100a, 4))
     up.build_xrefs()
     assert bool(up.interior_control_flow) == (mask == "04bf")
+
+
+@pytest.mark.parametrize("isa", ["armv7a_thumb", "cortex_m3", "cortex_m4", "cortex_m7", "cortex_m33"])
+@pytest.mark.parametrize("transfer", ["7047", "00e0", "00f008b8", "00f007f8"])
+@pytest.mark.parametrize("prefix,skipped", [
+    ("08bf", True),                            # IT EQ
+    ("04bf 00bf", True),                       # ITT EQ
+    ("06bf aff30080 00bf", True),              # ITTE EQ, NOP.W, NOP
+    ("01bf aff30080 aff30080 aff30080", True),  # ITTTT EQ, three wide NOPs
+    ("08bf 00bf", False),                      # IT EQ expires before the transfer
+    ("e8bf", False),                           # IT AL always executes
+    ("00bf", False),
+])
+def test_unlisted_thumb_it_transfer(
+    tmp_path: Path, isa: str, transfer: str, prefix: str, skipped: bool,
+) -> None:
+    """Reach the transfer outside IT first, then reach it through the IT instruction."""
+    path = tmp_path / "raw"
+    path.write_bytes(bytes.fromhex(prefix + transfer + "7047"))
+    pc = 0x1000 + len(bytes.fromhex(prefix))
+    entry = pc + len(bytes.fromhex(transfer))
+    image = RawBinary(path, [Region(0x1000, 0, entry - 0x1000 + 2, 5)])
+    image.entry_points = frozenset({0x1000, pc})
+    # BL .+18 has a non-returning destination. Only a failed predicate reaches live.
+    up = Uplifter(isa, image, noreturn_entries=frozenset({pc + 18}))
+    live = Function("live", -1, entry, 2)
+    up.uplift_function(live)
+    edge = Reference(Address.absolute(pc), Address.absolute(entry))
+    for _ in range(2):
+        up.build_xrefs()
+        assert live.incoming_references == ([edge] if skipped else [])
+        assert not up.interior_control_flow
+
+
+@pytest.mark.parametrize("root", [False, True])
+@pytest.mark.parametrize("isa,raw,entries,width", [
+    # The listed RETs occupy the immediate of MOV EAX,imm32.
+    ("x86_64", "b8 c3c3c3c3 c3 c3", (1, 4, 6), 1),
+    ("x86", "b8 c3c3c3c3 c3 c3", (1, 4, 6), 1),
+    # The first listed BX LR is also the second half of MOVW.
+    ("armv7a_thumb", "40f2 7047 7047 7047", (2, 6), 2),
+    ("cortex_m3", "40f2 7047 7047 7047", (2, 6), 2),
+])
+def test_unlisted_instruction_overlap(
+    tmp_path: Path, root: bool, isa: str, raw: str, entries: tuple[int, ...], width: int,
+) -> None:
+    path, manifest, rec, output = (tmp_path / name for name in ("raw", "raw.yaml", "empty.re.c", "out"))
+    rec.write_text("")
+    data = bytes.fromhex(raw)
+    path.write_bytes(data)
+    regions = [dict(start_address=0x1000, length=len(data), file_offset=0, permissions="rx")]
+    functions = {f"f{off}": dict(start_address=0x1000 + off, length=width) for off in entries}
+    points = [0x1000] if root else []
+    manifest.write_text(yaml.safe_dump(dict(binary=path.name, isa=isa, functions=functions,
+                                             regions=regions, entry_points=points)))
+    expected = bytearray(data)
+    for off in entries[-1:] if root else entries:
+        expected[off:off + width] = b"\xff" * width
+    assert recr.main([str(manifest), str(rec), "--cold-cache", "-o", str(output)]) == 0
+    assert output.read_bytes() == expected
+    image = read_raw_input(manifest).binary
+    up = Uplifter(isa, image)
+    for name, f in functions.items():
+        up.uplift_function(Function(name, -1, f["start_address"], width))
+    up.build_xrefs()
+    assert _protected_interiors(up, {}) == ({0x1000 + off for off in entries[:-1]} if root else set())
+    for loc, function in up.function_map.items():
+        expected_refs = [Reference(Address.absolute(0x1000), loc)] if root and loc.value < 0x1005 else []
+        assert function.incoming_references == expected_refs
+    assert not up.interior_control_flow
+
+
+@pytest.mark.parametrize("isa", ["x86_64", "mips32", "mips64le"])
+def test_unlisted_instruction_fetch(tmp_path: Path, isa: str) -> None:
+    """Protect each entry fetched as an immediate or as part of a branch bundle."""
+    if isa == "x86_64":
+        raw = bytes.fromhex("b8 c3c3c3c3 c3")
+        entries = {1: 1, 2: 1, 4: 1, 5: 1}
+        observed = {1, 2, 4}  # The return at +5 is reached normally.
+    else:
+        order = "little" if isa.endswith("le") else "big"
+        raw = b"".join(w.to_bytes(4, order) for w in (0x08000404, 0, 0x03e00008, 0))
+        entries = {4: 12}  # NOP at the entry also executes in the J delay slot.
+        observed = {4}
+    path = tmp_path / "raw"
+    path.write_bytes(raw)
+    image = RawBinary(path, [Region(0x1000, 0, len(raw), 5)])
+    image.entry_points = frozenset({0x1000})
+    up = Uplifter(isa, image)
+    for off, size in entries.items():
+        up.uplift_function(Function(f"f{off}", -1, 0x1000 + off, size))
+    for _ in range(2):
+        up.build_xrefs()
+        assert up.accessed_code == {0x1000 + off for off in observed}
+        assert _protected_interiors(up, {}) == up.accessed_code
+        for loc, fn in up.function_map.items():
+            assert fn.incoming_references == [Reference(Address.absolute(0x1000), loc)]
+
+
+@pytest.mark.parametrize("prefix", ["e8bf", "e4bf aff30080", "e2bf 00bf 00bf", "e1bf 00bf aff30080 00bf"])
+@pytest.mark.parametrize("transfer", ["7047", "00e0", "def3008f", "00f007f8"])
+def test_listed_thumb_it_al(tmp_path: Path, prefix: str, transfer: str) -> None:
+    """IT AL members stay in their IT block, but cannot skip their transfer."""
+    path = tmp_path / "raw"
+    raw = bytes.fromhex(prefix + transfer)
+    path.write_bytes(raw)
+    pc = 0x1000 + len(bytes.fromhex(prefix))
+    image = RawBinary(path, [Region(0x1000, 0, len(raw), 5)])
+    up = Uplifter("armv7a_thumb", image, noreturn_entries=frozenset({pc + 18}))
+    fn = Function("live", -1, 0x1000, len(raw))
+    up.uplift_function(fn, require_terminator=True)
+    last = fn.basic_blocks[-1].instructions[-1]
+    assert last.context_dependent
+    assert up.extent_fallthrough(last) is None
+    assert not up.isa.can_encode(last, pc + 32)
+
+
+@pytest.mark.parametrize("base", [0xFFFFFFFA, 0xFFFFFFFC, 0xFFFFFFFE])
+def test_unlisted_thumb_it_wrap(tmp_path: Path, base: int) -> None:
+    """The IT, BX LR and its continuation may lie on opposite sides of zero."""
+    path = tmp_path / "raw"
+    path.write_bytes(bytes.fromhex("04bf 00bf 7047 7047"))
+    split = (1 << 32) - base
+    image = RawBinary(path, [Region(base, 0, split, 5), Region(0, split, 8 - split, 5)])
+    image.entry_points = frozenset({base})
+    up = Uplifter("armv7a_thumb", image)
+    entry = (base + 6) & 0xFFFFFFFF
+    live = Function("live", -1, entry, 2)
+    up.uplift_function(live)
+    up.build_xrefs()
+    expected = Reference(Address.absolute((base + 4) & 0xFFFFFFFF), Address.absolute(entry))
+    assert live.incoming_references == [expected]
+
+
+@pytest.mark.parametrize("isa", ["armv7a_thumb", "cortex_m3"])
+@pytest.mark.parametrize("transfer", ["7047", "00e0"])
+def test_unlisted_thumb_it_cli(tmp_path: Path, isa: str, transfer: str) -> None:
+    path, manifest, rec, output = (tmp_path / name for name in ("raw", "raw.yaml", "empty.re.c", "out"))
+    rec.write_text("")
+    doc = dict(binary=path.name, isa=isa, entry_points=[0x1001],
+               functions=dict(live=dict(start_address=0x1004, length=2)),
+               regions=[dict(start_address=0x1000, length=8, file_offset=0, permissions="rx")])
+    manifest.write_text(yaml.safe_dump(doc))
+    for prefix in ("00bf", "08bf"):
+        path.write_bytes(bytes.fromhex(prefix + transfer + "7047 7047"))
+        assert recr.main([str(manifest), str(rec), "--cold-cache", "-o", str(output)]) == 0
+        assert output.read_bytes()[4:6] == (b"\x70\x47" if prefix == "08bf" else b"\xff\xff")
+
+
+@pytest.mark.parametrize("prefix", ["08bf", "04bf 00bf", "e8bf"])
+def test_unlisted_it_split_at_function(tmp_path: Path, capfd: pytest.CaptureFixture[str], prefix: str) -> None:
+    path, manifest, rec, output, receipt = (tmp_path / name for name in ("raw", "raw.yaml", "empty.re.c", "out", "receipt"))
+    rec.write_text("")
+    data = bytes.fromhex(prefix + "7047 7047")
+    path.write_bytes(data)
+    entry = 0x1000 + len(data) - 4
+    doc = dict(binary=path.name, isa="armv7a_thumb", entry_points=[0x1001],
+               functions=dict(live=dict(start_address=entry, length=2)),
+               regions=[dict(start_address=0x1000, length=len(data), file_offset=0, permissions="rx")])
+    manifest.write_text(yaml.safe_dump(doc))
+    output.write_bytes(b"previous")
+    receipt.write_bytes(b"previous receipt")
+    assert recr.main([str(manifest), str(rec), "--cold-cache", "-o", str(output), "-r", str(receipt)]) == 1
+    assert f"inside a Thumb IT block at {entry:#x}" in capfd.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == (b"previous", b"previous receipt")
+
+
+@pytest.mark.parametrize("listed", [False, True])
+def test_thumbee_entry(tmp_path: Path, capfd: pytest.CaptureFixture[str], listed: bool) -> None:
+    """The same successor bytes can mean something else after ENTERX."""
+    path, manifest, rec, output, receipt = (tmp_path / name for name in ("raw", "raw.yaml", "empty.re.c", "out", "receipt"))
+    rec.write_text("")
+    live = dict(start_address=0x1000, length=6) if listed else dict(start_address=0x1004, length=2)
+    doc = dict(binary=path.name, isa="armv7a_thumb", entry_points=[0x1001], functions=dict(live=live),
+               regions=[dict(start_address=0x1000, length=6, file_offset=0, permissions="rx")])
+    manifest.write_text(yaml.safe_dump(doc))
+    args = [str(manifest), str(rec), "--cold-cache", "-o", str(output), "-r", str(receipt)]
+    path.write_bytes(bytes.fromhex("bff30f8f 7047"))  # LEAVEX, BX LR
+    assert recr.main(args) == 0, capfd.readouterr().err
+    saved = output.read_bytes(), receipt.read_bytes()
+    assert saved[0] == path.read_bytes()
+    path.write_bytes(bytes.fromhex("bff31f8f 7047"))  # ENTERX, ThumbEE stream
+    assert recr.main(args) == 1
+    assert "ENTERX at 0x1000 enters an unsupported ThumbEE" in capfd.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == saved
+    if not listed:
+        # An instruction-sized bit pattern in padding has no execution state.
+        manifest.write_text(yaml.safe_dump(dict(doc, entry_points=[0x1005])))
+        assert recr.main(args) == 0, capfd.readouterr().err
+        assert output.read_bytes() == path.read_bytes()
 
 
 def test_raw_execution_roots_and_cached_warning(tmp_path: Path, monkeypatch, capsys) -> None:

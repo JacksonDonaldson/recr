@@ -28,11 +28,14 @@ TAIL_PAIRS = (("reverse_bits", "popcount"), ("count_bytes", "checksum"), ("max_a
 def sample_ranges(sample_xml: Path) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
     """Expected ranges from the input functions and the known shared expression."""
     functions = {f.name: f for f in parse_re_file(str(sample_xml)).functions}
-    # The startup objects may supply multiple unused static PIE helpers.
-    freed = [
+    # The startup call is indirect. Its continuation can resume through
+    # HLT and the alignment NOPs to the first static PIE helper. That
+    # helper ends in RET, so later helpers have no incoming fallthrough.
+    helpers = sorted(
         (f.start_address, f.length) for f in functions.values()
         if f.name.startswith("_dl_relocate_static_pie")
-    ]
+    )
+    freed = helpers[1:]
     unused = functions["unreferenced_function"]
     shared_size = len(SHARED_BLOCK)
     modified = [(unused.start_address, shared_size)]

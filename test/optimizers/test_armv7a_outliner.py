@@ -1,4 +1,4 @@
-"""A32 register shifts use the low byte of Rs, even when that register is LR."""
+"""Check A32 register liveness and exception returns across shared code."""
 
 from __future__ import annotations
 
@@ -93,3 +93,34 @@ def test_a32_continuation_needs_unconditional_lr_overwrite(
     block = fn.basic_blocks[0]
     assert up.isa.can_outline_region(fn, block, block.instructions, 1, 2) is safe
     assert (0x1008 in up.isa.contiguous_outline_ends(block)) is safe
+
+
+@pytest.mark.parametrize("operation", ("b .+4", "subs pc,pc,#4", "subs pc,pc,pc,lsr #10"))
+def test_a32_local_exception_return(tmp_path: Path, operation: str) -> None:
+    """A local return to the next instruction is an explicit edge into the repeated body."""
+    returning = operation.startswith("subs")
+    raw = assemble(tmp_path, f"""
+        .arm
+        push {{r4,lr}}
+        {operation}
+        .rept 8
+        add r0,r0,#1
+        .endr
+        pop {{r4,pc}}
+    """, "cortex-a15")
+    image = WritableImage(bytearray(128) + bytearray(raw * 3), 0x1000)
+    up = Uplifter("armv7a", image)
+    for i in range(3):
+        start = image.base + 128 + i * len(raw)
+        fn = Function(f"site{i}", start - image.base, start, len(raw))
+        up.uplift_function(fn, require_terminator=True)
+        first, second = fn.basic_blocks
+        terminal = first.instructions[-1]
+        assert up.isa.fallthrough_target(terminal) is None
+        assert terminal.flows_to == [Address.absolute(start + 8)]
+        assert second.instructions[0].flows_from == [Address.absolute(start + 4)]
+        assert up.isa.tail_context(fn) != returning
+    result = outliner.run_optimizer(image, up, up.isa, [FreeSpace(Address.absolute(image.base), 128)])
+    assert bool(result.selected_matches) != returning
+    if returning:
+        assert image.read(image.base + 128, 3 * len(raw)) == raw * 3

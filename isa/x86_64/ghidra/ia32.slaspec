@@ -1,6 +1,8 @@
 # Local additions to Ghidra 12.2. See other_peoples_bugs.md for the rebuild.
 @include "x86.slaspec"
 
+@include "enclaves.sinc"
+
 # SDM vol. 2A, JMP FF /4. Address size selects how to fetch a near
 # indirect destination. Operand size determines the width of the target.
 :JMP rm32 is lockprefx=0 & vexMode=0 & addrsize=0 & opsize=1 & byte=0xff; rm32 & reg_opcode=4 ... {

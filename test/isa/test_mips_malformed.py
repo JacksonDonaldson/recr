@@ -162,7 +162,7 @@ def test_random_words_and_slots(isa: MIPS32ISA) -> None:
     wide = isa.bits == 64
     names = gprs(wide)
     slots = [row for row in MANUAL if row.supported(isa.bits)
-             and row.mnemonic not in ("wait", "pause", "eret", "deret", "break", "syscall", "sdbbp",
+             and row.mnemonic not in ("wait", "pause", "eret", "deret",
                                       "j", "jal", "jr", "jr.hb", "jalr", "jalr.hb")
              and not row.assembly.endswith(".+16")]
     flow = DecodedFlow(BASE, 4, Kind.ARITHMETIC, (Address.absolute(BASE + 4),))
@@ -195,6 +195,10 @@ def test_random_words_and_slots(isa: MIPS32ISA) -> None:
         pc = BASE + 128 if offset >= 0 else BASE - 128
         target = Address.absolute(BASE + 4 + 4 * offset)
         targets = (target,) if op in (4, 20) and rs == rt else (target, Address.absolute(BASE + 8))
+        if op == 21 and rs == rt:
+            inputs, outputs, reason = set(), set(), ""
+        elif slot.mnemonic in ("break", "syscall", "sdbbp"):
+            targets += (Address.unknown_nonlocal(),)
         expected = DecodedFlow(BASE, 8, Kind.BRANCH, targets)
         word = prefix | (offset & 0xffff)
         data = _word(isa, word) + _word(isa, slot.word)

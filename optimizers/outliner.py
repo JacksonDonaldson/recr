@@ -31,6 +31,7 @@ from ir import (
 )
 from isa.mips import MIPS32ISA
 from isa.riscv import RISCV32ISA, RISCV64ISA
+from isa.x86_64 import X86ISA
 from optimizers import subsets, tail_merger
 
 if TYPE_CHECKING:
@@ -1654,6 +1655,16 @@ def _layout_functions(
     return layouts, None
 
 
+def _can_defer_branch(isa: ISA, item: Instruction, function: Function) -> bool:
+    """Can a second placement attempt use a forward label in this layout?"""
+    if (not isinstance(isa, X86ISA) or item.type is not InstructionType.BRANCH
+            or item.context_dependent or not item.flows_to):
+        return False
+    target = item.flows_to[0]
+    return (target.kind is AddressKind.ABSOLUTE
+            and item.address < target.value < function.start_address + function.length)
+
+
 def _layout_function(
     function: Function,
     replacements: dict[int, _BlockReplacement],
@@ -1695,13 +1706,18 @@ def _layout_function(
                 try:
                     new_instruction = _relocate(isa, instruction, address)
                 except ValueError:
-                    LOGGER.debug(
-                        "outliner cannot relocate %s at %#x to %#x",
-                        instruction.original_data.hex(),
-                        instruction.address,
-                        address,
-                    )
-                    return None
+                    # A forward branch can reach the new label even when
+                    # the old label is out of range. Reserve its width only.
+                    if _can_defer_branch(isa, instruction, function):
+                        new_instruction = Instruction(b"", instruction.type, instruction.length, address)
+                    else:
+                        LOGGER.debug(
+                            "outliner cannot relocate %s at %#x to %#x",
+                            instruction.original_data.hex(),
+                            instruction.address,
+                            address,
+                        )
+                        return None
                 if new_instruction.length != instruction.length:
                     LOGGER.debug(
                         "outliner relocation changes length for %s at %#x",
@@ -1744,8 +1760,9 @@ def _layout_function(
     for old_instruction, block_layout, index in branches:
         target = old_instruction.flows_to[0]
         new_target = old_to_new.get(target.value)
+        new_instruction = block_layout.instructions[index]
         if new_target is None:
-            if target.value in removed:
+            if target.value in removed or not new_instruction.original_data:
                 # A branch into the middle of an outlined window cannot be
                 # preserved by replacing the window with one call.
                 LOGGER.debug(
@@ -1756,11 +1773,18 @@ def _layout_function(
                 return None
             continue
 
-        new_instruction = block_layout.instructions[index]
         try:
-            patched = isa.set_instruction_target(
-                new_instruction, Address.absolute(new_target.address)
-            )
+            dest = Address.absolute(new_target.address)
+            if new_instruction.original_data:
+                patched = isa.set_instruction_target(new_instruction, dest)
+            else:
+                # Reverse the order of the two operations. The ISA must
+                # still approve the move from the original source PC.
+                redirected = isa.set_instruction_target(old_instruction, dest)
+                patched = _relocate(isa, redirected, new_instruction.address)
+                if patched.length != old_instruction.length:
+                    return None
+                old_to_new[old_instruction.address] = patched
         except ValueError:
             LOGGER.debug(
                 "outliner cannot retarget %s at %#x from %#x to %#x",

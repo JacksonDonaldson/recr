@@ -575,9 +575,14 @@ class _RISCVISA(ISA):
     def _fixed_context(self, lists: tuple[list[Instruction], ...]) -> bool:
         # Added transfers can disturb shadow stacks, landing pads, hint
         # adjacency and constrained LR/SC forward progress.
-        if self.extensions.names & {"zicfilp", "zicfiss", "zihintntl"}:
-            if any(i.context_dependent for items in lists for i in items):
-                return True
+        cfi = self.extensions.names & {"zicfilp", "zicfiss"}
+        if cfi or "zihintntl" in self.extensions.names:
+            for item in (i for items in lists for i in items if i.context_dependent):
+                if cfi:
+                    return True
+                effect = self.extensions.decode(item.original_data)
+                if effect is not None and effect.non_temporal_hint:
+                    return True
         return any(
             isinstance(item, (_SemihostingInstruction, _ObservedBranch))
             or item.length == 4 and item.original_data[0] & 0x7F == 0x2F
@@ -957,6 +962,16 @@ class _RISCVISA(ISA):
         flow = self.spec.decode_flow(data, address, resolved)
         if flow.type is not instruction_type:
             raise ValueError(f"re-encoding instruction at {origin:#x} for {address:#x} changed the type from {instruction_type.name} to {flow.type.name}")
+        if address != origin and flow.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT):
+            # The absolute callee survives a move, including JALR through
+            # x0. It must not coincide with either return address. The
+            # original link may supply the PC as data (RV32I §1.1.4.1),
+            # and a return to the new link would re-enter the callee.
+            callee = flow.flows_to[0]
+            if callee.kind is AddressKind.ABSOLUTE and callee.value in (
+                (origin + length) & self.address_mask, (address + length) & self.address_mask,
+            ):
+                raise ValueError(f"cannot move a call at {origin:#x} with a target equal to its return address")
         return data, flow
 
     def _encode(self, instruction: Instruction, address: int, target: int | None) -> Instruction:

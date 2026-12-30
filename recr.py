@@ -559,20 +559,30 @@ def _hook(
             if isinstance(uplifter.isa, (ArmISA, AArch64ISA)):
                 literal = patch_arm.literal_span(uplifter.isa, instruction)
                 if literal and literal[0] < end and start < literal[1]:
-                    raise HookError("entry-reference", f"{label} reads a literal overlapping its entry window {window}")
-            if instruction.type not in (InstructionType.CALL, InstructionType.BRANCH):
+                    verb = "writes" if patch_arm.literal_is_store(instruction) else "reads"
+                    raise HookError("entry-reference", f"{label} {verb} a literal overlapping its entry window {window}")
+            if instruction.type in (InstructionType.CALL, InstructionType.BRANCH):
+                transfers = instruction.flows_to[:1]
+            elif target.isa == "armv7a" and instruction.type is InstructionType.RET:
+                # An exception return can restore either instruction state.
+                # Test every explicit outcome, excluding predicate failure.
+                transfers = instruction.flows_to
+                if uplifter.isa.fallthrough_target(instruction) is not None:
+                    transfers = transfers[:-1]
+            else:
                 continue
-            if not instruction.flows_to or instruction.flows_to[0].kind is not AddressKind.ABSOLUTE:
-                continue
-            destination = instruction.flows_to[0].value
-            if start < destination < end or (
-                instruction.type is InstructionType.BRANCH and entry <= destination <= start
-            ):
-                raise HookError(
-                    "entry-local-control-flow",
-                    f"{label} has control flow into its entry window {window} "
-                    f"from instruction {instruction.address:#x} to {destination:#x} ({instruction.type.name.lower()})"
-                )
+            for transfer in transfers:
+                if transfer.kind is not AddressKind.ABSOLUTE:
+                    continue
+                destination = transfer.value
+                if start < destination < end or (
+                    instruction.type is not InstructionType.CALL and entry <= destination <= start
+                ):
+                    raise HookError(
+                        "entry-local-control-flow",
+                        f"{label} has control flow into its entry window {window} "
+                        f"from instruction {instruction.address:#x} to {destination:#x} ({instruction.type.name.lower()})"
+                    )
     try:
         unwind = pe_link.trampoline_unwind(binary, entry, stolen) if isinstance(binary, PE) else b""
     except ValueError as exc:
@@ -616,10 +626,13 @@ def _verified_instruction_interiors(
         image.executable_file_ranges() if isinstance(image, (ELF, PE))
         else [(start, start + size) for start, size in image.mapped_ranges()]
     )
+    # A raw image can also take the address of an alternate instruction
+    # start with LEA. The general x86-64 address scan omits raw mappings.
+    scan_alternates = isa.iter_rip_references if isinstance(isa, X86_64ISA) else isa.iter_address_references
     for start, end in reference_ranges(image, executable):
         sources.difference_update(destination for _, destination in chain(
             isa.iter_control_flow_references(image, start, end, targets),
-            isa.iter_address_references(image, start, end, targets),
+            scan_alternates(image, start, end, targets),
         ))
     if sources:
         targets = frozenset(sources)
@@ -672,7 +685,7 @@ def _verified_instruction_interiors(
 def _check_arm_hook_literals(
     hooks: Sequence[Hook], selected: Mapping[str, Function], lifters: Mapping[str, Uplifter],
 ) -> None:
-    """An original or trampoline can read the first word of another hook."""
+    """An original or trampoline can access the first word of another hook."""
     windows = sorted((hook.start, hook.resume, hook.name) for hook in hooks)
     for name, function in selected.items():
         decoder = lifters[function.arm_state].isa
@@ -684,8 +697,9 @@ def _check_arm_hook_literals(
                 lo, hi = span
                 index = bisect_right(windows, hi - 1, key=lambda window: window[0]) - 1
                 if index >= 0 and windows[index][1] > lo:
+                    verb = "writes" if patch_arm.literal_is_store(instruction) else "reads"
                     raise ValueError(
-                        f"hook {name!r} reads a literal overlapping the entry window of {windows[index][2]!r}"
+                        f"hook {name!r} {verb} a literal overlapping the entry window of {windows[index][2]!r}"
                     )
 
 
@@ -702,29 +716,52 @@ def _arm_literal_mapping(image: Binary, mapping: ArmMapping | None) -> ArmMappin
     return None if any(marker == "$a" for _, _, marker in markers.spans) else markers
 
 
+_ARM_LITERAL_KINDS = {"literal load", "literal store"}
+
+
+def _arm_reference_source(
+    image: Binary, isa: ArmISA, source: int, size: int, mapping: ArmMapping | None,
+) -> bool:
+    """Outside verified instruction ranges either decoder can identify an omitted caller."""
+    regions = image.permissions_for(((source, source + size),))
+    if sum(region.size for region in regions if region.flags & 1) != size:
+        return False
+    if mapping is not None:
+        first = bisect_right(mapping.spans, source, key=lambda span: span[1])
+        stop = bisect_left(mapping.spans, source + size, key=lambda span: span[0])
+        expected = "$t" if isa.thumb else "$a"
+        if any(state != expected for _, _, state in mapping.spans[first:stop]):
+            return False
+    return True
+
+
+def _entry_control_references(
+    image: Binary, isa: ISA, start: int, end: int, targets: Set[int], mapping: ArmMapping | None,
+) -> Iterator[tuple[int, int, str]]:
+    for source, destination in isa.iter_control_flow_references(image, start, end, targets):
+        if (isinstance(isa, ArmISA) and not isa.thumb
+                and isa.decode_flows(image, source).type is InstructionType.RET):
+            # B9.3.20 restores SPSR. Resuming at the first byte of a C
+            # hook need not satisfy the calling convention of the hook.
+            if _arm_reference_source(image, isa, source, 4, mapping):
+                yield source, destination, "exception return"
+        else:
+            yield source, destination, "control flow"
+
+
 def _arm_data_references(
     image: Binary, isa: ArmISA, start: int, end: int, halfwords: Set[int], targets: Set[int],
     mapping: ArmMapping | None,
 ) -> Iterator[tuple[int, int, str]]:
-    """Only actual loads can observe a changed halfword outside the ordinary reference targets."""
-    for source, destination, read in isa.iter_data_references(image, start, end, halfwords):
-        if not read:
+    """An executable literal access can read or overwrite a changed halfword."""
+    for source, destination, access in isa.iter_data_references(image, start, end, halfwords):
+        if not access:
             if destination in targets:
                 yield source, destination, "address"
             continue
-        # A32 words and inline data can resemble narrow Thumb loads. Outside
-        # verified state ranges either decoder may identify an omitted caller.
-        size = isa.decode_flows(image, source).length
-        regions = image.permissions_for(((source, source + size),))
-        if sum(region.size for region in regions if region.flags & 1) != size:
-            continue
-        if mapping is not None:
-            first = bisect_right(mapping.spans, source, key=lambda span: span[1])
-            stop = bisect_left(mapping.spans, source + size, key=lambda span: span[0])
-            expected = "$t" if isa.thumb else "$a"
-            if any(state != expected for _, _, state in mapping.spans[first:stop]):
-                continue
-        yield source, destination, "literal load"
+        instruction = isa.disassemble(image, source)
+        if _arm_reference_source(image, isa, source, instruction.length, mapping):
+            yield source, destination, "literal store" if patch_arm.literal_is_store(instruction) else "literal load"
 
 
 def _hook_reference_errors(
@@ -735,6 +772,23 @@ def _hook_reference_errors(
     scan_interior = (target.position_independent or isinstance(image, PE)
                      or target.machine in ("EM_386", "EM_MIPS", *PPC_MACHINES))
     scan_extra = any(hook.body_ranges or hook.plt_slot is not None for hooks in interior.values() for hook in hooks)
+    if interior and isinstance(isa, X86_64ISA):
+        # Scan the displaced instructions and all potential callers, even
+        # in fixed-address images. A speculative start can drop a 67H
+        # prefix and incorrectly treat an EIP-relative access as RIP-based.
+        hits = list(patch_x86.rip_accesses(image, isa, interior.keys()))
+        sources = {source for source, _, _ in hits}
+        ignored = _verified_instruction_interiors(image, isa, parsed, exports, sources) if hits else set()
+        for source, destination, access in hits:
+            if source in ignored:
+                continue
+            for hook in interior[destination]:
+                if destination >= hook.start:
+                    yield hook.name, HookError(
+                        "scanned-entry-reference",
+                        f"hook {hook.name!r} has a PC-relative {access} at {source:#x} overlapping "
+                        f"its entry window at {destination:#x}",
+                    )
     if interior and isinstance(isa, AArch64ISA):
         # Calls and address materializations can still use the entry.
         # A literal load would see the replacement branch as data.
@@ -787,16 +841,20 @@ def _hook_reference_errors(
                          for s, d, access in isa.iter_data_references(image, start, end, targets))
         else:
             addresses = ((s, d, "address") for s, d in isa.iter_address_references(image, start, end, targets))
-        references = chain(
-            addresses,
-            ((s, d, "control flow") for s, d in isa.iter_control_flow_references(image, start, end, targets)),
-        )
+        references = chain(addresses, _entry_control_references(image, isa, start, end, targets, mapping))
         for source, destination, kind in references:
             for hook in interior[destination]:
-                if kind == "literal load":
+                if kind in _ARM_LITERAL_KINDS:
                     yield hook.name, HookError(
                         "scanned-entry-reference",
-                        f"hook {hook.name!r} has a literal load at {source:#x} overlapping its entry window "
+                        f"hook {hook.name!r} has a {kind} at {source:#x} overlapping its entry window "
+                        f"at {destination:#x}",
+                    )
+                    continue
+                if kind == "exception return":
+                    yield hook.name, HookError(
+                        "scanned-entry-reference",
+                        f"hook {hook.name!r} has an exception return from {source:#x} into its entry window "
                         f"at {destination:#x}",
                     )
                     continue
@@ -861,7 +919,9 @@ def _hook_reference_targets(hooks: Sequence[Hook], target: Target) -> dict[int, 
     for hook in hooks:
         alignment = 2 if target.machine == "EM_ARM" else target.alignment
         start = hook.start - len(hook.landing_pad) if hook.body_ranges else hook.start + alignment
-        if target.machine in ("EM_ARM", "EM_AARCH64", "EM_MIPS", *PPC_MACHINES):
+        if target.machine in ("EM_ARM", "EM_AARCH64", "EM_MIPS", *PPC_MACHINES) or (
+            target.machine == "EM_X86_64" and not hook.body_ranges
+        ):
             start = hook.start
         for address in range(start, hook.resume, alignment):
             references.setdefault(address, []).append(hook)
@@ -885,12 +945,10 @@ def _resolved_hook_errors(
             other = lifters["armv7a" if current.thumb else "armv7a_thumb"].isa
             for lo, size in image.mapped_ranges():
                 addresses = _arm_data_references(image, other, lo, lo + size, interior.keys(), interior.keys(), mapping)
-                flows = ((s, d, "control flow") for s, d in other.iter_control_flow_references(
-                    image, lo, lo + size, interior,
-                ))
+                flows = _entry_control_references(image, other, lo, lo + size, interior.keys(), mapping)
                 for source, dest, kind in chain(addresses, flows):
                     for hook in interior[dest]:
-                        if kind == "literal load" or hook.start < dest:
+                        if kind in _ARM_LITERAL_KINDS or kind == "exception return" or hook.start < dest:
                             mode = "Thumb" if current.thumb else "ARM"
                             yield hook.name, HookError(
                                 "scanned-entry-reference",
@@ -915,9 +973,12 @@ def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow
         base = hook.plt_slot - return_offset
         lower = max(lower, base - ((1 << 31) - 1))
         upper = min(upper, base + (1 << 31))
-    elif hook.direct and target.machine in X86_MACHINES:
-        lo, hi = patch_x86.rip_bounds(hook.instructions, target)
-        lower, upper = max(lower, lo), min(upper, hi)
+    elif isinstance(isa, X86ISA) and (hook.direct or target.bits == 64):
+        lo, hi = patch_x86.rip_bounds(hook.instructions, target, original=None if hook.direct else isa)
+        # Bounds refer to the first displaced instruction. C hooks replay
+        # the entire decoded ENDBR before that instruction.
+        pad = len(hook.landing_pad)
+        lower, upper = max(lower, lo - pad), min(upper, hi - pad)
     elif target.machine == "EM_RISCV":
         if hook.landing_pad:
             alignment = 4
@@ -937,15 +998,15 @@ def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow
                 upper = min(upper, base + limit)
     elif target.isa == "armv7a":
         for instruction in hook.instructions:
-            if instruction.type is InstructionType.BRANCH:
+            word = int.from_bytes(instruction.original_data, "little")
+            offset = arm_pc_offset(word)
+            if instruction.type is InstructionType.BRANCH and offset is None:
                 # The return jump bounds the trampoline near the original
                 # PC, even if a displaced branch crosses address zero.
                 delta = arm_signed_delta(instruction.flows_to[0].value - instruction.address)
                 lo, hi = isa.jump_displacement_range().sources(hook.start + delta)
                 lower, upper = max(lower, lo), min(upper, hi)
-            elif instruction.type is InstructionType.PC_RELATIVE:
-                word = int.from_bytes(instruction.original_data, "little")
-                offset = arm_pc_offset(word)
+            elif instruction.type in (InstructionType.PC_RELATIVE, InstructionType.BRANCH):
                 if offset is None:
                     continue
                 if (distance := literal_displacement_limit(word)) is not None:
@@ -1308,7 +1369,7 @@ def _replacement_tails(
         for source, destination, kind in chain(
             ((s, d, "pointer") for s, d in isa.iter_pointer_references(image, base, end, targets)),
             address_hits,
-            ((s, d, "control flow") for s, d in isa.iter_control_flow_references(image, base, end, targets)),
+            _entry_control_references(image, isa, base, end, targets, mapping),
         ):
             name = owners[destination]
             function = selected[name]
@@ -1323,7 +1384,7 @@ def _replacement_tails(
             if region.flags & 1:
                 starts.update(pc for pc, _ in isa.iter_literal_references(image, region.start, region.end, targets))
     for name, kind, source, destination in scanned:
-        if kind == "literal load" or (kind != "pointer" and source in starts):
+        if kind in _ARM_LITERAL_KINDS or kind == "exception return" or (kind != "pointer" and source in starts):
             owner = f" in {selected[name].name!r}" if selected[name].name != name else ""
             detail = f"{kind} from {source:#x}{exports.source_owner(source)} to {destination:#x}{owner}"
             raise ValueError(f"reference into replacement body of {name!r}: {detail}")

@@ -1,4 +1,4 @@
-"""Exercise C hooks against ARM literal reads of changing instruction bytes."""
+"""Exercise C hooks against ARM literal accesses to changing instruction bytes."""
 
 from __future__ import annotations
 
@@ -75,6 +75,9 @@ def test_arm_entry_literal(
     ("armv7a_thumb", "ldrb", 3, False), ("cortex_m3", "ldrh", 2, False),
     ("cortex_m3", "ldrb", 5, False), ("armv7a", "ldrb", 0, True),
     ("armv7a_thumb", "ldrsb", 1, True),
+    ("armv7a", "str", 0, False), ("armv7a", "strb", 3, False),
+    ("armv7a", "strh", 2, False), ("armv7a", "str", 0, True),
+    ("armv7a", "ldc", 0, False), ("armv7a", "stc", 0, False), ("armv7a_thumb", "ldc", 0, False),
 ])
 def test_arm_entry_literal_source(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], isa: str, op: str, offset: int, mixed: bool,
@@ -94,7 +97,8 @@ def test_arm_entry_literal_source(
     document["freed"] = [dict(address=spare["start_address"], length=spare["length"], permissions="rx")]
     pc = document["regions"][0]["start_address"] - 64
     base = pc + (8 if isa == "armv7a" else 4)
-    code = _assemble(tmp_path, isa, f"{op} r1,[pc,#{entry + offset - base}]")
+    register = "p14,c5" if op in ("ldc", "stc") else "r1"
+    code = _assemble(tmp_path, isa, f"{op} {register},[pc,#{entry + offset - base}]")
     region = dict(start_address=pc, file_offset=raw.stat().st_size, length=len(code))
     raw.write_bytes(raw.read_bytes() + code)
     hook, output, receipt = (tmp_path / name for name in ("hook.re.c", "output", "receipt"))
@@ -117,7 +121,99 @@ def test_arm_entry_literal_source(
         else:
             assert main(args) == 1
             error = capsys.readouterr().err
-            assert "literal load" in error and hex(pc) in error and hex(entry + (offset & ~1)) in error
+            kind = "literal store" if op.startswith("st") else "literal load"
+            assert kind in error and hex(pc) in error and hex(entry + (offset & ~1)) in error
+            assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+
+@pytest.mark.parametrize("op", ["strd r2,r3", ".fpu vfpv3\n    vstr d1"])
+def test_arm_store_entry_overlap(tmp_path: Path, capsys: pytest.CaptureFixture[str], op: str) -> None:
+    """Only the second word of the store reaches the entry in the rejected case."""
+    hook, output, receipt = (tmp_path / name for name in ("hook.re.c", "output", "receipt"))
+    hook.write_text("int @transform(int value) { return transform(value) + 1; }")
+    for displacement in (-16, -12):
+        source = _FIRMWARE.replace("ldr.n r1, literal", f"{op},[pc,#{displacement}]")
+        elf, xml, *_ = arm_firmware(tmp_path, "armv7a", source=source)
+        status = main([str(elf), str(xml), str(hook), "-o", str(output), "-r", str(receipt)])
+        if displacement == -16:
+            assert status == 0
+            previous = output.read_bytes(), receipt.read_bytes()
+        else:
+            assert status == 1
+            assert "writes a literal overlapping its entry window" in capsys.readouterr().err
+            assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+
+@pytest.mark.parametrize("marker", ["@", "@@"])
+def test_arm_unlisted_replacement_store(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], marker: str,
+) -> None:
+    """An unlisted STRB must not be allowed to overwrite reclaimed code."""
+    source = _FIRMWARE.replace("end transform", "end transform\n.Lend:\n.word 33")
+    hook, output, receipt = (tmp_path / name for name in ("hook.re.c", "output", "receipt"))
+    hook.write_text(f"int {marker}transform(int value) {{ return 15; }}")
+    for suffix in ("", "-1"):
+        program = source.replace("movs r0,#3", f"strb r0,.Lend{suffix}")
+        elf, xml, *_ = arm_firmware(tmp_path, "armv7a", source=program)
+        _omit_caller(xml)
+        status = main([str(elf), str(xml), str(hook), "-o", str(output), "-r", str(receipt)])
+        if not suffix:
+            assert status == 0
+            previous = output.read_bytes(), receipt.read_bytes()
+        else:
+            assert status == 1
+            error = capsys.readouterr().err
+            assert "reference into replacement body" in error and "literal store" in error
+            assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+
+@pytest.mark.parametrize("word,kind", [
+    (0xEC9F0A20, "literal load"), (0xEC8F0B20, "literal store"),
+    (0xEC9F0B21, "literal load"), (0xEC8F0B21, "literal store"),
+])
+def test_arm_fp_multiple_window(tmp_path: Path, capsys: pytest.CaptureFixture[str], word: int, kind: str) -> None:
+    """An unlisted PC-based list either stops before the entry or spans the first word."""
+    program = _FIRMWARE.replace("ldr.n r1, literal", "movw r1,#5")
+    _, _, raw, manifest, records, _ = arm_firmware(tmp_path, "armv7a", source=program)
+    document = yaml.safe_load(manifest.read_text())
+    entry = records["transform"]["start_address"]
+    spare = records["spare"]
+    document["freed"] = [dict(address=spare["start_address"], length=spare["length"], permissions="rx")]
+    offset = raw.stat().st_size
+    raw.write_bytes(raw.read_bytes() + word.to_bytes(4, "little"))
+    hook, output, receipt = (tmp_path / name for name in ("hook.re.c", "output", "receipt"))
+    hook.write_text("int @@transform(int value) { return transform(value) + 1; }")
+    args = [str(manifest), str(hook), "--codezipless", "-o", str(output), "-r", str(receipt)]
+    for overlap in (0, 4):
+        pc = entry - 8 - 128 + overlap
+        region = dict(start_address=pc, file_offset=offset, length=4, permissions="rx")
+        document["regions"] = [document["regions"][0], region]
+        manifest.write_text(yaml.safe_dump(document))
+        if not overlap:
+            assert main(args) == 0
+            previous = output.read_bytes(), receipt.read_bytes()
+        else:
+            assert main(args) == 1
+            error = capsys.readouterr().err
+            assert kind in error and hex(pc) in error and hex(entry) in error
+            assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+
+@pytest.mark.parametrize("profile", ["armv7a_thumb", "cortex_m3", "cortex_m4", "cortex_m7", "cortex_m33"])
+def test_thumb_writeback_hook_rejected(tmp_path: Path, capsys: pytest.CaptureFixture[str], profile: str) -> None:
+    """LDR.W with a distinct destination is valid. Writeback to Rt is unpredictable."""
+    hook, output, receipt = (tmp_path / name for name in ("hook.re.c", "output", "receipt"))
+    hook.write_text("int @transform(int value) { return transform(value) + 1; }")
+    for target in (1, 3):
+        program = _FIRMWARE.replace("ldr.n r1, literal", f".inst.w 0xf853{target}f04")
+        _, _, _, manifest, *_ = arm_firmware(tmp_path, profile, source=program)
+        status = main([str(manifest), str(hook), "-o", str(output), "-r", str(receipt)])
+        if target == 1:
+            assert status == 0
+            previous = output.read_bytes(), receipt.read_bytes()
+        else:
+            assert status == 1
+            assert "failed to decode instruction" in capsys.readouterr().err
             assert (output.read_bytes(), receipt.read_bytes()) == previous
 
 

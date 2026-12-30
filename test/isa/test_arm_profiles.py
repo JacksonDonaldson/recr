@@ -163,6 +163,71 @@ def test_thumb_it_last_return_fallthrough() -> None:
     assert isa.fallthrough_target(items[-1]) == 0
 
 
+@pytest.mark.parametrize("raw,target", [
+    ("00f002e8", 4), ("00f000e8", 0),  # BLX
+    ("00f002f8", 4), ("00f000f8", 0),  # BL
+    ("9847", None), ("00df", None),    # BLX r3, SVC
+    ("0048", None),                    # LDR literal
+])
+def test_thumb_wrapped_continuation(raw: str, target: int | None) -> None:
+    isa = create_isa("armv7a_thumb")
+    data = bytes.fromhex(raw)
+    pc = (1 << 32) - len(data)
+    image = Image(data, pc)
+    for targets in ({0}, {4}, {0, 4}):
+        refs = list(isa.iter_control_flow_references(image, pc, pc + 1, targets))
+        assert refs == ([(pc, target)] if target in targets else [])
+
+
+@pytest.mark.parametrize("profile,prefix,encoding,conditional", [
+    ("armv7a_thumb", "08bf", "00f007f8", True),
+    ("armv7a_thumb", "e8bf", "00f007f8", False),
+    ("cortex_m3", "18bf", "00f007f8", True),
+    ("cortex_m3", "e8bf", "00f007f8", False),
+    ("armv7a_thumb", "", "00f000e8", False),  # BLX
+    ("armv7a", "", "010000fa", False),        # BLX
+    ("armv7a", "", "0100000b", True),         # BLEQ
+])
+def test_call_predicate(profile: str, prefix: str, encoding: str, conditional: bool) -> None:
+    isa = create_isa(profile)
+    image = Image(bytes.fromhex(prefix + encoding), BASE)
+    items = [isa.disassemble(image, BASE)]
+    if prefix:
+        items.append(isa.disassemble(image, BASE + 2))
+    isa.apply_decode_context(items)
+    call = items[-1]
+    assert call.context_dependent
+    assert isa.call_may_be_skipped(call) == conditional
+    assert ("xpsr" in {r.name for r in call.depends_on}) == conditional
+
+
+def test_thumb_it_flow_context() -> None:
+    """DDI 0406C.c A2.5.2 and A8.8.54. Each mask encodes one to four conditions."""
+    isa = create_isa("armv7a_thumb")
+    for first in range(15):
+        for mask in range(1, 16):
+            if first == 14 and mask.bit_count() != 1:
+                continue  # IT AL permits only Then slots.
+            # After the first slot, the next condition's low bit comes
+            # from mask[3], then mask[2], then mask[1], up to the marker.
+            count = 4 - next(n for n in range(4) if mask & 1 << n)
+            conditions = [first] + [(first & 14) | ((mask >> (4 - i)) & 1) for i in range(1, count)]
+            image = Image(bytes([first << 4 | mask, 0xBF]) + bytes.fromhex("aff30080") * (count - 1)
+                          + bytes.fromhex("7047"), BASE)
+            flow = isa.decode_flows(image, BASE)
+            _, state = isa.apply_flow_context(image, flow, 0)
+            for i, expected in enumerate(conditions):
+                assert state >> 4 == expected
+                pc = BASE + 2 + i * 4
+                original = isa.decode_flows(image, pc)
+                flow, state = isa.apply_flow_context(image, original, state)
+                if i + 1 < count:
+                    assert flow == original
+                else:
+                    assert flow.flows_to == (() if expected == 14 else (Address.absolute(pc + 2),))
+                    assert not state
+
+
 @pytest.mark.parametrize(("name", "asm", "offset", "width"), [
     ("armv7a", "ldrh r0,[pc,#{:d}]", 16, 2), ("armv7a", "ldr r1,[pc,#{:d}]", 8, 4),
     ("armv7a", "vldr s2,[pc,#{:d}]", 12, 4), ("armv7a", "add r3,pc,#{:d}", 0, 0),
@@ -237,8 +302,8 @@ def test_arm_unknown_jump_is_not_return(word: int, reads: str) -> None:
     assert not isa.is_outlinable(isa.disassemble(Image(data, BASE), BASE))
 
 
-@pytest.mark.parametrize("word", [0xE1B0F00E, 0xE12FFF3F, 0xE8B00003, 0xE4900004, 0xE300F000, 0xFFFFFFFF])
-def test_arm_illegal_or_exception_return(word):
+@pytest.mark.parametrize("word", [0xE1B0F11E, 0xE12FFF3F, 0xE8B00003, 0xE4900004, 0xE300F000, 0xFFFFFFFF])
+def test_arm_illegal_instruction(word):
     with pytest.raises(ValueError):
         create_isa("armv7a").disassemble(Image(word.to_bytes(4, "little")), 0x1000)
 
@@ -469,7 +534,7 @@ def test_thumb_literal_pc_is_a_branch(tmp_path: Path, name: str) -> None:
 @pytest.mark.parametrize(("name", "raw"), [
     ("armv7a", "10ff11ee"),  # CP15 Rt == PC, A8.7.
     ("armv7a", "100f14ee"),  # Reserved CP15 CRn == 4.
-    ("armv7a", "100e11ee"),  # CP14 does not select SCTLR.
+    ("armv7a", "100d11ee"),  # CP13 is reserved. CP14 selects DBGDRAR.
     *((m, "11ee100f") for m in ("cortex_m3", "cortex_m4", "cortex_m7", "cortex_m33")),
     ("armv7a_thumb", "11ee10df"),  # SP in T1 is unpredictable.
     ("armv7a_thumb", "11ee10ff"),

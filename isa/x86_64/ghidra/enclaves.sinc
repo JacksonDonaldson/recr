@@ -1,0 +1,21 @@
+# Intel SDM vol. 3 SGX. The upstream constructors refer to long-mode
+# registers. In IA-32 the dynamic leaf has the same opaque IR effects.
+define pcodeop enclave_leaf;
+@ifndef IA64
+with : lockprefx=0 & vexMode=0 & $(PRE_NO) & legacyMandatory=0 {
+:ENCLS is byte=0x0f; byte=0x01; byte=0xcf { enclave_leaf(EAX); }
+:ENCLV is byte=0x0f; byte=0x01; byte=0xc0 { enclave_leaf(EAX); }
+:ENCLU is byte=0x0f; byte=0x01; byte=0xd7 { enclave_leaf(EAX); }
+}
+@endif
+
+# Intel TDX CPU architectural extensions 343754-002 ch. 2. The 66
+# prefix selects SEAMCALL where the unprefixed opcode selects ENCLS.
+with : lockprefx=0 & vexMode=0 & mandover=1 {
+:TDCALL is byte=0x0f; byte=0x01; byte=0xcc { enclave_leaf(EAX); }
+@ifdef IA64
+:SEAMRET  is $(LONGMODE_ON) & byte=0x0f; byte=0x01; byte=0xcd { enclave_leaf(RAX); }
+:SEAMOPS  is $(LONGMODE_ON) & byte=0x0f; byte=0x01; byte=0xce { enclave_leaf(RAX); }
+:SEAMCALL is $(LONGMODE_ON) & byte=0x0f; byte=0x01; byte=0xcf { enclave_leaf(RAX); }
+@endif
+}

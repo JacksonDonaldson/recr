@@ -291,6 +291,24 @@ ISA contract:
         port I/O, locked instructions (including memory XCHG), x87 controls,
         MXCSR transfers and XGETBV cannot enter an outline window or move
         across one. A barrier can still permit relocation in program order.
+        MOVDIRI, shadow-stack operations and enclave operations are also
+        ordering barriers. RDSSP reads CR4, SSP and its old destination,
+        which it preserves when the shadow stack is disabled. INCSSP
+        reads CR4, SSP, the count register and shadow-stack memory.
+        RSTORSSP, SAVEPREVSSP, SETSSBSY and CLRSSBSY read CR4, access
+        eight-byte shadow-stack tokens and write SSP. RSTORSSP reads
+        the old SSP. SAVEPREVSSP reads SSP and CF, can read a four-byte
+        alignment hole on IA-32 and writes both a zero dword and a token.
+        SETSSBSY reads IA32_PL0_SSP. RSTORSSP and CLRSSBSY write flags.
+        A shadow-stack write cannot prove an ordinary stack slot dead.
+        Functions accessing the shadow stack explicitly cannot use
+        call-based outlines. A new shadow return slot could be observed
+        after RET or the call could use an invalid SSP. Non-linking tail
+        branches do not push a return address.
+        On x86-64, AMX palette 1 has eight 1024-byte tile registers
+        TMM0 through TMM7 and a 64-byte TILECFG. Tile operations stay
+        ordered. The stride and row count of tile transfers can vary,
+        so a stack-based transfer cannot prove the return slot is dead.
         SIMD instructions read MXCSR when they depend on its controls or
         preserve its sticky status bits, and write it when they can set them.
         The x87 condition codes alias both flags and FPUStatusWord. Waiting
@@ -352,6 +370,9 @@ ISA contract:
         jump preserves each later call's PC and link value. Functions with
         LR/SC instructions are ineligible because a new jump can change the
         reservation sequence's forward-progress guarantees.
+        Under Zihintntl, NTL and C.NTL exclude the function from outlining
+        to preserve adjacency to the next instruction. Enabling the extension
+        alone imposes no such restriction.
         An EBREAK followed by the exact semihosting exit marker excludes
         the function from call and tail outlining. A debugger can test
         the four preceding bytes for the entry marker, even across an
@@ -368,8 +389,8 @@ ISA contract:
         link or address value. Calls into the function interior and other
         PC-relative data forms exclude the function from outlining.
         A32 and Thumb literal references cover every halfword touched
-        by the load. A function entry can be the second word of a
-        doubleword read. Both instruction states share these observations.
+        by the memory operation. A function entry can be the second word
+        of a doubleword access. Both states share these observations.
 
         On 32-bit ARM, BL writes LR and leaves SP alone. A BL-based window
         must neither read nor write LR. The reordered continuation and all
@@ -382,9 +403,13 @@ ISA contract:
         register.
 
         On MIPS, a delayed transfer and its four-byte slot form one
-        eight-byte IR instruction. The continuation is PC + 8. Slot
-        effects are included conservatively, even for likely branches.
+        eight-byte IR instruction. The continuation is PC + 8. Both
+        words must be legal. Include slot effects on a likely branch
+        unless its predicate is provably false. Keep the encoded target
+        for reference scans and relocation even when the slot is annulled.
         A separate scan includes possible external entries at PC + 4.
+        A reachable SYSCALL, BREAK or SDBBP in the slot makes the
+        bundle fixed and contributes the full exception-handler state.
         Original calls stay fixed. Synthesized JAL, J and JR transfers
         use a NOP slot. JAL can borrow ra only when the old value is
         dead on every path. J and JAL take their high bits from PC + 4,
@@ -439,7 +464,8 @@ ISA contract:
 
         decode_control_flow_range is decode_range restricted to the flows that
         can produce a cross-reference.  Straight-line instructions are dropped
-        because their only flow is the fallthrough, which is never a reference.
+        because their only flow is the fallthrough, which the sliding scan
+        omits.
         It must never drop a flow the default filter would have kept.
 
         iter_pointer_references yields (address, target) for every address in
@@ -449,6 +475,19 @@ ISA contract:
         iter_control_flow_references yields absolute targets in targets from
         decode_control_flow_range in the same order. It omits fallthrough
         edges unless the decoded instruction is a branch.
+
+        Separately, the uplifter follows executable paths from known roots
+        through callers absent from the function list. A reachable fallthrough
+        or call continuation into a listed function creates a reference from
+        the preceding instruction. Preserve the distinction between entry and
+        interior targets. Skip a known non-returning call's continuation only
+        if the call must execute and transfer to its callee.
+        Through unlisted Thumb code, track ITSTATE per path. A skipped
+        branch or return continues at the next instruction. Reject a
+        transfer into a listed function with ITSTATE still active.
+        If a reachable unlisted instruction spans a listed entry, record
+        that entry in accessed_code and add an incoming reference. An
+        operand or delay slot can occupy the entire listed function.
 
         iter_address_references yields (address, target) for target addresses
         formed across instruction sequences in [start, end). The source is
@@ -461,10 +500,11 @@ ISA contract:
         decoding without this hint. A cached result applies to one image revision.
 
         apply_decode_context annotates a decoded linear function before CFG
-        recovery. Cortex-M3 marks Thumb IT members as context_dependent, adds
-        their xPSR dependency, suppresses implicit narrow flag updates, and
-        adds the implicit continuation for a
-        predicated return or unconditional branch. Context-dependent
+        recovery. Thumb decoders mark IT members as context_dependent,
+        add the xPSR dependency for conditional execution, suppress
+        implicit narrow flag updates, and include the skipped path for a
+        predicated return or branch. IT AL always executes its members.
+        An unconditional BLX cannot skip its callee. Context-dependent
         instructions require their original execution context. Single-address
         flow queries decode without an enclosing IT block. The encoder may
         allow a new PC within the same context. Outlining, reordering and
@@ -493,6 +533,31 @@ ISA contract:
 
         On x86 and RISC-V an explicit target equal to the continuation appears once.
         The instruction type still distinguishes a transfer from fallthrough.
+
+        On MIPS, a reachable SYSCALL, BREAK or SDBBP in a delay slot
+        adds UNK_NONLOCAL after the normal transfer edges unless already
+        present. The transfer keeps its original type. The handler edge
+        does not create fallthrough for a jump or return. A handler can
+        bypass a no-return call, so retain the call's continuation.
+
+        On ARMv7-A an A32 ALU exception return with an immediate or shifted
+        register operand lists known targets after restoring the instruction
+        state. Ignore bit zero when deciding whether a target is known.
+        Consider carry clear before carry set when both satisfy the
+        predicate, and word alignment before halfword alignment for each
+        result. Keep the first occurrence of each explicit address. Append
+        the predicate fallback last even when it repeats an explicit target.
+        In ordinary Thumb state, ENTERX is a fixed BRANCH to PC + 4 in
+        ThumbEE state, with no Thumb fallthrough. LEAVEX acts as a NOP.
+        Neither is legal in an IT block. Uplifting stops at an ENTERX
+        because the backend cannot decode the following ThumbEE stream.
+
+        On both x86 targets, ENCLU has a possible UNK_LOCAL branch and
+        fallthrough. EENTER can expose the next PC, so ENCLU stays fixed.
+        ENCLS and ENCLV fall through and can move. All three conservatively
+        read and write the tracked state because EAX selects the operation.
+        TDCALL and the long-mode SEAMCALL and SEAMRET transfers stay fixed
+        because they can switch VM contexts. SEAMOPS can move in order.
 
         fallthrough_target returns the implicit next address of a decoded
         instruction, or None when there is no implicit continuation. An
@@ -535,12 +600,22 @@ ISA contract:
         Zfinx-family operands use integer state. RV32
         double-width pairs name both registers, except that a pair beginning
         at zero contributes no state. Vector groups of unknown runtime size
-        conservatively alias the vector file. CM.JT has an unknown local
+        conservatively alias the vector file. Widening and narrowing
+        operations require a supported source and destination width pair.
+        Scalar FLEN alone does not establish vector floating-point support.
+        CM.JT has an unknown local
         target. CM.JALT has an unknown nonlocal target and a continuation.
         CM.POPRET and CM.POPRETZ are returns.
 
         On 32-bit ARM, registers use r0-r12, sp, lr, and pc. Flags alias xPSR,
         including GE and Q. Each pair of S registers aliases one D register.
+        On ARMv7-A, Qn aliases D(2n) and D(2n+1). A lane write depends
+        on the retained bits of the destination register. CP14 and CP15
+        transfers share system state. CP14 reads with side effects also
+        modify that state. DCC loads and stores access one word. MRC to
+        APSR_nzcv preserves the other xPSR bits. MRS CPSR can read both
+        flags and system state. Writes that can change instruction translation
+        stay fixed. System state access precludes an entry trampoline.
         FP instructions conservatively read and write FPSCR. On FP-capable
         profiles calls include volatile FP registers in the clobbered state.
         Exception and system effects are tracked conservatively. Code addresses
@@ -594,14 +669,29 @@ ISA contract:
             can consume the pushed EIP. A relative rel32 reaches any
             32-bit address through wrapping EIP arithmetic.
             RISC-V re-encodes B, J, CB, and CJ displacements from the current
-            PC. AUIPC can move only when its original result remains encodable
-            in the existing upper-immediate field, without changing a consumer.
+            PC. For original JAL and JALR calls through x1 or x5 and
+            RV32 C.JAL, a known callee must differ from both the original
+            and the relocated return address for a move. A call to the
+            next instruction can supply the PC as data. Moving a call
+            just before its callee makes a return re-enter the callee.
+            This includes JALR with base x0 after clearing bit zero of
+            the target. AUIPC can move only when its original result
+            remains encodable in the existing upper-immediate field,
+            without changing a consumer.
             Thumb direct branches use PC + 4. Supported Thumb literal loads
             and ADR forms use word-aligned PC + 4. Both retain their original
-            instruction width.
-            A32 direct branches and supported literals use PC + 8. The
-            original A32 call PC stays fixed. A32 and Thumb VLDR literal
-            offsets are scaled by four. Interworking BLX stays fixed.
+            instruction width. A Thumb BL to the next instruction stays
+            fixed because LR can supply the original PC. Moving a BL
+            must not create this form either.
+            A32 direct branches and supported literal loads and stores
+            use PC + 8. A store of PC itself must preserve the original
+            PC value. The original A32 call PC stays fixed. A32 and Thumb
+            VLDR literal offsets, A32 VSTR offsets and CP14 DCC literal
+            displacements are scaled by four. An unindexed CP14 transfer
+            from PC has an option field and cannot adjust the address.
+            A move of an A32 exception return must preserve its result
+            for every possible input carry, before target alignment.
+            Interworking BLX stays fixed.
             PowerPC B and BC use the current instruction address or a
             sign-extended absolute target and retain their four-byte width.
             Original link branches stay fixed because LR can supply data.

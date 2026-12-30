@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 from elftools.elf.enums import ENUM_RELOC_TYPE_AARCH64
 
 from binary.binary import Binary
-from ir import Function, Instruction, InstructionType
+from ir import Function, Instruction, InstructionType, StateSpaceKind
 from isa import ArmISA, ISA, create_isa
 from isa.aarch64.encoding import literal_span as a64_literal_span
 from isa.cortex_m3.encoding import it_mask
@@ -58,10 +58,15 @@ def validate_handler(
 
 
 def literal_span(isa: ISA, instruction: Instruction) -> tuple[int, int] | None:
-    """Return the bytes read by a PC-relative literal load, including SIMD loads."""
+    """Return the bytes accessed by a PC-relative literal load or store."""
     if isinstance(isa, ArmISA):
         return isa.literal_span(instruction)
     return a64_literal_span(int.from_bytes(instruction.original_data, "little"), instruction.address)
+
+
+def literal_is_store(instruction: Instruction) -> bool:
+    """Distinguish stores after the decoder has identified a literal access."""
+    return any(state.kind is StateSpaceKind.MEMORY for state in instruction.modifies)
 
 
 def check_reads(image: Binary, isa: ISA, lo: int, hi: int, written: dict[int, Site]) -> None:
@@ -88,7 +93,7 @@ def check_reads(image: Binary, isa: ISA, lo: int, hi: int, written: dict[int, Si
 def validate_window(
     image: Binary, function: Function, instructions: tuple[Instruction, ...], target: Target, isa: ISA,
 ) -> None:
-    """Reject IT openers, system accesses, exclusive sequences and reads of overwritten code."""
+    """Reject IT openers, system accesses, exclusive sequences and accesses to overwritten code."""
     if any(_it(instruction) for instruction in instructions):
         raise ValueError("cannot move a Thumb IT block into an assembly patch trampoline")
     if isinstance(isa, ArmISA) and any(isa.accesses_system_state(item) for item in instructions):
@@ -105,6 +110,7 @@ def validate_window(
                 )
             span = literal_span(isa, instruction)
             if span and span[0] < end and start < span[1]:
+                verb = "writes" if literal_is_store(instruction) else "reads"
                 raise ValueError(
-                    f"{instruction.address:#x} reads a literal overlapping the assembly patch at {start:#x}"
+                    f"{instruction.address:#x} {verb} a literal overlapping the assembly patch at {start:#x}"
                 )

@@ -295,6 +295,10 @@ def test_a64_context_dependent_handler() -> None:
 @pytest.mark.parametrize("isa,code,start,width", [
     ("cortex_m3", "0348", 16, 4),  # LDR r0, [pc, #12]
     ("armv7a", "09009fe5", 17, 4),  # LDR r0, [pc, #9], unaligned
+    ("armv7a", "09008fe5", 17, 4),  # STR r0, [pc, #9], unaligned
+    ("armv7a", "f820cfe1", 16, 8),  # STRD r2, r3, [pc, #8]
+    ("armv7a", "200a9fec", 8, 128),  # VLDMIA pc,{s0-s31}
+    ("armv7a", "210b8fec", 8, 128),  # FSTMIAX pc,{d0-d15}
     ("aarch64", "80000098", 16, 4),  # LDRSW x0, pc+16
     ("aarch64", "80000058", 16, 8),  # LDR x0, pc+16
     ("aarch64", "8000009c", 16, 16),  # LDR q0, pc+16
@@ -325,6 +329,7 @@ def test_a64_instruction_without_literal_read(code: str) -> None:
     (CORTEX_M3, "00bf 18bf 0130", "Thumb IT"),
     (CORTEX_M3, "00bf 00bf 51e8 000f", "exclusive"),  # LDREX after the window
     (_ARM, "0000a0e1 0c101fe5", "literal overlapping"),  # LDR r1, [pc,#-12]
+    (_ARM, "0000a0e1 0c100fe5", "writes a literal overlapping"),  # STR r1, [pc,#-12]
     (AARCH64, "1f2003d5 c0ffff9c", "literal overlapping"),  # LDR q0, pc-8 spans the site
 ])
 def test_arm_patch_window(target: Target, code: str, reason: str) -> None:

@@ -47,7 +47,12 @@ the second parcel of a possible 32-bit instruction. It resolves direct
 branches and jumps, zero-base JALR, AUIPC, LUI, ADDI and NOPs. SLEIGH
 checks deferred encodings. The A32 range shader resolves B, BL and immediate
 BLX. The separate A32 target scan includes possible fallthroughs from
-predicated writes to PC for Capstone to check.
+predicated writes to PC for Capstone to check. It also sends A32 ADR
+instructions writing PC and both ALU exception return encodings to the
+host. The host resolves the rotated displacement and state bit for ADR.
+For exception returns it checks the opcode, immediate or shifted register
+and possible carry values, then reports known targets for both restored
+ARM and Thumb states.
 
 ## Rebuild and test
 

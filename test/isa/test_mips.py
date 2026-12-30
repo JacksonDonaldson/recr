@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from ir import Address, Function, Instruction, InstructionType as Kind, StateSpace, StateSpaceKind
+from ir import Address, AddressKind, Function, Instruction, InstructionType as Kind, StateSpace, StateSpaceKind
 from isa import create_isa
 from isa.isa import DecodedFlow
 from isa.mips import MIPS32ISA
@@ -90,7 +90,8 @@ def _check_encoding(
         assert isa.decode_flows(source, pc) == expected, label
         assert list(isa.decode_range(source, pc, pc + 1)) == [expected], label
         following = (pc + expected.length) % (1 << isa.bits)
-        if expected.type is Kind.RET or expected.type is Kind.BRANCH and len(expected.flows_to) == 1:
+        destinations = sum(t.kind is AddressKind.ABSOLUTE for t in expected.flows_to)
+        if expected.type is Kind.RET or expected.type is Kind.BRANCH and destinations < 2:
             following = None
         assert isa.fallthrough_target(item) == following, label
         assert item.context_dependent == bool(reason), (label, reason)
@@ -236,7 +237,7 @@ def test_invalid(isa: MIPS32ISA) -> None:
         for decode in (isa.disassemble, isa.decode_flows):
             with pytest.raises(ValueError):
                 decode(Image(word.to_bytes(4, isa.byteorder) + bytes(4)), BASE)
-    for slot in (0x03e00008, 0x10000001, 0x0000000c, 0x42000020, 0x43ffffe0, 0x00000140):
+    for slot in (0x03e00008, 0x10000001, 0x42000018, 0x4200001f, 0x42000020, 0x43ffffe0, 0x00000140):
         image = Image((0x03e00008).to_bytes(4, isa.byteorder) + slot.to_bytes(4, isa.byteorder))
         for decode in (isa.disassemble, isa.decode_flows):
             with pytest.raises(ValueError, match="delay slot"):
@@ -261,6 +262,14 @@ def test_slot_entry_rejected(isa):
     ([0x0100f825], True), ([0x8fbf0010], True), ([0x0c200000, 0], True),
     ([0x0320f809, 0], True), ([0x0c100001, 0], False),
     ([0x0c200000, 0xc0820000], False), ([0x0320f809, 0x000000c0], False),
+    ([0x0c200000, 0x0000000c], False), ([0x0320f809, 0x7000003f], False),
+    ([0x54000001, 0x0000000d, 0x0100f825], True),
+    ([0x54850001, 0x0000000d, 0x0100f825], False),
+    # Overwrite ra before the fixed branch-and-link. BLTZALL zero
+    # annuls the slot, but BLTZALL a0 and BLTZAL zero can execute it.
+    ([0x0100f825, 0x04120003, 0x0000000c], True),
+    ([0x0100f825, 0x04920003, 0x0000000c], False),
+    ([0x0100f825, 0x04100003, 0x0000000c], False),
     ([0x50010001, 0x0100f825], False), ([0x0022f80a], False),
     ([0xc0820000, 0x0100f825], False), ([0x0100f825, 0xe0820000], False),
 ])

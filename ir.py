@@ -71,6 +71,12 @@ class StateSpace:
     one state space, and memory is conservatively aliased until an alias
     analysis exists. On x86, SIMD operations that depend on MXCSR read it
     and those that can accumulate exceptions also write it.
+    AMX palette 1 on x86-64 uses 1024-byte TMM0 through TMM7 registers
+    and a 64-byte TILECFG. RDSSP reads CR4, SSP and the old destination.
+    INCSSP reads CR4, SSP, the count register and shadow-stack memory.
+    Shadow-stack token operations read CR4, access eight-byte tokens and
+    write SSP. RSTORSSP and CLRSSBSY write flags. SETSSBSY reads
+    IA32_PL0_SSP. SAVEPREVSSP reads CF and may pop IA-32 padding.
     The x87 condition codes alias flags and FPUStatusWord. Waiting forms
     read the status and control words to check pending exceptions.
     MMX register operands and EMMS also check pending exceptions and
@@ -89,8 +95,11 @@ class StateSpace:
     D and Q use the full 32-, 64- or 128-bit FP register respectively.
     Zfinx uses integer state and RV32 pairs name both
     registers unless the pair starts at zero. Dynamic RISC-V vector groups
-    conservatively alias the vector file. On 32-bit ARM,
+    conservatively alias the vector file. Vector width pairs depend on
+    the vector profile independently of scalar FLEN. On 32-bit ARM,
     each pair of S registers aliases a D register and GE and Q share xPSR.
+    ARMv7-A Qn aliases D(2n) and D(2n+1). CP14 and CP15 share system
+    state, including side effects on reads. MRS CPSR also reads flags.
     On AArch64, FPCR and FPSR alias fpstate. Writing either register
     preserves the other and depends on the incoming fpstate.
     """
@@ -120,7 +129,10 @@ class Instruction:
     """A single decoded machine instruction with its own mutable state and flows.
 
     A delayed MIPS transfer owns its delay slot in the same instruction.
-    Length and state effects include both words, with a continuation at PC + 8.
+    Both words count toward its length. State includes the slot unless
+    the branch always annuls it. A reachable SYSCALL, BREAK or SDBBP
+    in the slot adds an unknown nonlocal edge after the ordinary targets
+    unless the edge already exists. The continuation is PC + 8.
     A PowerPC prefix and suffix also form a single eight-byte instruction.
     PC_RELATIVE preserves the data address across relocation, using PC + 4
     for ADDPCIS and the prefix PC for a prefixed displacement.
@@ -136,7 +148,12 @@ class Instruction:
     On x86, STI, MOV to SS and (in 32-bit mode) POP SS stay fixed and exclude
     their entire function from outlining to preserve the interrupt shadow.
     A mode-matching ENDBR marks an indirect target and stays at its PC.
-    MOV to CR0, CR3 or CR4 and WRMSR do the same because they can change
+    Explicit shadow-stack operations exclude call-based outlines throughout
+    their function. A non-linking jump preserves the shadow stack.
+    ENCLU stays fixed and has an unknown local branch and a continuation.
+    ENCLS and ENCLV can relocate. Enclave state effects cover every leaf.
+    TDCALL, SEAMCALL and SEAMRET stay fixed. SEAMOPS can relocate in order.
+    MOV to CR0, CR3 or CR4 and WRMSR stay fixed because they can change
     instruction fetch. MOV with DR4 or DR5 stays fixed because CR4.DE can
     cause an invalid-opcode exception. Ordering barriers such as fences,
     locked operations and floating-point control transfers cannot be
@@ -152,6 +169,9 @@ class Instruction:
     A stack adjustment or frame restore can expose an earlier return
     slot to a read even when no operand addresses memory below RSP.
     RISC-V call analysis can prove an indirect target without changing these flows.
+    A move of an original JAL or JALR through ra or t0, or RV32 C.JAL,
+    must not remove or create a call to its own continuation. This
+    includes known JALR targets with a zero base.
     On RISC-V all GPRs are live at every original RET. A synthesized
     outline call modifies the chosen link register and the matching
     return depends on it, even when raw decoding would report a branch.
@@ -160,8 +180,16 @@ class Instruction:
     entry marker keeps both contributing instructions at their original PCs.
     A branch target change must preserve the presence or absence of that
     marker. Reads of either marker can cross function boundaries.
-    On ARM a literal load can observe every instruction word or Thumb
-    halfword it reads, including an otherwise movable function entry.
+    On ARM, moving a Thumb BL must not remove or create a call to its
+    own continuation. A literal access can cover several instruction
+    words or Thumb halfwords, including a movable function entry.
+    A32 ALU exception returns preserve raw results for each input carry.
+    Known targets use restored alignment. Predicate failure follows the explicit
+    targets. ENTERX branches to PC + 4 in ThumbEE state and stays fixed.
+    LEAVEX executed in ordinary Thumb state is a NOP.
+    Thumb ITSTATE distinguishes paths that can skip a transfer from paths
+    that must take it. IT AL always executes its members. An unlisted
+    instruction that spans a function entry references those bytes.
     A synthesized outline call has a continuation. A BRANCH with an
     outline_target transfers to a shared function ending without linking.
     This target can be a block owned by the original function, with a new
@@ -357,6 +385,10 @@ def _format_addresses(addresses: list[Address]) -> str:
 @dataclass(frozen=True)
 class Reference:
     """A reference between two addresses, possibly inferred outside the CFG.
+
+    The execution walk through unlisted code records reachable fallthroughs
+    and call continuations into listed functions. The sliding scan alone
+    cannot distinguish these paths from adjacent padding.
 
     On x86-64 a 32-bit value can refer to both its zero-extended and
     sign-extended 64-bit addresses. For PE table entries, both the slot

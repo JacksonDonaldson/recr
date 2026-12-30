@@ -9,7 +9,7 @@ import sys
 SOURCES = """
 rv_f rv_d rv_q rv64_f rv64_d rv64_q rv_zfh rv64_zfh rv_zfhmin rv_d_zfhmin rv_q_zfhmin
 rv_f_zfa rv_d_zfa rv_q_zfa rv_zfh_zfa rv32_d_zfa rv64_q_zfa rv_zfbfmin
-rv_v rv_zvfbfmin rv_zvfbfwma rv_zba rv64_zba rv_zbb rv32_zbb rv64_zbb rv_zbc
+rv_v rv_zvbb rv_zvfbfmin rv_zvfbfwma rv_zba rv64_zba rv_zbb rv32_zbb rv64_zbb rv_zbc
 rv_zbs rv32_zbs rv64_zbs rv_zicond rv_zcb rv64_zcb rv_zcmp rv_zcmt rv_zcmop
 rv32_zilsd rv32_zclsd rv_zabha rv_zabha_zacas rv_zacas rv64_zacas rv_zalasr rv64_zalasr rv_zawrs
 rv_zicbo rv_zihintntl rv_c_zihintntl rv_zimop rv_zicfilp rv_zicfiss rv64_zicfiss
@@ -43,6 +43,9 @@ def generate(checkout: Path) -> None:
             requires = extension.replace("c_", "zca_", 1) if extension.startswith("c_") else extension
             if extension == "c_zicfiss":
                 requires = "zcmop_zicfiss"
+            # The opcode files group the entire Zvkb subset under Zvbb.
+            if extension == "zvbb" and name.startswith(("vandn.", "vbrev8.", "vrev8.", "vrol.", "vror.")):
+                requires = "zvkb"
             if extension == "zicbo":
                 requires = "zicbop" if name.startswith("prefetch") else "zicboz" if name == "cbo.zero" else "zicbom"
             if name == "pause":

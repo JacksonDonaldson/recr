@@ -11,10 +11,13 @@ from capstone import CS_ARCH_ARM, CS_MODE_ARM, Cs, arm
 
 import gpu
 from ir import Address, AddressKind, Function, Instruction, InstructionType, JumpRange
+from isa.cortex_m3.armv7a_alu import encode_add_sub, encode_return, return_targets, rotate
+from isa.cortex_m3.armv7a_cp14 import unindexed_pc
+from isa.cortex_m3.armv7a_system import RFE, a32_exception_return, alu_exception_return, user_multiple
 from isa.cortex_m3.encoding import sign_extend, signed_delta
 from isa.cortex_m3.isa import (
     ARMv7AThumbISA, _EXCEPTIONS, _FLAGS, _LR, _MEMORY, _PC, _REGISTERS,
-    _RESERVATION, _SP, _SYSTEM, _scan_chunks, _valid_common_operands,
+    _RESERVATION, _SP, _SYSTEM, _fp_list_bytes, _scan_chunks, _valid_common_operands,
 )
 from isa.isa import DecodedFlow
 from isa.link_liveness import TailOperation
@@ -67,21 +70,17 @@ def _branch_flow(address: int, word: int, target: int) -> DecodedFlow:
     return DecodedFlow(address, 4, InstructionType.BRANCH, (Address.absolute(target), *fallback))
 
 
-def _rotate(value: int, count: int) -> int:
-    return (value >> count | value << (32 - count)) & _MASK
-
-
 @cache
 def adr_offsets() -> frozenset[int]:
     """All A32 ADR byte offsets from either ADD or SUB (DDI 0406C.c A5.2.4)."""
-    return frozenset(sign * _rotate(byte, rotation)
+    return frozenset(sign * rotate(byte, rotation)
                      for byte in range(256) for rotation in range(0, 32, 2) for sign in (1, -1))
 
 
 def _constant(word: int) -> int | None:
-    if word & 0x0FE00000 not in (0x03A00000, 0x03E00000):
+    if word >> 28 == 15 or word & 0x0FE00000 not in (0x03A00000, 0x03E00000):
         return None
-    value = _rotate(word & 255, (word >> 7) & 30)
+    value = rotate(word & 255, (word >> 7) & 30)
     return (value ^ (_MASK if word & 0x400000 else 0)) & ~1
 
 
@@ -89,24 +88,60 @@ def _imm16(word: int) -> int:
     return ((word >> 4) & 0xF000) | (word & 0xFFF)
 
 
+def _movt(word: int) -> bool:
+    return word >> 28 != 15 and word & 0x0FF00000 == 0x03400000
+
+
 def _adr(word: int) -> bool:
-    return word & 0x0FFF0000 in (0x028F0000, 0x024F0000) and (word >> 12) & 15 != 15
+    return word >> 28 != 15 and word & 0x0FFF0000 in (0x028F0000, 0x024F0000)
+
+
+def _adr_pc(word: int) -> bool:
+    return (word >> 12) & 15 == 15 and _adr(word)
+
+
+def _adr_offset(word: int) -> int:
+    value = rotate(word & 255, (word >> 7) & 30)
+    return value if word & 0x800000 else -value
+
+
+def _adr_target(address: int, word: int) -> int | None:
+    # A8.8.12, A2.3.2. ALUWritePC interworks. Bit zero selects Thumb,
+    # and an even result with bit one set cannot select ARM state.
+    target = (address + 8 + _adr_offset(word)) & _MASK
+    return None if target & 3 == 2 else target & ~1
 
 
 def _split_literal(word: int) -> bool:
-    # DDI 0406C.c A8.8.73, .81, .85, .89. LDRD has bit 20 clear.
-    return word & 0x0F7F00F0 in (0x014F00D0, 0x015F00B0, 0x015F00D0, 0x015F00F0)
+    # DDI 0406C.c A8.8.73, .81, .85, .89, .210, .217. With bit 20
+    # clear the three encodings are STRH, LDRD, STRD respectively.
+    return word & 0x0F6F00F0 in (0x014F00B0, 0x014F00D0, 0x014F00F0)
+
+
+def _scaled_literal(word: int) -> bool:
+    # VLDR/VSTR or the one-word LDC/STC forms of the CP14 DCC.
+    return word & 0x0F2F0E00 == 0x0D0F0A00 or word & 0x0F6FFF00 == 0x0D0F5E00
+
+
+def _fp_list_literal(word: int) -> bool:
+    return word & 0x0FAF0E00 == 0x0C8F0A00  # VLDMIA/VSTMIA PC without writeback.
 
 
 def pc_offset(word: int) -> int | None:
+    # The unconditional space includes Advanced SIMD. Only PLD and PLI
+    # literals use a static PC offset here (A8.8.127, .129).
+    if word >> 28 == 15 and word & 0xFE7FF000 != 0xF45FF000:
+        return None
     if _adr(word):
-        value = _rotate(word & 255, (word >> 7) & 30)
+        return _adr_offset(word)
     elif _split_literal(word):
         value = ((word >> 4) & 0xF0) | (word & 15)
-    elif word & 0x0F7F0000 in (0x051F0000, 0x055F0000) or word & 0xFF7FF000 == 0xF45FF000:  # LDR/B, PLD/I
+    elif word & 0x0F2F0000 == 0x050F0000 or word >> 28 == 15:  # LDR/B, STR/B, PLD/I
         value = word & 4095
-    elif word & 0x0F3F0E00 == 0x0D1F0A00:  # VLDR literal
+    elif _scaled_literal(word):
         value = (word & 255) * 4
+    elif _fp_list_literal(word) or unindexed_pc(word):
+        return 0
     else:
         return None
     return value if word & 0x800000 else -value
@@ -118,26 +153,32 @@ def literal_displacement_limit(word: int) -> int | None:
         return None
     if _split_literal(word):
         return 255
-    return 1020 if word & 0x0F3F0E00 == 0x0D1F0A00 else 4095
+    if _fp_list_literal(word):
+        return 1020 if _fp_list_bytes(word) == (8 if word & 0x100 else 4) else 0
+    if unindexed_pc(word):
+        return 0
+    return 1020 if _scaled_literal(word) else 4095
 
 
 def _encode_pc(word: int, offset: int) -> bytes:
+    if unindexed_pc(word):
+        raise ValueError("unindexed ARM coprocessor option cannot encode a PC displacement")
+    if _fp_list_literal(word):
+        # One FP register has the same ordered, aligned word accesses
+        # as VLDR/VSTR (A8.8.333, .413). Longer lists have no displacement.
+        if not literal_displacement_limit(word):
+            raise ValueError("ARM PC-based FP register list requires its original address")
+        word |= 0x01000000  # P=1, W=0 selects the single-register encoding.
     if _adr(word):
-        # ADD and SUB can both form the same address. Only one of the
-        # two unsigned magnitudes may be a rotated byte (A5.2.4).
-        for delta in (offset, offset + (1 << 32) if offset < 0 else offset - (1 << 32)):
-            for rotation in range(16):
-                value = _rotate(abs(delta), 32 - rotation * 2)
-                if value <= 255:
-                    opcode = 0x02800000 if delta >= 0 else 0x02400000
-                    return ((word & ~0x01E00FFF) | opcode | rotation << 8 | value).to_bytes(4, "little")
+        if (candidate := encode_add_sub(word, offset)) is not None:
+            return candidate.to_bytes(4, "little")
     elif _split_literal(word):
         if abs(offset) <= 255:
             immediate = ((abs(offset) & 0xF0) << 4) | (abs(offset) & 15)
             word = (word & ~0x800F0F) | (0x800000 if offset >= 0 else 0)
             return (word | immediate).to_bytes(4, "little")
     else:
-        scaled = word & 0x0F3F0E00 == 0x0D1F0A00
+        scaled = _scaled_literal(word)
         scale, mask = (4, 255) if scaled else (1, 4095)
         if abs(offset) <= mask * scale and offset % scale == 0:
             word = (word & ~(mask | 0x800000)) | (0x800000 if offset >= 0 else 0)
@@ -156,6 +197,41 @@ def _words(binary: Binary, start: int, end: int) -> Iterator[tuple[int, int]]:
             yield address, int.from_bytes(raw, "little")
 
 
+def _valid_a32_encoding(insn) -> bool:
+    word = int.from_bytes(insn.bytes, "little")
+    if insn.id in (arm.ARM_INS_LDRD, arm.ARM_INS_STRD):
+        # Capstone tests imm4L as Rm but can accept Rm = PC in the
+        # register form. Check A8.8.72–74 and .210–211 directly.
+        base, first = (word >> 16) & 15, (word >> 12) & 15
+        index = word & 0x1200000
+        if first % 2 or first >= 14 or index == 0x200000:
+            return False
+        if index != 0x1000000 and base in (first, first + 1, 15):
+            return False
+        if word & 0x400000:
+            return True
+        offset = word & 15
+        return (not word & 0xF00 and offset != 15
+                and (insn.id == arm.ARM_INS_STRD or offset not in (first, first + 1)))
+    if word >> 28 != 15 and word & 0x0E10F010 == 0x0010F000:
+        # Capstone rejects shifted PC and SP operands. B9.3.20 A2
+        # deprecates these uses but still defines their results.
+        return alu_exception_return(word)
+    if insn.illegal:
+        return False
+    if _adr_pc(word):
+        return _adr_target(insn.address, word) is not None
+    if user_multiple(word):
+        # B9.3.5–6, .17. Only exception return permits writeback, and
+        # only if the saved register list does not include the base.
+        base = (word >> 16) & 15
+        return (base != 15 and word & 0xFFFF != 0 and (
+            not word & 0x200000 or a32_exception_return(word) and not word & (1 << base)))
+    if insn.update_flags and arm.ARM_REG_PC in insn.regs_access()[1]:
+        return a32_exception_return(word)
+    return True
+
+
 class ARMv7AISA(ARMv7AThumbISA):
     name = "armv7a"
     architecture = "ARMv7-A"
@@ -170,14 +246,12 @@ class ARMv7AISA(ARMv7AThumbISA):
 
     def _decode(self, data: bytes, address: int):
         insn = next(self._decoder.disasm(data, address, 1), None)
-        if (insn is None or insn.illegal or insn.size != 4
+        if (insn is None or insn.size != 4 or not _valid_a32_encoding(insn)
                 or not _valid_common_operands(insn, thumb=False, m_class=False)
                 or self.excluded.intersection(insn.groups)
-                or insn.id in (arm.ARM_INS_ERET, arm.ARM_INS_BXJ, arm.ARM_INS_SMC, arm.ARM_INS_HVC, arm.ARM_INS_HLT)
-                or insn.mnemonic.startswith(("rfe", "srs"))
+                or insn.id == arm.ARM_INS_HLT
                 or insn.id == arm.ARM_INS_BLX and insn.operands[0].type == arm.ARM_OP_REG
-                and insn.operands[0].reg == arm.ARM_REG_PC
-                or insn.update_flags and arm.ARM_REG_PC in insn.regs_access()[1]):
+                and insn.operands[0].reg == arm.ARM_REG_PC):
             raise ValueError(f"invalid or unsupported ARMv7-A instruction at {address:#x}")
         return insn
 
@@ -194,13 +268,22 @@ class ARMv7AISA(ARMv7AThumbISA):
         fallback = (following,) if conditional else ()
         if (target := _branch_target(address, word)) is not None:
             return _branch_flow(address, word, target)
+        elif _adr_pc(word) and (target := _adr_target(address, word)) is not None:
+            return _branch_flow(address, word, target)
         elif word >> 25 == 0x7D:  # BLX immediate, including its H bit
             kind, flows = InstructionType.CALL, (Address.absolute(insn.operands[0].imm & _MASK), following)
         elif insn.id in _EXCEPTIONS or insn.id == arm.ARM_INS_BLX:
             kind, flows = InstructionType.CALL_INDIRECT, (Address.unknown_nonlocal(), following)
-        elif (word & 0x0FFFFFFF in (0x012FFF1E, 0x01A0F00E, 0x049DF004)
+        elif alu_exception_return(word):
+            kind = InstructionType.RET
+            flows = (*map(Address.absolute, return_targets(address, word)), *fallback)
+        elif (insn.id in RFE or insn.id == arm.ARM_INS_ERET or a32_exception_return(word)
+              or word & 0x0FFFFFFF in (0x012FFF1E, 0x01A0F00E, 0x049DF004)
               or word & 0x0FFF8000 == 0x08BD8000):
             kind, flows = InstructionType.RET, fallback
+        elif unindexed_pc(word):
+            # The option byte is not a post-index. Capstone reports a PC write.
+            kind, flows = InstructionType.PC_RELATIVE, (following,)
         elif insn.group(arm.ARM_GRP_JUMP) or arm.ARM_REG_PC in insn.regs_access()[1]:
             kind, flows = InstructionType.BRANCH, (Address.unknown_local(), *fallback)
         else:
@@ -223,6 +306,13 @@ class ARMv7AISA(ARMv7AThumbISA):
 
     def apply_decode_context(self, instructions: Sequence[Instruction]) -> None:
         pass
+
+    def fallthrough_target(self, instruction: Instruction) -> int | None:
+        # BranchWritePC can explicitly target the next instruction. Only
+        # failing the predicate continues without restoring the CPSR.
+        if instruction.type is InstructionType.RET and instruction.original_data[3] >> 4 == 14:
+            return None
+        return super().fallthrough_target(instruction)
 
     def _rows(
         self, binary: Binary, start: int, end: int, targets: AbstractSet[int] | None = None,
@@ -278,6 +368,13 @@ class ARMv7AISA(ARMv7AThumbISA):
         for address, word, target in self._rows(binary, start, end, targets):
             if word >> 25 == 0x7D:
                 target = (address + 8 + sign_extend(word & 0xFFFFFF, 24) * 4 + ((word >> 23) & 2)) & _MASK
+            elif _adr_pc(word):
+                target = _adr_target(address, word)
+            elif alu_exception_return(word):
+                for destination in return_targets(address, word):
+                    if destination in targets:
+                        yield address, destination
+                continue
             if target in targets:
                 yield address, target
             if word >> 28 < 14 and (address + 4) & _MASK in targets:
@@ -291,13 +388,13 @@ class ARMv7AISA(ARMv7AThumbISA):
     def _movt_highs(self, binary: Binary, start: int, end: int) -> set[int]:
         # A low half may reach a MOVT in another mapping via a branch or copy.
         if not hasattr(binary, "image_revision"):
-            return {_imm16(w) for _, w in _words(binary, start, end + 4) if w & 0x0FF00000 == 0x03400000}
+            return {_imm16(w) for _, w in _words(binary, start, end + 4) if _movt(w)}
         revision = binary.image_revision()
         cached = self._movt_cache
         if cached is None or cached[0] is not binary or cached[1] != revision:
             highs = {
                 _imm16(word) for base, size in binary.mapped_ranges()
-                for _, word in _words(binary, base, base + size) if word & 0x0FF00000 == 0x03400000
+                for _, word in _words(binary, base, base + size) if _movt(word)
             }
             self._movt_cache = cached = binary, revision, highs
         return cached[2]
@@ -352,14 +449,12 @@ class ARMv7AISA(ARMv7AThumbISA):
         for target in targets:
             halves.setdefault(target & 0xFFFE, []).append(target)
         for address, word in _words(binary, start, end):
+            if _adr_pc(word) or alu_exception_return(word):
+                continue  # These instructions only form control targets.
             offset = pc_offset(word)
-            if word & 0x0F7F00F0 in (0x014F00B0, 0x014F00F0):
-                # Keep conservative references from legacy STRH/STRD with PC as a base.
-                offset = ((word >> 4) & 0xF0) | (word & 15)
-                if not word & 0x800000:
-                    offset = -offset
             if offset is not None:
-                yield from self._pc_references(address, word, 4, offset, targets)
+                width = _fp_list_bytes(word) if _fp_list_literal(word) else 8
+                yield from self._pc_references(address, word, 4, offset, targets, max_width=width)
             constant = _constant(word)
             if constant is not None:
                 if constant in targets:
@@ -369,7 +464,7 @@ class ARMv7AISA(ARMv7AThumbISA):
                     for target in candidates:
                         if target != constant and target >> 16 in reachable:
                             yield address, target, False
-            elif word & 0x0FF00000 == 0x03000000:  # MOVW may feed a nonadjacent MOVT.
+            elif word >> 28 != 15 and word & 0x0FF00000 == 0x03000000:  # MOVW may feed a nonadjacent MOVT.
                 for target in halves.get(_imm16(word) & ~1, ()):
                     yield address, target, False
 
@@ -450,7 +545,7 @@ class ARMv7AISA(ARMv7AThumbISA):
             constant = _constant(word)
             if constant is not None and start < constant < stop:
                 return False
-            if word & 0x0FF00000 in (0x03000000, 0x03400000):
+            if word >> 28 != 15 and word & 0x0FF00000 in (0x03000000, 0x03400000):
                 return False
         return True
 
@@ -483,10 +578,14 @@ class ARMv7AISA(ARMv7AThumbISA):
             return self.set_instruction_target(moved, moved.flows_to[0]) if moved.flows_to else moved
         if _branch(word):
             raw = arm_jump(new_base_address, instruction.flows_to[0].value, word, wrap=True)
+        elif alu_exception_return(word):
+            raw = encode_return(word, instruction.address, new_base_address)
         elif instruction.type is InstructionType.PC_RELATIVE or (
                 instruction.type is InstructionType.BRANCH and _PC in instruction.depends_on):
             offset = pc_offset(word)
-            if offset is None:
+            # STR PC,[PC,#imm] also stores PCStoreValue(). Rebasing its
+            # address alone changes the data (A8.8.204).
+            if offset is None or word & 0x0F7FF000 == 0x050FF000:
                 raise ValueError("unsupported ARM PC-relative operand")
             raw = _encode_pc(word, signed_delta(instruction.address + offset - new_base_address))
         elif instruction.type is InstructionType.CALL_INDIRECT or _PC in instruction.depends_on:
@@ -495,7 +594,16 @@ class ARMv7AISA(ARMv7AThumbISA):
 
     def set_instruction_target(self, instruction: Instruction, new_target_address: Address) -> Instruction:
         word = int.from_bytes(instruction.original_data, "little")
-        if new_target_address.kind is not AddressKind.ABSOLUTE or not _branch(word) or instruction.context_dependent:
+        if new_target_address.kind is not AddressKind.ABSOLUTE or instruction.context_dependent:
+            raise ValueError("expected a direct ARM branch and an absolute target")
+        if _adr_pc(word):
+            state = _adr_offset(word) & 1
+            address = new_target_address.value
+            if not 0 <= address <= _MASK or address % (2 if state else 4):
+                raise ValueError("target cannot preserve the ARM ADR branch state")
+            delta = signed_delta((address | state) - instruction.address - 8)
+            return self._instruction(self._decode(_encode_pc(word, delta), instruction.address))
+        if not _branch(word):
             raise ValueError("expected a direct ARM branch and an absolute target")
         raw = arm_jump(instruction.address, new_target_address.value, word,
                        wrap=instruction.type is not InstructionType.OUTLINE_RESULT_CALL)

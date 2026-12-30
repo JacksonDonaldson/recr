@@ -41,6 +41,21 @@ def delayed(word: int) -> bool:
             or op in (16, 17, 18) and word >> 21 & 31 == 8)
 
 
+def exception_call(word: int) -> bool:
+    """SYSCALL, BREAK and SDBBP accept a 20-bit code in bits 25..6."""
+    return word & 0xfc00003f in (12, 13, 0x7000003f)
+
+
+def annulled_slot(word: int) -> bool:
+    """Only branch-likely instructions with a provably false predicate annul every time."""
+    op, rs, rt = word >> 26, word >> 21 & 31, word >> 16 & 31
+    if op == 21:  # BNEL
+        return rs == rt
+    if op == 23:  # BGTZL
+        return rs == 0
+    return op == 1 and rs == 0 and rt in (2, 18)  # BLTZL, BLTZALL
+
+
 def always_taken(word: int) -> bool:
     """Recognize unconditional jumps and branch predicates true for every register value."""
     op, rs, rt = word >> 26, word >> 21 & 31, word >> 16 & 31

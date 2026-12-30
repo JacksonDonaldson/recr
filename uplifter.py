@@ -23,7 +23,8 @@ from ir import (
     Reference,
 )
 from isa import (
-    ISA, AArch64ISA, ArmISA, MIPS32ISA, PPC32ISA, RISCV32ISA, RISCV64ISA, X86_32ISA, X86_64ISA, create_isa,
+    ISA, AArch64ISA, ARMv7AThumbISA, ArmISA, MIPS32ISA, PPC32ISA, RISCV32ISA, RISCV64ISA, X86_32ISA, X86_64ISA,
+    create_isa,
 )
 from isa.riscv.call_targets import adjacent_jump_target, indirect_targets
 from isa.x86_64.isa import AmbiguousNearTransfer
@@ -257,16 +258,18 @@ class Uplifter:
             i = bisect_right(executable, pc, key=lambda span: span[0]) - 1
             return i >= 0 and pc + length <= executable[i][1]
 
-        pending: list[int] = []
+        # A Thumb transfer reached under IT has a different set of paths
+        # from the same instruction reached directly by another caller.
+        pending: list[tuple[int, int]] = []
         if isinstance(self.binary, (ELF, PE)):
-            pending.extend(sorted(self.binary.loader_metadata.entry_points))
+            pending.extend((pc, 0) for pc in sorted(self.binary.loader_metadata.entry_points))
         elif isinstance(self.binary, RawBinary):
-            pending.extend(sorted(self.binary.entry_points))
+            pending.extend((pc, 0) for pc in sorted(self.binary.entry_points))
 
-        def follow(source: int, target: int) -> None:
+        def follow(source: int, target: int, itstate: int = 0) -> None:
             callee = owner(target)
             if callee is None:
-                pending.append(target)
+                pending.append((target, itstate))
                 return
             start = callee.start_address
             if target == start or start <= source < start + callee.length:
@@ -321,11 +324,12 @@ class Uplifter:
         # have verified decoder assignments in mixed images.
         if mixed_arm:
             return
-        visited: dict[int, int] = {}
+        visited: set[tuple[int, int]] = set()
+        lengths: dict[int, int] = {}
         jumps: set[int] = set()
         while pending:
-            pc = pending.pop()
-            if pc in visited or owner(pc) is not None or not in_code(pc):
+            pc, itstate = pending.pop()
+            if (pc, itstate) in visited or owner(pc) is not None or not in_code(pc):
                 continue
             try:
                 flow = self.isa.decode_flows(self.binary, pc)
@@ -337,15 +341,30 @@ class Uplifter:
                 continue
             if not in_code(pc, flow.length):
                 continue
-            visited[pc] = flow.length
+            if isinstance(self.isa, ARMv7AThumbISA):
+                self.isa.check_execution_state(self.binary, flow)
+            visited.add((pc, itstate))
+            # An omitted instruction can consume a whole listed function
+            # as operand bytes. Protect every entry it fetches, even when
+            # neither its start nor its successor is in that function.
+            first = bisect_right(starts, pc)
+            for i in range(first, bisect_left(starts, pc + flow.length, lo=first)):
+                self.accessed_code.add(starts[i])
+                _append_unique(functions[i].incoming_references, Reference(
+                    Address.absolute(pc), Address.absolute(starts[i]),
+                ))
+            next_itstate = 0
+            if isinstance(self.isa, ArmISA) and self.isa.thumb:
+                flow, next_itstate = self.isa.apply_flow_context(self.binary, flow, itstate)
             if isinstance(self.isa, (RISCV32ISA, RISCV64ISA)):
+                lengths[pc] = flow.length
                 # Both instructions must be known starts. A second path can
                 # reach JALR before the path through its base instruction.
                 if flow.type in (InstructionType.CALL_INDIRECT, InstructionType.BRANCH):
                     jumps.add(pc)
                 for jump in (pc, pc + 4):
-                    if jump in jumps and visited.get(jump - 4) == 4:
-                        resolved = adjacent_jump_target(self.binary, jump, visited[jump], self.isa.xlen)
+                    if jump in jumps and lengths.get(jump - 4) == 4:
+                        resolved = adjacent_jump_target(self.binary, jump, lengths[jump], self.isa.xlen)
                         if resolved is not None:
                             follow(jump, resolved)
             for index, target in enumerate(flow.flows_to):
@@ -353,15 +372,23 @@ class Uplifter:
                     continue
                 if (index and flow.type is InstructionType.CALL
                         and flow.flows_to[0].value in self.noreturn_entries):
-                    call = Instruction(self.binary.read(pc, flow.length), flow.type, flow.length, pc)
+                    raw = self.binary.read(pc, flow.length)
                     if isinstance(self.isa, ArmISA):
-                        call.context_dependent = self.isa.predicated_call(self.binary, pc, visited)
-                    if not self.isa.call_may_be_skipped(call):
+                        may_skip = self.isa.predicated_call(raw, itstate)
+                    else:
+                        may_skip = self.isa.call_may_be_skipped(Instruction(raw, flow.type, flow.length, pc))
+                    if not may_skip:
                         continue
-                if target.value == pc + flow.length:
-                    pending.append(target.value)
+                # The sliding scan skips call continuations and ordinary
+                # fallthroughs. Here a known execution path reaches the
+                # entry, where the walk stops and the lifted CFG takes over.
+                if next_itstate and owner(target.value) is not None:
+                    raise ValueError(f"execution enters a listed function inside a Thumb IT block at {target.value:#x}")
+                entry = self.function_map.get(target)
+                if entry is not None:
+                    _append_unique(entry.incoming_references, Reference(Address.absolute(pc), target))
                 else:
-                    follow(pc, target.value)
+                    follow(pc, target.value, next_itstate)
 
     def build_xrefs(
         self, *, include_interior: bool = False, include_interior_pointers: bool = False,
@@ -506,6 +533,8 @@ class Uplifter:
         while address < end:
             try:
                 instruction = self.isa.disassemble(self.binary, address)
+                if isinstance(self.isa, ARMv7AThumbISA):
+                    self.isa.check_execution_state(self.binary, instruction)
             except ValueError as exc:
                 # A later decode error must not mask an earlier bad gap.
                 if function.alignment_gaps:

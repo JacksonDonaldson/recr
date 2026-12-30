@@ -190,7 +190,7 @@ def test_intel_manual_encodings(bits: int, tmp_path: Path) -> None:
     isa = create_isa(TARGETS[bits])
     inputs, expected = assemble(bits, tmp_path), inventory(bits)
     check_names(set(expected), set(inputs))
-    check_placements(expected.values(), (8554, 98, 159) if bits == 32 else (9335, 70, 16))
+    check_placements(expected.values(), (8554, 100, 157) if bits == 32 else (9335, 70, 16))
     by_line = {row.number: row for row in rows_for(bits)}
     alternatives = {}
     for key, raw in inputs.items():

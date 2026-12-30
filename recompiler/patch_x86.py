@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from bisect import bisect_left
+from typing import TYPE_CHECKING, AbstractSet, Iterator
 
 from capstone import CS_ARCH_X86, CS_MODE_32, CS_MODE_64, Cs, CsInsn
 from capstone.x86 import X86_OP_MEM, X86_REG_EIP, X86_REG_RIP
 
 from binary.binary import Binary
-from ir import Function, Instruction, InstructionType
+from binary.elf import reference_ranges
+from ir import Function, Instruction, InstructionType, StateSpaceKind
 from isa.isa import ISA
+from isa.sleigher.x86_sleigher import X86Sleigher
+from isa.x86_64 import X86ISA
 from recompiler.placement import Relocation
 from recompiler.target import Target
 
 if TYPE_CHECKING:
-    from isa.x86_64 import X86ISA
     from recompiler.patch_sites import Site
 
 
@@ -97,22 +100,101 @@ def referenced_ranges(sites: list[Site], isa: X86ISA) -> set[tuple[int, int]]:
     return spans
 
 
-def rip_bounds(instructions: tuple[Instruction, ...], target: Target) -> tuple[int, int]:
+def rip_bounds(
+    instructions: tuple[Instruction, ...], target: Target, *, original: X86ISA | None = None,
+) -> tuple[int, int]:
     lo, hi = 0, (1 << target.bits) - 1
     engine = decoder(target)
+    sleigher = original._sleigher if original is not None else None
     for item in instructions:
         if item.type is InstructionType.NOP:
             continue
-        insn = next(engine.disasm(item.original_data, item.address))
-        for operand in insn.operands:
+        insn = next(engine.disasm(item.original_data, item.address), None)
+        if insn is None or insn.size != item.length:
+            # Capstone lacks AMX and some non-relative forms such as
+            # SEAMOPS. A C hook can replay any exact encoding supported
+            # by its ISA. Direct patches have a separate allowlist.
+            if target.bits != 64:
+                raise ValueError(f"cannot verify replay at {item.address:#x}")
+            if sleigher is None:
+                sleigher = X86Sleigher()
+            resolved = sleigher.resolve_instruction(item)
+            if resolved is None or (
+                original is None and sleigher.spec.mnemonic(resolved) not in X86ISA.AMX_MNEMONICS
+            ):
+                raise ValueError(f"cannot verify replay at {item.address:#x}")
+            relative = sleigher.spec.relative_target(resolved, item.original_data, item.address)
+            if relative is None or sleigher.spec._relative_to_eip(resolved):
+                continue
+            displacements = [relative[0] - item.address - item.length]
+        else:
             # With addr32 the effective address wraps modulo 2**32, so
             # every EIP-relative target fits disp32 from every replay PC.
-            if operand.type != X86_OP_MEM or operand.mem.base != X86_REG_RIP:
-                continue
-            base = instructions[0].address + operand.mem.disp
+            displacements = [o.mem.disp for o in insn.operands
+                             if o.type == X86_OP_MEM and o.mem.base == X86_REG_RIP]
+        for displacement in displacements:
+            base = instructions[0].address + displacement
             lo = max(lo, base - ((1 << 31) - 1))
             hi = min(hi, base + (1 << 31))
     return lo, hi
+
+
+def _rip_operand(isa: X86ISA, item: Instruction, engine: Cs | None = None) -> tuple[int, str]:
+    """Return the operand extent and access kind for an entry overlap check."""
+    # SLEIGH represents these state areas with a one-byte memory token.
+    # For x87, only prefixes before the opcode and ModR/M + disp32 count.
+    name = (isa._mnemonic(item) or "").removesuffix("64")
+    if name in ("FLDENV", "FSTENV", "FNSTENV", "FRSTOR", "FSAVE", "FNSAVE"):
+        prefix = item.original_data[:-6]
+        size = 14 if 0x66 in prefix and not 0x48 <= prefix[-1] <= 0x4f else 28
+        if name in ("FRSTOR", "FSAVE", "FNSAVE"):
+            size += 80
+        return size, "load" if name in ("FLDENV", "FRSTOR") else "store"
+    if name in ("FXSAVE", "FXRSTOR"):
+        return 512, "load" if name == "FXRSTOR" else "store"
+    if name in ("XSAVE", "XSAVEOPT", "XSAVEC", "XSAVES", "XRSTOR", "XRSTORS"):
+        # The target's feature masks and enabled components are unknown.
+        # CPUID.0DH subleaves 0 and 1 report area sizes in 32-bit registers.
+        return 0xffffffff, "load" if name.startswith("XRSTOR") else "store"
+    if engine is not None:
+        # Direct assembly patches also protect address references.
+        insn = next(engine.disasm(item.original_data, item.address), None)
+        width = max((o.size for o in insn.operands if o.type == X86_OP_MEM), default=64) if insn else 64
+        return width, "reference"
+    # For C hooks use the same decoder as relocation. Capstone lacks AMX.
+    # LEA computes an address without actually accessing the bytes.
+    width = max(
+        (s.size for s in item.depends_on + item.modifies if s.kind is StateSpaceKind.MEMORY), default=0,
+    )
+    store = any(s.kind is StateSpaceKind.MEMORY and s.size == width for s in item.modifies)
+    return width, "store" if store else "load"
+
+
+def _rip_overlaps(
+    image: Binary, isa: X86ISA, lo: int, hi: int, starts: AbstractSet[int], written: list[int],
+    engine: Cs | None = None,
+) -> Iterator[tuple[int, int, int, str]]:
+    for source, dest in isa.iter_rip_references(image, lo, hi, starts, include_state_areas=True):
+        width, access = _rip_operand(isa, isa.disassemble(image, source), engine)
+        # Intersect with the sorted patch bytes without expanding the XSAVE area.
+        for pc in written[bisect_left(written, dest):bisect_left(written, dest + width)]:
+            yield source, dest, pc, access
+
+
+def rip_accesses(
+    image: Binary, isa: X86ISA, written: AbstractSet[int],
+) -> Iterator[tuple[int, int, str]]:
+    """Locate executable RIP/EIP-relative memory operands touching a C hook."""
+    # The widest vector and AMX configuration operands touch 64 bytes.
+    # Extend each run once, including loads that reach only its first byte.
+    starts = set(written)
+    for pc in written:
+        if pc - 1 not in written:
+            starts.update(range(pc - 63, pc))
+    ordered = sorted(written)
+    for lo, hi in reference_ranges(image, isa._executable_ranges(image)):
+        for source, _, pc, access in _rip_overlaps(image, isa, lo, hi, starts, ordered):
+            yield source, pc, access
 
 
 def check_reads(image: Binary, isa: X86ISA, lo: int, hi: int, written: dict[int, Site]) -> None:
@@ -147,10 +229,5 @@ def check_reads(image: Binary, isa: X86ISA, lo: int, hi: int, written: dict[int,
         for source, dest in isa.iter_address_references(image, lo, hi, written.keys()):
             raise ValueError(f"{written[dest].binding.label}: address reference from {source:#x} to {dest:#x}")
         return
-    for source, dest in isa.iter_rip_references(image, lo, hi, targets):
-        item = isa.disassemble(image, source)
-        insn = next(engine.disasm(item.original_data, source), None)
-        width = max((o.size for o in insn.operands if o.type == X86_OP_MEM), default=64) if insn else 64
-        for pc in range(dest, dest + width):
-            if pc in written:
-                raise ValueError(f"{written[pc].binding.label}: RIP-relative reference from {source:#x} to {dest:#x}")
+    for source, dest, pc, _ in _rip_overlaps(image, isa, lo, hi, targets, sorted(written), engine):
+        raise ValueError(f"{written[pc].binding.label}: RIP-relative reference from {source:#x} to {dest:#x}")

@@ -7,6 +7,7 @@ able to satisfy an entry count or inherit an unrelated operand rule.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from functools import cache
 
 from test.isa.manual_cases import lines
@@ -72,14 +73,119 @@ def scalar_listing(xlen: int) -> dict[str, set[str]]:
     return groups
 
 
-# V §§30.1.11–17 and 30.1.20, tables 20–27, plus the BF16 selector slots.
+# Vector bit-manipulation 1.0. Zvkb is a proper subset of Zvbb.
+ZVKB = _family("vandn vrol vror", "vv vx") | {"vbrev8.v", "vrev8.v", "vror.vi"}
+ZVBB = ZVKB | _family("vwsll", "vv vx vi") | {"vbrev.v", "vclz.v", "vctz.v", "vcpop.v"}
+# Vector crypto §§31.2.9–14. Each group includes Zvkb. The flag selects
+# the profiles that also require support for 64-bit vector elements.
+ZVKB_COMPOSITES = (
+    ("zvkn", True), ("zvknc", True), ("zvkng", True),
+    ("zvks", False), ("zvksc", True), ("zvksg", False),
+)
+
+# Vector crypto §31.2. Individual extensions imply a minimum integer
+# element width. Combining one with Zvbb or Zvkb keeps the wider width.
+ZVE_PROFILES = (
+    ("zvbc", 64), ("zvknhb", 64), ("zvkg", 32), ("zvkned", 32),
+    ("zvknha", 32), ("zvksed", 32), ("zvksh", 32), ("zvkt", 32),
+    ("zvbb_zvbc", 64), ("zvkb_zvknhb", 64), ("zvbb_zvkg", 32), ("zvkb_zvknha", 32),
+)
+
+
+def _mask_variants(rows: Iterable[tuple[str, str, bool]]) -> list[tuple[str, bytes, bool]]:
+    result = []
+    for label, encoding, legal in rows:
+        raw = bytes.fromhex(encoding)
+        masked = (int.from_bytes(raw, "little") & ~(1 << 25)).to_bytes(4, "little")
+        assert raw != masked
+        result.extend(((label, raw, legal), (label + ",v0.t", masked, legal)))
+    return result
+
+
+def zve_cases(bits: int, extensions: str, width: int) -> list[tuple[str, bytes, bool]]:
+    """V Table 19 and §§11.3, 18.2. Check every V pin under the implied Zve profile."""
+    names = extensions.split("_")
+    result = []
+    masked = {"vadd.vv", "vle32.v", "vzext.vf4", "vle64.v", "vse64.v", "vzext.vf8", "vfadd.vv"}
+    controls = []
+    for line in lines("riscv_extensions.txt"):
+        xlen, group, encoding, label = line.split(" ", 3)
+        if group != "gcv" or xlen not in ("both", str(bits)):
+            continue
+        op = label.split()[0]
+        # VFIRST.M operates on a mask. An unsupported VTYPE immediate
+        # sets vill, so inspect the mnemonic for EEW, never the operands.
+        fp = op != "vfirst.m" and op.startswith(("vf", "vmf"))
+        wide = "64" in op or op in ("vzext.vf8", "vsext.vf8")
+        legal = not fp and (width == 64 or not wide)
+        result.append((label, bytes.fromhex(encoding), legal))
+        if op in masked:
+            controls.append((label, encoding, legal))
+    assert len(result) == (371 if bits == 32 else 375)
+    expected = 259 if width == 32 else (270 if bits == 32 else 274)
+    assert sum(legal for _, _, legal in result) == expected
+    assert len(controls) == len(masked)
+    result.extend(_mask_variants(controls)[1::2])
+    result.extend(_mask_variants((
+        ("vandn.vv v8,v24,v16", "57048807", "zvkb" in names or "zvbb" in names),
+        ("vwsll.vv v8,v24,v16", "570488d7", "zvbb" in names),
+    )))
+    return result
+
+
+# V §§30.1.13, 30.1.14.4 and 30.1.18.2–5. Enumerate the operations
+# which have at least one supported combination of operand widths.
+_FP32 = {"vfadd.vv", "vfadd.vf", "vfredosum.vs", "vfcvt.f.x.v"}
+_FP32 |= set("""
+    vfwcvt.f.x.v vfwcvt.f.xu.v vfncvt.x.f.w vfncvt.xu.f.w
+    vfncvt.rtz.x.f.w vfncvt.rtz.xu.f.w
+""".split())  # int16 and FP32
+_FP32_INT64 = _FP32 | set("""
+    vfwcvt.x.f.v vfwcvt.xu.f.v vfwcvt.rtz.x.f.v vfwcvt.rtz.xu.f.v
+    vfncvt.f.x.w vfncvt.f.xu.w
+""".split())  # Also available with FP16 and int32 under Zvfh.
+_FP_CONVERT = {"vfwcvt.f.f.v", "vfncvt.f.f.w"}
+_FP_PAIR = (_FP32_INT64 | _FP_CONVERT | {"vfncvt.rod.f.f.w", "vfwredosum.vs", "vfwredusum.vs"}
+            | _family("vfwadd vfwsub", "vv vf wv wf")
+            | _family("vfwmul vfwmacc vfwnmacc vfwmsac vfwnmsac", "vv vf"))
+_BF_CONVERT = {"vfwcvtbf16.f.f.v", "vfncvtbf16.f.f.w"}
+_BF16 = _BF_CONVERT | {"vfwmaccbf16.vv", "vfwmaccbf16.vf"}
+VECTOR_FP_PROFILES = {
+    "i_zve64x": set(), "i_zve32f": _FP32, "i_zfh_zve32f": _FP32,
+    "i_zve64f": _FP32_INT64, "i_zve32f_zve64x": _FP32_INT64, "id_zve64f": _FP32_INT64,
+    "i_zvfhmin": _FP32 | _FP_CONVERT, "i_zvfhmin_zve64x": _FP32_INT64 | _FP_CONVERT,
+    "i_zvfh": _FP_PAIR, "i_zve64d": _FP_PAIR, "gcv": _FP_PAIR,
+    "i_zvfbfmin": _FP32 | _BF_CONVERT, "i_zvfbfwma": _FP32 | _BF16,
+}
+
+
+def vector_fp_cases(arch: str) -> list[tuple[str, bytes, bool]]:
+    """All 35 width-changing V forms, four single-width and four BF16 controls."""
+    selected = _FP_PAIR | _BF16
+    rows = []
+    for line in lines("riscv_extensions.txt"):
+        width, group, encoding, assembly = line.split(" ", 3)
+        op = assembly.split()[0]
+        if op not in selected:
+            continue
+        assert width == "both" and group.startswith("gcv")
+        rows.append((assembly, encoding, op in VECTOR_FP_PROFILES[arch]))
+    result = _mask_variants(rows)
+    assert len(result) == 86 and {asm.split()[0] for asm, _, _ in result} == selected
+    return result
+
+
+# V §§30.1.11–17 and 30.1.20, tables 20–27, plus BF16 and Zvbb selectors.
 # The first two groups select vs2. All other groups select vs1.
 _UNARY = {
     "VRXUNARY0": {0: "vmv.s.x"},
     "VRFUNARY0": {0: "vfmv.s.f"},
     "VWXUNARY0": {0: "vmv.x.s", 16: "vcpop.m", 17: "vfirst.m"},
     "VWFUNARY0": {0: "vfmv.f.s"},
-    "VXUNARY0": {2: "vzext.vf8", 3: "vsext.vf8", 4: "vzext.vf4", 5: "vsext.vf4", 6: "vzext.vf2", 7: "vsext.vf2"},
+    "VXUNARY0": {
+        2: "vzext.vf8", 3: "vsext.vf8", 4: "vzext.vf4", 5: "vsext.vf4", 6: "vzext.vf2", 7: "vsext.vf2",
+        8: "vbrev8.v", 9: "vrev8.v", 10: "vbrev.v", 12: "vclz.v", 13: "vctz.v", 14: "vcpop.v",
+    },
     "VFUNARY0": {
         0: "vfcvt.xu.f.v", 1: "vfcvt.x.f.v", 2: "vfcvt.f.xu.v", 3: "vfcvt.f.x.v",
         6: "vfcvt.rtz.xu.f.v", 7: "vfcvt.rtz.x.f.v",
@@ -130,7 +236,7 @@ def _arithmetic(op: str, mode: str, f3: int, f6: int) -> dict[str, tuple[int, in
 
 @cache
 def vector_listing(xlen: int) -> dict[str, tuple[int, int]]:
-    """Mnemonic to mask and value for the profile's V and vector BF16 forms."""
+    """Mnemonic to mask and value for V, vector BF16 and Zvbb forms."""
     # V §§30.1.6–7. Configuration has funct3=111. Unit-stride loads
     # and stores select lumop/sumop. Other modes use the field for rs2/vs2.
     forms = {
@@ -169,6 +275,13 @@ def vector_listing(xlen: int) -> dict[str, tuple[int, int]]:
                     forms.update(family)
     for mode in "vf":
         forms.update(_arithmetic("vfwmaccbf16", mode, _FUNCT3[2][mode], 0x3B))
+    # Vector crypto 1.0, OP-V encoding table. Bit 26 holds uimm[5]
+    # in VROR.VI, allowing the shift count to span two funct6 rows.
+    for op, code in (("vandn", 0x01), ("vror", 0x14), ("vrol", 0x15), ("vwsll", 0x35)):
+        for mode in ("vxi" if op == "vwsll" else "vx"):
+            forms.update(_arithmetic(op, mode, _FUNCT3[0][mode], code))
+    forms["vror.vi"] = 0xF800707F, 0x50003057
+    assert ZVBB <= forms.keys()
     return forms
 
 
@@ -188,7 +301,9 @@ def supplement_listing(xlen: int) -> dict[str, set[str]]:
     groups = {
         "gq_zfh_zfa": fp,
         "g_zfbfmin": {"fcvt.bf16.s", "fcvt.s.bf16"},
-        "gcv": vector - bf16,
+        "gcv": vector - bf16 - ZVBB,
+        "i_zvbb": ZVBB,
+        "i_zvkb": ZVKB,
         "gcv_zvfbfmin_zvfbfwma": bf16,
         "i_zicond": {"czero.eqz", "czero.nez"},
         "ia_zabha_zacas": _family(_AMOS, "b h") | _family("amocas", "b h w d"),

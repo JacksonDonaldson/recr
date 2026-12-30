@@ -131,6 +131,8 @@ def compressed_case(bits: int, word: int) -> tuple[str, Expectation] | None:
     # have a legal second placement. Reinsert every bit from the diagram.
     offset = int(assembly.rsplit(".", 1)[1])
     move = 2 if offset >= 0 else -2
+    if mnemonic == "c.jal" and offset == 4:
+        move = -2  # Moving forward would put the return address at the callee entry.
     fields = _CJ if mnemonic in {"c.j", "c.jal"} else _CB
     patched = word
     for bit, field in enumerate(reversed(fields), 1):

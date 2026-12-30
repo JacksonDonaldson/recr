@@ -32,6 +32,10 @@ class Effects:
     kind: InstructionType = InstructionType.ARITHMETIC
 
     @property
+    def non_temporal_hint(self) -> bool:
+        return self.name.startswith(("ntl.", "c.ntl."))
+
+    @property
     def fixed(self) -> bool:
         # An unchanged vector, memory-ordering or extension context permits
         # a byte-for-byte move. Pin restart PCs, landing pads, exception
@@ -39,7 +43,7 @@ class Effects:
         return self.name in {
             "cm.push", "cm.pop", "cm.popret", "cm.popretz", "cm.jt", "cm.jalt",
             "wrs.nto", "wrs.sto", "lpad", "mnret",
-        } or self.name.startswith(("ntl.", "c.ntl.", "sspopchk.", "c.sspopchk."))
+        } or self.non_temporal_hint or self.name.startswith(("sspopchk.", "c.sspopchk."))
 
     def flow(self, address: int, length: int, mask: int) -> DecodedFlow:
         following = Address.absolute((address + length) & mask)
@@ -67,6 +71,20 @@ class _Rule:
     fields: frozenset[str]
 
 
+def _vector_fp_enabled(name: str, names: frozenset[str]) -> bool:
+    """V §§18.2–5. At least one SEW must support every operand width."""
+    if "zve32f" not in names:
+        return False
+    if not name.startswith(("vfw", "vfncvt.")) or names & {"zve64d", "zvfh"}:
+        return True  # Single width, or a full FP32/64 or FP16/32 pair.
+    if name in ("vfwcvt.f.f.v", "vfncvt.f.f.w"):
+        return "zvfhmin" in names  # Excludes round-to-odd narrowing.
+    if name.startswith(("vfwcvt.x", "vfwcvt.rtz.x", "vfncvt.f.x")):
+        return "zve64x" in names  # FP32 and a wider integer.
+    # The reverse width combination only needs int16 and FP32.
+    return name.startswith(("vfwcvt.f.x", "vfncvt.x", "vfncvt.rtz.x"))
+
+
 @lru_cache(maxsize=64)
 def _table(xlen: int, names: frozenset[str]) -> dict[int, dict[int, dict[int, _Rule]]]:
     """Index enabled encodings by major opcode and mask, specific aliases first."""
@@ -79,8 +97,11 @@ def _table(xlen: int, names: frozenset[str]) -> dict[int, dict[int, dict[int, _R
         required = requirements.split("_")
         if requirements == "v":
             required = ["zve32x"]
-            if value & 0x707F in (0x1057, 0x5057):
-                required.append("zve32f")
+            if value & 0x707F in (0x1057, 0x5057) and not _vector_fp_enabled(name, names):
+                continue
+            if name in ("vzext.vf8", "vsext.vf8"):
+                # V §11.3. Even an eight-bit source needs a 64-bit result.
+                required.append("zve64x")
             if value & 127 in (7, 39) and value >> 12 & 7 == 7:
                 required.append("zve64x")
                 if xlen == 32 and "vs2" in operands:
@@ -332,12 +353,28 @@ class ExtensionDecoder:
     def _vector(self, rule: _Rule, word: int) -> Effects:
         name, fields = rule.name, rule.fields
         rd, rs1, rs2 = word >> 7 & 31, word >> 15 & 31, word >> 20 & 31
-        if "vd" in fields and rd == 0 and not word & (1 << 25):
+        masked = not word & (1 << 25)
+        if "vd" in fields and rd == 0 and masked:
             # A masked result cannot overwrite its own predicate, except
             # for mask-producing operations and scalar reductions.
             mask_result = name.startswith(("vmseq", "vmsne", "vmslt", "vmsle", "vmsgt", "vmf", "vmadc", "vmsbc"))
             if not mask_result and "red" not in name:
                 raise ValueError("masked destination overlaps v0")
+        # V §5.2. Two reads of a register must agree on EEW. A mask
+        # reads one bit per element, including the predicate in v0.
+        if rs1 == rs2 and (name.endswith(".wv") or name.startswith(("vwred", "vfwred", "vcompress."))):
+            raise ValueError(f"{name} reads the same source at different widths")
+        if masked and not name.endswith(".m"):
+            if ("vs1" in fields and rs1 == 0 or "vs2" in fields and rs2 == 0
+                    or "vs3" in fields and rd == 0):
+                raise ValueError(f"{name} data source overlaps its mask")
+        # A narrower source can overlap only the high end of the result
+        # and only with EMUL >= 1. Equal starting registers never qualify.
+        # The .w forms already read a wide vs2. Reductions write a scalar.
+        if name.startswith(("vw", "vfw", "vzext.", "vsext.")) and not name.endswith(".vs"):
+            if (rd == rs2 and not name.endswith((".wv", ".wx", ".wf"))
+                    or rd == rs1 and "vs1" in fields):
+                raise ValueError(f"{name} destination overlaps a narrower source")
         if name.startswith(("vrgather", "vslideup.", "vslide1up.", "vfslide1up.",
                             "vcompress.", "viota.", "vmsbf.", "vmsif.", "vmsof.")):
             if rd == rs2 or ("vs1" in fields and rd == rs1):

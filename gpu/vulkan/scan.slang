@@ -191,9 +191,16 @@ void scanA32(uint3 id : SV_DispatchThreadID) {
     uint4 flow = a32Flow(i * 4);
     if (flow.y == 0) return;
     uint2 address = addressAt(i * 4);
+    // ADR to PC uses a rotated immediate and can switch to Thumb. Let
+    // the host resolve these rare A8.8.12 targets and check state bits.
+    uint adr = flow.x & 0x0ffff000;
+    bool adrPc = flow.x >> 28 != 15 && (adr == 0x028ff000 || adr == 0x024ff000);
+    // For B9.3.20 the host checks the opcode, operands, carry and restored state.
+    bool exceptionImmediate = flow.x >> 28 != 15 && (flow.x & 0x0e10f000) == 0x0210f000;
+    bool exceptionRegister = flow.x >> 28 != 15 && (flow.x & 0x0e10f010) == 0x0010f000;
     // A predicated write to PC can also be an indirect branch. Capstone
     // checks these candidates before the host reports their fallthrough.
-    if ((flow.y >= A32_BRANCH && containsTarget(flow.zw)) ||
+    if (adrPc || exceptionImmediate || exceptionRegister || (flow.y >= A32_BRANCH && containsTarget(flow.zw)) ||
         (flow.x >> 28 < 14 && containsTarget(uint2(address.x + 4, 0)))) {
         recordHit(address, uint2(flow.x, 0));
     }

@@ -1188,6 +1188,82 @@ def test_zba_indirect_call_retains_callee_without_liveness_assumptions(tmp_path,
     assert not list(call_targets.indirect_targets([fn], xlen, for_liveness=True))
 
 
+@pytest.mark.usefixtures("call_outlining")
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("hint", ["", ".4byte 0x00200033", ".2byte 0x900a"], ids=["none", "ntl.p1", "c.ntl.p1"])
+def test_zihintntl_outline_context(tmp_path: Path, bits: int, hint: str) -> None:
+    """An actual hint protects its consumer. An unrelated vector instruction stays in place."""
+    names = ("first", "second", "third")
+    source = """
+        .option norvc
+        .global _start
+    _start:
+        addi sp,sp,-16
+        sw zero,0(sp)
+        vsetivli zero,1,e8,m1,ta,ma
+        vmv.v.i v8,0
+        vmv.v.i v24,2
+        li a0,0
+        jal ra,first
+        jal ra,second
+        jal ra,third
+        li a7,93
+        ecall
+    spare:
+        .zero 128
+    """
+    for i, name in enumerate(names):
+        source += f"""
+        {name}:
+            vadd.vv v8,v8,v24
+            {hint}
+            lw a1,0(sp)
+            add a0,a0,a1
+            {_BODY}
+            li t0,{i}
+            vmv.x.s t1,v8
+            add a0,a0,t1
+            ret
+        {name}_end:
+        """
+    original, output = tmp_path / "original", tmp_path / "rewritten"
+    obj = assemble(tmp_path, bits, source, "v")
+    binutils("ld", "-m", f"elf{bits}lriscv", "--no-relax", "-o", str(original), str(obj))
+    image = Binary(original)
+    # Older assemblers can emit the HINT words without naming the extension.
+    image.riscv_march = f"rv{bits}gcv_zihintntl"
+    up = Uplifter(f"riscv{bits}", image)
+    functions = []
+    for name in names:
+        start = image.symbol_address(name)
+        end = image.symbol_address(name + "_end")
+        assert start is not None and end is not None
+        fn = Function(name, image.virtual_to_file(start), start, end - start)
+        up.uplift_function(fn)
+        assert up.isa.tail_context(fn) is (not hint)
+        assert (up.isa._outline_exits(fn) is not None) is (not hint)
+        functions.append(fn)
+    space = [FreeSpace(Address.absolute(image.symbol_address("spare")), 128)]
+    result = outliner.run_optimizer(image, up, up.isa, space)
+    if hint:
+        assert not result.selected_matches
+        assert image.image_bytes() == original.read_bytes()
+    else:
+        shared, = result.extracted_instructions
+        before = Binary(original)
+        for fn in functions:
+            assert image.read(fn.start_address, 4) == before.read(fn.start_address, 4)
+            call = fn.basic_blocks[0].instructions[1]
+            assert call.type is InstructionType.OUTLINE_RESULT_CALL
+            assert call.flows_to[0] == shared.start_location
+    image.write_to_disk(output)
+    for path in (original, output):
+        command = _qemu_command(path, bits)
+        command[-1:-1] = ["-cpu", f"rv{bits},v=true"]
+        # The three vector results 2, 4 and 6 feed the scalar accumulations.
+        assert subprocess.run(command, timeout=10).returncode == 134
+
+
 def test_zicfilp_outline_link_selection(fixture_builder):
     image, up, functions = fixture_builder("""
         subject: add a0,a0,a1

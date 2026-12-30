@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 import subprocess
@@ -46,8 +46,10 @@ class Form:
 INDEX = [Form(*line.split(maxsplit=5)) for line in lines("arm.txt")]
 
 
-def _assemble(path: Path, profile: str, rows: list[Form]) -> list[bytes]:
+def _assemble(path: Path, profile: str, rows: list[Form], *, neon: bool = False) -> list[bytes]:
     name, cpu, fpu, _ = PROFILES[profile]
+    if neon:
+        fpu = "neon-vfpv4"
     mode = ".arm" if name == "armv7a" else ".thumb"
     instructions = [".syntax unified", mode, ".text"]
     for i, row in enumerate(rows):
@@ -74,6 +76,18 @@ def _assemble(path: Path, profile: str, rows: list[Form]) -> list[bytes]:
             assert size in (2, 4), row
             result.append(data[start:start + size])
         return result
+
+
+def assembled(
+    tmp_path: Path, profile: str, forms: Iterable[tuple[str, str, Expectation]],
+) -> Iterator[tuple[str, Expectation]]:
+    """Cross-check the independently specified A32 and T32 encodings with GNU as."""
+    rows = list(forms)
+    mode = "arm" if profile == "armv7a" else "thumb"
+    sources = [Form(mode, "-", section, "-", "-", asm) for section, asm, _ in rows]
+    for (section, source, case), raw in zip(rows, _assemble(tmp_path, mode, sources, neon=True), strict=True):
+        assert raw == case.data, (profile, section, source, raw.hex(), case.data.hex())
+        yield f"{section} {source}", case
 
 
 TOTALS = {

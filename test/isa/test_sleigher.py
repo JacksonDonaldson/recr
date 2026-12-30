@@ -8,10 +8,32 @@ from ir import Address, InstructionType, StateSpaceKind
 from isa.isa import DecodedFlow
 from isa.sleigher import X86Sleigher
 from isa.sleigher.sla import (
-    OP_CBRANCH, OP_COPY, OP_LABEL, Constructor, ConstTpl, ConstructTpl, OpTpl, ResolvedConstructor, VarnodeTpl,
+    A_S, A_VAL, E_CONST_HANDLE, OP_CBRANCH, OP_COPY, OP_LABEL, Constructor, ConstTpl,
+    ConstructTpl, OpTpl, ResolvedConstructor, SlaElement, SlaError, VarnodeTpl, _Interner, _parse_const,
 )
 
 ADD_EAX_0X20 = b"\x83\xc0\x20"
+
+
+@pytest.mark.parametrize("selector", [-1, 4, 99, "bad", None])
+def test_invalid_handle_selector_in_sla(selector: int | str | None) -> None:
+    element = SlaElement(E_CONST_HANDLE, {A_VAL: 1})
+    if selector is not None:
+        element.attributes[A_S] = selector
+    with pytest.raises(SlaError, match=f"unknown handle selector {selector}"):
+        _parse_const(element, _Interner())
+
+
+def test_invalid_selector_on_unresolved_handle(sleigher: X86Sleigher) -> None:
+    # A legal selector can return None for the immediate in MOV EAX, 1.
+    data = bytes.fromhex("b801000000")
+    spec = sleigher.spec
+    resolved = spec.resolve(data, sleigher.context)
+    assert resolved is not None
+    assert spec._const_value(ConstTpl("handle", 1, 1), resolved, data, resolved.context, 0) is None
+    bad = ConstTpl("handle", 1, 99)
+    with pytest.raises(SlaError, match="unknown handle selector 99"):
+        spec._const_value(bad, resolved, data, resolved.context, 0)
 
 
 def test_parse_add_modifies_rax(sleigher: X86Sleigher) -> None:

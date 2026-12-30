@@ -6,7 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 import re
 
-from ir import StateSpace, StateSpaceKind
+from ir import Address, InstructionType, StateSpace, StateSpaceKind
 from isa.isa import DecodedFlow
 from isa.sleigher.sleigher import Sleigher
 from isa.sleigher.x86_vsib import decode_vsib
@@ -108,7 +108,7 @@ def ambiguous_near_transfer(data: bytes, address: int) -> bool:
 class X86Spec(SlaSpec):
     """SLEIGH adjustments common to both x86 modes."""
 
-    conditional_transfer_mnemonics = frozenset({"XBEGIN"})
+    conditional_transfer_mnemonics = frozenset({"XBEGIN", "ENCLU"})
     _incoming_registers_only = True
     _missing_imm8 = frozenset({"VGETMANTSD", "VGETMANTSS", "VREDUCESD", "VREDUCESS", "VRNDSCALESS"})
 
@@ -150,8 +150,18 @@ class X86Spec(SlaSpec):
         return {
             c.index for c in root.constructors
             if c.index == operand_size or c.printed_mnemonic.upper().startswith(self._vsib_prefixes)
-            or c.printed_mnemonic.upper() in self._waiting_pairs
+            or c.printed_mnemonic.upper() in self._waiting_pairs or c.printed_mnemonic == "ENCLU"
         }
+
+    def flow_targets(
+        self, resolved: ResolvedConstructor, data: bytes, address: int,
+        instruction_type: InstructionType | None = None,
+    ) -> list[Address]:
+        # SGX leaf selection is dynamic. EENTER, ERESUME and EEXIT can
+        # branch through enclave state or a register. Other leaves continue.
+        if instruction_type in (None, InstructionType.BRANCH) and self.mnemonic(resolved) == "ENCLU":
+            return [Address.unknown_local(), Address.absolute(self.next_address(address, resolved.length))]
+        return super().flow_targets(resolved, data, address, instruction_type)
 
     def _uses_temporary_copy(
         self, target: tuple[int, int, int], context: int, source: StateSpace,
@@ -224,12 +234,30 @@ class X86Spec(SlaSpec):
         system_mov = name == "MOV" and any(
             s.name.startswith(("CR", "DR")) for s in reads + writes
         )
-        if system_mov and conditional_debug_move(data[:resolved.length]):
-            # The table names the alias used on successful execution.
+        increment_ssp = name in {"INCSSPD", "INCSSPQ"}
+        if increment_ssp or (system_mov and conditional_debug_move(data[:resolved.length])):
+            # The table describes successful execution. CR4.CET gates
+            # the shadow stack and CR4.DE controls the debug aliases.
             cr4 = self._register_state(self._varnodes_by_name["CR4"])
             assert cr4 is not None
             reads = (*reads, cr4)
-        if system_mov or name in {"DIV", "IDIV"} or x87:
+        if increment_ssp:
+            # SDM vol. 2 INCSSPD/Q. The CPU reads the first and, for a
+            # nonzero count, last entries even though it discards them.
+            width = 4 if name == "INCSSPD" else 8
+            reads = (*reads, StateSpace(StateSpaceKind.MEMORY, self.default_space, width))
+        if name in {"SAVEPREVSSP", "SETSSBSY"}:
+            # SDM vol. 2B. SETSSBSY exchanges an implicit token at
+            # IA32_PL0_SSP. SAVEPREVSSP pops a token, may consume an
+            # IA-32 alignment hole and stores a zero dword and a token.
+            token = StateSpace(StateSpaceKind.MEMORY, self.default_space, 8)
+            reads, writes = (*reads, token), (*writes, token)
+            if name == "SAVEPREVSSP":
+                hole = replace(token, size=4)
+                if self._ia32:
+                    reads = (*reads, hole)
+                writes = (*writes, hole)
+        if system_mov or name in {"DIV", "IDIV", "RSTORSSP", "CLRSSBSY"} or x87:
             flags = StateSpace(StateSpaceKind.FLAG, "flags", 1)
             if flags not in writes:
                 writes = (*writes, flags)

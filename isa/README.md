@@ -164,6 +164,9 @@ address scans. It uses lifted control-flow edges and follows executable
 instructions from known entry points through callers missing from the export.
 These starting points include the ELF entry and initialization and termination
 routines, the PE entry and TLS callbacks, and raw manifest `entry_points`.
+Test that a reachable continuation into a listed function keeps it live.
+Cover ordinary fallthrough, calls that can skip a non-returning callee,
+and nearby unreachable bytes that should stay reclaimable.
 Mixed ARM/Thumb images require a lifted caller with a verified state.
 
 An external transfer into a function's interior triggers one

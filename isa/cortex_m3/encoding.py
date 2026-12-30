@@ -140,8 +140,13 @@ def adr_offset(word: int, length: int) -> int | None:
     return None
 
 
+def dcc_literal(word: int) -> bool:
+    """T32 LDC p14,c5,[PC,#offset] (DDI 0406C.c A8.8.56 and C6-1)."""
+    return word & 0xFF00FF7F == 0x5E00ED1F
+
+
 def _scaled_literal(word: int) -> bool:
-    return word & 0xFF7F == 0xE95F or word & 0x0E00FF3F == 0x0A00ED1F  # LDRD or VLDR
+    return word & 0xFF7F == 0xE95F or word & 0x0E00FF3F == 0x0A00ED1F or dcc_literal(word)
 
 
 def pc_data_offset(word: int, length: int) -> int | None:
@@ -178,7 +183,7 @@ def encode_pc_data(word: int, length: int, offset: int) -> bytes:
         raise ValueError(f"invalid Thumb PC-relative instruction width {length}")
     if _scaled_literal(word):
         if offset % 4:
-            raise ValueError(f"Thumb LDRD literal offset {offset:+#x} must be word aligned")
+            raise ValueError(f"Thumb scaled literal offset {offset:+#x} must be word aligned")
         word = (word & ~0x00FF0080) | ((abs(offset) // 4) << 16) | (0x80 if offset >= 0 else 0)
     elif word & 0xFBFF in (0xF20F, 0xF2AF):
         word = set_mov_immediate(word, abs(offset)) | 15

@@ -21,9 +21,10 @@ _JE = expectation(64, "JE rel8", "JE $+0x40", bytes.fromhex("743e"))
 def test_manual_models_import_without_decoders() -> None:
     """Load the operand rules without the backends already imported by conftest."""
     models = (
-        "test.isa.aarch64_manual", "test.isa.arm_manual", "test.isa.intel_manual",
+        "test.isa.aarch64_manual", "test.isa.arm_manual", "test.isa.armv7a_manual",
+        "test.isa.armv7a_system", "test.isa.armv7a_cp14", "test.isa.intel_manual", "test.isa.intel_extensions",
         "test.isa.mips_cases", "test.isa.powerpc_manual", "test.isa.riscv_manual",
-        "test.isa.riscv_compressed", "test.gpu.riscv_states",
+        "test.isa.riscv_compressed", "test.isa.riscv_listing", "test.gpu.riscv_states",
     )
     subprocess.run([
         sys.executable, "-c",

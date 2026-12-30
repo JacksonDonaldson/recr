@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from pathlib import Path
 import subprocess
@@ -15,9 +16,10 @@ import yaml
 from binary.binary import Binary
 from isa import create_isa
 from recr import Hook, _trampoline_at, _trampoline_window, main
-from recompiler.patch_x86 import rip_bounds
+from recompiler.patch_x86 import decoder, rip_bounds
 from recompiler.raw import read_raw_input
-from recompiler.target import X86_64
+from recompiler.target import Target, X86_32, X86_64
+from test.isa.intel_extensions import extensions, tdx_forms
 from test.isa.manual_cases import Image
 from test.test_recr import _apply_patchstream
 from test.test_recr_raw import Firmware, firmware
@@ -267,6 +269,8 @@ def test_x64_call_next_trampoline(
     "0f1805", "0f1835", "0f183d",  # PREFETCHNTA, PREFETCHIT1 and PREFETCHIT0
     "0f0d0d", "0f1c05",  # PREFETCHW and CLDEMOTE
     "8d05", "8b05",  # LEA and MOV
+    "440f38f905", "480f38f90d",  # MOVDIRI m32 and m64
+    "c4e2784905", "c4e2794905",  # LDTILECFG and STTILECFG
 ])
 @pytest.mark.parametrize("prefix", ["", "67"], ids=["rip", "eip"])
 def test_modrm_replay_bounds(opcode: str, prefix: str) -> None:
@@ -302,6 +306,399 @@ def test_addr32_wrapping_window() -> None:
             assert window.bounds[1] == base
             with pytest.raises(ValueError, match="cannot relocate entry instruction"):
                 _trampoline_at(hook, base + offset, isa, X86_64)
+
+
+@pytest.mark.parametrize("name,target", [("x86", X86_32), ("x86_64", X86_64)])
+def test_sgx_replay(name: str, target: Target) -> None:
+    # EENTER exposes the PC. The other two opcodes dispatch management
+    # leaves which can replay without changing the saved PC.
+    isa = create_isa(name)
+    base = 0x400000
+    for selector in (0xcf, 0xc0, 0xd7):
+        raw = bytes((0x0f, 1, selector))
+        item = isa.disassemble(Image(raw, base), base)
+        hook = Hook("enclave", base, (item,), b"", direct=True)
+        if selector == 0xd7:
+            with pytest.raises(ValueError, match="cannot relocate entry instruction"):
+                _trampoline_at(hook, base + 64, isa, target)
+        else:
+            assert _trampoline_at(hook, base + 64, isa, target).data.startswith(raw)
+
+
+@pytest.mark.parametrize("opcode", ["440f38f905", "480f38f90d", "c4e2784905", "c4e2794905"])
+def test_extension_replay_window(opcode: str) -> None:
+    isa = create_isa("x86_64")
+    pc = 1 << 33
+    head = bytes.fromhex(opcode)
+    # The second instruction ends at a different offset. Both bounds
+    # constrain the start of the entire replay window.
+    leading = isa.disassemble(Image(b"\x90", pc), pc)
+    # The five-byte return JMP must reach the continuation at both edges.
+    original = head + (-5).to_bytes(4, "little", signed=True)
+    item = isa.disassemble(Image(original, pc + 1), pc + 1)
+    hook = Hook("extension", pc, (leading, item), b"")
+    lo, hi = rip_bounds(hook.instructions, X86_64)
+    assert (lo, hi) == (pc - 5 - 0x7fffffff, pc - 5 + 0x80000000)
+    assert _trampoline_window(hook, isa, X86_64).bounds == (lo, hi)
+    for address, disp in ((lo, 0x7fffffff), (hi, -0x80000000)):
+        data = _trampoline_at(hook, address, isa, X86_64).data
+        assert data.startswith(b"\x90" + head + disp.to_bytes(4, "little", signed=True))
+    for address in (lo - 1, hi + 1):
+        with pytest.raises(ValueError, match="cannot relocate entry instruction"):
+            _trampoline_at(hook, address, isa, X86_64)
+
+
+def test_incomplete_tile_config_replay() -> None:
+    isa = create_isa("x86_64")
+    raw = bytes.fromhex("c4e278490500000000")
+    item = isa.disassemble(Image(raw, 0x400000), 0x400000)
+    with pytest.raises(ValueError, match="cannot verify replay"):
+        rip_bounds((item,), X86_32)
+    bad = replace(item, original_data=raw[:-1], length=len(raw) - 1)
+    with pytest.raises(ValueError, match="cannot verify replay"):
+        rip_bounds((bad,), X86_64)
+    with pytest.raises(ValueError, match="cannot verify replay"):
+        _trampoline_window(Hook("value", bad.address, (bad,), b""), isa, X86_64)
+
+
+@pytest.mark.parametrize("target", [X86_32, X86_64])
+def test_unverified_replay_rejects_non_tile_instructions(target: Target) -> None:
+    isa = create_isa(target.isa)
+    base = 0x400000
+    # TDCALL also lacks a Capstone constructor. It must never gain
+    # AMX's displacement fallback simply because its bytes are recognized.
+    tdcall = isa.disassemble(Image(bytes.fromhex("660f01cc"), base), base)
+    with pytest.raises(ValueError, match="cannot verify replay"):
+        rip_bounds((tdcall,), target)
+    # A shorter decode of an otherwise ordinary MOV also fails closed.
+    raw = bytes.fromhex("89c090")
+    mov = isa.disassemble(Image(raw, base), base)
+    with pytest.raises(ValueError, match="cannot verify replay"):
+        rip_bounds((replace(mov, original_data=raw, length=3),), target)
+
+
+_TILE_FORMS = [
+    (label.split()[0].lower(), case.data)
+    for label, case in extensions(64) if case.data.startswith(b"\xc4")
+]
+
+
+@pytest.mark.parametrize("name,data", _TILE_FORMS)
+def test_non_relative_tile_replay(name: str, data: bytes) -> None:
+    isa = create_isa("x86_64")
+    item = isa.disassemble(Image(data, 0x400000), 0x400000)
+    assert isa._mnemonic(item) == name.upper()
+    assert rip_bounds((item,), X86_64) == (0, (1 << 64) - 1)
+
+
+@pytest.mark.parametrize("target,name,data", [
+    *((X86_64, name, data) for name, data in _TILE_FORMS),
+    (X86_64, "ldtilecfg", bytes.fromhex("c4e278490500000080")),
+    (X86_64, "sttilecfg", bytes.fromhex("c4e279490500000080")),
+    *((target, name.lower(), case.data) for target in (X86_32, X86_64) for name, case in tdx_forms(target.bits)),
+])
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Capstone 6.0.0a11 omits AMX and TDX")
+def test_capstone_extensions(target: Target, name: str, data: bytes) -> None:
+    item = next(decoder(target).disasm(data, 0x400000), None)
+    assert item is not None and (item.mnemonic, item.size) == (name, len(data))
+
+
+@pytest.mark.parametrize("pad", ["", "f30f1efa", "2e646766f30f1efa"])
+@pytest.mark.parametrize("opcode,disp", [
+    ("c4e2784905", -0x80000000), ("c4e2794905", 0x7fffffff),
+    ("67c4e2784905", -0x80000000), ("440f38f905", 0x7fffffff),
+    ("660f01ce90", None),  # SEAMOPS followed by NOP. Capstone lacks SEAMOPS.
+])
+def test_original_hook_replay_bounds(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], pad: str, opcode: str, disp: int | None,
+) -> None:
+    """The trampoline begins at the copied ENDBR, before the displaced operation."""
+    base = 0x200000000
+    image, manifest, source = (tmp_path / name for name in ("image", "raw.yaml", "hook.re.c"))
+    source.write_text("int @value(void) { return value() + 2; }")
+    body = bytes.fromhex(pad + opcode)
+    if disp is not None:
+        body += disp.to_bytes(4, "little", signed=True)
+    image.write_bytes((body + b"\xc3").ljust(512, b"\0"))
+    manifest.write_text(yaml.safe_dump({
+        "binary": image.name, "isa": "x86_64",
+        "regions": [dict(start_address=base, file_offset=0, length=512, permissions="rx")],
+        "functions": {"value": dict(start_address=base, length=len(body) + 1, declaration="int value(void);")},
+        "freed": [dict(address=base + 128, length=384, permissions="rx")],
+    }))
+    args = [str(manifest), str(source), "--codezipless"]
+    assert main(["--requirements", *args]) == 0
+    replay = json.loads(capsys.readouterr().out)["trampolines"]["value"]
+    # The return JMP is five bytes. A signed-limit RIP displacement
+    # constrains exactly one endpoint. Address-size override wraps at EIP.
+    lo, hi = base - 5 - 0x7fffffff, base - 5 + 0x80000000
+    if disp == 0x7fffffff:
+        lo = base
+    if disp == -0x80000000 and not opcode.startswith("67"):
+        hi = base
+    assert replay["size"] == len(body) + 5
+    assert replay["bounds"] == [lo, hi]
+    if hi == base:
+        # Move the last encodable PC onto the first free byte, then
+        # one byte short. Check the actual replay and failed output.
+        output, receipt = tmp_path / "out", tmp_path / "receipt"
+        args.extend(("-o", str(output), "-r", str(receipt)))
+        for delta in (128, 127):
+            data = body[:-4] + (delta - 0x80000000).to_bytes(4, "little", signed=True)
+            image.write_bytes((data + b"\xc3").ljust(512, b"\0"))
+            if delta == 128:
+                assert main(args) == 0
+                previous = output.read_bytes(), receipt.read_bytes()
+                assert previous[0][128:128 + len(body)] == body
+                capsys.readouterr()
+            else:
+                assert main(args) == 1
+                assert "cannot relocate entry instruction" in capsys.readouterr().err
+                assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+
+@pytest.mark.parametrize("opcode,width,access", [
+    ("c4e2784905", 64, "load"), ("c4e2794905", 64, "store"),
+    ("440f38f905", 4, "store"), ("480f38f90d", 8, "store"),
+    ("480f38f60d", 8, "store"), ("660f38f50d", 4, "store"),
+    ("f30f012d", 8, "store"), ("f30fae35", 8, "store"),
+    ("8b05", 4, "load"), ("8905", 4, "store"),
+])
+@pytest.mark.parametrize("prefix,marker", [("", "@"), ("67", "@@")])
+def test_x86_hook_entry_access(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], opcode: str, width: int, access: str, prefix: str, marker: str,
+) -> None:
+    """The replay must not read the new jump or overwrite any byte of it."""
+    image, manifest, source, output, receipt = (
+        tmp_path / name for name in ("image", "raw.yaml", "hook.re.c", "out", "receipt")
+    )
+    base = 0x400000
+    head = bytes.fromhex(prefix + opcode)
+    pad = bytes.fromhex("2ef30f1efa") if prefix else b""
+    size = len(head) + 4
+    source.write_text(f"int {marker}value(void) {{ return value() + 2; }}")
+    args = [str(manifest), str(source), "--codezipless", "-o", str(output), "-r", str(receipt)]
+    manifest.write_text(yaml.safe_dump({
+        "binary": image.name, "isa": "x86_64",
+        "regions": [dict(start_address=base - 64, file_offset=0, length=512, permissions="rwx")],
+        "functions": {"value": dict(start_address=base, length=len(pad) + size + 1, declaration="int value(void);")},
+        "freed": [dict(address=base + 128, length=256, permissions="rx")],
+    }))
+    for offset in (-width, -width + 1, 0, size - 1):
+        item = head + (offset - size).to_bytes(4, "little", signed=True)
+        image.write_bytes((bytes(64) + pad + item + b"\xc3").ljust(512, b"\0"))
+        if offset == -width:
+            assert main(args) == 0
+            previous = output.read_bytes(), receipt.read_bytes()
+            capsys.readouterr()
+        else:
+            assert main(args) == 1
+            error = capsys.readouterr().err
+            assert "relative " + access in error and "entry window" in error
+            assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+
+@pytest.mark.parametrize("opcode,width,access", [
+    ("c4e2784905", 64, "load"), ("c4e2794905", 64, "store"), ("440f38f905", 4, "store"),
+    ("67c4e2784905", 64, "load"), ("67480f38f90d", 8, "store"),
+    ("f30f012d", 8, "store"), ("f30fae35", 8, "store"),
+])
+def test_x86_unlisted_entry_access(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], opcode: str, width: int, access: str,
+) -> None:
+    """An omitted caller can reach the first overwritten byte through a wider access."""
+    # Without a proven owner, F3 0F AE /6 (CLRSSBSY) can also be
+    # entered at 0F AE /6 (XSAVEOPT). Align that alternate state area.
+    clrssbsy = opcode == "f30fae35"
+    base = 0x400008 if clrssbsy else 0x400000
+    pc = base + 512 + ((1 << 32) if opcode.startswith("67") else 0)
+    image, manifest, source, output, receipt = (
+        tmp_path / name for name in ("image", "raw.yaml", "hook.re.c", "out", "receipt")
+    )
+    source.write_text("int @@value(void) { return value() + 2; }")
+    args = [str(manifest), str(source), "--codezipless", "-o", str(output), "-r", str(receipt)]
+    raw = bytes.fromhex("b801000000 c3").ljust(512, b"\0")
+    head = bytes.fromhex(opcode)
+    cases = [(1 - width, "r"), (-width, "rx"), (1 - width, "rx")]
+    if clrssbsy:
+        cases.append((-width - 64, "rx"))
+    for delta, permissions in cases:
+        displacement = base + delta - ((pc & 0xffffffff) + len(head) + 4)
+        body = head + displacement.to_bytes(4, "little", signed=True) + b"\xc3"
+        image.write_bytes(raw + body)
+        manifest.write_text(yaml.safe_dump({
+            "binary": image.name, "isa": "x86_64",
+            "regions": [
+                dict(start_address=base, file_offset=0, length=512, permissions="rwx"),
+                dict(start_address=pc, file_offset=512, length=len(body), permissions=permissions),
+            ],
+            "functions": {"value": dict(start_address=base, length=6, declaration="int value(void);")},
+            "freed": [dict(address=base + 128, length=256, permissions="rx")],
+        }))
+        alternate = clrssbsy and delta <= -width
+        if permissions == "r" or (delta == -width and not alternate):
+            assert main(args) == 0
+            previous = output.read_bytes(), receipt.read_bytes()
+            capsys.readouterr()
+        else:
+            assert main(args) == 1
+            error = capsys.readouterr().err
+            assert "relative " + access in error and hex(pc + int(alternate)) in error and "entry window" in error
+            assert (output.read_bytes(), receipt.read_bytes()) == previous
+            assert main(["--inspect", "--json", str(manifest), "value"]) == 0
+            row, = json.loads(capsys.readouterr().out)["entries"]
+            assert row["hook"] is None and "relative " + access in row["forced_error"]["diagnostic"]
+
+
+@pytest.mark.parametrize("opcode,width,access", [
+    ("d935", 28, "store"), ("d925", 28, "load"), ("9bd935", 28, "store"),
+    ("66d935", 14, "store"), ("66d925", 14, "load"),
+    ("6648d935", 28, "store"), ("6640d925", 14, "load"),
+    ("dd35", 108, "store"), ("dd25", 108, "load"), ("9bdd35", 108, "store"),
+    ("66dd35", 94, "store"), ("66dd25", 94, "load"),
+    ("6648dd35", 108, "store"), ("6640dd25", 94, "load"),
+    ("0fae05", 512, "store"), ("0fae0d", 512, "load"),
+    ("480fae05", 512, "store"), ("67480fae0d", 512, "load"),
+    ("0fae25", 0xffffffff, "store"), ("0fae2d", 0xffffffff, "load"),
+    ("0fae35", 0xffffffff, "store"), ("0fc71d", 0xffffffff, "load"),
+    ("0fc725", 0xffffffff, "store"), ("0fc72d", 0xffffffff, "store"),
+    ("480fae25", 0xffffffff, "store"), ("67480fae2d", 0xffffffff, "load"),
+    ("480fae35", 0xffffffff, "store"), ("480fc71d", 0xffffffff, "load"),
+    ("480fc725", 0xffffffff, "store"), ("480fc72d", 0xffffffff, "store"),
+    ("0fae05", 512, "assembly"), ("0fc71d", 0xffffffff, "assembly"),
+    ("488d05", 8, "assembly"),  # Direct patches still protect LEA references.
+])
+def test_state_area_entry_access(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], opcode: str, width: int, access: str,
+) -> None:
+    """SDM vol. 2 x87, FX*, X* operands and CPUID. Keep the state area aligned."""
+    image, manifest, output, receipt = (tmp_path / name for name in ("image", "raw.yaml", "out", "receipt"))
+    if access == "assembly":
+        source = tmp_path / "hook.re.s"
+        source.write_text("@{value} -> adjust\n" + _handler(body=""))
+    else:
+        source = tmp_path / "hook.re.c"
+        source.write_text("int @@value(void) { return value() + 2; }")
+    args = [str(manifest), str(source), "--codezipless", "-o", str(output), "-r", str(receipt)]
+    area = 0x400000
+    # Put a 66H byte in the displacement, outside any operand-size prefix.
+    head = bytes.fromhex(opcode)
+    end = area + 0x109a
+    pc = end - len(head) - 4 + ((1 << 32) if opcode.startswith("67") else 0)
+    body = head + (area - end).to_bytes(4, "little", signed=True) + b"\xc3"
+    image.write_bytes(bytes.fromhex("b801000000 c3").ljust(512, b"\0") + body)
+    offsets = (width, width - 1) if width <= 512 else (width, -5, -4, 8192, width - 1)
+    for offset in offsets:
+        base = area + offset
+        functions = {"value": dict(start_address=base, length=6, declaration="int value(void);")}
+        if opcode.startswith(("66", "67")):
+            # Prove that an alternate width or address is interior.
+            functions["reader"] = dict(start_address=pc, length=len(body))
+        manifest.write_text(yaml.safe_dump({
+            "binary": image.name, "isa": "x86_64",
+            "regions": [
+                dict(start_address=base, file_offset=0, length=512, permissions="rwx"),
+                dict(start_address=pc, file_offset=512, length=len(body), permissions="rx"),
+            ],
+            "functions": functions,
+            "freed": [dict(address=base + 128, length=256, permissions="rx")],
+        }))
+        if offset in (width, -5):
+            # Users of the ordinary scanner still request exact addresses.
+            binary = read_raw_input(manifest).binary
+            scan = create_isa("x86_64").iter_rip_references
+            assert not list(scan(binary, pc, pc + 1, {base}))
+            assert list(scan(binary, pc, pc + 1, {area})) == [(pc, area)]
+            assert main(args) == 0
+            previous = output.read_bytes(), receipt.read_bytes()
+            capsys.readouterr()
+        else:
+            assert main(args) == 1
+            error = capsys.readouterr().err
+            message = "RIP-relative reference" if access == "assembly" else "PC-relative " + access
+            assert message in error and hex(pc) in error
+            assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+
+@pytest.mark.parametrize("raw,base", [
+    ("488d05f9ffffff", 0x400000),  # LEA
+    ("0f1f05f9ffffff", 0x400000),  # NOP
+    ("e8fbffffff", 0x400000),      # direct CALL to the entry
+    ("67c4e2784905f6ffffff", 0x100400000),  # EIP addresses low memory
+])
+def test_x86_entry_address_without_overlap(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], raw: str, base: int,
+) -> None:
+    image, manifest = (tmp_path / name for name in ("image", "raw.yaml"))
+    data = bytes.fromhex(raw + "c3")
+    image.write_bytes(data)
+    manifest.write_text(yaml.safe_dump({
+        "binary": image.name, "isa": "x86_64",
+        "regions": [dict(start_address=base, file_offset=0, length=len(data), permissions="rx")],
+        "functions": {"value": dict(start_address=base, length=len(data), declaration="int value(void);")},
+    }))
+    assert main(["--inspect", "--json", str(manifest), "value"]) == 0
+    row, = json.loads(capsys.readouterr().out)["entries"]
+    assert row["hook"] == "@"
+
+
+@pytest.mark.parametrize("op", ["488d05", "e9"])
+def test_x86_alternate_entry_access(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], op: str,
+) -> None:
+    """A hidden entry after 67H restores RIP-relative addressing above 4 GiB."""
+    base = 0x100400000
+    image, manifest = (tmp_path / name for name in ("image", "raw.yaml"))
+    data = bytes.fromhex("67c4e2784905f6ffffffc3").ljust(64, b"\x90")
+    pc = base + len(data)
+    code = bytes.fromhex(op)
+    caller = code + (base + 1 - pc - len(code) - 4).to_bytes(4, "little", signed=True)
+    image.write_bytes(data + caller)
+    manifest.write_text(yaml.safe_dump({
+        "binary": image.name, "isa": "x86_64",
+        "regions": [dict(start_address=base, file_offset=0, length=len(data + caller), permissions="rx")],
+        "functions": {"value": dict(start_address=base, length=11, declaration="int value(void);")},
+    }))
+    assert main(["--inspect", "--json", str(manifest), "value"]) == 0
+    row, = json.loads(capsys.readouterr().out)["entries"]
+    assert row["hook"] is None
+    assert "PC-relative load" in row["forced_error"]["diagnostic"]
+
+
+@pytest.mark.parametrize("opcode", ["440f38f905", "c4e2784905", "c4e2794905"])
+def test_hook_extension_replay_and_enclu_refusal(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], opcode: str,
+) -> None:
+    base = 0x400000
+    image, manifest, source, output, receipt = (
+        tmp_path / name for name in ("image", "raw.yaml", "hook.re.c", "out", "receipt")
+    )
+    source.write_text("int @value(void) { return value() + 2; }")
+    args = [str(manifest), str(source), "--codezipless", "-o", str(output), "-r", str(receipt)]
+    manifest.write_text(yaml.safe_dump({
+        "binary": image.name, "isa": "x86_64",
+        "regions": [dict(start_address=base, file_offset=0, length=512, permissions="rx")],
+        "functions": {"value": dict(start_address=base, length=10, declaration="int value(void);")},
+        "freed": [dict(address=base + 128, length=384, permissions="rx")],
+    }))
+    head = bytes.fromhex(opcode)
+    raw = head + (64 - 9).to_bytes(4, "little") + b"\xc3"
+    image.write_bytes(raw.ljust(512, b"\0"))
+    assert main(["--plan", *args]) == 0
+    replay = json.loads(capsys.readouterr().out)["trampolines"]["value"]["address"]
+    assert main(args) == 0
+    previous = output.read_bytes(), receipt.read_bytes()
+    start = replay - base
+    assert previous[0][start:start + 9] == head + (64 - start - 9).to_bytes(4, "little", signed=True)
+    assert _jump(previous[0][start + 9:start + 14], replay + 9) == base + 9
+    capsys.readouterr()
+
+    # An ENCLU leaf can exit through a register and expose the original
+    # context. The unresolved edge must reach hook validation.
+    image.write_bytes((bytes.fromhex("0f01d7") + b"\x90" * 6 + b"\xc3").ljust(512, b"\0"))
+    assert main(args) == 1
+    assert "unresolved local control flow" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == previous
 
 
 @pytest.mark.parametrize("firmware", ["x86", "x86_64"], indirect=True)
