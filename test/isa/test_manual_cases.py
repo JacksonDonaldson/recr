@@ -25,6 +25,7 @@ def test_manual_models_import_without_decoders() -> None:
     models = (
         "test.isa.aarch64_manual", "test.isa.arm_manual", "test.isa.armv7a_manual",
         "test.isa.armv7a_system", "test.isa.armv7a_cp14", "test.isa.intel_manual", "test.isa.intel_extensions",
+        "test.isa.intel_vector_system",
         "test.isa.mips_cases", "test.isa.powerpc_manual", "test.isa.powerpc_assembly", "test.isa.riscv_manual",
         "test.isa.riscv_compressed", "test.isa.riscv_listing", "test.gpu.riscv_states",
     )

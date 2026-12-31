@@ -180,6 +180,13 @@ representative Ghidra 12.2 failures.
 
 | Operation and bytes | Required effect missing or incorrect in stock P-code |
 | --- | --- |
+| GF2P8MULB `66 0f 38 cf c1`, VGF2P8MULB `c4 e2 71 cf c2`, `c4 e2 6d cf cb` | Stop after ModR/M. Stock consumes a spurious imm8, including a following RET. The affine opcode in map 0F 3A does have imm8 |
+| VGF2P8MULB `62 f2 6d 58 cf cb`, `62 f2 6d 68 cf cb` | Reject EVEX.b and reserved vector length 11 |
+| IA-32 VGF2P8MULB `62 f2 2d 48 cf cb`, `62 f2 6d 40 cf cb` | The first reads ZMM2. Reject the second because encoded V′ is zero |
+| VZEROUPPER `c5 f0 77`, VZEROALL `c5 f4 77`, VMOVUPS `c5 f0 10 c1`, VMOVAPD `c5 f1 28 c1` | Reject an unused VEX.vvvv field with any bit clear |
+| WBNOINVD `f3 0f 09`, CLUI `f3 0f 01 ee` | F3 distinguishes WBNOINVD from WBINVD and long-mode CLUI from RDPKRU. CLUI is unavailable in protected mode |
+| INVPCID `67 66 0f 38 82 46 04`, WRMSRNS `0f 01 c6` | Accept both in IA-32, including the BP-relative descriptor |
+| XSUSLDTRK `f2 0f 01 e8`, XRESLDTRK `f2 0f 01 e9`, V4FMADDPS `62 f2 5f 48 9a 03`, VP4DPWSSD `62 f2 5f 48 52 03` | Missing constructors in both modes. [NASM 3.02 and SDM checks](test/isa/manual/README.md#intel) cover the other Xeon Phi forms too |
 | BOUND `62 03`, INVPCID `66 0f 38 82 44 24 10` | Read the bounds and index, or use ModR/M.reg for the invalidation type |
 | BOUND `62 44 24 f8`, LGDT `0f 01 14 24`, SGDT `0f 01 04 24` | Count both bounds and both descriptor fields. LIDT and SIDT have the same 6-byte or 10-byte layout as LGDT and SGDT |
 | SGDT `0f 01 03`, SIDT `0f 01 0b`, SLDT `66 0f 00 c0`, STR `66 0f 00 c8` | Read the corresponding descriptor register |

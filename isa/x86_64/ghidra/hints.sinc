@@ -7,3 +7,10 @@ with : vexMode=0 & (opsize=0 | opsize=1) {
 :NOP is lockprefx=0 & $(LONGMODE_ON) & ($(PRE_NO) | $(PRE_F3)) & byte=0x0f; byte=0x1b; mod=3 {}
 @endif
 }
+
+# Untracked cache and transaction state. The ISA keeps these ordered.
+with : lockprefx=0 & vexMode=0 {
+:WBNOINVD  is mandover=2 & byte=0x0f; byte=0x09 {}
+:XSUSLDTRK is mandover=4 & byte=0x0f; byte=0x01; byte=0xe8 {}
+:XRESLDTRK is mandover=4 & byte=0x0f; byte=0x01; byte=0xe9 {}
+}

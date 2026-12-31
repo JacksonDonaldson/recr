@@ -51,6 +51,45 @@ pattern for [sample.c](test/sample.c) at `-O0`, `-O1`, `-O2`, `-O3`,
 volatile local at `-O2`. That ordinary red-zone usage already triggers
 the walk.
 
+## Outlining moves a call whose callee reads the return address
+
+**x86-64 · x86 ISA review #1 · `70217b4`**
+
+Three callers at `0x1000`, `0x1100` and `0x1200` run the same 18 bytes of
+arithmetic, call a helper at `0x2000` and return. The helper copies its
+return address into RAX before returning normally.
+
+```asm
+; Each caller
+add ecx, 1
+add edx, 2
+add esi, 3
+add ecx, 4
+add edx, 5
+add esi, 6
+call helper
+ret
+
+helper:
+mov rax, [rsp]
+ret
+```
+
+Give the outliner 256 free bytes at `0x3000`. It replaces the arithmetic
+with a five-byte call to the shared routine. In the first caller, the
+original call to the helper moves from `0x1012` to `0x1005`. Unicorn
+reported these values in RAX on return from the first caller.
+
+| Call to the helper | Before outlining | After outlining |
+| --- | --- | --- |
+| `call rel32` | `0x1017` | `0x100a` |
+| `call rdi` with RDI set to `0x2000` | `0x1014` | `0x1007` |
+
+Both calls still reach the helper and resume at the caller's RET.
+The [call-to-next check](isa/x86_64/isa.py#L2532) covers a direct call
+to its own continuation. Here a separate callee consumes the numeric
+return address as data, just as in the [AArch64 case](#a-callee-reports-the-numeric-return-address).
+
 ## Alternate Thumb entries
 
 **Cortex-M3, M4, M7, M33 and ARMv7-A Thumb · [ISA audit #4](ISA_AUDIT.md#4-alternate-thumb-entries) · Exit 7 → SIGILL**

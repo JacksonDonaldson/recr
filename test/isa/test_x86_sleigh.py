@@ -48,9 +48,18 @@ def specs(request: pytest.FixtureRequest) -> dict[int, tuple[SlaSpec, int]]:
     "62f27d1963c1", "62f57e191103",  # VPCOMPRESSB and VMOVSH have no EVEX.b modifier.
     "660f01d4", "f20fc733", "660fc73b", "f30fc73b",  # NP VMX and register-only RDPID.
     "660f78030100", "f20f7903",  # EXTRQ and INSERTQ require registers.
+    "c5f077", "c5f477", "c5f010c1", "c5f128c1",  # Reserved VEX.vvvv.
+    "62f26d58cfcb", "62f26d68cfcb",  # VGF2P8MULB, EVEX.b and L'L.
 ])
 def test_reserved_selectors(specs, bits: int, raw: str) -> None:
     spec, context = specs[bits]
+    assert spec.resolve(bytes.fromhex(raw), context) is None
+
+
+@pytest.mark.parametrize("raw", ["f30f01ee", "62f26d40cfcb"])
+def test_ia32_reserved_selectors(specs, raw: str) -> None:
+    """CLUI and VGF2P8MULB with encoded V'=0 require long mode."""
+    spec, context = specs[32]
     assert spec.resolve(bytes.fromhex(raw), context) is None
 
 
@@ -208,17 +217,23 @@ def test_arpl_in_compatibility_mode(opsize: int) -> None:
                 assert not pattern.match(data, context, 0)
 
 
-def test_invalidation_type(specs) -> None:
-    """SDM INVPCID. RAX supplies the type and RSP the descriptor base."""
-    spec, context = specs[64]
-    data = bytes.fromhex("660f3882442410")
+@pytest.mark.parametrize("bits,raw,registers", [
+    (64, "660f3882442410", {"RSP", "RAX"}),
+    (64, "67660f38824504", {"RBP", "RAX"}),
+    (32, "67660f38824604", {"EBP", "EAX"}),
+])
+def test_invalidation_type(specs, bits: int, raw: str, registers: set[str]) -> None:
+    """SDM INVPCID. Address size affects the descriptor, mode selects the type register."""
+    spec, context = specs[bits]
+    data = bytes.fromhex(raw)
     resolved = spec.resolve(data, context)
+    assert resolved is not None
     # INVPCID's hidden TLB effects cover all IR state. Inspect only the
     # explicit address and selector used by the stack-bias analysis.
     assert {
         state.name for op in resolved.operands
         for state in spec._register_states_for_operand(op, data, resolved.context)
-    } == {"RSP", "RAX"}
+    } == registers
 
 
 # Vol. 2 Operand Encoding and Operation, and vol. 1 §§8.1.8–10 for FIP, FDP and FOP.
@@ -362,6 +377,12 @@ def test_memory_operand_width(specs, bits: int, raw: str, width: int, store: boo
     (64, "c4e26b5ec1", "TDPBSSD"), (64, "c4e26a5cc1", "TDPBF16PS"), (64, "c4e26b5cc1", "TDPFP16PS"),
     (32, "660f01cc", "TDCALL"), (64, "660f01cc", "TDCALL"), (64, "660f01cd", "SEAMRET"),
     (64, "660f01ce", "SEAMOPS"), (64, "660f01cf", "SEAMCALL"),
+    (32, "0f01c6", "WRMSRNS"), (32, "67660f38824604", "INVPCID"), (64, "f30f01ee", "CLUI"),
+    *((bits, raw, name) for bits in TARGETS for raw, name in (
+        ("660f38cfc1", "GF2P8MULB"), ("c4e271cfc2", "VGF2P8MULB"), ("c4e26dcfcb", "VGF2P8MULB"),
+        ("f20f01e8", "XSUSLDTRK"), ("f20f01e9", "XRESLDTRK"), ("f30f09", "WBNOINVD"),
+        ("62f25f489a03", "V4FMADDPS"), ("62f25f485203", "VP4DPWSSD"),
+    )),
 ])
 def test_extension_constructor(specs, bits: int, raw: str, name: str) -> None:
     spec, context = specs[bits]

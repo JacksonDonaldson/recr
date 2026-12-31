@@ -239,10 +239,12 @@ The [emulation tests](../../test/optimizers/test_x86_barriers.py) exercise
 both settings before and after tail sharing.
 
 An ordinary fence or XSETBV can relocate in the same execution context.
-MOV to CR0, CR3 or CR4, WRMSR and VMFUNC stay fixed and exclude their functions
-from outlining. Changing page tables or execution permissions can leave
-the next instruction at a trampoline address inaccessible. For WRMSR the
-value in ECX can select IA32_EFER, which includes NXE
+MOV to CR0, CR3 or CR4, WRMSR, WRMSRNS and VMFUNC stay fixed and exclude
+their functions from outlining. The same applies to long-mode
+[WRMSRLIST](https://cdrdv2-public.intel.com/929356/334569-093-sdm-vol-2d.pdf#page=13).
+Changing page tables or execution permissions can leave the next
+instruction at a trampoline address inaccessible. For WRMSR and WRMSRNS
+the value in ECX can select IA32_EFER, which includes NXE
 ([SDM vol. 3A ch. 5](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=108)).
 
 x87 control operations and (V)LDMXCSR and (V)STMXCSR remain ordered
@@ -256,6 +258,23 @@ ADDSS that depends on the rounding mode. They also check the caller's
 saved tag word when EMMS separates two parts of a candidate outline.
 
 ## Intel extensions
+
+In both modes the [vector and system cases](../../test/isa/test_x86_vector_system.py)
+check these additional forms.
+
+- GF2P8MULB and VGF2P8MULB end at the register or memory operand.
+  The affine GFNI instructions have a trailing immediate. Unused VEX.vvvv
+  must encode all ones. A scalar VMOVSS or VMOVSD with register operands
+  can use that field for a source.
+- The [Xeon Phi instructions](ghidra/xeon_phi.sinc) V4FMADDPS/SS,
+  V4FNMADDPS/SS, VP4DPWSSD and VP4DPWSSDS read the aligned group of four registers
+  containing the encoded source, the accumulator and a 16-byte memory
+  operand. The four FMA operations also depend on and update MXCSR.
+  As with other vector operations, the IR tracks full ZMM aliases.
+- WBNOINVD, XSUSLDTRK and XRESLDTRK preserve execution order. In long
+  mode F3 0F 01 EE selects CLUI, which clears the user interrupt flag.
+  It can move in order. INVPCID keeps a native-width type register when
+  67H changes the addressing mode of the 16-byte descriptor.
 
 The [extension tests](../../test/isa/test_x86_extensions.py) cover the
 following encodings from the [Intel SDM 325462-090US](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).

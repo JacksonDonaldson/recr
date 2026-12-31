@@ -159,8 +159,10 @@ class Instruction:
     ENCLU stays fixed and has an unknown local branch and a continuation.
     ENCLS and ENCLV can relocate. Enclave state effects cover every leaf.
     TDCALL, SEAMCALL and SEAMRET stay fixed. SEAMOPS can relocate in order.
-    MOV to CR0, CR3 or CR4, WRMSR and VMFUNC stay fixed because they can
-    change instruction fetch. VMX operations preserve order. VMREAD
+    MOV to CR0, CR3 or CR4, WRMSR, WRMSRNS and VMFUNC stay fixed because
+    they can change instruction fetch. So does WRMSRLIST in long mode.
+    WBNOINVD, XSUSLDTRK, XRESLDTRK and long-mode CLUI can relocate in
+    order. VMX operations preserve order. VMREAD
     reports status in flags and may leave its destination unchanged.
     MOV with DR4 or DR5 stays fixed because CR4.DE can
     cause an invalid-opcode exception. Ordering barriers such as fences,

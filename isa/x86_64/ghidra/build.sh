@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 dir=$(mktemp -d)
 trap 'rm -rf -- "$dir"' EXIT
 cp "$GHIDRA_HOME"/Ghidra/Processors/x86/data/languages/{*.sinc,x86*.slaspec} "$dir"
-cp ia32.slaspec intel64.slaspec hints.sinc sae.sinc amx.sinc enclaves.sinc "$dir"
+cp ia32.slaspec intel64.slaspec hints.sinc sae.sinc amx.sinc enclaves.sinc xeon_phi.sinc "$dir"
 
 # SDM vol. 2D Table A-6. INC only occupies /0 in groups 4 and 5.
 sed -i -E '/^:INC\^lockx /s/; (m[0-9]+) \.\.\./; \1 \& reg_opcode=0 .../' "$dir/lockable.sinc"

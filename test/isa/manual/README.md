@@ -43,6 +43,8 @@ convention without repeating the decoder checks does not add a run.
 | Intel 64 supplement | 1 | 33 | 42 | 30 | 8 | 4 | [Extensions](../test_x86_extensions.py) |
 | IA-32 VMX and SMX | 1 | 14 | 16 | 11 | 0 | 5 | [VMX](../test_x86_extensions.py) |
 | Intel 64 VMX and SMX | 1 | 14 | 24 | 11 | 8 | 5 | [VMX](../test_x86_extensions.py) |
+| IA-32 vector and system | 1 | 13 | 47 | 46 | 0 | 1 | [Vector and system](../test_x86_vector_system.py) |
+| Intel 64 vector and system | 1 | 14 | 60 | 47 | 12 | 1 | [Vector and system](../test_x86_vector_system.py) |
 | EVEX store opcodes, IA-32 and Intel 64 | 2 | 7 | 75 | 75 | 0 | 0 | [EVEX](../test_x86_evex.py) |
 | RV32 scalar, ILP32, ILP32F and ILP32D | 3 | 203 | 386 | 358 | 16 | 12 | [RISC-V](../test_riscv_manual.py) |
 | RV64 scalar, LP64, LP64F and LP64D | 3 | 257 | 518 | 492 | 15 | 11 | [RISC-V](../test_riscv_manual.py) |
@@ -81,7 +83,7 @@ convention without repeating the decoder checks does not add a run.
 | Classic PPC32 operands | 1 | 165 | 331 | 278 | 10 | 43 | [PowerPC](../test_powerpc_manual.py) |
 | Classic PPC64 operands, each ABI and byte order above | 4 | 209 | 404 | 346 | 10 | 48 | [PowerPC](../test_powerpc_manual.py) |
 | Power ISA special-register selectors, all five configurations | 5 | 1,024 | 3,072 | 210 | 0 | 2,862 | [SPR](../test_powerpc_manual_31.py) |
-| **Total** | — | — | 70,477 | 49,745 | 1,316 | 19,416 | [Totals](../test_manual_cases.py) |
+| **Total** | — | — | 70,584 | 49,838 | 1,328 | 19,418 | [Totals](../test_manual_cases.py) |
 
 The counts exclude other operand sweeps, range and alignment boundaries,
 malformed inputs and repeat checks on the device.
@@ -173,6 +175,17 @@ and GETSEC from volume 2. It distinguishes VMREAD conditional writes,
 implicit flag results, VMCS state and an EPTP change by VMFUNC. GETSEC
 has one dynamically selected opcode. The tests use static effects for
 privileged operations and reassemble RIP-relative fixups independently.
+
+The [vector and system inventory](../intel_vector_system.py) uses
+[SDM 253666-089US](https://cdrdv2-public.intel.com/868140/253666-089-sdm-vol-2a.pdf#page=542)
+for GF2P8MULB and INVPCID, [325462-090US](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=853)
+for CLUI and [334569-093US](https://cdrdv2-public.intel.com/929356/334569-093-sdm-vol-2d.pdf)
+for WBNOINVD, WRMSRNS, TSXLDTRK and the six Xeon Phi operations in chapter 8.
+NASM checks the register, memory and masked cases and both positions of
+each RIP-relative example. Additional cases vary the source within each
+four-register group, check [IA-32 source extensions](https://cdrdv2-public.intel.com/868140/253666-089-sdm-vol-2a.pdf#page=74)
+and EIP wrapping, and mutate reserved VEX.vvvv bits in 216 IA-32 and
+226 Intel 64 rows (vol. 2A §2.3.5.6).
 
 The [EVEX cases](../test_x86_evex.py) use GNU as to force the store
 direction for VPCOMPRESSB/W/D/Q and VMOVSH/SS/SD with registers or memory.

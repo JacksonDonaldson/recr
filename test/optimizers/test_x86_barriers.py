@@ -201,6 +201,8 @@ def test_shadow_stack_nonlinking_tail(tmp_path: Path, bits: int, opcode: bytes) 
     ("0f22c0", True, False), ("0f22da", True, False), ("0f22e0", True, False),
     ("0f30", True, False), ("0f22d0", False, False), (MOV, False, True),
     ("0f01d4", True, False), ("0f78c1", False, False), ("0f79c1", False, False),
+    ("0f01c6", True, False), ("b8900f01c6", False, True),  # WRMSRNS vs a MOV immediate.
+    ("f30f09", False, False), ("f20f01e8", False, False), ("f20f01e9", False, False),
     ("b8900f01d4", False, True),   # VMFUNC bytes inside a MOV immediate.
     ("0f21e3", False, False), ("0f21eb", False, False),  # DR4/DR5 can raise #UD
     ("0f21f3", False, True), ("0f21fb", False, True),    # DR6/DR7

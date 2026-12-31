@@ -1,0 +1,26 @@
+# Intel SDM vol. 2D ch. 8. The source is the aligned group containing
+# EVEX.V':vvvv. The low two bits do not select a different group.
+# The IR uses full ZMM aliases even for scalar FMA.
+define pcodeop four_sources;
+define pcodeop four_accumulate;
+quad: "ZMM0+3" is quadBase=0 { local q:64 = four_sources(ZMM0,ZMM1,ZMM2,ZMM3); export q; }
+quad: "ZMM4+3" is quadBase=1 { local q:64 = four_sources(ZMM4,ZMM5,ZMM6,ZMM7); export q; }
+@ifdef IA64
+quad: "ZMM8+3" is quadBase=2 { local q:64 = four_sources(ZMM8,ZMM9,ZMM10,ZMM11); export q; }
+quad: "ZMM12+3" is quadBase=3 { local q:64 = four_sources(ZMM12,ZMM13,ZMM14,ZMM15); export q; }
+quad: "ZMM16+3" is quadBase=4 { local q:64 = four_sources(ZMM16,ZMM17,ZMM18,ZMM19); export q; }
+quad: "ZMM20+3" is quadBase=5 { local q:64 = four_sources(ZMM20,ZMM21,ZMM22,ZMM23); export q; }
+quad: "ZMM24+3" is quadBase=6 { local q:64 = four_sources(ZMM24,ZMM25,ZMM26,ZMM27); export q; }
+quad: "ZMM28+3" is quadBase=7 { local q:64 = four_sources(ZMM28,ZMM29,ZMM30,ZMM31); export q; }
+@endif
+
+# Tuple1_4X always reads m128. The destination is an accumulator even
+# with zero masking. Scalar forms ignore L'L, packed forms require 512.
+with : lockprefx=0 & $(EVEX_VECTOR_SOURCE) & $(VEX_0F38) & $(VEX_PRE_F2) & $(VEX_W0) & evexB=0 {
+:V4FMADDPS  ZmmReg1^AVXOpMask,quad,m128 is evexL=2 & quad & AVXOpMask; byte=0x9a; ZmmReg1 ... & m128 { ZmmReg1 = four_accumulate(ZmmReg1,quad,m128,AVXOpMask); }
+:V4FNMADDPS ZmmReg1^AVXOpMask,quad,m128 is evexL=2 & quad & AVXOpMask; byte=0xaa; ZmmReg1 ... & m128 { ZmmReg1 = four_accumulate(ZmmReg1,quad,m128,AVXOpMask); }
+:V4FMADDSS  XmmReg1^AVXOpMask,quad,m128 is $(EVEX_LLIG) & quad & AVXOpMask; byte=0x9b; (XmmReg1 & ZmmReg1) ... & m128 { ZmmReg1 = four_accumulate(XmmReg1,quad,m128,AVXOpMask); }
+:V4FNMADDSS XmmReg1^AVXOpMask,quad,m128 is $(EVEX_LLIG) & quad & AVXOpMask; byte=0xab; (XmmReg1 & ZmmReg1) ... & m128 { ZmmReg1 = four_accumulate(XmmReg1,quad,m128,AVXOpMask); }
+:VP4DPWSSD  ZmmReg1^AVXOpMask,quad,m128 is evexL=2 & quad & AVXOpMask; byte=0x52; ZmmReg1 ... & m128 { ZmmReg1 = four_accumulate(ZmmReg1,quad,m128,AVXOpMask); }
+:VP4DPWSSDS ZmmReg1^AVXOpMask,quad,m128 is evexL=2 & quad & AVXOpMask; byte=0x53; ZmmReg1 ... & m128 { ZmmReg1 = four_accumulate(ZmmReg1,quad,m128,AVXOpMask); }
+}

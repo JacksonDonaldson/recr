@@ -115,6 +115,22 @@ def scalar(source: str) -> str:
     source = vmx(source)
     # AMX uses a three-bit tile name in the low bits of inverted VEX.vvvv.
     source = patch(source, r"  vexVVVV_ZmmReg=", "  tileV=(26,28)\n  vexVVVV_ZmmReg=")
+    # SDM vol. 2A Table 2-41. IA-32 ignores vvvv[3] on vector sources
+    # and requires encoded V'=1. Only two groups of four registers exist.
+    source = patch(source, r"  evexV5=", """@ifdef IA64
+  quadBase=(24,26)
+@else
+  quadBase=(26,26)
+  gfSource=(26,28)
+@endif
+  evexV5=""")
+    source = patch(source, r"^attach variables \[ vexVVVV_ZmmReg \]", r"""@ifdef IA64
+@define EVEX_VECTOR_SOURCE "vexMode=2"
+@else
+@define EVEX_VECTOR_SOURCE "vexMode=2 & evexVp=0"
+attach variables [ gfSource ] [ ZMM0 ZMM1 ZMM2 ZMM3 ZMM4 ZMM5 ZMM6 ZMM7 ];
+@endif
+\g<0>""")
     source = patch(source, r"^define token modrm \(8\)", r"\g<0>\n  tileD=(3,5) tileM=(0,2)")
     # SDM MOVDIRI. The default in both modes is m32, with REX.W
     # promoting the transfer to m64. No register destination exists.
@@ -129,8 +145,15 @@ def scalar(source: str) -> str:
     # DR4 and DR5 access DR6 and DR7 when CR4.DE is clear. The backend
     # also records the dependency on CR4 and preserves the possible #UD PC.
     source = patch(source, r"^(attach variables \[ debugreg \].*) DR4 DR5 ", r"\1 DR6 DR7 ")
-    # INVPCID type = ModR/M.reg, not the r/m field used for the descriptor.
-    source = patch(source, r"^:INVPCID .*$", lambda m: re.sub(r"\br(32|64)\b", r"Reg\1", m[0]), 2)
+    # INVPCID type = ModR/M.reg. Mode selects its width, independently
+    # of the address size used for the descriptor (including 67H).
+    source = patch(source, r"^:INVPCID .*$", lambda m: re.sub(r"\br(32|64)\b", r"Reg\1", m[0])
+                   .replace("addrsize=1", "$(LONGMODE_OFF)").replace("addrsize=2 & ", ""), 2)
+    # F3 selects CLUI in long mode. UIF is outside the IR, like the
+    # hidden cache state of WBNOINVD. Preserve its ordering in the ISA.
+    source = patch(source, r"^(:RDPKRU +is vexMode=0)", r"\1 & prefix_f3=0")
+    source = patch(source, r"^(:CLUI +is .*?)\$\(PRE_F3\)(.*)\{ clearui\(\); \}", r"\1vexMode=0 & mandover=2\2{}")
+    source = patch(source, r"^(:WRMSRNS +is .*?)\$\(PRE_NO\)", r"\1legacyMandatory=0")
     # Both the tested register and memory bounds participate in #BR.
     source = patch(source, r"^:BOUND Reg16", r"define pcodeop bound_check;\n:BOUND Reg16")
     source = patch(source, r"^(:BOUND Reg(\d+).*)\{ \}",
@@ -298,7 +321,36 @@ def cet(source: str) -> str:
                  r"\2 = \1(CR4, \3);", 4)
 
 
+def gfni(source: str) -> str:
+    # Only the affine transforms carry imm8. Legacy MULB keeps the
+    # upper lanes. VEX/EVEX define the full parent register.
+    def multiply(match: re.Match[str]) -> str:
+        body = match[0].replace(", imm8 is", " is").replace("; imm8", "").replace(", imm8:1", "")
+        if body.startswith(":GF"):
+            return body.replace("\tZmmReg1 = zext(XmmReg1);", "")
+        return body.replace("vgf2p8affineqb_avx", "vgf2p8mulb_avx")
+
+    source = patch(source, r"^:V?GF2P8MULB .*imm8 is [^}]+", multiply, 3)
+    source = patch(source, r"^(:VGF2P8MULB .* is )\$\(EVEX_NONE\) & \$\(E?VEX_L(128|256|512)\)",
+                   lambda m: m[1] + "$(EVEX_VECTOR_SOURCE) & evexB=0 & evexL=" + {"128": "0", "256": "1", "512": "2"}[m[2]], 3)
+
+    def vector_source(match: re.Match[str]) -> str:
+        ia32 = patch(match[0], r"(?:vexVVVV|evexV5)_[XYZ]mmReg", "gfSource", 3)
+        return f"@ifdef IA64\n{match[0]}\n@else\n{ia32}\n@endif"
+
+    return patch(source, r"^:VGF2P8MULB [^}]+\}", vector_source, 5)
+
+
 def main(directory: Path) -> None:
+    # SDM §2.3.5.6. Match the complemented field only when the
+    # constructor has no vvvv operand. Three-mask operations use vex1VVV.
+    for file, count in (("avx", 139), ("avx_manual", 31), ("avx2", 31), ("avx2_manual", 1),
+                        ("avx512_manual", 36), ("ia", 2), ("bmi2", 2)):
+        path = directory / (file + ".sinc")
+        path.write_text(patch(path.read_text(), r"^(:[^\n]*? is .*?\$\(VEX_NONE\))(?!.*VVV)",
+                              r"\1 & vexVVVV=0", count))
+    path = directory / "gfni.sinc"
+    path.write_text(gfni(path.read_text()))
     for file, transform in (("ia", scalar), ("cet", cet), ("avx", avx), ("avx2", str), ("avx512", evex)):
         path = directory / (file + ".sinc")
         source = transform(path.read_text())

@@ -778,6 +778,7 @@ class X86ISA(ISA):
     })
     _ORDERED = frozenset({
         "LFENCE", "MFENCE", "SFENCE", "INVD", "WBINVD", "CPUID", "SERIALIZE",
+        "WBNOINVD", "XSUSLDTRK", "XRESLDTRK", "CLUI",
         "INVEPT", "INVLPG", "INVPCID", "INVVPID", "LGDT", "LIDT", "LLDT", "LTR",
         # VMCS contents, the current VMCS pointer and VMX operation are
         # implicit state. Preserve order even for disjoint GPR operands.
@@ -824,15 +825,18 @@ class X86ISA(ISA):
     def _changes_fetch(self, data: bytes) -> bool:
         # SDM vol. 3A ch. 5. A paging or fetch-permission change can
         # unmap the instruction following the write at a trampoline PC.
-        # WRMSR can select IA32_EFER.NXE. VMFUNC can switch the EPT
+        # WRMSR and WRMSRNS can select IA32_EFER.NXE. VMFUNC can switch the EPT
         # pointer for all subsequent accesses (vol. 3C §26.5.6.3).
-        if b"\x0f\x22" not in data and b"\x0f\x30" not in data and b"\x0f\x01\xd4" not in data:
+        if b"\x0f\x22" not in data and b"\x0f\x30" not in data and b"\x0f\x01" not in data:
             return False
         info = self._opcode_info(data)
         if info is None:
             return False
         _, _, rex_r, _, offset, _ = info
         op = data[offset:]
+        if op == b"\x0f\x01\xc6":
+            # Only F2 (RDMSRLIST) reads. F3 (WRMSRLIST) can also change mappings.
+            return 0xf2 not in data[:offset] or 0xf3 in data[:offset]
         return op in (b"\x0f\x30", b"\x0f\x01\xd4") or (
             len(op) == 3 and op[:2] == b"\x0f\x22" and not rex_r and op[2] & 0x38 in (0, 0x18, 0x20)
         )

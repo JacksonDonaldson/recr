@@ -285,12 +285,15 @@ ISA contract:
         ENDBR32 in IA-32 and ENDBR64 in 64-bit mode must remain at the
         original indirect target. No instruction can move across them.
 
-        On both x86 targets MOV to CR0, CR3 or CR4, WRMSR and VMFUNC can change
-        mappings or permissions for the next fetch. They stay fixed and
-        exclude the function from outlining. Fences, serializing operations,
+        On both x86 targets MOV to CR0, CR3 or CR4, WRMSR, WRMSRNS and VMFUNC
+        can change mappings or permissions for the next fetch. They stay fixed
+        and exclude the function from outlining. The same applies to WRMSRLIST
+        in long mode. Fences, serializing operations,
         port I/O, locked instructions (including memory XCHG), x87 controls,
         MXCSR transfers and XGETBV cannot enter an outline window or move
         across one. A barrier can still permit relocation in program order.
+        WBNOINVD, XSUSLDTRK, XRESLDTRK and long-mode CLUI are such barriers.
+        Cache state, transactional load tracking and UIF are implicit.
         VMX operations are ordering barriers. VMREAD and VMWRITE update
         status flags. VMREAD failure can leave its destination intact,
         so a memory destination cannot prove a return slot overwritten.

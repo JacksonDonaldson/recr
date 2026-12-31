@@ -64,9 +64,10 @@ limits and counts of byte-preserving moves, fixups and required refusals.
 Each case checks control flow and state against the manual and the IR.
 
 On both x86 targets MOV with DR4 or DR5 stays fixed because CR4.DE can
-cause an invalid-opcode exception. MOV to CR0, CR3 or CR4, WRMSR and VMFUNC stay
-fixed and exclude the containing function from outlining. They can change
-the mapping or permissions of the next instruction fetch.
+cause an invalid-opcode exception. MOV to CR0, CR3 or CR4, WRMSR,
+WRMSRNS and VMFUNC stay fixed and exclude the containing function from
+outlining. The same applies to WRMSRLIST in long mode. These instructions
+can change the mapping or permissions of the next instruction fetch.
 VMX operations retain their order. VMREAD writes the destination only on
 success. Both modes check reserved EVEX fields and mask combinations,
 including opcodes with distinct register and memory destinations.

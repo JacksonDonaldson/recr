@@ -2,6 +2,7 @@
 @include "x86.slaspec"
 
 @include "enclaves.sinc"
+@include "xeon_phi.sinc"
 
 # SDM vol. 2A, JMP FF /4. Address size selects how to fetch a near
 # indirect destination. Operand size determines the width of the target.
@@ -65,3 +66,9 @@ with : lockprefx=0 & vexMode=2 & $(VEX_PRE_66) & $(VEX_0F38) & evexZ=0 & evexB=0
 
 @include "hints.sinc"
 @include "sae.sinc"
+
+# SDM vol. 2D WRMSRNS also has a protected-mode encoding.
+define pcodeop wrmsrns;
+:WRMSRNS is lockprefx=0 & vexMode=0 & legacyMandatory=0 & byte=0x0f; byte=0x01; byte=0xc6 {
+    wrmsrns(ECX,EDX,EAX);
+}
