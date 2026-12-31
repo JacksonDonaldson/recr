@@ -75,7 +75,10 @@ def _shape(target: str, profile: str, name: str) -> tuple[Kind, int | None]:
         # the full register. FPRs alias VSX even on the PPC32 profile.
         if name == "ppr":
             return Kind.REGISTER, 8
-        if name in {"fpscr", "vscr", "vrsave"}:
+        # Book III Table 5.1. A partial view (e.g. TBU, PPR32) still
+        # depends on the complete canonical register.
+        if name in {"fpscr", "vscr", "vrsave", "dsisr", "pidr", "ctrl", "pspb", "dawrx0", "dawrx1",
+                    "pvr", "hdsisr", "lpidr", "pir"} or re.fullmatch(r"pmc[1-6]", name):
             return Kind.REGISTER, 4
         if re.fullmatch(r"(?:f|vs)\d+", name):
             return Kind.REGISTER, 16

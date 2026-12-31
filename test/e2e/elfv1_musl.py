@@ -1,19 +1,37 @@
-"""Build a static little-endian ELFv1 runtime for the upstream pcre2test fixture."""
+"""Build the static little-endian ELFv1 runtime for upstream PCRE2."""
 
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
 from pathlib import Path
 import shlex
 import subprocess
 import tempfile
 
-from run_e2e import Layout, _fail, _run, _sha256
+from test.e2e.run_e2e import Layout, Target, _fail, _run, _sha256
+from test.powerpc_toolchain import elfv1_flags
 
 
 _RELEASE = "musl-1.2.5"
 _SHA256 = "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4"
 _CRT = Path(__file__).with_name("ppc64le_elfv1") / "crt_arch.h"
+
+
+def compaction_target(layout: Layout, target: Target) -> Target:
+    """Use the fixture for both configure probes and the libtool link."""
+    compiler = shlex.split(target.compiler)
+    # Preserve libc unwind coverage. With no records GNU ld leaves an empty
+    # .eh_frame outside PT_LOAD, so codezip cannot establish coverage.
+    runtime = build(layout, compiler, (*elfv1_flags(target.name), "-fasynchronous-unwind-tables"))
+    # Pass crt1 through the linker driver. LIBS places libc after the objects
+    # and PCRE2 archives that reference it, including during configure.
+    return replace(
+        target,
+        cflags=(*target.cflags, "-nostdinc", "-isystem", str(runtime / "include")),
+        ldflags=(*target.ldflags, "-nostdlib", f"-Wl,{runtime / 'crt1.o'}"),
+        libs=(str(runtime / "libc.a"),),
+    )
 
 
 def build(layout: Layout, compiler: list[str], flags: tuple[str, ...]) -> Path:

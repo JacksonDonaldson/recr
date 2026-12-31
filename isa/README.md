@@ -93,6 +93,53 @@ See the [MIPS inventory](../test/isa/mips_manual.txt) and its
 The [remaining manual inventories](../test/isa/manual/README.md) list
 editions, scope, entry totals, concrete forms and the tests for each target.
 
+### Test one change in behavior at a time
+
+For each form, list the fields and execution conditions used by the
+manual's operation and exception rules. Partition their values by observable
+behavior. A mnemonic count alone misses changes within a form.
+
+| Vary | Compare |
+| --- | --- |
+| Modifiers and operands | A valid encoding against a reserved combination differing in one field. Include zero, aliasing and disjoint registers, mask selection and operand direction. |
+| System register or extension selector | Same opcode, different selector. Check implicit reads and writes, ordering, traps, effects on instruction fetch and whether execution can expose the PC. |
+| Source and destination PC | Both sides of each range and alignment boundary, including address wrap. Move a call onto its continuation and move an existing call away from that condition. |
+| Surrounding code | Keep the subject bytes fixed and vary the predecessor, successor, entry points, observed link or live state. Exercise interactions between conditions. |
+| Target configuration | Change one of ISA state, extension set, width, ABI or byte order. Verify the object attributes and linked binary for each build. |
+
+Write the expected bytes, state, flow and placement for both cases before
+consulting the implementation. Use [`check_encoding`](../test/isa/manual_cases.py)
+with `origin`, a real `move` and nearby `rejected` addresses to check each
+encoder entry point against the same decoded instruction. Test both directions
+when the old and new PCs can independently change an outcome. For example,
+move a RISC-V [`misa` write](../test/isa/test_riscv_manual.py) between the
+two halfword positions in a word, then keep the addresses and change the
+mask so the write cannot disable compressed instructions.
+
+Give the expectation an explicit `address_bits` when the target, continuation
+or placement wraps. The [same conditional-branch check](../test/isa/test_manual_cases.py)
+runs at the last instruction before zero on five targets. The shared
+helper assumes identical physical inputs and outputs. When a fixup replaces
+a PC read with an immediate, check both sets of inputs separately and
+compare the computed values and flags, as in the [ARM PC tests](../test/isa/test_arm_pc_alu.py).
+
+Confirm each distinction in the consumer that depends on it. For
+example, leave exactly one usable interior address for a trampoline, then
+shrink the space by one alignment unit. Check the chosen address, bytes,
+diagnostic and unchanged outputs on rejection. Disable each safety check
+in isolation and confirm the expected case fails. If it still passes,
+look for an earlier rejection or a fixture that never reached the check.
+For instructions that change execution mode, follow every reachable
+successor through branches, bridges and returns. A jump can bypass the
+instruction that grew during layout and still land at a shifted address.
+
+For placement, specify the legal starts in a small range independently.
+Try each start alone, then widen the range and exclude every subset of
+previously tried starts. With all other constraints unchanged, adding
+space must preserve any existing solution. The [three-slot placement
+test](../test/test_trampoline_placements.py) checks both the relocated
+bytes and this property across the registered ISA families.
+
 ### Relocation
 
 - Test an actual move for every movable case. Check `can_encode` before

@@ -12,15 +12,16 @@ from isa import create_isa
 from isa.isa import DecodedFlow, ISA
 from isa.sleigher import SlaSpec
 from test.isa.manual_cases import BASE, Image, check_encoding, check_placements
-from test.isa.riscv_assembly import assembled_cases
+from test.isa.riscv_assembly import assemble, assembled_cases, text_bytes
 from test.isa.riscv_manual import extension_case, scalar_case
 from uplifter import Uplifter
 
 
-@pytest.mark.parametrize("xlen", [32, 64])
-def test_riscv_manual_encodings(xlen: int, tmp_path: Path) -> None:
+@pytest.mark.parametrize("xlen,base", [(32, "ilp32"), (64, "lp64")])
+@pytest.mark.parametrize("suffix", ["", "f", "d"])
+def test_riscv_manual_encodings(xlen: int, base: str, suffix: str, tmp_path: Path) -> None:
     isa = create_isa(f"riscv{xlen}")
-    cases = list(assembled_cases(tmp_path, xlen))
+    cases = list(assembled_cases(tmp_path, xlen, abi=base + suffix))
     check_placements((case for _, case in cases), (358, 16, 12) if xlen == 32 else (492, 15, 11))
     for label, case in cases:
         check_encoding(isa, label, case.data, case)
@@ -196,6 +197,51 @@ def test_riscv_fence_fields(bits: int, funct3: int) -> None:
             assert not base.can_encode(item, BASE + 4)
         else:
             check_encoding(base, label, raw, scalar_case(mnemonic, raw, raw))
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("op", ["csrrw", "csrrs", "csrrc", "csrrwi", "csrrsi", "csrrci"])
+def test_misa_write_alignment(bits: int, op: str, tmp_path: Path) -> None:
+    """Privileged §3.1.1 and Zicsr Table 1. Suppression observes the next PC."""
+    isa = create_isa(f"riscv{bits}", march=f"rv{bits}ic_zicsr")
+    masks = [str(i) for i in range(32)] if op.endswith("i") else ["zero", "a1"]
+    forms = [(csr, mask, f"{op} {rd},{csr},{mask}") for rd in ("zero", "a0")
+             for csr in ("misa", "mscratch") for mask in masks]
+    source = ".option norvc\n" + "".join(f"{asm}\n" for _, _, asm in forms)
+    data = text_bytes(assemble(tmp_path, bits, source))
+    assert len(data) == 4 * len(forms)
+    for i, (csr, mask, asm) in enumerate(forms):
+        raw = data[4 * i:4 * (i + 1)]
+        # The C bit is the third letter in misa. CSRRS and CSRRSI only
+        # set bits. An unknown GPR can supply either value.
+        contains_c = mask.isnumeric() and int(mask) % 8 >= 4
+        sensitive = csr == "misa" and (
+            op == "csrrw" or (op == "csrrc" and mask != "zero")
+            or (op == "csrrwi" and not contains_c)
+            or (op == "csrrci" and contains_c)
+        )
+        expected = scalar_case(asm, raw, raw)
+        for origin in (BASE, BASE + 2):
+            changed = (origin ^ 2) + 8
+            check_encoding(isa, asm, raw, replace(expected, move=4 if sensitive else changed - origin),
+                           origin=origin, rejected=(changed, origin - 2) if sensitive else ())
+            item = isa.disassemble(Image(raw, origin), origin)
+            assert not isa.can_reorder_across(item) and not isa.is_outlinable(item), asm
+
+
+@pytest.mark.parametrize("delta,encoding", [
+    (-0x80000000, "17050080"), (0x7ffff000, "17f5ff7f"),
+])
+def test_auipc_rv64_signed_limits(delta: int, encoding: str) -> None:
+    """RV64I AUIPC adds a sign-extended 32-bit U immediate to its PC."""
+    isa = create_isa("riscv64")
+    raw = bytes.fromhex("17050000")
+    origin = 1 << 32
+    destination = origin - delta
+    limit = destination + (4096 if delta < 0 else -4096)
+    expected = scalar_case("auipc a0,0", raw, bytes.fromhex(encoding))
+    check_encoding(isa, "auipc a0,0", raw, replace(expected, move=-delta),
+                   origin=origin, rejected=(limit, destination + 2, destination - 2))
 
 
 @pytest.mark.parametrize("bits", [32, 64])

@@ -34,7 +34,8 @@ PROJECT_ROOT = TEST_DIR.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from binary.binary import Binary  # noqa: E402
-from test.e2e import grep_corpus  # noqa: E402
+from binary.elf import ELF  # noqa: E402
+from test.e2e import grep_corpus, riscv_pcre2  # noqa: E402
 from input_parser import ParseError, parse_re_file  # noqa: E402
 from ir import InstructionType  # noqa: E402
 from isa.aarch64 import AArch64ISA  # noqa: E402
@@ -81,16 +82,27 @@ class Target:
     native: bool
     cflags: tuple[str, ...] = CFLAGS
     ldflags: tuple[str, ...] = LDFLAGS
+    libs: tuple[str, ...] = ()
 
     @property
     def is_native(self) -> bool:
         return self.native
 
     @property
+    def configure_flags(self) -> tuple[str, ...]:
+        # A dependency on a temporary Zig include path would cause make
+        # check to relink the programs in place of the QEMU launchers.
+        if riscv_pcre2.ABIS.get(self.name, "").endswith("f"):
+            return (*CONFIGURE_FLAGS, "--disable-dependency-tracking")
+        return CONFIGURE_FLAGS
+
+    @property
     def make_flags(self) -> tuple[str, ...]:
         # libtool's -static still permits a dynamic libc with GCC. Only
         # libtool understands -all-static, so omit it from configure probes.
-        if self.name in powerpc_toolchain.PCRE2_TARGETS and self.configure_host.endswith("-gnu"):
+        if self.name in powerpc_toolchain.ELFV1_TARGETS or (
+            self.name in powerpc_toolchain.TARGETS and self.configure_host.endswith("-gnu")
+        ):
             return ("LDFLAGS=" + " ".join((*self.ldflags, "-all-static")),)
         return ()
 
@@ -134,7 +146,7 @@ X86_64 = "x86_64"
 RISCV32 = "riscv32"
 RISCV64 = "riscv64"
 AARCH64 = "aarch64"
-ARCHES = (X86_64, X86_32, RISCV32, RISCV64, AARCH64, *mips_toolchain.TARGETS, *powerpc_toolchain.PCRE2_TARGETS)
+ARCHES = (X86_64, X86_32, *riscv_pcre2.ABIS, AARCH64, *mips_toolchain.TARGETS, *powerpc_toolchain.PCRE2_TARGETS)
 MIPS_AND_POWERPC = (*mips_toolchain.TARGETS, *powerpc_toolchain.PCRE2_TARGETS)
 X86_LAYOUT = _layout(X86_64)
 
@@ -162,9 +174,7 @@ def powerpc_flags(arch: str, compiler: list[str]) -> tuple[str, ...]:
     if arch in powerpc_toolchain.ELFV1_TARGETS:
         # ELFv1 descriptors reference even unused functions. Leave PCRE2
         # code available for outlining without changing libc's unwind data.
-        extra = ("-mlittle-endian", "-mlong-double-64") if arch == powerpc_toolchain.ELFV1_LE else ()
-        return (*extra, "-mabi=elfv1", "-mcpu=powerpc64", "-mtraceback=no",
-                "-fno-unwind-tables", "-fno-asynchronous-unwind-tables")
+        return (*powerpc_toolchain.elfv1_flags(arch), "-fno-unwind-tables", "-fno-asynchronous-unwind-tables")
     # GCC includes nonzero traceback records in the function extents.
     return ("-mabi=elfv2",) if any("musl" in arg for arg in compiler) else ("-mabi=elfv2", "-mtraceback=no")
 
@@ -183,11 +193,11 @@ def _target(arch: str) -> Target:
     if arch in powerpc_toolchain.PCRE2_TARGETS:
         compiler = powerpc_toolchain.compiler(arch)
         cpu = powerpc_toolchain.TARGETS[arch.removesuffix("_elfv1")]
-        libc = "musl" if any("musl" in arg for arg in compiler) else "gnu"
+        musl = arch == powerpc_toolchain.ELFV1_LE or any("musl" in arg for arg in compiler)
         flags = ("-fno-stack-protector", "-fno-sanitize=all", *powerpc_flags(arch, compiler))
         return Target(
             name=arch,
-            configure_host=f"{cpu}-linux-{libc}",
+            configure_host=f"{cpu}-linux-{'musl' if musl else 'gnu'}",
             compiler=shlex.join(compiler),
             runner=powerpc_toolchain.emulator(arch),
             sysroot=None,
@@ -227,14 +237,15 @@ def _target(arch: str) -> Target:
             ldflags=(*LDFLAGS, "-static"),
         )
 
-    if arch in (RISCV32, RISCV64, AARCH64):
-        qemu = (os.environ.get(f"{arch.upper()}_QEMU")
-                or shutil.which(f"qemu-{arch}-static") or shutil.which(f"qemu-{arch}"))
-        if arch == RISCV32:
+    if arch in riscv_pcre2.ABIS or arch == AARCH64:
+        isa = arch.partition("_")[0]
+        qemu = (os.environ.get(f"{arch.upper()}_QEMU") or os.environ.get(f"{isa.upper()}_QEMU")
+                or shutil.which(f"qemu-{isa}-static") or shutil.which(f"qemu-{isa}"))
+        if arch in riscv_pcre2.ABIS and arch != RISCV64:
             return Target(
                 name=arch,
-                configure_host="riscv32-linux-musl",
-                compiler=shlex.join([os.environ.get("ZIG", "zig"), "cc", "-target", "riscv32-linux-musl"]),
+                configure_host=f"{isa}-linux-musl",
+                compiler=riscv_pcre2.musl_compiler(arch),
                 runner=qemu,
                 sysroot=None,
                 native=False,
@@ -421,12 +432,14 @@ def _build_identity(target: Target) -> dict[str, object]:
         "runner": target.runner,
         "sysroot": str(target.sysroot) if target.sysroot else None,
         "commit": PCRE2_COMMIT,
-        "configure_flags": list(CONFIGURE_FLAGS),
+        "configure_flags": list(target.configure_flags),
         "cflags": list(target.cflags),
         "ldflags": list(target.ldflags),
     }
     if target.make_flags:
         identity["make_flags"] = list(target.make_flags)
+    if target.libs:
+        identity["libs"] = list(target.libs)
     return identity
 
 
@@ -583,32 +596,38 @@ def _build(layout: Layout, target: Target) -> None:
 
     configure = [
         "./configure",
-        *CONFIGURE_FLAGS,
+        *target.configure_flags,
         f"CC={target.compiler}",
         f"CFLAGS={' '.join(target.cflags)}",
         f"LDFLAGS={' '.join(target.ldflags)}",
     ]
     if target.configure_host is not None:
         configure.append(f"--host={target.configure_host}")
+    if target.libs:
+        configure.append(f"LIBS={' '.join(target.libs)}")
 
-    _run(
-        configure,
-        cwd=layout.source,
-        log_name="configure.log",
-        logs=layout.logs,
-    )
-    _run(
-        ["make", "clean"],
-        cwd=layout.source,
-        log_name="make-clean.log",
-        logs=layout.logs,
-    )
-    _run(
-        ["make", f"-j{os.cpu_count() or 1}", *target.make_flags],
-        cwd=layout.source,
-        log_name="make.log",
-        logs=layout.logs,
-    )
+    with riscv_pcre2.build_env(target.name) as env:
+        _run(
+            configure,
+            cwd=layout.source,
+            log_name="configure.log",
+            logs=layout.logs,
+            env=env,
+        )
+        _run(
+            ["make", "clean"],
+            cwd=layout.source,
+            log_name="make-clean.log",
+            logs=layout.logs,
+            env=env,
+        )
+        _run(
+            ["make", f"-j{os.cpu_count() or 1}", *target.make_flags],
+            cwd=layout.source,
+            log_name="make.log",
+            logs=layout.logs,
+            env=env,
+        )
 
     for name in PROGRAMS:
         if not (layout.source / name).is_file():
@@ -724,6 +743,8 @@ def _parse_export(path: Path, target: Target, *, expected_isa: str | None = None
         result = parse_re_file(str(path))
     except ParseError as exc:
         _fail(f"cannot parse Ghidra export {path}: {exc}")
+    if expected_isa is None and target.name in riscv_pcre2.ABIS:
+        expected_isa = target.name.partition("_")[0]
     expected_isa = expected_isa or target.name.removesuffix("_elfv1")
     if result.isa != expected_isa:
         _fail(
@@ -802,6 +823,13 @@ def _verify_codezipped(
         _fail(f"{output} changed the file size")
 
     image = Binary(binary)
+    if isinstance(image, ELF) and image.machine == "EM_PPC64":
+        with binary.open("rb") as stream:
+            opd = ELFFile(stream).get_section_by_name(".opd")
+            if opd is not None:
+                start = opd["sh_offset"]
+                if modified[start:start + opd["sh_size"]] != opd.data():
+                    _fail(f"{output} changed the ELFv1 descriptors")
     expected = bytearray(original)
     rewritten = bytearray(len(expected))
     freed_marks = bytearray(len(expected))
@@ -887,7 +915,7 @@ def _codezip_all(layout: Layout, target: Target, *, vulkan: bool = False) -> dic
         freed_bytes, freed_ranges, modified_ranges = _verify_codezipped(
             binary, output, receipt
         )
-        if target.name in (RISCV32, RISCV64) and not modified_ranges:
+        if target.name in riscv_pcre2.ABIS and not modified_ranges:
             _fail(f"{name}: no RISC-V outlines were written")
         if target.name in MIPS_AND_POWERPC and not freed_bytes:
             _fail(f"{name}: no {target.name} space reclaimed")
@@ -1149,11 +1177,19 @@ def main(argv: list[str] | None = None) -> int:
     _check_tools(target)
     _prepare_dirs(layout)
     _checkout(layout)
+    if target.name == powerpc_toolchain.ELFV1_LE:
+        from test.e2e.elfv1_musl import compaction_target
+
+        target = compaction_target(layout, target)
     _build(layout, target)
     if target.name in powerpc_toolchain.PCRE2_TARGETS:
         for name in PROGRAMS:
             with _real_binary(layout, target, name).open("rb") as stream:
                 powerpc_toolchain.verify_abi(ELFFile(stream), target.name)
+    if target.name in riscv_pcre2.ABIS:
+        for name in PROGRAMS:
+            with _real_binary(layout, target, name).open("rb") as stream:
+                riscv_pcre2.verify_abi(ELFFile(stream), target.name)
     _run_check(layout, target, "check-baseline.log")
 
     corpus: grep_corpus.Corpus | None = None
@@ -1169,7 +1205,7 @@ def main(argv: list[str] | None = None) -> int:
     languages: dict[str, str] = {}
     functions: dict[str, int] = {}
     # Ghidra 12.2 can default to an AndeStar variant for RV32 ELF files.
-    processor = "RISCV:LE:32:default" if target.name == RISCV32 else None
+    processor = "RISCV:LE:32:default" if target.name.partition("_")[0] == RISCV32 else None
     for name in BINARIES:
         export = _ghidra_export(layout, target, name, processor=processor)
         languages[name] = _ghidra_language(export)
@@ -1178,7 +1214,7 @@ def main(argv: list[str] | None = None) -> int:
             f"  {name}: {languages[name]} "
             f"({functions[name]} functions)"
         )
-        if target.name in (RISCV32, RISCV64) and not languages[name].upper().startswith(
+        if target.name in riscv_pcre2.ABIS and not languages[name].upper().startswith(
             "RISCV"
         ):
             _fail(

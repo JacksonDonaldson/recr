@@ -14,11 +14,20 @@ from recompiler.target import powerpc_target
 
 
 TARGETS = {"ppc32": "powerpc", "ppc64": "powerpc64", "ppc64le": "powerpc64le"}
+_OBJECT_HEADERS = {
+    "ppc32": ("EM_PPC", 32, False, 0),
+    "ppc64": ("EM_PPC64", 64, False, 2),
+    "ppc64le": ("EM_PPC64", 64, True, 2),
+}
 ELFV1 = "ppc64_elfv1"
 ELFV1_LE = "ppc64le_elfv1"
 ELFV1_TARGETS = (ELFV1, ELFV1_LE)
-PCRE2_TARGETS = (*TARGETS, ELFV1)
-RECR_PCRE2_TARGETS = (*PCRE2_TARGETS, ELFV1_LE)
+PCRE2_TARGETS = (*TARGETS, *ELFV1_TARGETS)
+
+
+def elfv1_flags(arch: str) -> tuple[str, ...]:
+    extra = ("-mlittle-endian", "-mlong-double-64") if arch == ELFV1_LE else ()
+    return (*extra, "-mabi=elfv1", "-mcpu=powerpc64", "-mtraceback=no")
 
 
 def verify_abi(elf: ELFFile, name: str) -> None:
@@ -50,7 +59,12 @@ def build(directory: Path, isa: str, source: str, name: str, *options: str) -> P
 def assemble(directory: Path, isa: str, source: str) -> bytes:
     path = build(directory, isa, source, "corpus.o", "-c")
     with path.open("rb") as stream:
-        return ELFFile(stream).get_section_by_name(".text").data()
+        elf = ELFFile(stream)
+        expected = _OBJECT_HEADERS[isa]
+        actual = (elf.header.e_machine, elf.elfclass, elf.little_endian, elf.header.e_flags & 3)
+        if actual != expected:
+            raise ValueError(f"expected PowerPC object for {isa} {expected}, got {actual}")
+        return elf.get_section_by_name(".text").data()
 
 
 def emulator(isa: str) -> str:

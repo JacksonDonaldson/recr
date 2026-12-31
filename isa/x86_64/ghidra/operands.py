@@ -75,6 +75,30 @@ def system_move(match: re.Match[str]) -> str:
     return line.replace("bit64=1 & ", "").replace(" & mod=3", "")
 
 
+def vmx(source: str) -> str:
+    """SDM 326019-079US §§26.5.6, 31.2–3. Keep status separate from data."""
+    # NP excludes F2, F3 and 66, including repeated 66. With memory
+    # operands the same group selects VMPTRLD, VMCLEAR or VMXON.
+    source = patch(source, r"^(:VM(?:READ|WRITE|PTRLD|PTRST|FUNC) .*?vexMode=0)", r"\1 & legacyMandatory=0", 9)
+    source = patch(source, r"^(:VMXON .*?)\$\(PRE_F3\)", r"\1mandover=2", 2)
+    source = patch(source, r"^(:(?:INVEPT|INVVPID|VMCLEAR) .*?)\$\(PRE_66\)", r"\1mandover=1", 6)
+    # The F3 0F C7 /7 and AMD 66/F2 0F 78/79 alternatives are register-only.
+    source = patch(source, r"^(:RDPID .*; )reg_opcode=7", r"\1mod=3 & reg_opcode=7", 2)
+    source = patch(source, r"^(:(?:EXTRQ|INSERTQ) .*; byte=0x7[89]; )", r"\1mod=3 & ", 4)
+    # bit64 aliases addrsize. 67H still uses a full-width type register.
+    source = patch(source, r"^(:INV(?:EPT|VPID) Reg64, .*) & bit64=1", r"\1", 2)
+    # A result varnode avoids turning an explicit status or data result
+    # into an opaque userop. CF represents the single IR flag space.
+    source = patch(source, r"^(:INV(?:EPT|VPID) .*\{ )", r"\1CF = ", 4)
+    source = patch(source, r"^define pcodeop vmread;", "define pcodeop vm_status;\n" + r"\g<0>")
+    source = patch(source, r"^(:VMREAD .*\{ .*)\}", r"\1CF = vm_status(); }", 2)
+    source = patch(source, r"^:VMWRITE .*", lambda m: m[0]
+                   .replace(" & check_Reg32_dest ...", "").replace(" build check_Reg32_dest;", "")
+                   .replace("{ vmwrite(", "{ CF = vmwrite("), 2)
+    source = patch(source, r"vmptrst\(m64\);", "m64 = vmptrst(); CF = 0;", 2)
+    return patch(source, r"vmfunc\(EAX\);", "local entry:8 = vmfunc(EAX, ECX);")
+
+
 def scalar(source: str) -> str:
     # SDM vol. 2A §2.7. A preceding 66H, F2H or F3H causes #UD for
     # every EVEX.pp value. AMX and NP constructors exclude these bytes
@@ -85,6 +109,10 @@ def scalar(source: str) -> str:
     source = patch(source, r"^(:\^instruction is .*over=0x(?:66|f[23])[^;]*; instruction +\[)",
                    r"\1 legacyMandatory=1;", 4)
     source = patch(source, r"mandover & byte=0x62;", "legacyMandatory=0 & byte=0x62;", 8)
+    # SDM vol. 2A Table 2-42. EVEX.z requires a nonzero writemask.
+    # Constrain the EVEX prefix itself, leaving IA-32 BOUND untouched.
+    source = patch(source, r"evex_z & evex_lp", "(evex_z=0 | evex_aaa!=0) & evex_z & evex_lp", 8)
+    source = vmx(source)
     # AMX uses a three-bit tile name in the low bits of inverted VEX.vvvv.
     source = patch(source, r"  vexVVVV_ZmmReg=", "  tileV=(26,28)\n  vexVVVV_ZmmReg=")
     source = patch(source, r"^define token modrm \(8\)", r"\g<0>\n  tileD=(3,5) tileM=(0,2)")
@@ -182,7 +210,37 @@ def masked_move(match: re.Match[str]) -> str:
             f"\tbuild {prefix.split('^')[1].split(',')[0]};\n\t{dest} = {name}Result;\n}}")
 
 
+def masked_store(source: str, count: int) -> str:
+    # The memory alternative must lose to its register twin on mod=3
+    # before selecting the memory subtable. Otherwise the added EVEX.z
+    # test can hide the register constructor in the decision tree.
+    return patch(source, r"^(:\S+ m\d+.*OpMask.* is )(\$\(EVEX_.*; byte=0x..; )",
+                 r"\1evexZ=0 & \2mod!=3 ... & ", count)
+
+
+def evex_fields(source: str, unused: int, moves: int) -> str:
+    # SDM vol. 2A p. 3-4. The context stores inverted V'/vvvv. VSIB
+    # uses V' to extend the index even when vvvv is reserved.
+    source = patch(source, r"^(:(?!VP?(?:GATHER|SCATTER))\S+ (?!.*(?:evexV|vexVVVV)).* is "
+                   r"\$\(EVEX_NONE\) & )", r"\1evexV5=0 & ", unused)
+    # Data movement has no embedded broadcast, rounding or SAE.
+    return patch(source, r"^(:V(?:MOV|P?COMPRESS|P?EXPAND|PMOV)\S* .* is \$\(EVEX_NONE\) & )",
+                 r"\1evexB=0 & ", moves)
+
+
 def evex(source: str) -> str:
+    source = evex_fields(source, 622, 234)
+    source = patch(source, r"^(:VMOVS[HSD] XmmReg1\^XmmOpMask, m\d+ +is .*; byte=0x10; )",
+                   r"\1mod!=3 ... & ", 3)
+    # SDM vol. 2A Table 2-42. A constructor with no OpMask operand
+    # reserves aaa. A mask result or memory destination cannot zero.
+    source = patch(source, r"^(:\S+ (?!.*OpMask).* is )(?=\$\(EVEX_)", r"\1evexAAA=0 & ", 146)
+    source = patch(source, r"^(:\S+ KReg_reg.*OpMask.* is )(?=\$\(EVEX_)", r"\1evexZ=0 & ", 99)
+    # Both "m128^XmmOpMask" and "m512 ZmmOpMask" occur in this file.
+    source = masked_store(source, 49)
+    # A store-direction r/m operand can still zero a register result.
+    source = patch(source, r"^(:\S+ [XYZ]mmReg2_m\d+\^.* is .*; byte=0x..; )",
+                   r"\1((mod!=3 & evexZ=0) | mod=3) ... & ", 22)
     for kind, width in (("d", 64), ("s", 32)):
         # Both inputs of VCOMIS[S/D] are read. The sole result is flags.
         source = patch(source, rf"local tmp:16 = vcomis{kind}_avx512f\([^)]+\);\n\s+ZmmReg1 = zext\(tmp\);",
@@ -191,12 +249,18 @@ def evex(source: str) -> str:
     source = patch(source, r"^:VMOVSD m64\^[^}]+", lambda m: m[0]
                    .replace("local tmp:8 = m64;", "local tmp:8 = XmmResult[0,64];")
                    .replace("XmmMask = XmmReg1;", "XmmMask = zext(m64);"))
+    source = patch(source, r"^:VMOVSH m16\^[^}]+", lambda m: m[0]
+                   .replace("local mask = m16;", "XmmMask = zext(m16);")
+                   .replace(", mask);", ", XmmMask[0,16]);"))
     source = patch(source, r"(vexp2p[sd]_avx512er\() ZmmReg1,", r"\1", 2)
     # The first table is a real input even when EVEX.z disables merging.
     source = patch(source, r"(vpermt2pd_avx512f\() evexV5_([XYZ]mm)Reg,",
                    r"\1 \2Reg1, evexV5_\2Reg,", 3)
     source = patch(source, r"vexpandps_avx512vl\( YmmReg2_m256 \)", "vexpandps_avx512vl(YmmReg2_m256, YmmOpMask)")
     source = patch(source, r"^:VPBROADCAST([BWDQ]) .+OpMask\d+  is .*byte=0x7[ABC];[^}]+", broadcast, 12)
+    source = patch(source, r"^(:VPCOMPRESS[BW] ([XYZ]mm)Reg2\^[^}]+\{\n)"
+                   r"(\s+\2Result = vpcompress[bw]_avx512_vbmi2\( \2Reg1, \2OpMask) \);",
+                   r"\1\t\2Mask = \2Reg2;\n\3, \2Mask );", 6)
     source = patch(source, r"^:VPCOMPRESS[DQ] [XY]mmReg2\^[^}]+",
                    lambda m: re.sub(r"mmMask = ([XY])mmReg1", r"mmMask = \1mmReg2",
                                     m[0].replace("mmReg2 = vpcompress", "mmResult = vpcompress")), 4)
@@ -252,7 +316,10 @@ def main(directory: Path) -> None:
     path = directory / "rdrand.sinc"
     path.write_text(patch(path.read_text(), "check_Reg32_dest", "check_Rmr32_dest", 2))
     path = directory / "avx512_manual.sinc"
-    path.write_text(patch(path.read_text(), r"KReg_reg\[0,32\] << imm8", "KReg_rm[0,32] << imm8"))
+    source = patch(path.read_text(), r"KReg_reg\[0,32\] << imm8", "KReg_rm[0,32] << imm8")
+    source = evex_fields(source, 114, 108)
+    # The VPMOV* and VCVTPS2PH memory destinations also forbid zeroing.
+    path.write_text(masked_store(source, 57))
     path = directory / "sgx.sinc"
     path.write_text(patch(path.read_text(), r"^(:ENCL[SUV] +is vexMode=0)",
                           r"\1 & $(PRE_NO) & legacyMandatory=0", 3))

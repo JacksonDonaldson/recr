@@ -13,9 +13,11 @@ from struct import Struct
 from typing import TYPE_CHECKING
 
 from isa.isa import DecodedFlow, ISA
+from isa.riscv.call_targets import has_local_jump, linked_branch
 from isa.riscv.cuda_states import StateBatch, state_spaces, state_tables, transfer_effects
 from isa.riscv.encoding import (
-    COMPRESSED_JUMP, JUMP, UPPER, RelativeImmediate, relative_immediate, relocation_immediate, sign_extend,
+    COMPRESSED_JUMP, JUMP, UPPER, RelativeImmediate, may_disable_compressed, relative_immediate,
+    relocation_immediate, sign_extend,
 )
 from isa.riscv.extensions import ExtensionDecoder
 from isa.riscv.liveness import (
@@ -573,6 +575,10 @@ class _RISCVISA(ISA):
         )
 
     def _fixed_context(self, lists: tuple[list[Instruction], ...]) -> bool:
+        # A nonstandard link can return to a separate local region. The
+        # raw branch graph has no edge preserving that continuation.
+        if any(items and linked_branch(items[-1]) for items in lists[:-1]) or has_local_jump(lists, self.xlen):
+            return True
         # Added transfers can disturb shadow stacks, landing pads, hint
         # adjacency and constrained LR/SC forward progress.
         cfi = self.extensions.names & {"zicfilp", "zicfiss"}
@@ -587,6 +593,10 @@ class _RISCVISA(ISA):
             isinstance(item, (_SemihostingInstruction, _ObservedBranch))
             or item.length == 4 and item.original_data[0] & 0x7F == 0x2F
             and item.original_data[3] >> 3 in (2, 3)
+            # A successful change to IALIGN would invalidate halfword
+            # aligned entries, bridge jumps and returns in the new layout.
+            or self.alignment == 2 and item.length == 4 and item.original_data[0] & 0x7F == 0x73
+            and item.address % 4 == 0 and may_disable_compressed(int.from_bytes(item.original_data, "little"))
             for items in lists for item in items
         )
 
@@ -877,6 +887,10 @@ class _RISCVISA(ISA):
         # before the cached straight-line path, which sees only fallthrough.
         if data == b"\x73\x00\x50\x10" and address != origin:
             raise ValueError(f"cannot relocate WFI at {origin:#x}")
+        # Privileged ISA, misa. An IALIGN increase is suppressed if the
+        # next PC (four bytes later) would violate the new alignment.
+        if (origin ^ address) & 2 and may_disable_compressed(int.from_bytes(data, "little")):
+            raise ValueError(f"moving misa write from {origin:#x} to {address:#x} changes IALIGN suppression")
         effect = self.extensions.decode(data)
         if isinstance(instruction, _SemihostingInstruction):
             if address != origin or self._semihosting_offset(data) is None:

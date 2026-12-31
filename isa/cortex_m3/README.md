@@ -89,12 +89,19 @@ application-specific indirect entries in the raw manifest or export.
 Direct branches, ADR, supported literal accesses and prefetches retain their
 original width when relocated. Decoded PC-relative operands and fallthrough
 addresses wrap at 32 bits. Generated jumps and outline calls use linear
-placement bounds. A32 ADR can use either ADD or SUB when its immediate
-is encodable as a rotated byte. An A32 ADR writing PC is a direct
-interworking branch (DDI 0406C.c A8.8.12). Its target in the IR is even.
-The encoded result keeps bit zero to select Thumb. An even result with
-bit one set cannot select ARM state. Hook placement checks the possible
-offsets inside each free range and in new ELF space. A32 literal LDRD uses a
+placement bounds. The narrow Thumb MOV from PC reads PC + 4 even when
+the result is two bytes past a word boundary. The address scan retains
+that exact value. A low destination and a word-aligned result permit a
+same-width ADR with a displacement of 0 through 1020 bytes in multiples
+of four. For example, moving `mov r0,pc` (`78 46`) from 0x1000 to
+0xffc produces `adr.n r0,.+8` (`01 a0`). A high destination, a result
+with bit one set or a displacement outside this range cannot use ADR.
+An instruction inside IT also retains its context.
+
+A32 ADR can use either ADD or SUB when its immediate is encodable
+as a rotated byte. A32 ADR writing PC is one of the interworking ALU
+branches described below. Hook placement checks possible offsets
+inside each free range and in new ELF space. A32 literal LDRD uses a
 direction bit and two immediate nibbles. Thumb literal LDRD uses a
 direction bit and a word-scaled offset. Loading PC from a literal still requires a
 fixup based on aligned PC + 4. An indirect branch using a register alone
@@ -179,8 +186,10 @@ instructions independently of the calling convention.
   such as QADD16 leave Q unchanged. M4F supports single precision.
   M7 additionally supports FPv5 and double precision.
 - M33 supports ARMv8-M Mainline including the stack-limit registers. Acquire
-  and release operations are system barriers. Security transitions and
-  nonsecure register access remain excluded.
+  and release operations are system barriers. TT and TTT query system
+  permissions for the supplied address and can move in the same
+  execution context. The PLDW write-preload hint supports both signs
+  of the immediate and a shifted index. See the profile boundaries below.
 - Thumb FP operations include arithmetic, VCVTB and VCVTT conversions,
   transfers, scalar loads and stores, multiple-register stack operations
   and status transfers. Each S register aliases its D register. Writing
@@ -201,6 +210,61 @@ instructions independently of the calling convention.
   Register shifts read Rs, including LR, even if a disassembler reports
   it only as part of another operand. Long multiply requires distinct
   destination registers in both instruction states.
+  [A32 register ALU operations](armv7a_alu.py) permit the deprecated PC
+  and SP operands with an immediate shift (DDI 0406C.c A5.2.1). This
+  allowance does not apply to register-controlled shifts of PC. The
+  [operand tests](../../test/isa/test_arm_pc_alu.py) check predication
+  and compare Unicorn results and flags before and after accepted
+  moves across all immediate shift fields and both incoming carries. Operations such
+  as `eor r0,pc,pc` that cancel the PC keep their bytes. For a move with
+  a live flag result, the shifter carry or the arithmetic carry and
+  signed overflow must also agree. A single PC input can become a
+  modified immediate when its value and any observable shifter carry
+  fit. Exchanging the operands of SUB or SBC selects RSB or RSC.
+  When flags are unchanged, a constant result computed from PC + 8
+  can use ADR, MOV, MVN or MOVW. For example, moving `mov r0,pc`
+  from 0x1000 to 0xffc produces `add r0,pc,#4`. At a distant PC,
+  `movw r0,#0x1008` also fits. If the result with carry set is one
+  higher than with carry clear, ADC, SBC or RSC can encode the pair
+  with a modified immediate. These replacements preserve the
+  destination, predicate and four-byte width.
+  A32 modified immediates with Rn = PC follow the same rule (A5.2.3).
+  At 0x1000, `orr r0,pc,#4` computes 0x100c. The address scan protects
+  this target. The instruction can keep its bytes at 0x1004 or use
+  `movw r0,#0x100c` beyond ADR reach. An operation that sets flags
+  must preserve the shifter carry for logical operations or the arithmetic
+  carry and overflow. TST, TEQ, CMP and CMN only produce flags and supply
+  no data address. When PC supplies both operands or the other operand
+  is an immediate, the planner can keep a comparison with a different
+  discarded result if NZCV agrees for every permitted carry. For example,
+  `cmp pc,#0` at 0x1000 and 0x2004 yields N=0, Z=0, C=1 and V=0.
+  The [shifted register check](armv7a_compare.py) considers every value
+  the shift can produce. For example, `cmp pc,r1,lsr #31` can subtract
+  only zero or one. Both placements above give the same flags for either
+  value. LSL can leave gaps between multiples of a power of two. CMP and
+  CMN check each boundary where the sign, zero, carry or overflow flag
+  can change. TST and TEQ check variable bits and possible equality.
+  MOVS and MVNS can
+  replace logical operations only with the same result and shifter
+  carry. For CS and HI, the operation executes only with carry set.
+  For CC it requires carry clear. LS can execute with either carry.
+  At 0x100, `rrxscc r0,pc` therefore admits `movscc r0,#132`.
+  RRX shifts in zero, and both encodings leave carry clear.
+  The converse also works. At 0xff8, `movscc r0,pc` forwards C=0.
+  A rotated immediate in `movscc r0,#4096` sets C to the same zero.
+  The hook planner checks interior ADR and carry-dependent sites
+  where both ends of a free range fail. It also checks for repeating
+  values of a shifted PC. For example, `lsl r1,pc,#12` repeats after
+  1 MiB. `lsls r1,pc,#12` requires 2 MiB to preserve carry as well.
+  When both operands read PC, usable addresses can have irregular gaps.
+  For logical operations the interval search rules out a range only
+  when a fixed result bit or the shifter carry disagrees. For arithmetic
+  it compares the fixed bits of the shifted PC with those required by
+  the inverse operation. Candidate addresses still have to preserve
+  all observable results and flags for each possible incoming carry. At
+  0x1000, `rrx r0,pc` computes 0x804 or 0x80000804. At 0xff0,
+  `eor r0,pc,pc,rrx` produces the same pair. The planner tests the
+  shifted alternatives for both data results and writes to PC.
   Relocation supports direct branches, encodable ADR, LDR/B, STR/B, VLDR
   and VSTR through PC, PLD and PLI. LDRD, LDRH, LDRSB, LDRSH, STRD and
   STRH literal forms split an eight-bit displacement across two nibbles,
@@ -247,6 +311,42 @@ instructions independently of the calling convention.
   PC base. Cross-state direct jumps are rejected. Extension code sections
   must each contain one instruction state. Recr preserves the tails of
   replaced functions in mixed builds. ELF32 PIE is unsupported.
+
+### A32 ALU branches
+
+DDI 0406C.c A2.3.2, A5.2.1 and A5.2.3 specify interworking for an
+ordinary data-processing instruction with S clear and PC as its
+destination. At 0x1000, `mov pc,pc` branches to 0x1008 and
+`lsl pc,pc,#1` branches to 0x2010. The decoder evaluates immediate
+operands and register operands with an immediate shift. It retains
+`mov pc,lr` as a return. Setting S selects the exception-return rules
+below.
+
+The raw result selects Thumb when bit zero is set. The IR records the
+even target, including bit one. An ARM target must be word-aligned.
+The decoder rejects a known result ending in binary 10. When carry
+or a register can select a valid destination as well as an unresolved
+or unpredictable alternative, the branch has an unknown local edge
+followed by any known targets. The decoder considers carry clear
+before carry set, excludes states forbidden by the predicate and
+keeps each explicit destination once. A predicate failure adds the
+next word last, even when a taken path targets it too.
+
+Relocation preserves the predicate and state bit. A fixed destination
+can use ADR, MOV or MVN. A word-aligned ARM result can also use B in
+range. MOVW cannot write PC. If only the carry or a register decides
+the state, a replacement must still make that choice. One example is
+`adc pc,pc,#0`, which selects ARM or Thumb at the same address. Only
+a single known raw result allows explicit retargeting.
+
+The [ALU branch tests](../../test/isa/test_armv7a_pc_write.py) execute
+both placements and check the target and instruction state. They use
+Unicorn with a general-purpose destination to check the raw results
+for all 12 operations, every immediate shift field, representative bytes
+at every immediate rotation and both input carries. The [device
+tests](../../test/gpu/test_armv7a_pc_write.py) check decoded flows and
+filtered control references. The host supplements the Vulkan candidate
+list with ALU writes to PC and resolves their operands.
 
 ### ARMv7-A extensions
 
@@ -335,17 +435,53 @@ instruction, even with `@@`. Such returns from other code also prevent
 reusing the referenced body of a replacement. The [hook tests](../../test/test_recr_arm_returns.py)
 cover local and unlisted handlers, both instruction states and inline data.
 
-The decoder targets ARM and Thumb state. On a processor with the optional
-ThumbEE extension, two [transition instructions](../../test/isa/test_armv7a_transitions.py)
-also execute in ordinary Thumb state (DDI 0406C.c A9.3.1). LEAVEX then
-acts as a movable NOP. ENTERX is a fixed transfer to PC + 4 in ThumbEE
-state. Neither is permitted in IT. The uplifter rejects ENTERX in a
-declared body or on a reachable unlisted Thumb path before interpreting
-the next bytes. BXJ models a transfer out of the current instruction stream.
-ThumbEE and Jazelle instruction streams,
-implementation-specific coprocessor operations and separately specified
-trace interfaces remain outside this backend. The [device tests](../../test/gpu/test_armv7a.py)
-compare the extension inventories with batched device flow decoding.
+### Profile boundaries
+
+The [boundary tests](../../test/isa/test_arm_profile_boundaries.py)
+cover the following distinctions between the selected processors,
+instruction states and hardware options.
+
+- [DDI 0403E.e A2.6 and A4.10](https://seneca-bsa.github.io/Lab-Manual/SEP600/DDI0403E_e_armv7m_arm.pdf),
+  [DDI 0553A.e B3.35](https://kib.kiev.ua/x86docs/ARM/ARMARMv8m/DDI0553A_e_armv8m_arm.pdf)
+  and [DDI 0406C.c A2.9](https://www.macs.hw.ac.uk/~hwloidl/Courses/F28HS/Docu/DDI0406C_C_arm_architecture_reference_manual.pdf)
+  assign CP0–CP7 to implementation-defined extensions. No vendor
+  coprocessor is selected. This also applies to the optional external
+  interface on [Cortex-M33](https://developer.arm.com/-/media/Arm%20Developer%20Community/PDF/Processor%20Datasheets/Arm-Cortex-M33-Processor-Datasheet.pdf).
+  The generic CDP, LDC, MCR, MCRR, MRC, MRRC and STC operations
+  and their second encodings do not specify the vendor operation,
+  register effects or transfer lengths. M-profile reserves CP8–CP15
+  with CP10/11 used by FP. ARMv7-A reserves CP8/9/12/13, uses CP10/11
+  for FP and SIMD and assigns CP14/15 as described above. Reserved
+  numbers cannot select later FP16 or BF16 operations. Separately
+  specified trace interfaces remain outside the selected profiles.
+- The M33 profile excludes Secure execution and cross-domain
+  transitions. DDI 0553A.e C2.4.22–23, .95–96, .213 and .270–271
+  require Secure state for BLXNS, BXNS, access to the Non-secure
+  register bank through the special Secure aliases, TTA, TTAT, VLLDM
+  and VLSTM. The image does not establish whether an SG instruction
+  occupies a Secure gateway, so SG remains excluded even though the
+  instruction acts as a NOP without the Security Extension (.146).
+  TT and TTT need no alternate domain. PLDW is defined by the Main
+  Extension (.107–108). GNU as rejects its mnemonic on M33. Tests
+  assemble the diagram words with each float ABI and compare the
+  same T32 encodings assembled for ARMv7-A.
+- DDI 0406C.c A2.10 requires ThumbEE for ARMv7-A and deprecates its
+  use. The execution modes represented by this backend are A32 and
+  ordinary T32. A9.3.1 defines two [transition instructions](../../test/isa/test_armv7a_transitions.py)
+  in T32. LEAVEX acts as a movable NOP. ENTERX is a fixed transfer to
+  PC + 4 in ThumbEE state. Neither is permitted in IT. The uplifter
+  rejects ENTERX in a declared body or on a reachable unlisted Thumb
+  path before interpreting the next bytes. A9.4–5 change load/store
+  and handler semantics in the separate ThumbEE instruction stream.
+- DDI 0406C.c A2.11 permits a trivial Jazelle implementation in which
+  BXJ acts as BX. The A32 and T32 forms of BXJ (A8.8.28) both model an
+  indirect transfer and the system context. The T32 form excludes SP.
+  A nontrivial implementation can enter a subarchitecture-defined
+  bytecode stream or handler. The decoder never treats Java bytecodes
+  as an ARM or Thumb continuation.
+
+The [device tests](../../test/gpu/test_armv7a.py) compare the extension
+inventories with batched device flow decoding.
 
 For example, A32 `mov r3,#128` followed by `movt r3,#0x800` builds
 `0x08000080`. The scan reports the reference at the low write. It considers

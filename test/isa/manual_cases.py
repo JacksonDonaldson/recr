@@ -48,7 +48,8 @@ def check_names(expected: set[str], actual: set[str]) -> None:
 class Expectation:
     """One assembled form and its architectural effects projected onto the IR.
 
-    An integer target is relative to BASE. Only '+' advances with the PC.
+    An integer target is relative to the original PC (BASE by default).
+    Only '+' advances with the PC. Supply address_bits for modular arithmetic.
     Use '=' for a byte-preserving move, hex for a fixup, or 'fixed' with
     a reason the instruction must retain its PC. Pick a legal displacement
     for movable forms, even when the default move cannot be encoded.
@@ -63,11 +64,17 @@ class Expectation:
     reason: str = ""
     move: int = MOVE
     unique_targets: bool = False
+    address_bits: int | None = None
+
+    def address(self, value: int) -> int:
+        return value if self.address_bits is None else value % (1 << self.address_bits)
 
     def __post_init__(self) -> None:
         if not self.data:
             raise ValueError("a manual case requires an encoding")
-        if not self.move:
+        if self.address_bits is not None and self.address_bits <= 0:
+            raise ValueError("address width must be positive")
+        if not self.address(self.move):
             raise ValueError("a manual case must test a different PC")
         if self.relocation == "fixed":
             if not self.reason.strip():
@@ -84,11 +91,11 @@ class Expectation:
     def flows(self, address: int, *, origin: int = BASE) -> tuple[Address, ...]:
         """Place the assembled example at origin and execute its copy at address."""
         targets = {
-            "+": Address.absolute(address + len(self.data)),
+            "+": Address.absolute(self.address(address + len(self.data))),
             "?": Address.unknown_local(),
             "*": Address.unknown_nonlocal(),
         }
-        flows = tuple(targets[t] if t in targets else Address.absolute(origin + int(t))
+        flows = tuple(targets[t] if t in targets else Address.absolute(self.address(origin + int(t)))
                       for t in self.targets.split(",") if t != "-")
         return tuple(dict.fromkeys(flows)) if self.unique_targets else flows
 
@@ -99,7 +106,9 @@ def check_placements(cases: Iterable[Expectation], counts: tuple[int, int, int])
     assert (totals["="], totals["fixup"], totals["fixed"]) == counts
 
 
-def _decode(isa: ISA, label: str, raw: bytes, pc: int, expected: Expectation, profile: str) -> Instruction:
+def _decode(
+    isa: ISA, label: str, raw: bytes, pc: int, expected: Expectation, profile: str, origin: int,
+) -> Instruction:
     from isa.isa import DecodedFlow
 
     image = Image(raw, pc)
@@ -109,10 +118,10 @@ def _decode(isa: ISA, label: str, raw: bytes, pc: int, expected: Expectation, pr
     except ValueError as error:
         pytest.fail(f"{isa.name} rejected {label} at {pc:#x} ({raw.hex()}): {error}", pytrace=False)
     assert item.original_data == raw and not item.flows_from, label
-    wanted = DecodedFlow(pc, len(raw), expected.kind, expected.flows(pc))
+    wanted = DecodedFlow(pc, len(raw), expected.kind, expected.flows(pc, origin=origin))
     assert flow == wanted, label
     assert flow == DecodedFlow(item.address, item.length, item.type, tuple(item.flows_to)), label
-    continuation = pc + len(raw) if "+" in expected.targets.split(",") else None
+    continuation = expected.address(pc + len(raw)) if "+" in expected.targets.split(",") else None
     assert isa.fallthrough_target(item) == continuation, label
     assert list(isa.decode_range(image, pc, pc + 1)) == [wanted], label
     control = [] if expected.kind in (InstructionType.ARITHMETIC, InstructionType.NOP) else [wanted]
@@ -136,25 +145,31 @@ def check_prefixes(isa: ISA, label: str, raw: bytes) -> None:
             pytest.fail(f"{isa.name} {decode.__name__} accepted {length}/{len(raw)} bytes of {label}: {raw.hex()}")
 
 
-def check_encoding(isa: ISA, label: str, raw: bytes, expected: Expectation, *, profile: str = "") -> None:
-    """Exercise original placement, then check a real move or a required refusal."""
+def check_encoding(
+    isa: ISA, label: str, raw: bytes, expected: Expectation, *,
+    profile: str = "", origin: int = BASE, rejected: Iterable[int] = (),
+) -> None:
+    """Check the original, a real move or refusal, and any nearby forbidden PCs."""
     assert raw == expected.data, label
     # Intel checks its prefixes separately because 9B is also a complete
     # FWAIT and can be followed by an incomplete second instruction.
     if not isa.name.startswith("x86"):
         check_prefixes(isa, label, raw)
-    item = _decode(isa, label, raw, BASE, expected, profile)
-    assert isa.can_encode(item, BASE), label
-    assert isa.required_length(item, BASE) == len(raw), label
-    assert isa.relocate_instruction(item, BASE) == item, label
+    item = _decode(isa, label, raw, origin, expected, profile, origin)
+    assert isa.can_encode(item, origin), label
+    assert isa.required_length(item, origin) == len(raw), label
+    assert isa.relocate_instruction(item, origin) == item, label
 
-    destination = BASE + expected.move
+    destination = expected.address(origin + expected.move)
     if expected.relocation == "fixed":
-        assert not isa.can_encode(item, destination), (label, expected.reason)
+        rejected = (destination, *rejected)
+    for forbidden in rejected:
+        assert not isa.can_encode(item, forbidden), (label, hex(origin), hex(forbidden), expected.reason)
         with pytest.raises(ValueError):
-            isa.required_length(item, destination)
+            isa.required_length(item, forbidden)
         with pytest.raises(ValueError):
-            isa.relocate_instruction(item, destination)
+            isa.relocate_instruction(item, forbidden)
+    if expected.relocation == "fixed":
         return
 
     assert isa.can_encode(item, destination), label
@@ -163,4 +178,4 @@ def check_encoding(isa: ISA, label: str, raw: bytes, expected: Expectation, *, p
     data = raw if expected.relocation == "=" else bytes.fromhex(expected.relocation)
     assert moved.original_data == data and len(data) == len(raw), label
     assert moved.depends_on == item.depends_on and moved.modifies == item.modifies, label
-    assert moved == _decode(isa, label, data, destination, expected, profile), label
+    assert moved == _decode(isa, label, data, destination, expected, profile, origin), label

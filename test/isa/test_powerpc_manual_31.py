@@ -4,9 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from pathlib import Path
-import subprocess
 
-from elftools.elf.elffile import ELFFile
 import pytest
 
 from ir import Address, Instruction, InstructionType as Kind, StateSpace, StateSpaceKind
@@ -14,10 +12,8 @@ from isa import create_isa
 from isa.isa import ISA
 from isa.powerpc.opcodes import OPCODES, lookup
 from test.isa.manual_cases import BASE, Image, check_encoding, check_names, check_placements, lines
-from test.isa.powerpc_manual import FORMS, expectation
-
-
-INDEX = [line.split(maxsplit=4) for line in lines("power31.txt")]
+from test.isa.powerpc_assembly import INDEX, assemble_gnu, assembled_appendix, assembled_sprs
+from test.isa.powerpc_manual import FORMS, SPRS, TARGETS, expectation, spr_cases
 
 
 def test_appendix_h() -> None:
@@ -45,32 +41,6 @@ def test_appendix_h() -> None:
             assert (left.value ^ right.value) & left.mask & right.mask, (left.name, right.name)
 
 
-def _assemble(tmp_path: Path, target: str, rows: list[list[str]]) -> bytes:
-    source, obj = tmp_path / "all.s", tmp_path / "all.o"
-    abi = 0 if target == "ppc32" else 1 if target == "elfv1" else 2
-    code = [".text"]
-    if abi:
-        code.append(f".abiversion {abi}")
-    for _, _, _, raw, asm in rows:
-        # Recent CPU modes silently replace the original MFTB with MFSPR.
-        if asm.startswith("mftb "):
-            code.extend([".machine push", ".machine ppc", asm, ".machine pop"])
-        elif target == "ppc64le" and asm.split()[0] in {"lmw", "stmw", "lswi", "lswx", "stswi", "stswx"}:
-            # GNU as only accepts these mnemonics in big-endian mode.
-            code.append(f".long 0x{raw}")
-        else:
-            code.append(asm)
-        code.append(".balign 8")
-    source.write_text("\n".join(code) + "\n")
-    subprocess.run(["powerpc64-linux-gnu-as", "-a64" if abi else "-a32",
-                    "-mlittle" if target == "ppc64le" else "-mbig", "-mpower10", "-many",
-                    "-o", obj, source], check=True)
-    with obj.open("rb") as stream:
-        elf = ELFFile(stream)
-        assert elf.header["e_flags"] & 3 == abi
-        return elf.get_section_by_name(".text").data()
-
-
 def _words(isa: ISA, *words: int) -> bytes:
     return b"".join(w.to_bytes(4, isa.byteorder) for w in words)
 
@@ -95,17 +65,14 @@ def _check_state(states: list[StateSpace], names: str, wide: bool, label: str) -
                 assert state.size == (8 if wide else 4), label
 
 
-@pytest.mark.parametrize("target", ["ppc32", "elfv1", "ppc64", "ppc64le"])
+@pytest.mark.parametrize("target", TARGETS)
 def test_all_instructions(tmp_path: Path, target: str) -> None:
-    isa = create_isa("ppc64" if target == "elfv1" else target)
+    isa = create_isa(target.removesuffix("_elfv1"))
     wide = target != "ppc32"
-    rows = [r for r in INDEX if wide or r[2] == "both"]
+    code, rows, cases = assembled_appendix(tmp_path, target)
     assert len(rows) == (1406 if wide else 1289)
     assert len({r[1] for r in rows}) == (1184 if wide else 1093)
-    cases = [expectation(asm, raw, target) for _, _, _, raw, asm in rows]
     check_placements(cases, (1350, 3, 53) if wide else (1248, 3, 38))
-    code = _assemble(tmp_path, target, rows)
-    assert len(code) == 8 * len(rows)
     for index, (row, case) in enumerate(zip(rows, cases, strict=True)):
         ref, entry, _, raw, asm = row
         assert lookup(int(raw, 16), wide).name == entry.split("[")[0], asm
@@ -314,9 +281,9 @@ def test_ppc32_vsx_operations_move_without_entering_call_windows() -> None:
         assert isa.relocate_instruction(item, BASE + 4).original_data == item.original_data
 
 
-@pytest.mark.parametrize("name", ["ppc32", "ppc64", "ppc64le"])
+@pytest.mark.parametrize("name", TARGETS)
 def test_pc_relative_prefixes(tmp_path: Path, name: str) -> None:
-    isa = create_isa(name)
+    isa = create_isa(name.removesuffix("_elfv1"))
     rows = [r for r in INDEX if len(r[3]) == 16 and (r[1] == "paddi" or r[1].startswith(("pl", "pst")))]
     assert len(rows) == 25
     rows = [r for r in rows if name != "ppc32" or r[2] == "both"]
@@ -329,12 +296,12 @@ def test_pc_relative_prefixes(tmp_path: Path, name: str) -> None:
             mnemonic = row[1]
             for disp in (before, after):
                 operands = f"4,0,{disp},1" if mnemonic == "paddi" else f"4,{disp}(0),1"
-                cases.append([*row[:4], f"{mnemonic} {operands}"])
-        data = _assemble(tmp_path, name, cases)
+                cases.append((f"{mnemonic} {operands}", row[3]))
+        data = assemble_gnu(tmp_path, name, cases)
         for index, row in enumerate(rows):
             source, destination = BASE, BASE + before - after
             raw, expected = data[index * 16:index * 16 + 8], data[index * 16 + 8:index * 16 + 16]
-            asm = cases[2 * index][-1]
+            asm = cases[2 * index][0]
             case = expectation(asm, row[3], name, move=before - after)
             assert case.relocation == expected.hex(), row
             check_encoding(isa, asm, raw, case)
@@ -359,11 +326,11 @@ def test_pc_relative_prefixes(tmp_path: Path, name: str) -> None:
                         isa.relocate_instruction(item, outside)
 
 
-@pytest.mark.parametrize("name", ["ppc32", "ppc64", "ppc64le"])
+@pytest.mark.parametrize("name", TARGETS)
 def test_addpcis_relocation(tmp_path: Path, name: str) -> None:
-    isa = create_isa(name)
+    isa = create_isa(name.removesuffix("_elfv1"))
     values = [-32768, -32767, -65, -1, 0, 1, 62, 63, 64, 32766, 32767]
-    data = _assemble(tmp_path, name, [["", "", "", "", f"addpcis 31,{v}"] for v in values])
+    data = assemble_gnu(tmp_path, name, ((f"addpcis 31,{v}", "") for v in values))
     words = {v: data[8 * i:8 * i + 4] for i, v in enumerate(values)}
     source = 0x80001234
     for imm, raw in words.items():
@@ -398,17 +365,20 @@ def test_addpcis_relocation(tmp_path: Path, name: str) -> None:
                 isa.relocate_instruction(item, bad)
 
 
-@pytest.mark.parametrize("number,read,write", [
-    (256, True, True), (268, True, False), (269, True, False), (272, True, True),
-    (275, True, True), (287, True, False), (815, True, True), (1023, False, False),
-])
-def test_spr_context(number: int, read: bool, write: bool) -> None:
-    isa = create_isa("ppc64")
-    for opcode, allowed in ((0x7C8002A6, read), (0x7C8002E6, read), (0x7C8003A6, write)):
-        data = _words(isa, opcode | ((number & 31) << 16) | ((number >> 5) << 11))
-        item = isa.disassemble(Image(data, BASE), BASE)
-        assert isa.can_encode(item, BASE + 8) == allowed
-        assert not isa.is_outlinable(item)
+@pytest.mark.parametrize("target", TARGETS)
+def test_spr_context(tmp_path: Path, target: str) -> None:
+    assert len(SPRS) == len(lines("power_spr.txt")) == 124
+    isa = create_isa(target.removesuffix("_elfv1"))
+    cases = assembled_sprs(tmp_path, target)
+    for i, copies in enumerate((89, 89, 32)):
+        group = cases[i * 1024:(i + 1) * 1024]
+        check_placements((case for _, case in group), (copies, 0, 1024 - copies))
+    for label, case in cases:
+        check_encoding(isa, label, case.data, case, rejected=(BASE + 2, (1 << isa.bits) - 4))
+        item = isa.disassemble(Image(case.data, BASE), BASE)
+        assert item.context_dependent == (case.relocation == "fixed"), label
+        assert isa.is_call_outlinable(item) == (case.kind is Kind.NOP), label
+        assert isa.is_outlinable(item) == isa.can_reorder_across(item) == (case.kind is Kind.NOP), label
 
 
 @pytest.mark.parametrize("word,noop", [
@@ -428,17 +398,18 @@ def test_nontrapping_operands(word: int, noop: bool) -> None:
         assert isa.relocate_instruction(item, BASE + 8).flows_to == [Address.absolute(BASE + 12)]
 
 
-@pytest.mark.parametrize("number", [807, 808, 809, 810, 811, 812])
-def test_reserved_noop_sprs(number: int) -> None:
-    isa = create_isa("ppc64")
-    for opcode in (0x7C8002A6, 0x7C8002E6, 0x7C8003A6):
-        word = opcode | ((number & 31) << 16) | ((number >> 5) << 11)
-        item = isa.disassemble(Image(_words(isa, word), BASE), BASE)
-        noop = 808 <= number <= 811
-        assert (item.type is Kind.NOP) == noop
-        assert isa.can_encode(item, BASE + 4) == noop
-        if noop:
-            assert item.depends_on == item.modifies == []
+@pytest.mark.parametrize("target", TARGETS)
+def test_spr_reserved_bit(target: str) -> None:
+    isa = create_isa(target.removesuffix("_elfv1"))
+    for label, case in spr_cases(target):
+        # The last bit is reserved even for the designated no-ops.
+        word = int.from_bytes(case.data, isa.byteorder)
+        image = Image(_words(isa, word | 1), BASE)
+        with pytest.raises(ValueError):
+            isa.disassemble(image, BASE)
+        with pytest.raises(ValueError):
+            isa.decode_flows(image, BASE)
+        assert list(isa.decode_range(image, BASE, BASE + 1)) == [None], label
 
 
 @pytest.mark.parametrize("name", ["ppc32", "ppc64", "ppc64le"])

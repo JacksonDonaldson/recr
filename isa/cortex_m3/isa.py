@@ -22,7 +22,8 @@ from isa.cortex_m3.armv7a_system import (
 )
 from isa.cortex_m3.encoding import (
     B16, B32, BC16, BC32, BL, BLX_REGISTER, CB, JUMP_RANGE, MOVT, MOVW, address_move, adr_offset,
-    branch_encoding, check_address, dcc_literal, encode_pc_data, it_mask, jump, pc_data_offset, signed_delta,
+    branch_encoding, check_address, dcc_literal, encode_pc_data, it_mask, jump, moves_pc, pc_data_offset,
+    pc_move_adr, signed_delta,
 )
 from isa.isa import DecodedFlow, ISA
 from isa.link_liveness import LinkRegisterISA, TailOperation, arm_needs_outline_skip
@@ -36,6 +37,7 @@ _FLAGS = StateSpace(StateSpaceKind.FLAG, "xpsr", 4)
 _MEMORY = StateSpace(StateSpaceKind.MEMORY, "mem", 0)
 _SYSTEM = StateSpace(StateSpaceKind.REGISTER, "system", 4)
 _RESERVATION = StateSpace(StateSpaceKind.REGISTER, "reservation", 4)
+_TEST_TARGET = {arm.ARM_INS_TT, arm.ARM_INS_TTT}
 _NO_M3_GROUPS = {
     arm.ARM_FEATURE_ISNOTMCLASS, arm.ARM_FEATURE_HASDSP, arm.ARM_FEATURE_HASV8,
     arm.ARM_FEATURE_HASVIRTUALIZATION,
@@ -269,7 +271,15 @@ def _valid_single_transfer(insn, thumb: bool) -> bool:
     return bool(word & 0x400000) or not word & 0xF00 and word & 15 != 15
 
 
-def _valid_common_operands(insn, *, thumb: bool, m_class: bool) -> bool:
+def _valid_common_operands(insn, *, thumb: bool, m_class: bool, v8m: bool = False) -> bool:
+    if insn.size == 4:
+        word = word32(insn.bytes, thumb)
+        # DDI 0403E.e A2.6, 0406C.c A2.9 and 0553A.e B3.35. Later
+        # architectures reuse reserved CP8/9/12/13, e.g. for VLDR.16.
+        # Neither A32 SVC nor the EF/FF Thumb SIMD space is a CP transfer.
+        if word & 0x0F000000 in (0x0C000000, 0x0D000000, 0x0E000000):
+            if (word >> 8) & 15 not in (10, 11) and insn.id not in _COPROCESSOR:
+                return False
     if insn.size == 4 and insn.id in _SINGLE_WITH_UNPRIVILEGED:
         return _valid_single_transfer(insn, thumb)
     if insn.id == arm.ARM_INS_CPS:
@@ -292,7 +302,8 @@ def _valid_common_operands(insn, *, thumb: bool, m_class: bool) -> bool:
         return not m_class and insn.operands[0].reg not in (_SP_OR_PC if thumb else {arm.ARM_REG_PC})
     if insn.id == arm.ARM_INS_PLDW:
         mem = insn.operands[0].mem
-        return (not m_class and mem.base != arm.ARM_REG_PC
+        # DDI 0553A.e C2.4.107–108 adds the W=1 hint in the Main Extension.
+        return ((not m_class or v8m) and mem.base != arm.ARM_REG_PC
                 and mem.index not in (_SP_OR_PC if thumb else {arm.ARM_REG_PC}))
     if insn.id in _SYNCHRONIZATION:
         # DDI 0406C.c A8.8.75–78, .212–215 and DDI 0553A.e C2.4.42–47,
@@ -384,6 +395,8 @@ def _valid_operands(insn, *, m_class: bool) -> bool:
         return lsb <= insn.bytes[2] & 31
     if m_class and kind in (arm.ARM_INS_MRS, arm.ARM_INS_MSR):
         return insn.bytes[2] in _SPECIAL_REGISTER_NUMBERS
+    if kind in _TEST_TARGET:
+        return operands[0].reg not in _SP_OR_PC and operands[1].reg != arm.ARM_REG_PC
     if kind in _TABLE_BRANCHES:
         return operands[0].mem.index not in _SP_OR_PC
     return kind != arm.ARM_INS_SG
@@ -526,8 +539,11 @@ class ArmISA(LinkRegisterISA):
                     self._decoder = self._new_decoder()
                 if (
                     insn is not None and not insn.illegal and insn.size == length
-                    and _valid_common_operands(insn, thumb=True, m_class=self.m_class)
-                    and not self.excluded.intersection(insn.groups)
+                    and _valid_common_operands(insn, thumb=True, m_class=self.m_class, v8m=self.name == "cortex_m33")
+                    # DDI 0553A.e C2.4.213. Capstone groups TT/TTT with
+                    # TTA/TTAT, but only the alternate domain needs Secure state.
+                    and (not self.excluded.intersection(insn.groups)
+                         or self.name == "cortex_m33" and insn.id in _TEST_TARGET)
                 ):
                     if insn.id == arm.ARM_INS_BLX and insn.operands[0].type != arm.ARM_OP_REG:
                         if not self.m_class:
@@ -756,6 +772,8 @@ class ArmISA(LinkRegisterISA):
             if self.name != "cortex_m3":
                 depends.update(_FP_REGS[:16] if self.m_class else _FP_REGS)
             modifies.update(depends)
+        elif insn.id in _TEST_TARGET:
+            depends.add(_SYSTEM)
         elif self.m_class and insn.id in (arm.ARM_INS_MRS, arm.ARM_INS_MSR):
             sysm = insn.bytes[2]
             state = _FLAGS if sysm < 8 else _SYSTEM
@@ -1076,6 +1094,11 @@ class ArmISA(LinkRegisterISA):
             raw = branch.encode(word, displacement)
         elif instruction.type is InstructionType.PC_RELATIVE or (
                 instruction.type is InstructionType.BRANCH and _PC in instruction.depends_on):
+            if moves_pc(word, instruction.length):
+                adr = pc_move_adr(word, instruction.address)
+                if adr is None:
+                    raise ValueError("Thumb MOV from PC requires a low register and a word-aligned result for ADR")
+                word = adr
             offset = pc_data_offset(word, instruction.length)
             if offset is None:
                 raise ValueError("unsupported Thumb PC-relative instruction")
@@ -1357,7 +1380,11 @@ class ArmISA(LinkRegisterISA):
         ):
             if address < end:
                 offset = pc_data_offset(word, length)
-                if offset is not None and not (self.m_class and dcc_literal(word)):
+                if moves_pc(word, length):
+                    target = (address + 4) & _ADDRESS_MASK
+                    if target in targets:
+                        yield address, target, False
+                elif offset is not None and not (self.m_class and dcc_literal(word)):
                     yield from self._pc_references(
                         address, word, length, offset, targets, address_only=address in excluded_literals,
                     )

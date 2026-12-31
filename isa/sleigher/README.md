@@ -166,12 +166,17 @@ EVEX masking reads a prior vector destination for merge masking. Zero
 masking and disabled masking omit that input unless the operation also
 uses the destination as data. A masked store can leave inactive memory
 lanes untouched. The stack analysis requires a definite covering store
-before treating a temporary return slot as dead.
+before treating a temporary return slot as dead. The shared x86 tables
+reject EVEX.z without a writemask, zeroing of a memory or mask-register
+destination and an encoded mask on instructions without a mask operand.
 
 Opaque userops are handled conservatively. A `CALLOTHER` with no result
 varnode, or the `cpuid` family (whose implicit input is not in P-code), is
 treated as reading and writing every tracked register, flag, and memory state.
 Userops whose results are fully described by P-code keep their precise effects.
+The [VMX corrections](../x86_64/ghidra/operands.py) give VMREAD distinct
+data and status results and VMPTRST a memory output. The scalar decoder
+adds the eight-byte EPTP-list read for VMFUNC.
 
 Tests cover a data-driven matrix of x86-64 instructions, a hand-written
 category matrix covering partial registers, SIMD, x87, mask registers, memory
@@ -201,7 +206,9 @@ against the same Intel SDM requirements.
 
 `reassemble()` preserves position-independent encodings and repatches direct
 relative branch/call and RIP-relative displacement fields so the absolute
-target stays fixed. Dedicated tests cover RIP-relative loads, stores, `lea`,
+target stays fixed. The x86-64 decoder wraps RIP sums to 64 bits and uses
+the signed modular difference when checking reach. A 67H prefix on a
+relative memory operand selects a 32-bit sum. Dedicated tests cover RIP-relative loads, stores, `lea`,
 `cmp`, `call`, `jmp`, vector loads, target preservation, and disp32 overflow
 rejection.
 

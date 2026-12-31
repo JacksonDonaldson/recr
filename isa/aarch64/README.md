@@ -39,14 +39,58 @@ Direct branches, ADR, ADRP, and literal loads keep their width when relocated.
 The encoder checks alignment, displacement, and the original absolute target.
 Decoded references can wrap at the 64-bit address boundary. The planner
 keeps generated transfers and file placement within linear bounds.
+An original BL that calls PC + 4 can expose that address through X30
+([Arm DDI 0602, BL](https://www.scs.stanford.edu/~zyedidia/arm64/bl.html)).
+It stays fixed. Moving another BL to four bytes before its callee would
+make a return re-enter the callee, so that placement also fails. Both
+comparisons wrap at 64 bits. The reference scan reports the explicit
+callee once even when it equals the continuation. The outliner can still
+place a synthesized call before assigning its target.
+
 Landing pads (including PACIASP and PACIBSP), signed transfers, exclusive
 accesses, traps and exception returns stay fixed. PACIA and PACIB using SP
 can also consume the signing PC with FEAT_PAuth_LR. Register-only
 authentication operations and authenticated loads can keep their bytes
 when the keys, registers and execution level are preserved. The same
-placement rule covers writes to NZCV, FPCR, FPSR, UAO, PAN and DAIFSet/Clr.
-They remain excluded from hook trampolines and outlining. Reads of
-TPIDR_EL0, NZCV, FPCR and FPSR can move into a trampoline.
+placement rule covers system register transfers with the conditions below.
+
+## System registers
+
+The [selector rules](system.py) distinguish MRS and MSR (register)
+by the complete op0, op1, CRn, CRm, op2 field and direction. The caller
+must preserve the CPU features, exception level, register bank, thread,
+trap settings and instruction order. For example, MRS X0,TPIDRRO_EL0
+(`60 d0 3b d5`) reads the same thread ID at a new PC. Writing that register
+requires a privileged context. Matching breakpoints can change the next
+instruction executed, so a DBGBVR write stays fixed while a read can move.
+
+- Reads and writes of DLR_EL0 and DSPSR_EL0 require Debug instruction
+  injection. Unknown selectors, unsupported directions and implementation
+  spaces have no established execution semantics. These transfers stay fixed.
+- Writes that can change instruction translation, debug matching or
+  the active stack bank stay fixed. The same applies to reset requests
+  and implementation-defined control writes. MSR SPSel changes the
+  visible SP. Immediate writes to UAO, PAN and DAIFSet/Clr can move.
+- DCC reads consume input and ICC_IAR reads acknowledge interrupts.
+  Both modify system state. RNDR and RNDRRS report success through NZCV.
+- System transfers remain excluded from outlining. Only reads of
+  TPIDR_EL0, NZCV, FPCR and FPSR may enter a hook trampoline.
+
+The [register tests](../../test/isa/test_aarch64_manual.py) derive the
+named accessors from the [Armv8.5-A system register XML](https://developer.arm.com/-/media/Files/ATG/Beta10/SysReg_xml_v85A-2019-06.tar.gz)
+(DDI 0595, 2019-06, archive SHA-256
+`aa921d1c543f0286ba90786315c460c4943c0d173f1c36e1ed9b7ec690426360`).
+Excluding the five SVE selectors leaves 558 selectors with 550 MRS and
+467 MSR directions. The tests assemble the numeric selectors with X0,
+X30 and XZR and check each against the named register's effects and
+placement constraints. They also check all 99 absent reverse directions.
+Regenerate the test inventory from the extracted XML directory.
+
+```sh
+python test/isa/manual/aarch64_registers.py /path/to/SysReg_xml_v85A-2019-06 > test/isa/manual/aarch64_registers.txt
+```
+
+## Outlining and acceleration
 
 Call-based outlining uses a four-byte BL and a four-byte RET. It moves a subset of
 nontrapping integer instructions after proving that the old X30 value is

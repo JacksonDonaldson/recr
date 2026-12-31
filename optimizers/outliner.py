@@ -31,6 +31,7 @@ from ir import (
 )
 from isa.mips import MIPS32ISA
 from isa.riscv import RISCV32ISA, RISCV64ISA
+from isa.riscv.fetch import word_fetch_functions
 from isa.x86_64 import X86ISA
 from optimizers import subsets, tail_merger
 
@@ -315,6 +316,8 @@ def extract_instruction_regions(
             warn(f"ISA {isa.name or '<unknown>'} does not support function outlining")
         return None
 
+    if isinstance(isa, (RISCV32ISA, RISCV64ISA)):
+        protected_entries |= word_fetch_functions(isa, binary, uplifter.function_map.values())
     cache: dict[int, bytes | None] = {}
     functions = [
         function for function in _eligible_functions(uplifter, isa)

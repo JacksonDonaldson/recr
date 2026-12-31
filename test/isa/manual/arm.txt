@@ -943,6 +943,8 @@ m33 mrs - eff30a80 - mrs r0,msplim
 m33 msr - 80f30a88 - msr msplim,r0
 m33 mrs - eff30b80 - mrs r0,psplim
 m33 msr - 80f30b88 - msr psplim,r0
+m33 tt - 41e800f0 - tt r0,r1
+m33 ttt - 4de840fe - ttt lr,sp
 a - 40 - 00010cf1 cpsid a
 at - 40 aff31381 - cps #19
 at - 40 aff35387 - cpsid i,#19
@@ -987,6 +989,7 @@ t 44 64 dff804f0 - ldr.w pc,[pc,#4]
 t 43 62 daf804f0 - ldr.w pc,[r10,#4]
 t 77 103 c746 - mov.n pc,r8
 t 4 6 c744 - add.n pc,r8
+t 77 103 7846 - mov.n r0,pc
 t 77 103 f946 - mov.n r9,pc
 a - 64 - 04f09fe5 ldr pc,[pc,#4]
 a - 63 - 04f09ae5 ldr pc,[r10,#4]
@@ -995,5 +998,7 @@ a - 104 - 01e0a011 movne lr,r1
 a - 104 - 0ef0a0e1 mov pc,lr
 a - 104 - 01f0a0e1 mov pc,r1
 a - 104 - 0f00a0e1 mov r0,pc
+a - 94 - 8f00a0e1 lsl r0,pc,#1
+a - 47 - 0f002fe0 eor r0,pc,pc
 a - 129 - ffffdff4 pli [pc,#4095]
 a - 124 - 120e81e1 orr r0,r1,r2,lsl lr

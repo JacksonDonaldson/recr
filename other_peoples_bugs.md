@@ -81,6 +81,19 @@ compiling [IA-32](isa/x86_64/ghidra/ia32.slaspec) and
   repeated 66H bytes cannot cancel. The [EVEX tests](test/isa/test_x86_evex.py)
   and [device tests](test/gpu/test_manual_flows.py) also check all four
   pp values with legal 67H, FS and GS overrides in both modes.
+- Stock accepts `62 f1 7c 88 58 c1` as VADDPS even though EVEX.z is set
+  and EVEX.aaa is zero. [SDM vol. 2A Table 2-42](https://cdrdv2-public.intel.com/843847/253666-sdm-vol-2a-dec-24.pdf#page=74)
+  requires #UD. The shared prefix enforces this rule. Per-instruction
+  rules also reject unsupported masks and zeroing of memory or opmask
+  results. The tests include register and memory forms of store opcodes.
+- Stock Ghidra 12.2 accepts `62 f2 6d 09 63 c1` with an unused vvvv field
+  and `62 f2 7d 19 63 c1` with EVEX.b set. The valid VPCOMPRESSB encoding
+  `62 f2 7d 09 63 c1` also needs the old XMM1 for merging. VMOVSH
+  `62 f5 7e 09 11 03` stores the enabled element without reading memory.
+  See [Intel SDM 325383-064US, p. 3-4 and Table 2-35](https://kib.kiev.ua/x86docs/Intel/SDMs/325383-064.pdf)
+  for the reserved fields and the [paired specification tests](test/isa/test_x86_sleigh.py)
+  for the original and rebuilt tables. The memory-only patterns check
+  ModR/M before selecting operands so the register alternatives stay reachable.
 - The generic NOP patterns cover 0F 18–1F. They win over PREFETCHNTA
   and PREFETCHT0/T1/T2 in both modes and over the MPX constructors
   in long mode. For example, `0f 18 0b` is PREFETCHT0 and
@@ -205,6 +218,8 @@ and [TDX 343754-002, chapter 2](https://cdrdv2-public.intel.com/733582/intel-tdx
 
 | Stock bytes and behavior | Local correction |
 | --- | --- |
+| VMREAD `0f 78 c1` omits status. VMPTRST `0f c7 3b` reads memory. VMFUNC `0f 01 d4` omits the list index. | Model status separately from data, make VMPTRST an eight-byte store and include the ECX selector and EPTP-list read. See [SDM vol. 3C ch. 31](https://cdrdv2-public.intel.com/774497/326019-sdm-vol-3c.pdf#page=167). |
+| Stock accepts reserved VMX prefixes, memory RDPID `f3 0f c7 3b` and memory EXTRQ `66 0f 78 03 01 00`. It misses long-mode INVEPT with 67H. | Constrain the VMX prefix selectors, require register operands for RDPID, EXTRQ and INSERTQ, and keep native type registers for INVEPT and INVVPID with 32-bit addressing. |
 | `0f 01 cf`, `0f 01 c0` and `0f 01 d7` lack IA-32 SGX constructors | Decode ENCLS, ENCLV and ENCLU in both modes. Treat their dynamic leaves as opaque. |
 | Stock misses `66 0f 01 cc` through `66 0f 01 cf` or selects ENCLS for the last form | Distinguish TDCALL from long-mode SEAMRET, SEAMOPS and SEAMCALL. GNU as checks these opcodes. |
 | `f3 0f 1e c8` selects NOP | Give RDSSPD priority. Use REX.B for both RDSSP widths and preserve the old destination when CET is inactive. |
@@ -445,7 +460,21 @@ the second, in both `writeback` and `regs_access()`. For an unindexed
 PC base this can look like a branch. The [CP14 tests](test/isa/test_armv7a_cp14.py)
 check the upstream behavior separately and require the backend to use W.
 
-## Capstone 6.0.0 Alpha 11 A32 shifted exception returns
+## Capstone 6.0.0 Alpha 11 AArch64 performance monitor flags
+
+The MSR encodings `60 9c 1b d5` and `60 9e 1b d5` write X0 to
+PMOVSCLR_EL0 and PMOVSSET_EL0. Arm DDI 0595 (2019-06) defines their
+effects on the performance monitor overflow bits. Capstone sets
+`update_flags` on both. The [system register tests](test/isa/test_aarch64_manual.py)
+check the raw report and require the backend to leave NZCV unchanged.
+
+## Capstone 6.0.0 Alpha 11 A32 immediate shifts
+
+GNU Arm assembler 2.45 emits `8f 00 a0 e1` for `lsl r0,pc,#1` and
+`8d 00 a0 e1` for `lsl r0,sp,#1`. DDI 0406C.c A5.2.1 and A8.8.94
+define both deprecated operands. Capstone sets `illegal` on both.
+The [PC operand tests](test/isa/test_arm_pc_alu.py) check this report
+and exercise all 128 shift fields for PC and SP in the backend.
 
 GNU Arm assembler 2.45 emits `6f f0 b0 e1` for `rrxs pc,pc` and
 `6d f0 b0 e1` for `rrxs pc,sp`. DDI 0406C.c B9.3.20 A2 deprecates
@@ -454,6 +483,24 @@ Capstone decodes the registers but sets `illegal` for both instructions.
 The [return tests](test/isa/test_armv7a_exception_return.py) check these
 flags separately from the backend and exercise every immediate shift
 field for both source registers.
+
+## GNU Arm assembler 2.45 Cortex-M33 PLDW
+
+DDI 0553A.e C2.4.107–108 defines the register and both immediate
+encodings of PLDW for the Armv8-M Main Extension. With
+`-mcpu=cortex-m33`, GNU as rejects all three mnemonics. Clang 23.1.8
+targeting arm-none-eabi requires the Multiprocessing Extension for them.
+The same Thumb encodings assemble with GNU as for Cortex-A9.
+
+| Source | Thumb bytes |
+| --- | --- |
+| `pldw [r2,#12]` | `b2 f8 0c f0` |
+| `pldw [r2,#-16]` | `32 f8 10 fc` |
+| `pldw [r2,r3,lsl #2]` | `32 f8 23 f0` |
+
+The [profile tests](test/isa/test_arm_profile_boundaries.py) check
+the GNU mnemonic separately and assemble the instruction diagrams
+through `.inst.w` on M33.
 
 ## Capstone 6.0.0 Alpha 11 ThumbEE transitions in Thumb state
 

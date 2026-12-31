@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import struct
 
 from elftools.elf.elffile import ELFFile
 import pytest
@@ -23,7 +24,9 @@ from uplifter import Uplifter
 def test_audit_variants_cover_the_registry() -> None:
     assert set(ISA_REGISTRY) <= TARGETS.keys()
     assert {t.isa for t in TARGETS.values()} == set(ISA_REGISTRY)
-    assert TARGETS["ppc64_elfv1"].isa == "ppc64"
+    for isa in ("ppc64", "ppc64le"):
+        variant = TARGETS[f"{isa}_elfv1"]
+        assert (variant.isa, variant.abi) == (isa, "elfv1")
     for isa, base in (("riscv32", "ilp32"), ("riscv64", "lp64")):
         assert {t.abi for t in TARGETS.values() if t.isa == isa} == {base, base + "f", base + "d"}
     for isa in ("cortex_m4", "cortex_m7", "cortex_m33", "armv7a", "armv7a_thumb"):
@@ -47,19 +50,34 @@ def test_registered_target_has_paired_controls(name):
             assert source.count(f"\n{family}_{i}_begin:\n") == source.count(f"\n{family}_{i}_end:\n") == 1
 
 
+@pytest.mark.parametrize("isa,little", [("ppc64", False), ("ppc64le", True)])
 def test_elfv1_audit_executes_descriptors_and_outlines_code(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    isa: str, little: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(audit_outlining, "BUILD", tmp_path)
-    rows = audit_outlining.audit("ppc64_elfv1")
-    directory = tmp_path / "ppc64_elfv1"
+    name = f"{isa}_elfv1"
+    rows = audit_outlining.audit(name)
+    directory = tmp_path / name
     original, rewritten = (directory / f for f in ("original", "rewritten"))
-    with pytest.raises(ValueError, match="expected PowerPC target"):
-        verify_abi(original, "ppc64")
+    for wrong in (isa, "ppc64_elfv1" if little else "ppc64le_elfv1"):
+        with pytest.raises(ValueError, match="expected PowerPC target"):
+            verify_abi(original, wrong)
     with original.open("rb") as stream:
         elf = ELFFile(stream)
-        assert elf.header.e_flags in (0, 1) and not elf.little_endian
+        assert (elf.header.e_machine, elf.elfclass, elf.little_endian) == ("EM_PPC64", 64, little)
+        assert elf.header.e_type == "ET_EXEC" and not any(elf.iter_segments("PT_DYNAMIC"))
+        assert elf.header.e_flags == 1
         opd = elf.get_section_by_name(".opd")
+        text = elf.get_section_by_name(".text")
+        # The entry and each function pointer select a 24-byte descriptor.
+        # Read every code address independently of the audit's symbol lookup.
+        entry = elf.header.e_entry - opd["sh_addr"]
+        assert 0 <= entry < opd["sh_size"] and entry % 24 == 0
+        records = list(struct.iter_unpack("<QQQ" if little else ">QQQ", opd.data()))
+        assert len({toc for _, toc, _ in records}) == 1
+        for address, toc, env in records:
+            assert text["sh_addr"] <= address < text["sh_addr"] + text["sh_size"]
+            assert address % 4 == 0 and toc and env == 0
         assert Binary(rewritten).read(opd["sh_addr"], opd["sh_size"]) == opd.data()
         symbols = elf.get_section_by_name(".symtab")
         for family in ("direct", "indirect", "recursive", "O2", "Os", "pic"):

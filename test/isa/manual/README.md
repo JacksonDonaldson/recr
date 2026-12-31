@@ -23,53 +23,68 @@ from the required positive checks on the packaged decoder.
 
 ## Coverage by profile
 
-Entries count grouped manual instructions or pages. Cases count their
-expanded examples, including alternate encodings and operands. The three
-placement columns partition those cases. **Copy** retains all bytes at a
-different PC. **Fixup** requires independent replacement bytes of the same
-length. **Fixed** requires a specific reason why the instruction cannot
-move in the tested context. Different operands or surrounding instructions
-can change this decision. Each row is per listed configuration.
+Entries count grouped manual instructions, pages or selector values.
+Cases expand their encodings and operands. **Copy** retains the original
+bytes at a different PC. **Fixup** requires a different encoding of the
+same length. **Fixed** requires a reason to stay at the original PC.
+These decisions apply to the tested operands and context.
 
-| Target | Entries | Cases | Copy | Fixup | Fixed | Test |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| IA-32 | 1,290 | 8,811 | 8,554 | 100 | 157 | [Intel](../test_x86_manual.py) |
-| Intel 64 | 1,304 | 9,421 | 9,335 | 70 | 16 | [Intel](../test_x86_manual.py) |
-| IA-32 supplement | 13 | 13 | 11 | 0 | 2 | [Extensions](../test_x86_extensions.py) |
-| Intel 64 supplement | 33 | 42 | 30 | 8 | 4 | [Extensions](../test_x86_extensions.py) |
-| RV32 scalar | 203 | 386 | 358 | 16 | 12 | [RISC-V](../test_riscv_manual.py) |
-| RV64 scalar | 257 | 518 | 492 | 15 | 11 | [RISC-V](../test_riscv_manual.py) |
-| RV32 supplement | 588 | 1,233 | 1,212 | 0 | 21 | [Extensions](../test_riscv_extensions.py) |
-| RV64 supplement | 601 | 1,282 | 1,261 | 0 | 21 | [Extensions](../test_riscv_extensions.py) |
-| Cortex-M3 | 146 | 331 | 262 | 46 | 23 | [Thumb](../test_arm_manual.py) |
-| Cortex-M4 | 215 | 421 | 352 | 46 | 23 | [Thumb](../test_arm_manual.py) |
-| Cortex-M4F | 245 | 490 | 419 | 48 | 23 | [Thumb](../test_arm_manual.py) |
-| Cortex-M7 | 252 | 574 | 503 | 48 | 23 | [Thumb](../test_arm_manual.py) |
-| Cortex-M33 | 265 | 527 | 456 | 48 | 23 | [Thumb](../test_arm_manual.py) |
-| ARMv7-A Thumb | 248 | 536 | 460 | 48 | 28 | [Thumb](../test_arm_manual.py) |
-| ARMv7-A A32 | 268 | 482 | 414 | 28 | 40 | [A32](../test_arm_manual.py) |
-| ARMv7-A CP14, A32 | 112 | 233 | 227 | 4 | 2 | [CP14](../test_armv7a_cp14.py) |
-| ARMv7-A CP14, Thumb | 112 | 229 | 227 | 2 | 0 | [CP14](../test_armv7a_cp14.py) |
-| ARMv7-A CP15, each of A32 and Thumb | 159 | 241 | 195 | 0 | 46 | [CP15](../test_armv7a_cp15.py) |
-| Legacy FP transfers, each of A32, Thumb, M4F, M7 and M33 | 1 | 30 | 30 | 0 | 0 | [FP transfers](../test_armv7a_fp_transfers.py) |
-| ARMv7-A PC-based FP lists, A32 | 2 | 40 | 0 | 12 | 28 | [FP transfers](../test_armv7a_fp_transfers.py) |
-| ARMv7-A Advanced SIMD, each of A32 and Thumb | 127 | 1,296 | 1,296 | 0 | 0 | [NEON](../test_armv7a_neon.py) |
-| ARMv7-A system, A32 | 19 | 349 | 294 | 24 | 31 | [System](../test_armv7a_system.py) |
-| ARMv7-A system, Thumb | 15 | 160 | 147 | 0 | 13 | [System](../test_armv7a_system.py) |
-| ARMv7-A ThumbEE transitions in Thumb state | 2 | 2 | 1 | 0 | 1 | [Transitions](../test_armv7a_transitions.py) |
-| A64 LP64 | 631 | 1,926 | 1,841 | 33 | 52 | [A64](../test_aarch64_manual.py) |
-| MIPS32 O32, either byte order | 200 | 293 | 216 | 21 | 56 | [MIPS](../test_mips_manual.py) |
-| MIPS64 N64, either byte order | 246 | 340 | 257 | 21 | 62 | [MIPS](../test_mips_manual.py) |
-| Power ISA v3.1C, native PPC32 | 1,093 | 1,289 | 1,248 | 3 | 38 | [Appendix H](../test_powerpc_manual_31.py) |
-| Power ISA v3.1C, PPC64 BE ELFv1 and ELFv2, LE ELFv2 | 1,184 | 1,406 | 1,350 | 3 | 53 | [Appendix H](../test_powerpc_manual_31.py) |
-| Classic PPC32 operands | 165 | 331 | 278 | 10 | 43 | [PowerPC](../test_powerpc_manual.py) |
-| Classic PPC64 operands, each ABI and byte order above | 209 | 404 | 346 | 10 | 48 | [PowerPC](../test_powerpc_manual.py) |
+Numbers are per configuration. **Runs** counts the instruction profiles,
+states, ABIs and byte orders that each row checks separately. The total
+multiplies each placement count by its runs. It includes repeated encodings
+and fixed, unassigned selectors. Reassembling a row for another calling
+convention without repeating the decoder checks does not add a run.
 
-Counting each listed profile, instruction state, ABI and byte order
-gives 39,546 cases. Of these, 37,548 copy unchanged,
-732 need fixups and 1,266 stay fixed. The totals count the rows above
-only. Supplemental operand sweeps, boundary cases and repeated device
-checks can exercise the same encodings.
+| Target | Runs | Entries | Cases | Copy | Fixup | Fixed | Test |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| IA-32 | 1 | 1,290 | 8,811 | 8,554 | 100 | 157 | [Intel](../test_x86_manual.py) |
+| Intel 64 | 1 | 1,304 | 9,421 | 9,335 | 70 | 16 | [Intel](../test_x86_manual.py) |
+| IA-32 supplement | 1 | 13 | 13 | 11 | 0 | 2 | [Extensions](../test_x86_extensions.py) |
+| Intel 64 supplement | 1 | 33 | 42 | 30 | 8 | 4 | [Extensions](../test_x86_extensions.py) |
+| IA-32 VMX and SMX | 1 | 14 | 16 | 11 | 0 | 5 | [VMX](../test_x86_extensions.py) |
+| Intel 64 VMX and SMX | 1 | 14 | 24 | 11 | 8 | 5 | [VMX](../test_x86_extensions.py) |
+| EVEX store opcodes, IA-32 and Intel 64 | 2 | 7 | 75 | 75 | 0 | 0 | [EVEX](../test_x86_evex.py) |
+| RV32 scalar, ILP32, ILP32F and ILP32D | 3 | 203 | 386 | 358 | 16 | 12 | [RISC-V](../test_riscv_manual.py) |
+| RV64 scalar, LP64, LP64F and LP64D | 3 | 257 | 518 | 492 | 15 | 11 | [RISC-V](../test_riscv_manual.py) |
+| RV32 supplement | 1 | 616 | 1,389 | 1,368 | 0 | 21 | [Extensions](../test_riscv_extensions.py) |
+| RV64 supplement | 1 | 629 | 1,438 | 1,417 | 0 | 21 | [Extensions](../test_riscv_extensions.py) |
+| Cortex-M3 | 1 | 146 | 332 | 262 | 47 | 23 | [Thumb](../test_arm_manual.py) |
+| Cortex-M4 | 1 | 215 | 422 | 352 | 47 | 23 | [Thumb](../test_arm_manual.py) |
+| Cortex-M4F, softfp and hard | 2 | 245 | 491 | 419 | 49 | 23 | [Thumb](../test_arm_manual.py) |
+| Cortex-M7, soft | 1 | 215 | 422 | 352 | 47 | 23 | [Thumb](../test_arm_manual.py) |
+| Cortex-M7 single, softfp and hard | 2 | 251 | 512 | 440 | 49 | 23 | [Thumb](../test_arm_manual.py) |
+| Cortex-M7 double, softfp and hard | 2 | 252 | 575 | 503 | 49 | 23 | [Thumb](../test_arm_manual.py) |
+| Cortex-M33, soft | 1 | 231 | 440 | 370 | 47 | 23 | [Thumb](../test_arm_manual.py) |
+| Cortex-M33, softfp and hard | 2 | 267 | 530 | 458 | 49 | 23 | [Thumb](../test_arm_manual.py) |
+| Cortex-M33 PLDW | 1 | 2 | 8 | 8 | 0 | 0 | [Main Extension](../test_arm_profile_boundaries.py) |
+| ARMv7-A Thumb, soft | 1 | 217 | 430 | 355 | 47 | 28 | [Thumb](../test_arm_manual.py) |
+| ARMv7-A Thumb, softfp and hard | 2 | 248 | 537 | 460 | 49 | 28 | [Thumb](../test_arm_manual.py) |
+| ARMv7-A A32, soft | 1 | 237 | 377 | 310 | 28 | 39 | [A32](../test_arm_manual.py) |
+| ARMv7-A A32, softfp and hard | 2 | 268 | 484 | 415 | 30 | 39 | [A32](../test_arm_manual.py) |
+| ARMv7-A CP14, A32 | 1 | 112 | 233 | 227 | 4 | 2 | [CP14](../test_armv7a_cp14.py) |
+| ARMv7-A CP14, Thumb | 1 | 112 | 229 | 227 | 2 | 0 | [CP14](../test_armv7a_cp14.py) |
+| ARMv7-A CP15, each of A32 and Thumb | 2 | 159 | 241 | 195 | 0 | 46 | [CP15](../test_armv7a_cp15.py) |
+| Legacy FP transfers, each of A32, Thumb, M4F, M7 and M33 | 5 | 1 | 30 | 30 | 0 | 0 | [FP transfers](../test_armv7a_fp_transfers.py) |
+| ARMv7-A PC-based FP lists, A32 | 1 | 2 | 40 | 0 | 12 | 28 | [FP transfers](../test_armv7a_fp_transfers.py) |
+| ARMv7-A Advanced SIMD, each of A32 and Thumb | 2 | 127 | 1,296 | 1,296 | 0 | 0 | [NEON](../test_armv7a_neon.py) |
+| ARMv7-A system, A32 | 1 | 19 | 349 | 294 | 24 | 31 | [System](../test_armv7a_system.py) |
+| ARMv7-A system, Thumb | 1 | 15 | 160 | 147 | 0 | 13 | [System](../test_armv7a_system.py) |
+| ARMv7-A ThumbEE transitions in Thumb state | 1 | 2 | 2 | 1 | 0 | 1 | [Transitions](../test_armv7a_transitions.py) |
+| A64 LP64 | 1 | 631 | 1,926 | 1,842 | 33 | 51 | [A64](../test_aarch64_manual.py) |
+| A64 MRS and MSR register selectors | 1 | 558 | 3,051 | 2,709 | 0 | 342 | [System](../test_aarch64_manual.py) |
+| MIPS32 O32, either byte order | 2 | 200 | 293 | 217 | 21 | 55 | [MIPS](../test_mips_manual.py) |
+| MIPS64 N64, either byte order | 2 | 246 | 340 | 259 | 21 | 60 | [MIPS](../test_mips_manual.py) |
+| MIPS32 CP0, either byte order | 2 | 256 | 512 | 4 | 0 | 508 | [CP0](../test_mips_cp0.py) |
+| MIPS64 CP0, either byte order | 2 | 256 | 1,024 | 5 | 0 | 1,019 | [CP0](../test_mips_cp0.py) |
+| Power ISA v3.1C, native PPC32 | 1 | 1,093 | 1,289 | 1,248 | 3 | 38 | [Appendix H](../test_powerpc_manual_31.py) |
+| Power ISA v3.1C, PPC64 ELFv1 and ELFv2, BE and LE | 4 | 1,184 | 1,406 | 1,350 | 3 | 53 | [Appendix H](../test_powerpc_manual_31.py) |
+| Classic PPC32 operands | 1 | 165 | 331 | 278 | 10 | 43 | [PowerPC](../test_powerpc_manual.py) |
+| Classic PPC64 operands, each ABI and byte order above | 4 | 209 | 404 | 346 | 10 | 48 | [PowerPC](../test_powerpc_manual.py) |
+| Power ISA special-register selectors, all five configurations | 5 | 1,024 | 3,072 | 210 | 0 | 2,862 | [SPR](../test_powerpc_manual_31.py) |
+| **Total** | — | — | 70,477 | 49,745 | 1,316 | 19,416 | [Totals](../test_manual_cases.py) |
+
+The counts exclude other operand sweeps, range and alignment boundaries,
+malformed inputs and repeat checks on the device.
 
 The [shared checks](../manual_cases.py) compare instruction bytes, length,
 kind, successors, state reads and writes. They test each incomplete prefix,
@@ -90,6 +105,12 @@ case count includes one instruction from the newer MIPS32 edition.
 The [delay-slot tests](../test_mips_slots.py) also check the three
 exception instructions with all 32 delayed transfers and compare moves
 of always-annulled slots against independent assembly.
+The [CP0 cases](../test_mips_cp0.py) expand all 256 register/select
+pairs for each transfer direction and applicable width. The [privileged
+architecture rules](../../../isa/mips/README.md) permit MFC0 of BadVAddr,
+PRId, Config1 and Config3 in order. N64 adds DMFC0 of BadVAddr. The other
+cases cover execution hazards, time-dependent state and unknown selectors.
+Separate tests vary the destination GPR, the delay slot and the replay PC.
 
 ## Intel
 
@@ -145,6 +166,21 @@ can move. GNU as checks the TDX bytes in both applicable modes. NASM
 checks the SGX, shadow-stack, MOVDIRI and AMX rows, including eight
 RIP-relative fixups assembled at both positions. The token cases track
 SSP, CR4, memory widths, flags and the IA-32 alignment hole.
+
+The [VMX and SMX supplement](../intel_extensions.py) adds the 13 VMX
+instructions in [SDM 326019-079US §§26.5.6 and 31](https://cdrdv2-public.intel.com/774497/326019-sdm-vol-3c.pdf#page=167)
+and GETSEC from volume 2. It distinguishes VMREAD conditional writes,
+implicit flag results, VMCS state and an EPTP change by VMFUNC. GETSEC
+has one dynamically selected opcode. The tests use static effects for
+privileged operations and reassemble RIP-relative fixups independently.
+
+The [EVEX cases](../test_x86_evex.py) use GNU as to force the store
+direction for VPCOMPRESSB/W/D/Q and VMOVSH/SS/SD with registers or memory.
+They check unmasked, merge and legal zeroing results. The tests also flip
+each reserved vvvv/V′ bit in 470 IA-32 and 484 Intel 64 index rows,
+using the NDS, NDD and DDS operand markers in volume 2A, p. 3-4.
+VSIB uses V′ for its index and has separate tests. Additional controls
+exercise EVEX.b and check the ModR/M alternatives with XMM0 as a source.
 
 The 13 AMX rows cover AMX-TILE, INT8, BF16 and FP16 in long mode.
 Separate sweeps check every register triple against the distinct-tile
@@ -270,13 +306,18 @@ the selected scalar families.
 
 The [supplemental inventory](riscv_extensions.txt) records XLEN, profile,
 bytes and GNU assembly. Its [tests](../test_riscv_extensions.py) expand
-590 RV32 and 603 RV64 examples with ordering, rounding and MOP variants,
+618 RV32 and 631 RV64 examples with ordering, rounding and MOP variants,
 including 371 and 375 base [V 1.0](https://docs.riscv.org/reference/isa/v20260120/unpriv/v-st-ext.html)
 forms respectively. RV32 excludes four indexed transfers with 64-bit indices.
 Both widths include 16 [Zvbb](https://docs.riscv.org/reference/isa/v20250508/unpriv/vector-crypto.html)
 forms and the nine forms available under Zvkb alone. Tests expand masked
 and unmasked operations and every immediate of VROR.VI and VWSLL.VI.
-Zvkn, Zvknc, Zvkng, Zvks, Zvksc and Zvksg also enable the Zvkb subset.
+The [Vector Crypto instruction tables](https://docs.riscv.org/reference/isa/v20250508/unpriv/vector-crypto.html)
+add 25 distinct forms under Zvbc, Zvkg, Zvkned, Zvknha, Zvknhb, Zvksed
+and Zvksh. Three forms appear under both Zvknha and Zvknhb. The 28 rows
+expand to 156 cases per XLEN, including immediate and mask variants.
+Zvkt adds no opcode. Zvkn, Zvknc, Zvkng, Zvks, Zvksc and Zvksg enable
+their constituent instructions, including the Zvkb subset.
 The dependency tests check V instructions under the eight individual
 extensions that imply Zve32x or Zve64x, including versioned profiles.
 The tests distinguish a Zve32x profile from one with Zve64x for
@@ -307,6 +348,14 @@ entry into the exit word and reads across function and address-space
 boundaries. The [placement tests](../../test_recr_riscv.py) cover
 neighboring valid destinations, split sections, ELF growth and a raw
 image where only the excluded address fits.
+
+The scalar inventory checks the linked ABI for all three float calling
+conventions at each XLEN. The [alignment cases](../test_riscv_manual.py)
+combine the [`misa` write rule](https://docs.riscv.org/reference/isa/v20250508/priv/machine.html)
+with the [Zicsr read and write conditions](https://docs.riscv.org/reference/isa/v20250508/unpriv/zicsr.html).
+Each width has 408 examples at both halfword positions, including
+`mscratch` as a control. Moving a potential clear of C by two bytes
+could change whether the processor suppresses the write.
 
 The supplement covers [Zc](https://docs.riscv.org/reference/isa/v20260120/unpriv/zc.html),
 Zilsd/Zclsd, Zicond, Zabha/Zacas, [Zalasr](https://docs.riscv.org/reference/isa/v20260120/unpriv/zalasr.html),
@@ -341,18 +390,27 @@ following groups before invoking GNU as for each CPU and FPU.
 | dsp | Thumb DSP and parallel arithmetic on M4 and later and ARMv7-A |
 | fp, dp | Single-precision and transfer forms, then double-precision arithmetic |
 | v5, v5d | FPv5 single and double additions |
-| m33 | Acquire/release and MSPLIM/PSPLIM reads and writes |
+| m33 | Acquire/release, MSPLIM/PSPLIM reads and writes, TT and TTT |
 | at, a | A-profile Thumb additions and A32 forms respectively |
 
 The M7 profile includes 252 of 263 A7.7 entries. Generic coprocessor
 instructions (22, 39–40, 72–73, 80–81, 158) are outside the backend.
 CPY, shifted MOV and NEG (30, 78, 87) are aliases of MOV, shifts and RSB.
 The M3 test reconciles 311 examples with the original 5,695-case
-[Thumb corpus](../cortex_m3_cases.py) and names the 20 supplements.
+[Thumb corpus](../cortex_m3_cases.py) and names the 21 supplements.
 M4 and M4F share one decoder. Float calling conventions do not change
-the instruction set. The single-precision assemblers reject the scalar
+the instruction set. The tests check the GNU object attributes for
+soft, softfp and hard-float builds and separate single- and double-precision
+FPv5 on M7. The single-precision assemblers reject the scalar
 VMOV spelling for A7.7.241–242, so those profiles use the encoding diagram
 and the same bytes assembled for M7.
+
+The [M33 boundary tests](../test_arm_profile_boundaries.py) check PLDW
+from DDI 0553A.e C2.4.107–108 in immediate and register forms. GNU as
+rejects the M33 mnemonic, so they independently assemble the T32 mnemonic
+on ARMv7-A and the diagram words on M33. TT and TTT are available in the
+selected Non-secure state. The [profile restrictions](../../../isa/cortex_m3/README.md)
+cite the coprocessor assignments, Security Extension and execution states.
 
 ARMv7-A includes integer, DSP, scalar VFPv4 and Advanced SIMD. A32 and Thumb have
 separate assembled cases and include BLX immediate, BLX register and BX.
@@ -365,9 +423,17 @@ supplies the mask and mode constraints for CPS. GNU as also assembles
 each adjusted PC-relative operand. The synchronization tests check
 exclusive and acquire/release register combinations against A7.7.52–54
 and 167–169, A8.8.75–78 and 212–215, and C2.4.42–47 and 175–180
-in the respective manuals above. Generic implementation-specific
-coprocessor transfers, Jazelle and ThumbEE instruction streams and M-profile security
-transitions remain outside these inventories.
+in the respective manuals above. No vendor coprocessor is selected.
+DDI 0406C.c A2.10 requires ThumbEE and A2.11 permits trivial Jazelle.
+The backend represents A32 and ordinary T32. It checks transitions and
+stops at ENTERX before decoding any ThumbEE stream.
+
+Additional [A32 data](../test_arm_pc_alu.py) and
+[branch](../test_armv7a_pc_write.py) tests vary PC operands, immediate
+rotations, predicates, shifter carry and instruction state. These
+operand sweeps are separate from the inventory totals above. The
+[placement matrix](../../test_trampoline_placements.py) checks narrowed
+and expanded free ranges for the same instruction bytes.
 
 The [CP14 inventory](armv7a_cp14.txt) follows DDI 0406C.c C6-1 to C6-4.
 The [model](../armv7a_cp14.py) expands numbered Debug registers,
@@ -388,7 +454,7 @@ hints from DDI 0406C.c B9.3 and A8.8. A32 and T32 have different
 addressing modes and register constraints. The [A32 return tests](../test_armv7a_exception_return.py)
 check B9.3.20 immediate and shifted register results for each possible
 carry and restored instruction state, including targets that alias the
-next address. For optional
+next address. For the
 [ThumbEE transitions](../test_armv7a_transitions.py), A9.3.1 T1 supplies
 the bits directly. The tests check Thumb state before the transition,
 including the IT restriction, next address and placement.
@@ -405,6 +471,21 @@ address references without a result loaded from memory.
 The [transfer tests](../test_armv7a_transfers.py) check A32 PC-relative
 stores, Thumb writeback restrictions and the LR value of a Thumb BL to
 the next instruction.
+The [PC arithmetic cases](../test_arm_pc_alu.py) compare register
+results and flags under both incoming carries. They invert every
+12-bit A32 immediate field, retaining each alias's carry behavior.
+For shifts of a second PC operand they execute each placement with
+both carries and check both search directions against the valid copies.
+Some fixes replace an A32 PC read with a constant or a narrow Thumb MOV with ADR.
+The [comparison tests](../test_arm_comparisons.py) check copies with
+different discarded results and reject changes to individual flags.
+For each of TST, TEQ, CMP and CMN with a variable register they specify
+the first safe shift counts for a pair of PCs, check every shift field
+and execute all shifted values when at most six independent bits remain.
+Unicorn evaluates all candidate PCs in short ranges for comparison
+with the forward and reverse placement searches.
+The [placement tests](../../test_recr_arm.py) exercise sparse and periodic
+solutions when neither end of the range can encode the value.
 
 ## AArch64
 
@@ -421,6 +502,15 @@ rows to all 16 condition codes, adding 390 cases to the 1,536 index rows.
 LLVM assembles PSB CSYNC as HINT #17.
 The original assembled state and relative cases map to 643 distinct
 rows, choosing the most specific match for named hints.
+
+The [system register inventory](aarch64_registers.txt) follows
+[Arm DDI 0595, 2019-06](https://developer.arm.com/-/media/Files/ATG/Beta10/SysReg_xml_v85A-2019-06.tar.gz).
+Of 563 selectors, five belong to SVE. The remaining 550 read directions
+and 467 write directions each use X0, X30 and XZR. The tests also
+check the 99 absent directions separately. See the [selector rules
+and regeneration instructions](../../../isa/aarch64/README.md#system-registers).
+The BL cases cover both creating and removing a call to the next PC,
+including a continuation that wraps to zero.
 
 The [operand model](../aarch64_manual.py) combines assembly with
 [fields](aarch64_fields.txt) extracted from the Execute pseudocode. These
@@ -473,6 +563,14 @@ POPCNTD under QEMU before and after compaction and call relocated PLBZ
 and PADDI through hook trampolines in both PPC64 byte orders. The inventory
 does not execute every instruction.
 
+The [special-register inventory](power_spr.txt) assigns separate read
+and write rules for the 124 named selectors in Book III Table 5.1.
+Each configuration checks all 1,024 selector values, including holes,
+for MFSPR, MFTB and MTSPR. The movable counts are 89, 89 and 32,
+respectively. GNU as supports MFTB for TBR 268 and 269. For the rest
+the tests check the MFSPR encoding and change the differing XO bit
+according to Book II, p. 1032.
+
 The [classic index](powerpc.txt) follows the mnemonic and instruction format
 tables in [Power ISA v3.0B, Books I and II](https://openpowerfoundation.org/specifications/isa/)
 for additional operand coverage of the original instruction families.
@@ -483,6 +581,6 @@ and `lk` expands linking transfers. BO cases exercise CR and CTR tests,
 their combinations and unconditional branches. Load-reserve tests include
 both hints. The test maps the original assembler table and names its
 supplements. Zig assembles System V and ELFv2. GNU as independently
-assembles big-endian ELFv1. Both PPC64 byte orders share the same
+assembles ELFv1 in both byte orders. Both PPC64 byte orders share the same
 [instruction words](powerpc.words). Little-endian execution reverses the
 bytes in each word.

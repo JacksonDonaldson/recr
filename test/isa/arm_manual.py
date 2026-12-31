@@ -235,7 +235,7 @@ _ALU = _GE | _Q | _LONG | _SETFLAGS | _COMPARE | set("""
 """.split())
 
 
-def _integer(effect: Effects, op: str, operands: str) -> None:
+def _integer(effect: Effects, profile: str, op: str, operands: str) -> None:
     if op.startswith("mov") and op[3:] in _CONDITIONS:
         op = "mov"
         effect.reads.add("xpsr")
@@ -270,7 +270,22 @@ def _integer(effect: Effects, op: str, operands: str) -> None:
         if "pc" in effect.reads:
             if rd != "pc":
                 effect.kind = InstructionType.PC_RELATIVE
-            effect.fixed = "PC is an arithmetic operand without an adjustable displacement."
+            if op == "mov" and operands == "r0,pc":
+                # A32 PC+8 and Thumb PC+4, word-aligned at the inventory base.
+                effect.move = -4
+                effect.fixup = "add r0,pc,#4" if profile == "arm" else "adr.n r0,.+8"
+            elif op == "lsl" and operands == "r0,pc,#1":
+                # (0x400000 + 8) << 1 = 0x800010 = 0x800004 + 8 + 4.
+                effect.move = 0x400004
+                effect.fixup = "add r0,pc,#4"
+            elif op == "eor" and sources == ["pc", "pc"]:
+                pass  # Both inputs are the same word, so the result is zero.
+            elif op == "mov" and operands == "r9,pc" and profile != "arm":
+                effect.fixed = "A narrow Thumb ADR can only write a low register."
+            elif op == "add" and operands == "pc,r8" and profile != "arm":
+                effect.fixed = "The narrow high-register ADD has no field for adjusting its PC input."
+            else:
+                raise AssertionError(f"missing PC relocation rule for {op} {operands}")
 
 
 _FP_ALU = set("""
@@ -381,6 +396,10 @@ def effects(profile: str, source: str) -> Effects:
         effect.fixed = "An IT opener cannot move independently of its predicated instructions."
     elif op == "clrex":
         effect.writes.add("reservation")
+    elif op in ("tt", "ttt"):
+        rd, rn = operands.split(",")
+        effect.reads.update((rn, "system"))
+        effect.writes.add(rd)
     elif op == "nop":
         effect.kind = InstructionType.NOP
     elif op in ("dbg", "yield"):
@@ -392,5 +411,5 @@ def effects(profile: str, source: str) -> Effects:
             # B9.3.8. APSR and CPSR use the same encoding. At PL1 this also reads control bits.
             effect.reads.add("system")
     else:
-        _integer(effect, op, operands)
+        _integer(effect, profile, op, operands)
     return effect

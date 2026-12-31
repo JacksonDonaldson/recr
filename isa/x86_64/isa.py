@@ -34,7 +34,7 @@ from ir import (
 from isa.isa import DecodedFlow, ISA
 from isa.sleigher import X86Sleigher
 from isa.sleigher.sla import ResolvedConstructor, ResolvedOperand
-from isa.sleigher.x86_sleigher import ambiguous_near_transfer, conditional_debug_move
+from isa.sleigher.x86_sleigher import RIP_MASK, ambiguous_near_transfer, conditional_debug_move
 from isa.sleigher.x86_vsib import decode_vsib
 
 if TYPE_CHECKING:
@@ -335,13 +335,8 @@ class X86ISA(ISA):
             if kind == gpu.KIND_NONE:
                 continue
             if kind == gpu.KIND_ABSOLUTE:
-                target = targets[index * 2 + slot]
-                # The packed targets are signed. An x86 relative displacement
-                # is at most 32 bits, so a negative value from a higher site
-                # crossed bit 63. A branch near zero really can go negative.
-                if target < 0 and position + index >= 1 << 31:
-                    target += 1 << 64
-                values.append(Address.absolute(target))
+                # Device results use signed storage for unsigned addresses.
+                values.append(Address.absolute(targets[index * 2 + slot] & RIP_MASK))
             elif kind == gpu.KIND_UNK_LOCAL:
                 values.append(Address.unknown_local())
             else:
@@ -414,6 +409,16 @@ class X86ISA(ISA):
                     if flow is not None and flow.type not in (InstructionType.ARITHMETIC, InstructionType.NOP):
                         yield flow
                     defer_index = status.find(gpu.STATUS_DEFER, defer_index + 1)
+
+    def iter_control_flow_references(
+        self, binary: "Binary", start: int, end: int, targets: AbstractSet[int],
+    ) -> Iterator[tuple[int, int]]:
+        for flow in self.decode_control_flow_range(binary, start, end):
+            # The implicit continuation of a call can wrap to address zero.
+            next_pc = self._sleigher.spec.next_address(flow.address, flow.length)
+            for source, target in flow.references(targets):
+                if flow.type is InstructionType.BRANCH or target != next_pc:
+                    yield source, target
 
     def iter_pointer_references(
         self,
@@ -519,7 +524,7 @@ class X86ISA(ISA):
                     data[offset - 2] == 0xdd or data[offset - 3:offset - 1] in (b"\x0f\xae", b"\x0f\xc7")
                 )
                 if not state and not any(
-                    first_target + length in targets or (first_target + length) & 0xffffffff in targets
+                    (first_target + length) & RIP_MASK in targets or (first_target + length) & 0xffffffff in targets
                     for length in (0, 1, 2, 4)
                 ):
                     continue
@@ -774,6 +779,9 @@ class X86ISA(ISA):
     _ORDERED = frozenset({
         "LFENCE", "MFENCE", "SFENCE", "INVD", "WBINVD", "CPUID", "SERIALIZE",
         "INVEPT", "INVLPG", "INVPCID", "INVVPID", "LGDT", "LIDT", "LLDT", "LTR",
+        # VMCS contents, the current VMCS pointer and VMX operation are
+        # implicit state. Preserve order even for disjoint GPR operands.
+        "VMCLEAR", "VMPTRLD", "VMPTRST", "VMREAD", "VMWRITE", "VMXOFF", "VMXON",
         "CLFLUSH", "CLFLUSHOPT", "CLWB", "RDTSC", "RDTSCP", "RDPMC", "XEND",
         # XGETBV with ECX = 1 can observe which state components are
         # still initial. XINUSE is outside our register vocabulary.
@@ -816,15 +824,16 @@ class X86ISA(ISA):
     def _changes_fetch(self, data: bytes) -> bool:
         # SDM vol. 3A ch. 5. A paging or fetch-permission change can
         # unmap the instruction following the write at a trampoline PC.
-        # WRMSR can select IA32_EFER.NXE through ECX.
-        if b"\x0f\x22" not in data and b"\x0f\x30" not in data:
+        # WRMSR can select IA32_EFER.NXE. VMFUNC can switch the EPT
+        # pointer for all subsequent accesses (vol. 3C §26.5.6.3).
+        if b"\x0f\x22" not in data and b"\x0f\x30" not in data and b"\x0f\x01\xd4" not in data:
             return False
         info = self._opcode_info(data)
         if info is None:
             return False
         _, _, rex_r, _, offset, _ = info
         op = data[offset:]
-        return op == b"\x0f\x30" or (
+        return op in (b"\x0f\x30", b"\x0f\x01\xd4") or (
             len(op) == 3 and op[:2] == b"\x0f\x22" and not rex_r and op[2] & 0x38 in (0, 0x18, 0x20)
         )
 
@@ -1104,7 +1113,7 @@ class X86ISA(ISA):
                     # A call continues at its fallthrough, not at its target.
                     if (
                         target.kind is AddressKind.ABSOLUTE
-                        and target.value == last.address + last.length
+                        and target.value == self._sleigher.spec.next_address(last.address, last.length)
                         and target.value in by_start
                     ):
                         pending.append(
@@ -1429,6 +1438,9 @@ class X86ISA(ISA):
         offset, byte = opcode[-2:]
         if byte == 0x62:
             return len(data) <= offset + 3 or bool(data[offset + 3] & 7)
+        # SDM vol. 3C VMREAD. VMfail reports status without storing.
+        if data[offset:offset + 2] == b"\x0f\x78":
+            return True
         return byte == 0xC4 and self._mnemonic(instruction) in {
             "VMASKMOVPS", "VMASKMOVPD", "VPMASKMOVD", "VPMASKMOVQ",
         }
@@ -2524,7 +2536,7 @@ class X86_64ISA(X86ISA):
         # SDM vol. 2A CALL. A zero rel32 pushes the next RIP as data and
         # skips the CET shadow-stack push. A move must not create one either.
         displacement = int.from_bytes(data[-4:], "little", signed=True)
-        return displacement == 0 or instruction.address + displacement == destination
+        return displacement == 0 or (instruction.address + displacement) & RIP_MASK == destination
 
     def _stack_operation(self, instruction: Instruction) -> tuple[_StackOp, int]:
         if self._calls_next(instruction):
@@ -2563,9 +2575,8 @@ class X86_64ISA(X86ISA):
         if relative is None:
             return data
         target, offset, size = relative
-        # A signed 16-byte field holds even unwrapped targets near zero or 2**64
-        # and makes the key longer than any ordinary x86 instruction (15 bytes).
-        absolute = target.to_bytes(16, "little", signed=True)
+        # Keep the key longer than any ordinary x86 instruction (15 bytes).
+        absolute = target.to_bytes(16, "little")
         return bytes((offset, size)) + data[:offset] + absolute + data[offset + size:]
 
     def can_encode(self, instruction: Instruction, address: int) -> bool:

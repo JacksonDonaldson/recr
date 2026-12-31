@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import shlex
 import subprocess
 import xml.etree.ElementTree as ET
@@ -527,6 +528,47 @@ def test_context_dependent_entry_rejected(firmware, tmp_path, capsys):
     assert main([str(manifest), str(source), "--cc", shlex.join(compiler(name)), "-o", str(tmp_path / "out")]) == 1
     assert "cannot move PowerPC control flow" in capsys.readouterr().err
     assert not (tmp_path / "out").exists()
+
+
+def test_spr_trampoline(firmware: tuple, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Book III §5.4.4. Preserve a register transfer, refuse a branch-sensitive one."""
+    name, elf, _, manifest, records, offset = firmware
+    raw, source, output, receipt = (tmp_path / f for f in ("image.bin", "spr.re.c", "out", "receipt"))
+    source.write_text("int @transform(int value) { return transform(value) + 7; }")
+    args = [str(manifest), str(source), "--cc", shlex.join(compiler(name)), "-o", str(output), "-r", str(receipt)]
+    base = records["_start"]["start_address"]
+    entry, spare = (records[f]["start_address"] - base for f in ("transform", "spare"))
+    data = bytearray(raw.read_bytes())
+    order = "little" if name == "ppc64le" else "big"
+    # MF(SRR0) and its MFTB encoding need privileged execution. PPC64
+    # QEMU user mode also exposes the non-privileged SPRG3 view as SPR 259.
+    words = [0x7C9A02A6, 0x7C9A02E6]
+    if name != "ppc32":
+        words.append(0x7C8342A6)
+    for word in words:
+        stolen = word.to_bytes(4, order)
+        data[entry:entry + 8] = stolen + assemble(tmp_path, name, "addi 3,4,11")
+        raw.write_bytes(data)
+        assert main(args) == 0, hex(word)
+        patched, report = output.read_bytes(), receipt.read_bytes()
+        assert len(patched) == len(data)
+        assert int.from_bytes(patched[entry:entry + 4], order) & 0xFC000003 == 0x48000000
+        assert patched.count(stolen) == 1
+        trampoline = patched.index(stolen, spare)
+        assert trampoline % 4 == 0
+        assert patched[trampoline + 4:trampoline + 8] == assemble(tmp_path, name, f"b .{entry - trampoline:+d}")
+        if word == 0x7C8342A6:
+            wrapper = bytearray(elf.read_bytes())
+            for body, expected in ((data, 13), (patched, 20)):
+                wrapper[offset:offset + len(body)] = body
+                elf.write_bytes(wrapper)
+                assert run(name, elf) == expected
+    for word in (0x7C9C02A6, 0x7C9C02E6, 0x7C9D03A6, 0x7C9902A6):  # CFAR, AMR write, unassigned
+        data[entry:entry + 4] = word.to_bytes(4, order)
+        raw.write_bytes(data)
+        assert main(args) == 1, hex(word)
+        assert "cannot move PowerPC control flow or a context-dependent instruction" in capsys.readouterr().err
+        assert (output.read_bytes(), receipt.read_bytes()) == (patched, report)
 
 
 @pytest.mark.parametrize("arch", ELFV1_TARGETS)

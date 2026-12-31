@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Iterable
 from typing import TYPE_CHECKING
 
 from elftools.elf.relocation import RelocationSection
 
 from isa.riscv.encoding import (
     BRANCH, COMPRESSED_BRANCH, COMPRESSED_JUMP, JUMP, UPPER,
-    relative_immediate, sign_extend,
+    may_disable_compressed, relative_immediate, sign_extend,
 )
+from isa.riscv.fetch import WordFetch, word_fetch
 
 if TYPE_CHECKING:
     from elftools.elf.elffile import ELFFile
+    from binary.binary import Binary
+    from ir import Function
+    from isa.riscv.isa import _RISCVISA
     from recompiler.placement import Object, Relocation, Section, Symbol
 
 
@@ -72,6 +76,96 @@ def plt_addresses(elf: ELFFile) -> dict[str, set[int]]:
         if slot in slots:
             entries.setdefault(slots[slot], set()).add(address)
     return entries
+
+
+def misa_writes(data: bytes) -> set[int]:
+    """Find IALIGN-sensitive writes at instruction boundaries in compiled code."""
+    offsets = set()
+    pc = 0
+    while pc + 4 <= len(data):
+        if data[pc] & 0x7f == 0x73 and may_disable_compressed(int.from_bytes(data[pc:pc + 4], "little")):
+            offsets.add(pc)
+        pc += 4 if data[pc] & 3 == 3 else 2
+    return offsets
+
+
+def _connected_sections(extension: Object, roots: Iterable[int]) -> set[int]:
+    """Follow possible calls and returns, including references through function pointers."""
+    linked = {index: set() for index in extension.sections}
+    for index, section in extension.sections.items():
+        for relocation in section.relocations:
+            target = relocation.symbol.section
+            if target in linked:
+                linked[index].add(target)
+                linked[target].add(index)
+    reached = set(roots)
+    pending = list(reached)
+    while pending:
+        for other in linked[pending.pop()] - reached:
+            reached.add(other)
+            pending.append(other)
+    return reached
+
+
+def require_word_fetch(extension: Object) -> set[int]:
+    """A section can pass a changed IALIGN to a callee or a caller's continuation."""
+    writers = {
+        index for index, section in extension.sections.items()
+        if section.flags & 4 and any(offset % 4 == 0 for offset in misa_writes(section.data))
+    }
+    if not writers:
+        return set()
+    connected = _connected_sections(extension, writers)
+    for index in connected - writers:
+        if extension.sections[index].flags & 4:
+            extension.sections[index].word_fetch = True
+    return connected
+
+
+def check_word_fetch(extension: Object, sections: Collection[int]) -> None:
+    """An original can enter a hook or return to its caller with C disabled."""
+    for index in sorted(sections):
+        section = extension.sections[index]
+        if len(section.data) % 4 or any(byte & 3 != 3 for byte in section.data[::4]):
+            raise ValueError(
+                f"original code can transfer to {section.name} with misa.C disabled, but the section "
+                "can use compressed instructions. Compile the extension without C"
+            )
+        section.word_fetch = True
+
+
+def extension_fetch(
+    isa: _RISCVISA, image: Binary, functions: Collection[Function], extension: Object,
+    imports: dict[str, int], hook_sections: dict[int, int],
+    handler_sections: dict[int, int] | None = None,
+) -> tuple[WordFetch, set[int]]:
+    """Protect both directions across the original image and compiled callers."""
+    writers = require_word_fetch(extension)
+    references = [
+        (index, value) for index, section in extension.sections.items() for rel in section.relocations
+        if (value := rel.fixed_value(imports)) is not None
+    ]
+    entries = {value for _, value in references}
+    disabled = {value for index, value in references if index in writers}
+    returns = {pc for pc, index in hook_sections.items() if index in writers}
+    sites = hook_sections | (handler_sections or {})
+    while True:
+        fetch = word_fetch(
+            isa, image, functions, entries=entries, disabled_entries=disabled, disabled_returns=returns,
+        )
+        roots = {index for pc, index in sites.items() if pc in fetch.disabled}
+        roots.update(index for index, value in references if value in fetch.returns_disabled)
+        if not roots:
+            return fetch, set()
+        required = _connected_sections(extension, roots)
+        # Data relocations can supply another call target. Only a function
+        # hook can return directly. Assembly handlers replay their site.
+        further = {value for index, value in references if index in required} - disabled
+        callers = {pc for pc, index in hook_sections.items() if index in required} - returns
+        if not further and not callers:
+            return fetch, {index for index in required if extension.sections[index].flags & 4}
+        disabled.update(further)
+        returns.update(callers)
 
 
 def promote(raw: bytes, xlen: int) -> tuple[bytes, int]:

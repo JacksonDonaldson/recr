@@ -368,6 +368,13 @@ class ExtensionDecoder:
             if ("vs1" in fields and rs1 == 0 or "vs2" in fields and rs2 == 0
                     or "vs3" in fields and rd == 0):
                 raise ValueError(f"{name} data source overlaps its mask")
+        # Vector crypto §31.1.5. Only equal group starts prove overlap
+        # without knowing VLEN, SEW and LMUL. VSM3ME may alias vs1.
+        if word & 127 == 0x77:
+            if name.startswith("vsha2") and rd in (rs1, rs2):
+                raise ValueError(f"{name} destination overlaps an input group")
+            if (name.endswith(".vs") or name.startswith("vsm3")) and rd == rs2:
+                raise ValueError(f"{name} destination overlaps vs2")
         # A narrower source can overlap only the high end of the result
         # and only with EMUL >= 1. Equal starting registers never qualify.
         # The .w forms already read a wide vs2. Reductions write a scalar.

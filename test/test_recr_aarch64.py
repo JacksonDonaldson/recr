@@ -474,6 +474,7 @@ def test_codezip_rejects_mismatched_elf_and_preserves_outputs(firmware, tmp_path
 @pytest.mark.parametrize("word", (
     "5f2403d5", "3f2303d5", "01000094",  # BTI C, PACIASP, BL
     "a000c1da", "df4103d5", "02421bd5",  # PACIA X0, X5, MSR DAIFSet, MSR NZCV
+    "60d03bd5", "60d01bd5", "800f30d5",  # MRS/MSR TPIDRRO_EL0, MRS DBGBVR15_EL1
 ))
 def test_rejects_bti_pac_and_control_flow_at_hook_entry(firmware, tmp_path, capsys, word):
     _, _, raw, manifest, records, _, base = firmware
@@ -497,6 +498,7 @@ def test_rejects_bti_pac_and_control_flow_at_hook_entry(firmware, tmp_path, caps
     ("ret", 3, 5),
     ("mrs x8, fpcr\n    mov w0, #7\n    ret", 3, 9),
     ("mrs x8, nzcv\n    mov w0, #7\n    ret", 3, 9),
+    ("mrs x8, tpidr_el0\n    mov w0, #7\n    ret", 3, 9),
 ])
 def test_aarch64_hook_can_relocate_an_entry_branch_or_return(tmp_path, body, initial, status):
     start = _PROGRAM.index("function transform\n")

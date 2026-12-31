@@ -66,6 +66,21 @@ COMPRESSED_JUMP = RelativeImmediate(
 _WORD_IMMEDIATES = {0x63: BRANCH, 0x6F: JUMP, 0x17: UPPER}
 
 
+def may_disable_compressed(word: int) -> bool:
+    """Can this Zicsr operation clear misa.C and raise IALIGN to 32?"""
+    if word & 0xfff0007f != 0x30100073:
+        return False
+    op = (word >> 12) & 7
+    source = (word >> 15) & 31
+    if op == 1:  # CSRRW, including a write of zero
+        return True
+    if op == 3:  # CSRRC, unless rs1=x0 suppresses the write
+        return source != 0
+    if op == 5:  # CSRRWI replaces the low bits
+        return not source & 4
+    return op == 7 and bool(source & 4)  # CSRRCI explicitly clears C
+
+
 def relative_immediate(word: int, length: int, xlen: int) -> RelativeImmediate | None:
     if length == 2:
         if word & 3 == 1:

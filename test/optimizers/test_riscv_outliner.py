@@ -17,13 +17,14 @@ from ir import Address, FreeSpace, Function, InstructionType, Reference
 from isa import create_isa
 from isa.riscv import call_targets
 from isa.riscv import isa as riscv
-from isa.riscv.liveness import live_block_exits, solve_link_graph, summarize_link_graph
+from isa.riscv.fetch import word_fetch
+from isa.riscv.liveness import ALL, _return_copies, link_transfer, live_block_exits, solve_link_graph, summarize_link_graph
 from optimizers import outliner
 from parsers.base import ParseResult
 from test.e2e.audit_outlining import _compiler_opportunities
-from test.isa.riscv_assembly import assemble, binutils
+from test.isa.riscv_assembly import assemble, binutils, text_bytes
 from test.test_recr_riscv import _qemu_command
-from uplifter import Uplifter
+from uplifter import FunctionExtentError, Uplifter
 
 
 @pytest.fixture(params=(32, 64))
@@ -90,6 +91,27 @@ def test_link_live_at_outline_site(fixture_builder, suffix: str, expected: bool)
             assert exits[b.start_location.value] == 0xffffffe2
 
 
+@pytest.mark.parametrize("prefix,allowed", [
+    ("csrci misa,4", False), ("csrrw a0,misa,a1", False),
+    (".option rvc\nc.nop\n.option norvc\ncsrci misa,4", True),
+    ("csrci misa,3", True), ("csrsi misa,4", True), ("csrci mscratch,4", True),
+])
+def test_misa_outline_context(fixture_builder, prefix: str, allowed: bool) -> None:
+    """A write that disables C can make a halfword-aligned outline site illegal."""
+    _, up, functions = fixture_builder(
+        f".balign 4\nsite: {prefix}\nadd a0,a0,a1\nli t0,1\nret\nsite_end:", ("site",),
+    )
+    fn = functions["site"]
+    block, = fn.basic_blocks
+    start = len(block.instructions) - 3
+    assert up.isa.is_outlinable(block.instructions[start])
+    assert up.isa.tail_context(fn) is allowed
+    mask = up.isa.outline_link_mask(fn, block, block.instructions, start, 1)
+    assert bool(mask & (1 << 5)) is allowed
+    assert up.isa.contiguous_outline_links(fn, block)(start, 1) == [mask]
+    assert up.isa.can_outline_region(fn, block, block.instructions, start, 1) is allowed
+
+
 def test_liveness_checks_reordered_suffix(fixture_builder):
     _, uplifter, functions = fixture_builder(
         """
@@ -120,6 +142,535 @@ _BODY = """
     addi a0,a0,19
     xori a0,a0,7
 """
+
+
+@pytest.mark.parametrize("path", [
+    "tail", "pair", "call", "conditional", "return", "return-pair", "return-register",
+    "restore", "masked", "unrelated", "alternate", "alternate-masked", "alias", "alias-masked",
+])
+@pytest.mark.parametrize("tail", [False, True])
+def test_misa_interprocedural_outlining(fixture_builder, path: str, tail: bool) -> None:
+    """A protected caller or an omitted callee can raise IALIGN before a shared body."""
+    clear = "csrci misa,3" if path.endswith("masked") else "csrci misa,4"
+    after = "csrsi misa,4" if path == "restore" else ""
+    jump = {
+        "pair": "tail candidate", "unrelated": "ret",
+        "call": "mv t3,ra\njal ra,candidate\ncsrsi misa,4\njr t3",
+        "conditional": "beqz a0,2f\ncsrsi misa,4\n2: j candidate",
+    }.get(path, "j candidate")
+    before = ""
+    if path.startswith("return"):
+        jump = "ret"
+        call = {
+            "return": "jal ra,relay", "return-pair": "call relay", "return-register": "lla t4,relay\njalr ra,0(t4)",
+        }[path]
+        before = f"mv t3,ra\n{call}\nmv ra,t3"
+    caller = ""
+    if path.startswith("alternate"):
+        # The resolved call target is outside this function. An alternate
+        # entry at the JALR can also branch to an unknown local target.
+        caller = "caller: auipc t1,0\n jalr t1,12(t1)\n j candidate\ncaller_end:"
+        jump = "jr t1"
+    if path.startswith("alias"):
+        jump = "lui t0,%hi(candidate)\n jr t0"
+    names = ("writer", "other", "second", "candidate")
+    source = f"""
+        .balign 4
+        .zero 510
+        spare: .zero 130
+        {caller}
+        writer: {clear}
+            {after}
+            {jump}
+        writer_end:
+        relay: j writer
+    """
+    for i, name in enumerate(names[1:]):
+        # Only equal suffixes can be shared via tail branches.
+        if path.startswith("alias") and name == "candidate":
+            source += ".balign 4096\n"
+        source += f"""
+            {name}: {before if name == "candidate" else ""}
+                {"j 1f" if tail else ""}
+            1:
+                {_BODY}
+                {"" if tail else f"li t0,{i + 1}"}
+                ret
+            {name}_end:
+        """
+    image, up, functions = fixture_builder(source, (*names, "caller") if caller else names)
+    up.build_xrefs()
+    candidate = functions["candidate"]
+    original = image.read(candidate.start_address, candidate.length)
+    space = [FreeSpace(Address.absolute(image.symbol_address("spare")), 128)]
+    result = outliner.run_optimizer(
+        image, up, up.isa, space, protected_entries=frozenset({functions["writer"].start_address}),
+    )
+    assert result.selected_matches
+    match, = result.selected_matches
+    assert match.is_tail is tail
+    safe = path.endswith("masked") or path in ("restore", "unrelated")
+    expected = {"other", "second"} | ({"candidate"} if safe else set())
+    assert {b.containing_function.name for b in match.blocks} == expected
+    if not safe:
+        assert image.read(candidate.start_address, candidate.length) == original
+    if not tail:
+        shared, = result.extracted_instructions
+        assert shared.start_location.value % 4 == 2
+        assert all(functions[name].basic_blocks[0].instructions[0].type is InstructionType.OUTLINE_RESULT_CALL
+                   for name in expected)
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("lui,jr,cjr", [(0x20b7, 0x8067, 0x8082), (0x22b7, 0x28067, 0x8282)], ids=["ra", "t0"])
+@pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.parametrize("wrap", [False, True])
+def test_misa_return_alias(
+    tmp_path: Path, bits: int, lui: int, jr: int, cjr: int, compressed: bool, wrap: bool,
+) -> None:
+    """A RET is still an exit if another path bypasses the preceding LUI."""
+    path = tmp_path / "image"
+    base = (1 << bits) - 8 if wrap else 0x1000
+    pc = 0 if wrap else 0x1008
+    jump = cjr.to_bytes(2, "little") if compressed else jr.to_bytes(4, "little")
+    # Keep C enabled until C.JR reaches the writer. For a word JR, the
+    # target restores C, so only the independent return can bypass it.
+    prefix = 0x13 if compressed else 0x30127073
+    target = 0x30127073 if compressed else 0x30126073
+    regions = [Region(base, 0, 8, 5), Region(pc, 8, len(jump), 5), Region(0x2000, 8 + len(jump), 8, 5)]
+    for upper in (0x2337, lui):  # LUI t1,2 does not supply this jump's base.
+        path.write_bytes(prefix.to_bytes(4, "little") + upper.to_bytes(4, "little") + jump
+                         + target.to_bytes(4, "little") + bytes.fromhex("67800000"))
+        image = RawBinary(path, regions)
+        up = Uplifter(f"riscv{bits}", image)
+        up.uplift_function(Function("jump", 8, pc, len(jump)))
+        item = up.isa.decode_flows(image, pc)
+        assert item.type is InstructionType.RET and not item.flows_to
+        for functions in ([], up.function_map.values()):
+            fetch = word_fetch(up.isa, image, functions, entries=[base])
+            if compressed:
+                assert (base in fetch.returns_disabled) == (upper == lui)
+                assert (0x2004 in fetch.disabled) == (upper == lui)
+            else:
+                assert base in fetch.returns_disabled
+                assert (0x2000 in fetch.disabled) == (upper == lui)
+                assert 0x2004 not in fetch.disabled
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("call,upper,jr", [
+    (0x0100036f, 0x2337, 0x30067),       # JAL t1, LUI t1,2, JR t1
+    (0x01000fef, 0x2fb7, 0xf8067),       # JAL t6, LUI t6,2, JR t6
+    (0x0100036f, 0x63090001, 0x30067),   # C.NOP and C.LUI t1,2
+    (0x0100036f, 0x2337, 0x300e7),       # JALR ra,0(t1)
+    (0x0100036f, 0x2337, 0x302e7),       # JALR t0,0(t1)
+], ids=["t1", "t6", "compressed-upper", "ra-link", "t0-link"])
+def test_misa_return_bypass(tmp_path: Path, bits: int, call: int, upper: int, jr: int) -> None:
+    """An unlisted caller can use a nonstandard link when a jump skips the apparent base."""
+    path = tmp_path / "image"
+    isa = create_isa(f"riscv{bits}")
+    for bypass in (False, True):
+        # Either restore C before the LUI or jump directly to JR at
+        # 0x101c with the caller's link intact and C disabled.
+        route = 0x0080006f if bypass else 0x30126073
+        # Writing another link does not force a return to the restore at 0x1020.
+        words = (call, 0x30126073, 0x6f, 0x13, 0x30127073, route, upper, jr, 0x30126073, 0x6f, 0x30126073, 0x8067)
+        path.write_bytes(b"".join(w.to_bytes(4, "little") for w in words))
+        image = RawBinary(path, [Region(0x1000, 0, 40, 5), Region(0x2000, 40, 8, 5)])
+        fetch = word_fetch(isa, image, [], entries=[0x1000])
+        assert (0x1004 in fetch.disabled) is bypass
+        assert (0x2000 in fetch.disabled) is bypass
+        assert 0x1008 not in fetch.disabled and 0x2004 not in fetch.disabled
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("compressed", [False, True])
+def test_misa_upper_wrap(tmp_path: Path, bits: int, compressed: bool) -> None:
+    """An AUIPC at the last word can feed JR or C.JR at zero."""
+    path = tmp_path / "image"
+    base = (1 << bits) - 8
+    if compressed:
+        # NOP, AUIPC t1,1, C.JR t1. The target at -4+4096 clears C.
+        prefix, jump, target = "13000000 17130000", "0283", 0xffc
+        body = "73701230 67800000"
+    else:
+        # CSRRCI, AUIPC t1,0, JR 12(t1). The target at -4+12 restores C.
+        prefix, jump, target = "73701230 17030000", "6700c300", 8
+        body = "73601230 67800000"
+    size = len(bytes.fromhex(jump))
+    path.write_bytes(bytes.fromhex(prefix + jump + body))
+    image = RawBinary(path, [Region(base, 0, 8, 5), Region(0, 8, size, 5), Region(target, 8 + size, 8, 5)])
+    isa = create_isa(f"riscv{bits}")
+    fetch = word_fetch(isa, image, [], entries=[base])
+    assert fetch.disabled == ({target + 4} if compressed else {base + 4, 0, target})
+    assert call_targets.adjacent_jump_target(image, 0, size, bits) == target
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("jump", ["0293", "e7000300"], ids=["c.jalr", "jalr"])
+def test_misa_compressed_lui(tmp_path: Path, bits: int, jump: str) -> None:
+    """An omitted caller can return from a writer through a C.LUI pair."""
+    assert text_bytes(assemble(tmp_path, bits, ".option rvc\nc.lui t1,2\nc.jalr t1\n")) == bytes.fromhex("0963 0293")
+    path = tmp_path / "image"
+    isa = create_isa(f"riscv{bits}")
+    for high, target in (("0963", 0x2000), ("7d73", (1 << bits) - 4096)):
+        # Keep the return PC at 0x1004 for both jump sizes.
+        code = bytes.fromhex(high + jump)
+        base = 0x1004 - len(code)
+        path.write_bytes(code + bytes.fromhex("73601230 6f000000 73701230 67800000"))
+        image = RawBinary(path, [Region(base, 0, len(code) + 8, 5), Region(target, len(code) + 8, 8, 5)])
+        fetch = word_fetch(isa, image, [], entries=[base, target])
+        assert fetch.disabled == {0x1004, target + 4}
+        assert base not in fetch.returns_disabled
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+def test_misa_overlapping_lui(tmp_path: Path, bits: int) -> None:
+    """The high parcel of LUI t1,0x63090 is also C.LUI t1,2."""
+    path = tmp_path / "image"
+    path.write_bytes(bytes.fromhex("37030963 e7000300 73601230 6f000000" + "73701230 67800000" * 2))
+    image = RawBinary(path, [
+        Region(0x1000, 0, 16, 5), Region(0x2000, 16, 8, 5), Region(0x63090000, 24, 8, 5),
+    ])
+    isa = create_isa(f"riscv{bits}")
+    fetch = word_fetch(isa, image, [], entries=[0x1000, 0x1002])
+    assert fetch.disabled == {0x1008, 0x2004, 0x63090004}
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("upper", ["b7220000", "8962"], ids=["lui", "c.lui"])
+@pytest.mark.parametrize("jump", ["67800200", "8282"], ids=["jr", "c.jr"])
+@pytest.mark.parametrize("source", ["listed", "omitted", "wrap", "jump-first", "split"])
+def test_adjacent_interior(tmp_path: Path, bits: int, upper: str, jump: str, source: str) -> None:
+    """A reachable JR t0 can enter the second instruction of a listed function."""
+    path = tmp_path / "image"
+    prefix, transfer = bytes.fromhex(upper), bytes.fromhex(jump)
+    size = len(prefix) + len(transfer)
+    path.write_bytes(prefix + transfer + bytes.fromhex("13000000 13051500 67800000"))
+    start = (1 << bits) - len(prefix) if source in ("wrap", "split") else 0x1000
+    pc = (start + len(prefix)) % (1 << bits)
+    image = RawBinary(path, [
+        Region(start, 0, len(prefix), 5), Region(pc, len(prefix), len(transfer), 5), Region(0x1ffc, size, 12, 5),
+    ])
+    up = Uplifter(f"riscv{bits}", image)
+    up.uplift_function(Function("target", size, 0x1ffc, 12))
+    if source == "listed":
+        up.uplift_function(Function("caller", 0, start, size))
+    else:
+        if source == "split":
+            up.uplift_function(Function("jump", len(prefix), pc, len(transfer)))
+        image.entry_points = frozenset((start, pc) if source == "jump-first" else (start,))
+    up.build_xrefs()
+    assert up.interior_control_flow == {Reference(Address.absolute(pc), Address.absolute(0x2000))}
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("source", ["omitted", "listed", "wrap", "self"])
+def test_adjacent_entry(tmp_path: Path, bits: int, source: str) -> None:
+    """A jump into a listed entry contributes one reference from the jump itself."""
+    path = tmp_path / "image"
+    start = {"wrap": (1 << bits) - 4, "self": 0x200c}.get(source, 0x1000)
+    pc = (start + 4) % (1 << bits)
+    # LUI t0,2 and JR 12(t0) reside in separate executable mappings.
+    path.write_bytes(bytes.fromhex("b7220000 6780c200 13051500 67800000"))
+    regions = [Region(start, 0, 4, 5), Region(pc, 4, 4, 5)]
+    if source != "self":
+        regions.append(Region(0x200c, 8, 8, 5))
+    image = RawBinary(path, regions)
+    image.entry_points = frozenset((start,))
+    up = Uplifter(f"riscv{bits}", image)
+    target = Function("target", 0 if source == "self" else 8, 0x200c, 8)
+    up.uplift_function(target)
+    if source == "listed":
+        up.uplift_function(Function("caller", 0, start, 8))
+    for _ in range(2):
+        up.build_xrefs()
+        assert target.incoming_references == [Reference(Address.absolute(pc), Address.absolute(0x200c))]
+        assert not up.interior_control_flow
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("source", ["omitted", "listed", "data", "resume-wrap", "pair-wrap"])
+@pytest.mark.parametrize("indirect,rd", [
+    (False, 6), (True, 6), (False, 31), (True, 31), (False, 1), (True, 5), (False, 0), (True, 0),
+], ids=["jal-t1", "jalr-t1", "jal-t6", "jalr-t6", "jal-ra", "jalr-t0", "j", "jr"])
+def test_adjacent_link(tmp_path: Path, bits: int, source: str, indirect: bool, rd: int) -> None:
+    """A JAL or JALR can reach the next pair by returning through any nonzero rd."""
+    mask = (1 << bits) - 1
+    pc = {"resume-wrap": mask - 3, "pair-wrap": mask - 7}.get(source, 0x1000)
+    resume, jump, callee = ((pc + offset) & mask for offset in (4, 8, 16))
+    # JAL rd,+16 or AUIPC t1,0 and JALR rd,20(t1), then LUI t0,2 and JR 12(t0).
+    prefix = (0x317, 0x01430067 | rd << 7) if indirect else (0x0100006f | rd << 7,)
+    start = pc - 4 if indirect else pc
+    code = b"".join(w.to_bytes(4, "little") for w in prefix)
+    size = len(code)
+    path = tmp_path / "image"
+    ret = (rd or 1) << 15 | 0x67
+    path.write_bytes(code + bytes.fromhex("b7220000 6780c200") + ret.to_bytes(4, "little")
+                     + bytes.fromhex("13051500 67800000"))
+    image = RawBinary(path, [
+        Region(start, 0, size, 4 if source == "data" else 5), Region(resume, size, 4, 5), Region(jump, size + 4, 4, 5),
+        Region(callee, size + 8, 4, 5), Region(0x200c, size + 12, 8, 5),
+    ])
+    image.entry_points = frozenset((start,))
+    up = Uplifter(f"riscv{bits}", image)
+    target = Function("target", size + 12, 0x200c, 8)
+    up.uplift_function(target)
+    if source in ("listed", "data"):
+        caller = Function("caller", 0, start, size)
+        up.uplift_function(caller)
+        assert up.isa.tail_context(caller)
+    up.build_xrefs()
+    reference = Reference(Address.absolute(jump), Address.absolute(0x200c))
+    assert target.incoming_references == ([reference] if rd and source != "data" else [])
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("listed", [False, True])
+@pytest.mark.parametrize("wrap", [False, True])
+@pytest.mark.parametrize("rd", [0, 1, 5, 6, 31])
+def test_link_entry(tmp_path: Path, bits: int, listed: bool, wrap: bool, rd: int) -> None:
+    """A continuation at an exact entry receives one reference from its link write."""
+    start = (1 << bits) - 4 if wrap else 0x1000
+    resume = 0 if wrap else 0x1004
+    path = tmp_path / "image"
+    code = (0x0100006f | rd << 7).to_bytes(4, "little")
+    path.write_bytes(code + bytes.fromhex("13051500 67800000"))
+    image = RawBinary(path, [Region(start, 0, 4, 5), Region(resume, 4, 8, 5)])
+    image.entry_points = frozenset((start,))
+    up = Uplifter(f"riscv{bits}", image)
+    target = Function("resume", 4, resume, 8)
+    up.uplift_function(target)
+    if listed:
+        up.uplift_function(Function("caller", 0, start, 4))
+    for _ in range(2):
+        # Isolate known control-flow paths from the two independent sliding scans.
+        with (patch.object(up.isa, "iter_address_references", return_value=()),
+              patch.object(up.isa, "iter_control_flow_references", return_value=())):
+            up.build_xrefs()
+        reference = Reference(Address.absolute(start), Address.absolute(resume))
+        assert target.incoming_references == ([reference] if rd else [])
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("transfer", [0x0100036f, 0x40400367, 0x00030367], ids=["jal", "absolute", "indirect"])
+def test_link_local(tmp_path: Path, bits: int, transfer: int) -> None:
+    """Recover the local return region independently of the raw branch's explicit target."""
+    path = tmp_path / "image"
+    suffix = bytes.fromhex("13051500 93020000 67800000")
+    path.write_bytes(transfer.to_bytes(4, "little") + suffix)
+    image = RawBinary(path, [Region(0x1000, 0, 16, 5)])
+    up = Uplifter(f"riscv{bits}", image)
+    caller = Function("caller", 0, 0x1000, 16)
+    raw = up.isa.decode_flows(image, 0x1000)
+    up.uplift_function(caller, require_terminator=True)
+    first, continuation = caller.basic_blocks
+    item, = first.instructions
+    assert item.type is raw.type is InstructionType.BRANCH
+    assert item.flows_to == list(raw.flows_to) and Address.absolute(0x1004) not in item.flows_to
+    assert continuation.start_location == Address.absolute(0x1004)
+    assert not continuation.instructions[0].flows_from
+    assert not up.isa.tail_context(caller)
+    assert not up.isa.outline_link_mask(caller, continuation, continuation.instructions, 0, 1)
+
+    # Replacing rd with x0 cannot add a second root through the link.
+    if transfer != 0x00030367:
+        path.write_bytes((transfer & ~0xf80).to_bytes(4, "little") + suffix)
+        up = Uplifter(f"riscv{bits}", RawBinary(path, [Region(0x1000, 0, 16, 5)]))
+        with pytest.raises(FunctionExtentError, match="unreachable from entry"):
+            up.uplift_function(Function("caller", 0, 0x1000, 16))
+
+
+@pytest.mark.parametrize("link", ["zero", "t1"])
+def test_link_alternate_entry(fixture_builder, link: str) -> None:
+    """Only a link can return to an indirect call with its incoming base clobbered."""
+    image, up, functions = fixture_builder(f"""
+        subject:
+        hi: auipc t3,%pcrel_hi(helper)
+            beq a0,zero,site
+            jal {link},other
+        site: jalr ra,%pcrel_lo(hi)(t3)
+            li t0,7
+            ret
+        subject_end:
+        helper: ret
+        helper_end:
+        other: li t3,4
+            {"jr t1" if link == "t1" else "ret"}
+        other_end:
+    """, ("subject", "helper", "other"))
+    subject, helper = functions["subject"], functions["helper"]
+    site = image.symbol_address("site")
+    call = next(i for b in subject.basic_blocks for i in b.instructions if i.address == site)
+    assert list(call_targets.indirect_targets(functions.values(), up.isa.xlen)) == [(call, helper.start_address)]
+    with up.isa.outline_context(list(functions.values())):
+        assert (id(call) in up.isa._call_links.targets) is (link == "zero")
+    assert up.isa.tail_context(subject) is (link == "zero")
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("starts", [(0x1000,), (0x1000, 0x1002)])
+def test_adjacent_interior_overlap(tmp_path: Path, bits: int, starts: tuple[int, ...]) -> None:
+    """Only a known start can turn the upper parcel into a second LUI."""
+    path = tmp_path / "image"
+    body = "13000000 13051500 67800000"
+    path.write_bytes(bytes.fromhex("37030963 67000300" + body * 2))
+    image = RawBinary(path, [
+        Region(0x1000, 0, 8, 5), Region(0x1ffc, 8, 12, 5), Region(0x6308fffc, 20, 12, 5),
+    ])
+    image.entry_points = frozenset(starts)
+    up = Uplifter(f"riscv{bits}", image)
+    up.uplift_function(Function("short", 8, 0x1ffc, 12))
+    up.uplift_function(Function("long", 20, 0x6308fffc, 12))
+    up.build_xrefs()
+    expected = {0x63090000} | ({0x2000} if 0x1002 in starts else set())
+    assert up.interior_control_flow == {Reference(Address.absolute(0x1004), Address.absolute(pc)) for pc in expected}
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("march,jump,flags", [
+    ("i", "8282", (5, 5)), ("ic", "67800200", (4, 5)), ("ic", "67800200", (5, 4)),
+])
+def test_adjacent_interior_permissions(
+    tmp_path: Path, bits: int, march: str, jump: str, flags: tuple[int, int],
+) -> None:
+    """A C.JR on a word-only target or a non-executable parcel cannot prove a transfer."""
+    path = tmp_path / "image"
+    path.write_bytes(bytes.fromhex("b7220000" + jump.ljust(8, "0") + "13000000 13051500 67800000"))
+    image = RawBinary(path, [
+        Region(0x1000, 0, 4, flags[0]), Region(0x1004, 4, 4, flags[1]), Region(0x1ffc, 8, 12, 5),
+    ])
+    image.riscv_march = f"rv{bits}{march}"
+    up = Uplifter(f"riscv{bits}", image)
+    up.uplift_function(Function("target", 8, 0x1ffc, 12))
+    if march == "i":
+        image.entry_points = frozenset((0x1000,))
+        with pytest.raises(ValueError, match="requires zca"):
+            up.isa.decode_flows(image, 0x1004)
+    else:
+        up.uplift_function(Function("caller", 0, 0x1000, 8))
+    up.build_xrefs()
+    assert not up.interior_control_flow
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("upper,register", [
+    (0x6308, 6), (0x6109, 2), (0x6009, 0), (0x6301, 6), (0x6309, 5), (0x4309, 6),
+], ids=["load", "addi16sp", "hint", "zero", "other-register", "li"])
+def test_misa_compressed_lui_controls(tmp_path: Path, bits: int, upper: int, register: int) -> None:
+    """Check C.LUI against adjacent encodings and a mismatched base register."""
+    path = tmp_path / "image"
+    path.write_bytes(upper.to_bytes(2, "little") + ((register << 15) | 0x67).to_bytes(4, "little"))
+    image = RawBinary(path, [Region(0x1000, 0, 6, 5)])
+    assert call_targets.adjacent_jump_target(image, 0x1002, 4, bits, 2) is None
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("upper,jalr,ret,links,local", [
+    (0x317, 0x00c30367, 0x30067, True, True),    # AUIPC t1, JALR t1,12(t1), JR t1
+    (0x1337, 0x00d30367, 0x30067, True, True),   # LUI t1, JALR t1,13(t1) clears bit zero
+    (0x317, 0x00c30fe7, 0xf8067, True, True),    # JALR t6,12(t1), JR t6
+    (0x317, 0x00c302e7, 0x28067, True, False),   # JALR t0,12(t1), JR t0
+    (0x317, 0x00c300e7, 0x08067, True, False),   # JALR ra,12(t1), RET
+    (0x317, 0x00c30067, 0x08067, False, True),   # JR 12(t1), no link
+], ids=["t1", "lui-odd", "t6", "t0", "ra", "zero"])
+def test_misa_jalr_return(
+    tmp_path: Path, bits: int, upper: int, jalr: int, ret: int, links: bool, local: bool,
+) -> None:
+    """Lifting a JALR must retain the callee and the continuation known from its bytes."""
+    path = tmp_path / "image"
+    # Caller at 0x1000, writer at 0x100c, candidate at 0x1014.
+    words = (upper, jalr, 0x00c0006f, 0x30127073, ret, 0x13, 0x8067)
+    path.write_bytes(b"".join(w.to_bytes(4, "little") for w in words))
+    image = RawBinary(path, [Region(0x1000, 0, 28, 5)])
+    up = Uplifter(f"riscv{bits}", image)
+    for name, offset, length in (("caller", 0, 12), ("writer", 12, 8), ("candidate", 20, 8)):
+        up.uplift_function(Function(name, offset, 0x1000 + offset, length))
+    caller = up.function_map[Address.absolute(0x1000)]
+    assert caller.has_unk_local_reference() is local
+    assert call_targets.adjacent_jump_target(image, 0x1004, 4, bits) == 0x100c
+    resume = {0x1008, 0x1014, 0x1018}
+    for functions in ([], up.function_map.values()):
+        fetch = word_fetch(up.isa, image, functions, entries=[0x1000])
+        assert 0x1010 in fetch.disabled
+        assert fetch.disabled & resume == (resume if links else set())
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("pair", [False, True])
+def test_misa_local_link_return(tmp_path: Path, bits: int, pair: bool) -> None:
+    """A local JALR can reach a writer even when the adjacent pair names a safe callee."""
+    path = tmp_path / "image"
+    # Entering the JALR directly can reach the thunk at 0x100c. It jumps
+    # to the writer, which returns through t1 to the jump to 0x1018.
+    prefix = (0x317, 0x02030367) if pair else (0x13, 0xe0367)
+    words = (*prefix, 0x0100006f, 0x0040006f, 0x30127073, 0x30067, 0x13, 0x8067, 0x30067)
+    path.write_bytes(b"".join(w.to_bytes(4, "little") for w in words))
+    image = RawBinary(path, [Region(0x1000, 0, 36, 5)])
+    up = Uplifter(f"riscv{bits}", image)
+    up.uplift_function(Function("caller", 0, 0x1000, 16))
+    fetch = word_fetch(up.isa, image, up.function_map.values(), entries=[0x1004])
+    assert {0x1008, 0x1014, 0x1018, 0x101c} <= fetch.disabled
+    assert 0x1020 not in fetch.disabled
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+def test_misa_jalr_wrap(tmp_path: Path, bits: int) -> None:
+    """The same possible link PC must protect a displaced call across address zero."""
+    path = tmp_path / "image"
+    base = (1 << bits) - 8
+    words = (0x317, 0x00c30367, 0x00c0006f, 0x30127073, 0x30067, 0x13, 0x8067)
+    path.write_bytes(b"".join(w.to_bytes(4, "little") for w in words))
+    image = RawBinary(path, [Region(base, 0, 8, 5), Region(0, 8, 20, 5)])
+    isa = create_isa(f"riscv{bits}")
+    fetch = word_fetch(isa, image, [], entries=[base])
+    assert {0, 8, 12, 16} <= fetch.disabled
+    assert fetch.requires_word_replay([isa.disassemble(image, base + 4)])
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+def test_misa_write_after_call(tmp_path: Path, bits: int) -> None:
+    """The first write is in the continuation, outside the safe callee."""
+    path = tmp_path / "image"
+    # MV t1,ra, JAL ra,+12, CSRRCI, JR t1, RET.
+    path.write_bytes(bytes.fromhex("13830000 ef00c000 73701230 67000300 67800000"))
+    image = RawBinary(path, [Region(0x1000, 0, 20, 5)])
+    isa = create_isa(f"riscv{bits}")
+    fetch = word_fetch(isa, image, [], entries=[0x1000])
+    assert fetch.disabled == {0x100c}
+    assert 0x1000 in fetch.returns_disabled
+    assert not fetch.requires_word_replay([isa.disassemble(image, 0x1004)])
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("link,exit_reg", [("ra", "ra"), ("t0", "ra"), ("t1", "t1")])
+def test_misa_elf_entry(tmp_path: Path, bits: int, link: str, exit_reg: str) -> None:
+    """An omitted entry can call a writer through an ordinary or an alternate link."""
+    obj = assemble(tmp_path, bits, f"""
+        .option norvc
+        .global _start
+        .balign 4
+        _start: mv t2,ra
+        call_site: jal {link},writer
+        resume: csrsi misa,4
+        restored: mv ra,t2
+            ret
+        writer: csrci misa,4
+            jr {exit_reg}
+    """)
+    path = tmp_path / "caller.elf"
+    binutils("ld", "-m", f"elf{bits}lriscv", "--no-relax", "-o", str(path), str(obj))
+    image = Binary(path)
+    isa = create_isa(f"riscv{bits}")
+    site = image.symbol_address("call_site")
+    # JAL t1 is a branch in the IR. It still writes a possible return PC.
+    expected = InstructionType.BRANCH if link == "t1" else InstructionType.CALL
+    assert isa.decode_flows(image, site).type is expected
+    fetch = word_fetch(isa, image, [])
+    assert image.symbol_address("resume") in fetch.disabled
+    assert image.symbol_address("restored") not in fetch.disabled
+    # A RET after a call using a different link can bypass the restore.
+    assert (site in fetch.returns_disabled) is (link != "ra")
 
 
 @pytest.mark.parametrize("callee,after,safe", [
@@ -201,6 +752,152 @@ def test_precall_successor_and_compressed_return(fixture_builder, after, safe):
         exits = live_block_exits(fn, isa._definitely_writes_link, isa._call_links)
         assert solve_link_graph(graph) == [exits[b.start_location.value] for b in fn.basic_blocks]
     assert not isa.outline_link_mask(fn, first, first.instructions, 0, 1) & (1 << 5)
+
+
+@pytest.mark.parametrize("transfer,rd,read", [
+    ("jal t1,.+16", 6, False), ("jal t6,.+16", 31, False),
+    ("jalr t1,12(t1)", 6, True), ("jalr t6,12(t1)", 31, False),
+    ("jalr t1,32(zero)", 6, False),
+])
+def test_nonstandard_link_transfer(fixture_builder, transfer: str, rd: int, read: bool) -> None:
+    """An unproven return can observe every input except an overwritten link."""
+    _, up, functions = fixture_builder(f"subject: {transfer}\nsubject_end:", ("subject",))
+    item = functions["subject"].basic_blocks[0].instructions[0]
+    assert item.type is InstructionType.BRANCH
+    assert link_transfer(item, up.isa._definitely_writes_link) == (ALL if read else ALL & ~(1 << rd), 0)
+
+
+@pytest.mark.parametrize("body,safe", [
+    ("ret", True),
+    ("lui ra,2\nret", False),
+    ("auipc ra,1\nnop\nret", False),
+    ("lui t4,2\nmv ra,t4\nret", False),
+    ("mv t2,ra\nli ra,4\nmv ra,t2\nret", True),
+    ("mv t2,ra\nli t2,4\nmv ra,t2\nret", False),
+    ("mv t2,ra\naddi ra,t2,4\nret", False),
+    ("mv t2,ra\njal ra,leaf\nmv ra,t2\nret", True),
+    ("mv t2,ra\njal ra,overwrite\nmv ra,t2\nret", False),
+    ("mv t2,ra\njal ra,leaf\nret", False),
+    ("mv t2,ra\nbeqz a0,1f\nj 2f\n1: li t2,4\n2: mv ra,t2\nret", False),
+    ("mv t2,ra\nbeqz a0,1f\nj 2f\n1: mv t2,ra\n2: mv ra,t2\nret", True),
+    ("1: beqz a0,2f\nli ra,4\nj 1b\n2: ret", False),
+    (".option rvc\nc.lui ra,2\nc.jr ra", False),
+    (".option rvc\nc.mv t2,ra\nc.lui ra,2\nc.mv ra,t2\nc.jr ra", True),
+    ("lui t6,2\njr t6", False),
+    ("li t0,7\nlui ra,2\nret", True),
+])
+def test_callee_return_proof(fixture_builder, body: str, safe: bool) -> None:
+    """Only a proven return can rely on a later overwrite of the caller's t0."""
+    assert _can_borrow_t0(fixture_builder, body) is safe
+
+
+def _can_borrow_t0(fixture_builder, body: str) -> bool:
+    _, up, functions = fixture_builder(f"""
+        caller: mv s0,ra
+            addi a0,a0,1
+            jal ra,callee
+            li t0,1
+            mv ra,s0
+            ret
+        caller_end:
+        callee: {body}
+        callee_end:
+        leaf: ret
+        leaf_end:
+        overwrite: li t2,4
+            ret
+        overwrite_end:
+    """, ("caller", "callee", "leaf", "overwrite"))
+    fn = functions["caller"]
+    block, = fn.basic_blocks
+    with up.isa.outline_context(list(functions.values())):
+        mask = up.isa.outline_link_mask(fn, block, block.instructions, 1, 1)
+        return bool(mask & (1 << 5))
+
+
+@pytest.mark.parametrize("fixture_builder", [64], indirect=True)
+@pytest.mark.parametrize("save,between,load,safe", [
+    (8, "c.sdsp s0,0(sp)", 8, True),
+    (0, "c.sdsp s0,8(sp)", 0, True),
+    (504, "c.sdsp s0,0(sp)", 504, True),
+    (8, "c.sdsp s0,8(sp)", 8, False),
+    (8, "sw a0,12(sp)", 8, False),
+    (8, "sd a1,0(a0)", 8, False),
+    (8, "addi sp,sp,16", 8, False),
+    (8, "jal ra,leaf", 8, False),
+    (8, "beqz a0,1f\nc.sdsp s0,8(sp)\n1: nop", 8, False),
+    (8, "", 0, False), (8, "", 24, False), (8, "", 40, False),
+    (8, "", 72, False), (8, "", 136, False), (8, "", 264, False),
+    (0, "", 8, False), (24, "", 8, False), (40, "", 8, False),
+    (72, "", 8, False), (136, "", 8, False), (264, "", 8, False),
+])
+def test_callee_stack_copy(fixture_builder, save: int, between: str, load: int, safe: bool) -> None:
+    """Only a matching, unmodified full-width stack slot can restore the original ra."""
+    body = f""".option rvc
+        addi sp,sp,-512
+        c.sdsp ra,{save}(sp)
+        {between}
+        c.ldsp ra,{load}(sp)
+        addi sp,sp,512
+        ret"""
+    assert _can_borrow_t0(fixture_builder, body) is safe
+
+
+@pytest.mark.parametrize("fixture_builder", [64], indirect=True)
+@pytest.mark.parametrize("prefix", ["beqz a0,1f", "lui ra,2", ""])
+def test_callee_stack_input(fixture_builder, prefix: str) -> None:
+    """The store must be reached with the incoming return PC on each path."""
+    body = f""".option rvc
+        addi sp,sp,-16
+        {prefix}
+        c.sdsp ra,8(sp)
+    1:  c.ldsp ra,8(sp)
+        addi sp,sp,16
+        ret"""
+    assert _can_borrow_t0(fixture_builder, body) is (not prefix)
+
+
+@pytest.mark.parametrize("fixture_builder", [64], indirect=True)
+def test_callee_stack_offsets(fixture_builder) -> None:
+    """Check every store and load field against GNU as, including all unequal pairs."""
+    offsets = range(0, 512, 8)
+    body = "".join(f"c.sdsp ra,{n}(sp)\nc.ldsp ra,{n}(sp)\n" for n in offsets)
+    _, _, functions = fixture_builder(f".option rvc\ncallee:\n{body}ret\ncallee_end:", ("callee",))
+    items = functions["callee"].basic_blocks[0].instructions
+    assert len(items) == 129
+    ra = 1 << 1
+    for store, save in zip(offsets, items[:-1:2], strict=True):
+        saved = _return_copies(save, ra, 0, 64) & ~ra
+        for load, restore in zip(offsets, items[1:-1:2], strict=True):
+            assert bool(_return_copies(restore, saved, 0, 64) & ra) is (store == load)
+
+
+def test_callee_stack_width(fixture_builder) -> None:
+    """The RV64 C.SDSP ra,8(sp) encoding is an unrelated FP store on RV32."""
+    _, up, functions = fixture_builder("callee: .2byte 0xe406\nret\ncallee_end:", ("callee",))
+    store = functions["callee"].basic_blocks[0].instructions[0]
+    ra = 1 << 1
+    saved = _return_copies(store, ra, 0, up.isa.xlen) & ~ra
+    assert bool(saved) is (up.isa.xlen == 64)
+
+
+@pytest.mark.parametrize("transfer", ["jr t0", ".option rvc\nc.jr t0"])
+def test_alternate_return_proof(fixture_builder, transfer: str) -> None:
+    """An intact ra cannot prove that a JR through t0 reaches the caller's overwrite."""
+    _, up, functions = fixture_builder(f"""
+        caller: addi a0,a0,1
+            jal ra,callee
+            li t6,1
+            ret
+        caller_end:
+        callee: lui t0,2
+            {transfer}
+        callee_end:
+    """, ("caller", "callee"))
+    caller = functions["caller"]
+    block, = caller.basic_blocks
+    with up.isa.outline_context(list(functions.values())):
+        assert not up.isa.outline_link_mask(caller, block, block.instructions, 0, 1) & (1 << 31)
 
 
 @pytest.mark.parametrize("middle", ["mv t2,ra\njal ra,inner\nmv ra,t2\nret", "j inner"])
@@ -457,6 +1154,48 @@ def test_indirect_address_width(tmp_path: Path, xlen: int, setup: str, low: int,
     with up.isa.outline_context([subject], callers=[Function("target", -1, destination, 4)]):
         site = subject.basic_blocks[0].instructions[1]
         assert up.isa._call_links.targets[id(site)] == destination
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("kind", ["local", "alias", "compressed", "restored", "overwritten"])
+def test_cli_redirected_return(tmp_path: Path, bits: int, kind: str) -> None:
+    """The redirected callee consumes the distinct t0 set by each caller."""
+    names = ("first", "second", "third")
+    source = ".option norvc\n.global _start\n_start: li a0,0\n"
+    source += "".join(f"jal ra,{name}\n" for name in names)
+    source += "li a7,93\necall\nj .\n_start_end:\n"
+    for i, name in enumerate(names):
+        source += f"{name}: mv s{i},ra\nli t0,{23+i}\n"
+        source += "".join(f"addi a0,a0,{n}\n" for n in range(1, 7))
+        source += f"jal ra,callee\nli t0,{1+i}\nmv ra,s{i}\nret\n{name}_end:\n"
+    tail = "add a0,a0,t0\nmv ra,t2\nret"
+    body = {
+        "local": f"jal t1,local\n{tail}\nlocal: mv ra,t1\nret",
+        "alias": "lui ra,18\nret",
+        "compressed": ".option rvc\nc.lui ra,18\nc.jr ra\n.option norvc",
+        "restored": "lui ra,18\nmv ra,t2\nret",
+        "overwritten": "li t0,13\nlui ra,18\nret",
+    }[kind]
+    source += f"callee: mv t2,ra\n{body}\ncallee_end:\nspare: .rept 32\nnop\n.endr\nret\nspare_end:\n"
+    source += f".balign 4096\nhelper: {tail}\nhelper_end:\n"
+    obj = assemble(tmp_path, bits, source)
+    original, output, manifest = (tmp_path / name for name in ("original", "rewritten", "input.yaml"))
+    binutils("ld", "-m", f"elf{bits}lriscv", "--no-relax", "-Ttext=0x11000", "-o", str(original), str(obj))
+    image = Binary(original)
+    assert image.symbol_address("helper") == 0x12000
+    records = {}
+    for name in ("_start", *names, "callee", "helper", "spare"):
+        start = image.symbol_address(name)
+        records[name] = dict(start_address=start, length=image.symbol_address(name + "_end") - start, file_offset=-1)
+    manifest.write_text(yaml.safe_dump(dict(isa=f"riscv{bits}", functions=records)))
+    assert codezip.main([str(original), str(manifest), "-o", str(output)]) == 0
+    expected = 63 + {"restored": 0, "overwritten": 39}.get(kind, 72)
+    for path in (original, output):
+        assert subprocess.run(_qemu_command(path, bits), timeout=10).returncode == expected
+    rewritten = Binary(output)
+    for name in names:
+        word = int.from_bytes(rewritten.read(records[name]["start_address"] + 8, 4), "little")
+        assert (word & 0xfff == 0x2ef) is (kind in ("restored", "overwritten"))
 
 
 @pytest.mark.parametrize("xlen,shift", [

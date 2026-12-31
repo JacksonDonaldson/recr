@@ -39,12 +39,15 @@
   grep corpus before and after compaction under QEMU, check the receipts
   and record [compactness minima](test/e2e/README.md#compactness-minima).
   Keep the graph workloads as focused outlining checks.
+- [x] Build and execute [RISC-V PCRE2](test/e2e/README.md) with the integer,
+  single- and double-float ABIs at both XLENs. Verify the linked ABI,
+  calls across translation units and saved floating-point registers.
 - [x] Extend the [ARM firmware matrix](test/e2e/arm_pcre2.py) to cover the
   missing supported soft, softfp and hard-float configurations on M4/M4F,
   M7, M33 and ARMv7-A in ARM, Thumb and mixed states. Verify the linked ABI
   and instruction states for each build.
 - [x] Extend the [CPU outlining audit](test/e2e/outline_audit.md) to cover
-  missing ABI variants, including big-endian PPC64 ELFv1. Run
+  missing ABI variants, including PPC64 ELFv1 in both byte orders. Run
   `make -C test e2e-outline-audit` across the registry.
 
 ## 5. Complete manual instruction coverage audits

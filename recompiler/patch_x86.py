@@ -126,7 +126,9 @@ def rip_bounds(
             relative = sleigher.spec.relative_target(resolved, item.original_data, item.address)
             if relative is None or sleigher.spec._relative_to_eip(resolved):
                 continue
-            displacements = [relative[0] - item.address - item.length]
+            # The unsigned absolute target may have wrapped through zero.
+            _, offset, width = relative
+            displacements = [int.from_bytes(item.original_data[offset:offset + width], "little", signed=True)]
         else:
             # With addr32 the effective address wraps modulo 2**32, so
             # every EIP-relative target fits disp32 from every replay PC.

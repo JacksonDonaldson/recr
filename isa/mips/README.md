@@ -67,8 +67,8 @@ control-flow scans with scalar decoding.
 
 | ABI, per byte order | Index entries | Forms in edition | Unchanged moves | Branch fixups | Fixed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| MIPS32, O32 | 200 | 293 | 216 | 21 | 56 |
-| MIPS64, N64 | 246 | 339 | 257 | 21 | 62 including PAUSE |
+| MIPS32, O32 | 200 | 293 | 217 | 21 | 55 |
+| MIPS64, N64 | 246 | 339 | 259 | 21 | 60 including PAUSE |
 
 Both manuals give B and BAL their own entries. They encode BEQ with two
 zero registers and BGEZAL with a zero source. The newer MIPS32 manual
@@ -169,15 +169,37 @@ stay outside shared bodies and reordering. BC1 and BC2 branches relocate
 with their slots using the same signed displacement checks as integer branches.
 
 CP0 and CP2 each have a conservative shared state. The decoder treats the
-implementation-specific fields and operations of CP2 as opaque. Privileged
-CP0 operations, non-branch CP2 operations, CACHE, SYNCI, reservations and
-barriers stay fixed. PREF and PREFX hints 0, 1, 4–7 and 25 can move.
+implementation-specific fields and operations of CP2 as opaque.
+Non-branch CP2 operations, CACHE, SYNCI, reservations and barriers stay
+fixed. PREF and PREFX hints 0, 1, 4–7 and 25 can move.
 Hint 30 can zero a cache line on a miss and stays fixed. Hints 21–24,
 26–29 and 31 have implementation-specific behavior and stay fixed. The
 decoder rejects reserved hints 2–3 and 8–20. This follows the later
 Release 2 assignments in MIPS32 Volume II table 3.30 for both widths.
 ERET and DERET have no delay slot or fallthrough. ERET also clears the reservation.
 SDBBP uses the same exception and resumption model as BREAK.
+
+CP0 instructions retain their order and stay out of shared bodies. MFC0
+can move unchanged when reading PRId (15,0), Config1 (16,1), Config3
+(16,3) or BadVAddr (8,0). The first three registers describe the CPU and
+are read-only. BadVAddr records an earlier addressing exception, whose
+entry clears pending hazards. N64 also permits DMFC0 for BadVAddr. DMFC0
+on a 32-bit register has unpredictable results (MIPS64 Volume II p. 150).
+The indexed examples use PRId for MFC0, BadVAddr for DMFC0, Status for
+MTC0 and EPC for DMTC0.
+
+Other CP0 transfers stay fixed. A read of a writable register can depend
+on the spacing after a previous CP0 write. Random can change as instructions
+execute. Writes may affect the next fetch, interrupt delivery or a later
+exception return. Unknown selectors have no portable move semantics.
+See Volume III revision 3.12, Tables 8.1–8.2 and 9.1,
+[MIPS32 §§9.14, 9.26, 9.31 and 9.33](https://riteme.site/nscscc/doc/mips/Volume%20III%3A%20MIPS32%20Privileged%20Resource%20Architecture.pdf#page=79)
+and [MIPS64 §§9.15, 9.27, 9.32 and 9.34](https://faculty.kfupm.edu.sa/COE/mudawar/coe501/tools_manuals/MIPS64_Vol3.pdf#page=86).
+The [CP0 tests](../../test/isa/test_mips_cp0.py) vary all 256 register
+and select pairs, assemble each movable read with every GPR, check it
+in a branch slot and execute representative replay trampolines under
+Unicorn. The [hook tests](../../test/test_recr_mips.py) distinguish
+the adjacent PRId and EBase selectors in both byte orders.
 
 Integer traps stay fixed when their predicate can be true. Equal operands
 make TNE, TLT and TLTU harmless. Unsigned less-than also fails for any

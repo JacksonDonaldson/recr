@@ -13,9 +13,10 @@ from isa.isa import DecodedFlow, ISA
 from test.isa.manual_cases import Expectation, check_encoding, check_names, check_placements, lines
 from test.isa.riscv_assembly import binutils, text_bytes
 from test.isa.riscv_listing import (
-    VECTOR_FP_PROFILES, ZVE_PROFILES, ZVKB, ZVKB_COMPOSITES, supplement_listing, vector_fp_cases, zve_cases,
+    VECTOR_FP_PROFILES, ZVE_PROFILES, ZVKB, ZVKB_COMPOSITES, ZV_COMPOSITES, ZV_CRYPTO,
+    supplement_listing, vector_fp_cases, zve_cases,
 )
-from test.isa.riscv_manual import extension_case, extension_variants, scalar_case
+from test.isa.riscv_manual import extension_case, extension_variants, scalar_case, vector_crypto_cases
 from test.isa.test_riscv import Image
 
 
@@ -75,7 +76,7 @@ def _examples(bits: int) -> list[tuple[str, str, bytes]]:
     return result
 
 
-@pytest.mark.parametrize("bits,total,expanded,vector_forms", [(32, 590, 1233, 371), (64, 603, 1282, 375)])
+@pytest.mark.parametrize("bits,total,expanded,vector_forms", [(32, 618, 1389, 371), (64, 631, 1438, 375)])
 def test_extension_inventory(bits: int, total: int, expanded: int, vector_forms: int) -> None:
     examples = _examples(bits)
     assert len(examples) == total
@@ -92,7 +93,7 @@ def test_extension_inventory(bits: int, total: int, expanded: int, vector_forms:
             assert (arch, raw) not in cases, assembly
             cases[arch, raw] = assembly, extension_case(bits, arch, assembly, raw)
     assert len(cases) == expanded
-    check_placements((case for _, case in cases.values()), (1212, 0, 21) if bits == 32 else (1261, 0, 21))
+    check_placements((case for _, case in cases.values()), (1368, 0, 21) if bits == 32 else (1417, 0, 21))
     for (arch, raw), (assembly, expected) in cases.items():
         isa = profiles[arch]
         check_encoding(isa, assembly, raw, expected, profile=arch)
@@ -115,7 +116,9 @@ def test_gnu_extension_encodings(bits: int, tmp_path: Path) -> None:
             batches[arch, len(raw)].append((raw, assembly))
     if subset := batches.get(("i_zvkb", 4)):
         for extension, _ in ZVKB_COMPOSITES:
-            batches[f"i_{extension}", 4] = subset
+            group = list(subset)
+            group.extend((raw, label) for label, raw, legal in vector_crypto_cases(extension) if legal)
+            batches[f"i_{extension}", 4] = group
     if (major, minor) >= (2, 47):
         for extensions, width in ZVE_PROFILES:
             # GNU as 2.47 needs the implied integer vector profile spelled out.
@@ -131,8 +134,19 @@ def test_gnu_extension_encodings(bits: int, tmp_path: Path) -> None:
     for (arch, size), rows in batches.items():
         src, obj = tmp_path / "input.s", tmp_path / "input.o"
         src.write_text((".option norvc\n" if size == 4 else "") + "".join(f"{asm}\n" for _, asm in rows))
-        binutils("as", f"-march=rv{bits}{arch}", "-mno-relax", "-o", str(obj), str(src))
-        assert text_bytes(obj) == b"".join(raw for raw, _ in rows), arch
+        # Keep the minimum profile intact. Hard-float calling conventions
+        # require scalar F or D, independent of the vector register width.
+        base, *extensions = arch.split("_")
+        if "g" in base or "d" in base or "zve64d" in extensions:
+            suffixes = ("", "f", "d")
+        elif set(extensions) & {"zve32f", "zve64f", "zvfh", "zvfhmin", "zvfbfmin"}:
+            suffixes = ("", "f")
+        else:
+            suffixes = ("",)
+        for suffix in suffixes:
+            abi = ("ilp32" if bits == 32 else "lp64") + suffix
+            binutils("as", f"-march=rv{bits}{arch}", f"-mabi={abi}", "-mno-relax", "-o", str(obj), str(src))
+            assert text_bytes(obj, abi=abi) == b"".join(raw for raw, _ in rows), (arch, abi)
 
 
 @pytest.mark.parametrize("bits", [32, 64])
@@ -546,6 +560,49 @@ def _check_vector_profile(
                 isa.required_length(item, pc)
             with pytest.raises(ValueError):
                 isa.relocate_instruction(item, pc)
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+def test_vector_crypto_operands(bits: int) -> None:
+    """§31.1.5. An identical starting register proves a group overlap for every LMUL."""
+    arch = "i_zvknc_zvksg"
+    isa = create_isa(f"riscv{bits}", march=f"rv{bits}{arch}")
+    base = create_isa(f"riscv{bits}", march=f"rv{bits}gcv")
+    for label, raw, _ in vector_crypto_cases("zvkt"):
+        _reserved_vector(base, raw)
+        item = isa.disassemble(Image(raw), 0x1000)
+        assert item.context_dependent and not isa.is_outlinable(item) and not isa.can_reorder_across(item)
+        op, operands = label.split()
+        word = int.from_bytes(raw, "little")
+        if op in ZV_CRYPTO["zvbc"]:
+            if label.endswith(",v0.t"):
+                for shift in ((7, 20, 15) if op.endswith(".vv") else (7, 20)):
+                    _reserved_vector(isa, (word & ~(31 << shift)).to_bytes(4, "little"))
+            continue
+        _reserved_vector(isa, (word & ~(1 << 25)).to_bytes(4, "little"))
+        for source in ("v24", "v16"):
+            if source not in operands.split(","):
+                continue
+            overlap = label.replace(source, "v8")
+            shift = 20 if source == "v24" else 15
+            changed = ((word & ~(31 << shift)) | 8 << shift).to_bytes(4, "little")
+            if op.startswith("vsha2") or (source == "v24" and (op.endswith(".vs") or op.startswith("vsm3"))):
+                _reserved_vector(isa, changed)
+            else:
+                check_encoding(isa, overlap, changed, extension_case(bits, arch, overlap, changed), profile=arch)
+    for code, valid in ((0x28, {0, 1, 2, 3, 16, 17}), (0x29, {0, 1, 2, 3, 7, 16})):
+        for selector in set(range(32)) - valid:
+            word = code << 26 | 1 << 25 | 24 << 20 | selector << 15 | 0x2477
+            _reserved_vector(isa, word.to_bytes(4, "little"))
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("extension", [*ZV_CRYPTO, *ZV_COMPOSITES, "zvkt", "zvbb", "zvkb"])
+def test_vector_crypto_profiles(bits: int, extension: str) -> None:
+    full = create_isa(f"riscv{bits}", march=f"rv{bits}i_zvknc_zvksg")
+    cases = vector_crypto_cases(extension)
+    for arch in (f"i_{extension}", f"i2p1_{extension}1p0"):
+        _check_vector_profile(bits, arch, full, cases)
 
 
 @pytest.mark.parametrize("bits", [32, 64])

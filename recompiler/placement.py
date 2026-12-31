@@ -86,6 +86,8 @@ class Section:
     excluded_entries: dict[int, frozenset[int]] = field(default_factory=dict)
     # ELF rel32 fields belonging to direct CALLs in split x86-64 code.
     split_call_fields: set[int] = field(default_factory=set)
+    # A connected RISC-V section can leave compressed fetch disabled.
+    word_fetch: bool = False
 
     @property
     def excluded_starts(self) -> frozenset[int]:
@@ -98,6 +100,8 @@ class Section:
     def placement_alignment(self, target: Target) -> int:
         if not self.flags & 4:
             return self.alignment
+        if target.compressed and (self.word_fetch or riscv.misa_writes(self.data)):
+            return max(self.alignment, 4)
         minimum = 16 if target.guard_cf else 4 if target.machine == "EM_ARM" else target.alignment
         return max(self.alignment, minimum)
 
@@ -723,26 +727,44 @@ def _split(
         relocation.offset + 4 for relocation in section.relocations
         if target.machine == "EM_RISCV" and relocation.kind in riscv.CALL_PAIRS
     }
+    writes = riscv.misa_writes(section.data) if target.compressed else set()
+    # After a successful write a bridge must still reach a word-aligned
+    # instruction. A suppressed write only constrains its own PC.
+    changes_alignment = section.word_fetch or any(offset % 4 == 0 for offset in writes)
     while remaining:
         align = max(section.alignment, target.alignment) if not groups else target.alignment
+        residue = 0
+        if changes_alignment:
+            align = max(align, 4)
+            residue = remaining[0].offset % 4
         candidates = [
             (space.ranges[index].end, first, index, last)
-            for index, first, last in space.spans(1, align, section.permissions, bridge_bounds)
+            for index, first, last in space.spans(1, align, section.permissions, bridge_bounds, residue=residue)
         ]
         candidates.sort(key=lambda item: (item[0] - item[1], item[1], item[2]), reverse=True)
         for end, first, index, last in candidates:
             count = 0
             payload = 0
             excluded = set()
+            step = align
             for i, item in enumerate(remaining, 1):
+                if item.offset in writes or (changes_alignment and item.original.length == 4):
+                    # A branch can skip a promoted compressed instruction
+                    # and reach any word while C is disabled. Preserve the
+                    # word's residue even when the write itself did not move.
+                    if (first + payload - item.offset) % 4:
+                        if step >= 4:
+                            break
+                        first += 2
+                    step = max(step, 4)
                 bounds = hook_bounds.get(item.offset)
                 if bounds is not None:
                     # Promotion can change the offset of an entry within a fragment.
-                    first = max(first, space.aligned(bounds[0] - payload, align))
-                    last = min(last, (bounds[1] - payload) // align * align)
+                    first += max(0, space.aligned(bounds[0] - payload - first, step))
+                    last = min(last, bounds[1] - payload)
                     excluded.update(at - payload for at in section.excluded_entries.get(item.offset, ()))
-                    while first in excluded:
-                        first += align
+                while first in excluded:
+                    first += step
                 payload += len(item.data)
                 if first > last or first + payload > end:
                     break
@@ -870,6 +892,8 @@ def place(
     *, hook_entries: dict[Symbol, int] | None = None, thumb_imports: frozenset[str] = frozenset(),
     handler_bounds: dict[Symbol, tuple[int, int]] | None = None,
 ) -> list[Fragment]:
+    if target.compressed:
+        riscv.require_word_fetch(object_)
     jump = isa.jump_displacement_range()
     entry_bounds: dict[int | str, dict[int, tuple[int, int]]] = {}
     for symbol, source in (hook_entries or {}).items():
@@ -923,7 +947,7 @@ def place(
         trial = Space(space.ranges)
         candidate = Section(
             section.name, section.data, section.flags, alignment, section.relocations,
-            excluded_entries=section.excluded_entries,
+            excluded_entries=section.excluded_entries, word_fetch=section.word_fetch,
         )
         try:
             _split(index, candidate, trial, isa, target, sites, jump, saves_fip=saves_fip())

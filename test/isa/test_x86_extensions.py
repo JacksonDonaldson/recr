@@ -12,7 +12,8 @@ from ir import Address, InstructionType as Kind, StateSpaceKind
 from isa import create_isa
 from test.isa.intel_encodings import TARGETS
 from test.isa.intel_extensions import (
-    CONFIG, DOT_PRODUCTS, RELATIVE, extensions, invalid_forms, relative_forms, state_names, tdx_forms,
+    CONFIG, DOT_PRODUCTS, RELATIVE, extensions, invalid_forms, invalid_vmx_forms, relative_forms, state_names,
+    tdx_forms, vmx_forms,
 )
 from test.isa.intel_operands import native
 from test.isa.manual_cases import BASE, Expectation, Image, check_encoding, check_placements, check_prefixes
@@ -40,6 +41,27 @@ def test_extension_assemblies(bits: int, tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("bits", TARGETS)
+def test_vmx_assemblies(bits: int, tmp_path: Path) -> None:
+    cases = list(vmx_forms(bits))
+    assert {label.split()[0] for label, _ in cases} == set(
+        "GETSEC INVEPT INVVPID VMCALL VMCLEAR VMFUNC VMLAUNCH VMPTRLD VMPTRST VMREAD "
+        "VMRESUME VMWRITE VMXOFF VMXON".split()
+    )
+    check_placements((case for _, case in cases), (11, 0 if bits == 32 else 8, 5))
+    lines, expected = [f"BITS {bits}"], bytearray()
+    for label, case in cases:
+        lines.append(label)
+        expected.extend(case.data)
+        if "[rel" in label:
+            lines.append(label.replace(f"$+{64 + len(case.data)}", f"$+{64 + len(case.data) - case.move}"))
+            expected.extend(bytes.fromhex(case.relocation))
+    source, binary = tmp_path / "vmx.asm", tmp_path / "vmx.bin"
+    source.write_text("\n".join(lines) + "\n")
+    subprocess.run(["nasm", "-Werror", "-f", "bin", source, "-o", binary], check=True)
+    assert binary.read_bytes() == expected
+
+
+@pytest.mark.parametrize("bits", TARGETS)
 def test_tdx_assemblies(bits: int, tmp_path: Path) -> None:
     # NASM 3.02 treats these bare mnemonics as labels. Use GNU as.
     forms = list(tdx_forms(bits))
@@ -54,6 +76,7 @@ def test_tdx_assemblies(bits: int, tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("bits,label,case", [
     *((bits, label, case) for bits in TARGETS for label, case in extensions(bits)),
+    *((bits, label, case) for bits in TARGETS for label, case in vmx_forms(bits)),
     *((bits, label, case) for bits in TARGETS for label, case in tdx_forms(bits)),
     *((64, label, case) for label, case in relative_forms()),
 ])
@@ -67,6 +90,13 @@ def test_extension_forms(bits: int, label: str, case: Expectation) -> None:
         assert not isa.can_reorder_across(candidate)
         assert not isa.is_outlinable(candidate)
         assert not isa.is_call_outlinable(candidate)
+    name = label.split()[0]
+    if name == "VMFUNC":
+        assert [s.size for s in item.depends_on if s.kind is StateSpaceKind.MEMORY] == [8]
+    if "[" in label and name in {"INVEPT", "INVVPID", "VMREAD", "VMWRITE", "VMCLEAR", "VMXON", "VMPTRLD", "VMPTRST"}:
+        width = {"VMREAD": bits // 8, "VMWRITE": bits // 8, "INVEPT": 16, "INVVPID": 16}.get(name, 8)
+        access = item.modifies if name in {"VMREAD", "VMPTRST"} else item.depends_on
+        assert [s.size for s in access if s.kind is StateSpaceKind.MEMORY and s.size > 1] == [width]
     if label.startswith(("LDTILECFG", "STTILECFG", "MOVDIRI", "WRSS", "WRUSS")):
         width = 64 if "TILECFG" in label else 4 if label.endswith(("EAX", "ECX", "R8D")) else 8
         assert [s.size for s in item.depends_on + item.modifies if s.kind is StateSpaceKind.MEMORY] == [width]
@@ -139,6 +169,68 @@ def test_invalid_extension_operands(bits: int) -> None:
         for decode in (isa.decode_flows, isa.disassemble):
             with pytest.raises(ValueError):
                 decode(image, BASE)
+
+
+@pytest.mark.parametrize("bits", TARGETS)
+def test_invalid_vmx_operands(bits: int) -> None:
+    isa = create_isa(TARGETS[bits])
+    rejected = []
+    for raw in invalid_vmx_forms(bits):
+        image = Image(raw + bytes(15), BASE)
+        for decode in (isa.decode_flows, isa.disassemble):
+            try:
+                decode(image, BASE)
+            except ValueError:
+                continue
+            rejected.append((raw.hex(), decode.__name__))
+    assert not rejected
+
+
+@pytest.mark.parametrize("bits", TARGETS)
+def test_vmx_neighbours(bits: int) -> None:
+    isa = create_isa(TARGETS[bits])
+    for raw, mnemonic in [
+        ("0fc7f0", "RDRAND"), ("0fc7f8", "RDSEED"), ("f30fc7f8", "RDPID"),
+        ("660f78c10800", "EXTRQ"), ("f20f78c10800", "INSERTQ"),
+        ("660f79c1", "EXTRQ"), ("f20f79c1", "INSERTQ"),
+    ]:
+        data = bytes.fromhex(raw)
+        item = isa.disassemble(Image(data, BASE), BASE)
+        assert item.original_data == data and isa._mnemonic(item) == mnemonic
+    # These bytes in a MOV immediate do not switch page tables.
+    data = bytes.fromhex("b8900f01d4")
+    check_encoding(isa, "MOV", data, Expectation(data, Kind.ARITHMETIC, "+", "=", "-", native(bits, "AX")))
+    assert isa.is_outlinable(isa.disassemble(Image(data, BASE), BASE))
+
+
+@pytest.mark.parametrize("bits", TARGETS)
+def test_vmx_return_slot(bits: int) -> None:
+    """VMfail can leave a VMREAD destination intact. VMPTRST writes even without a current VMCS."""
+    isa = create_isa(TARGETS[bits])
+    for opcode, width, definite in (("0f784424", bits // 8, False), ("0fc77c24", 8, True)):
+        raw = bytes.fromhex(opcode) + bytes([256 - width])
+        item = isa.disassemble(Image(raw, BASE), BASE)
+        access = isa._stack_access(item)
+        assert access.ranges == [(native(bits, "SP"), -width, width)]
+        assert not access.reads and access.writes is definite
+
+
+@pytest.mark.parametrize("bits", TARGETS)
+def test_vmx_register_operands(bits: int) -> None:
+    """VMREAD and VMWRITE use the native register size, including without REX.W."""
+    isa = create_isa(TARGETS[bits])
+    regs = [native(bits, stem) for stem in "AX CX DX BX SP BP SI DI".split()]
+    if bits == 64:
+        regs.extend(f"R{i}" for i in range(8, 16))
+    for reg, field in enumerate(regs):
+        for rm, value in enumerate(regs):
+            rex = ((reg >> 3) << 2) | (rm >> 3)
+            prefix = bytes([0x40 | rex]) if rex else b""
+            for op, reads, writes in ((0x78, {field}, {value, "flags"}), (0x79, {field, value}, {"flags"})):
+                raw = prefix + bytes([15, op, 0xc0 | ((reg & 7) << 3) | (rm & 7)])
+                check_encoding(isa, raw.hex(), raw, Expectation(
+                    raw, Kind.ARITHMETIC, "+", "=", state_names(reads), state_names(writes),
+                ))
 
 
 @pytest.mark.parametrize("bits", TARGETS)
@@ -217,7 +309,10 @@ def test_shadow_write_does_not_kill_ordinary_slot(bits: int, write_user: bool) -
     assert isa._stack_access(item).ranges is None
 
 
-@pytest.mark.parametrize("head", [entry[1] for entry in RELATIVE])
+@pytest.mark.parametrize("head", [
+    *(entry[1] for entry in RELATIVE),
+    *(case.data[:-4].hex() for label, case in vmx_forms(64) if "[rel" in label),
+])
 def test_relative_extension_limits(head: str) -> None:
     isa = create_isa("x86_64")
     pc = 1 << 33

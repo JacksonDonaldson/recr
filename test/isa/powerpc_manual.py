@@ -15,6 +15,9 @@ from ir import InstructionType as Kind
 from test.isa.manual_cases import BASE, Expectation, lines
 
 
+TARGETS = ("ppc32", "ppc64", "ppc64le", "ppc64_elfv1", "ppc64le_elfv1")
+
+
 @dataclass(frozen=True)
 class Syntax:
     entry: str
@@ -81,10 +84,10 @@ def _arguments(syntax: Syntax, args: list[str]) -> dict[str, int]:
 
 def target_bytes(big_endian: str, target: str) -> bytes:
     """Book I §1.6. A prefix stays first even on little-endian processors."""
-    assert target in ("ppc32", "ppc64", "elfv1", "ppc64le")
+    assert target in TARGETS
     assert len(big_endian) in (8, 16)
     raw = bytes.fromhex(big_endian)
-    if target != "ppc64le":
+    if target.removesuffix("_elfv1") != "ppc64le":
         return raw
     return b"".join(raw[i:i + 4][::-1] for i in range(0, len(raw), 4))
 
@@ -420,6 +423,70 @@ def _system(e: Effects, rule: str, name: str) -> None:
         raise ValueError(f"unhandled Power ISA rule {rule} for {name}")
 
 
+SPRS = {
+    int(n): (state, read, write, inputs)
+    for n, state, read, write, *inputs in (row.split() for row in lines("power_spr.txt"))
+}
+_SPR_REASONS = {
+    "-": "III Table 5.1, this access direction is undefined and may require emulation",
+    "reserved": "III pp. 1106–7, a reserved SPR access can trap or be emulated",
+    "vendor": "III p. 1100, the implementation defines the behavior of this SPR",
+    "pmu": "III Table 5.1 note 9, reserved for performance monitoring",
+    "branch": "III §10.2, a trampoline branch can change the come-from address",
+    "count": "III §8.8, a trampoline changes the number of completed instructions",
+    "monitor": "III §11.4, additional instructions can affect samples, counters and implementation-defined state",
+    "access": "III Table 13.1, changes address translation, access checks or watchpoints",
+    "context": "III Table 13.2, changes instruction fetch or execution context",
+    "event": "III §§5.4.4 and 7, changes interrupt delivery or the handler and return state",
+    "timer": "III §8, alters timekeeping, accounting or interrupt timing",
+    "priority": "III §§5.3.5–7, changes execution priority or its limits",
+    "power": "III §4, changes power-saving and wake-up controls",
+}
+
+
+def _spr(e: Effects, number: int, write: bool) -> None:
+    """Book III §5.4.4 and Book II p. 1032. MFTB behaves as MFSPR."""
+    if number in SPRS:
+        register, load, store, inputs = SPRS[number]
+        placement = store if write else load
+        if placement == "privileged":
+            # III p. 1105. Only the privilege check is performed, RS is ignored.
+            e.reads = set(inputs)
+            return
+        if write:
+            e.reads.update(inputs)
+    else:
+        register = "-"
+        if number in {777, 778, 783, 793, 794, 799}:
+            placement = "pmu"
+        elif number // 16 in (53, 55, 61, 63):  # Book III p. 1100
+            placement = "vendor"
+        else:
+            placement = "reserved"
+    if placement == "nop":
+        e.kind = Kind.NOP
+        e.reads.clear()
+        e.writes.clear()
+        return
+    if placement != "=":
+        e.reason = _SPR_REASONS[placement]
+    if register == "-":
+        register = f"spr{number}"
+    (e.writes if write else e.reads).add(register)
+
+
+def spr_cases(target: str) -> list[tuple[str, Expectation]]:
+    """XFX fields from III pp. 1105–7 and II p. 1032, including reserved selectors."""
+    cases = []
+    for name, xo in (("mfspr", 339), ("mftb", 371), ("mtspr", 467)):
+        for number in range(1024):
+            high, low = divmod(number, 32)
+            word = 31 << 26 | 4 << 21 | low << 16 | high << 11 | xo << 1
+            assembly = f"mtspr {number},4" if name == "mtspr" else f"{name} 4,{number}"
+            cases.append((assembly, expectation(assembly, f"{word:08x}", target)))
+    return cases
+
+
 def expectation(assembly: str, big_endian: str, target: str, *, move: int = 8) -> Expectation:
     """Compute a case from the manual form and its explicit operands."""
     name, operands = _expand(assembly)
@@ -463,12 +530,7 @@ def expectation(assembly: str, big_endian: str, target: str, *, move: int = 8) -
         else:
             e.reads.add("cr")
     elif rule == "spr":
-        # Book I pp. 126–128, Book II pp. 986 and 1032.
-        spr = {1: "xer", 8: "lr", 9: "ctr", 256: "vrsave", 268: "tb", 896: "ppr", 898: "ppr"}[args["SPR"]]
-        (e.writes if name == "mtspr" else e.reads).add(spr)
-        if spr == "ppr" and name == "mtspr":
-            e.reads.add("ppr")  # Book III §5.3.5. A disallowed PRI can preserve the old value.
-            e.reason = "Book II §3.1, MTSPR changes execution priority"
+        _spr(e, args["SPR"], name == "mtspr")
     elif rule in ("binary-fp", "decimal-fp", "fpscr", "vsx-fp"):
         _floating(e, rule, name)
     elif rule in ("vector", "vector-fp", "saturate", "vscr", "vsx"):

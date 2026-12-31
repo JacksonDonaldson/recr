@@ -62,6 +62,10 @@ dependencies, control flow and placement from the manual's
 [assembly fields](../../test/isa/manual/power_fields.txt) and
 [operation rules](../../test/isa/powerpc_manual.py). They check relocation
 for every indexed variant, including all 64 prefixed entries.
+The classic and Appendix H inventories run on PPC32 System V and
+PPC64 ELFv1 and ELFv2 in both byte orders. For ELFv1, GNU as sets
+`.abiversion 1`. Tests check the machine, word size, byte order and ABI
+flags of both Zig and GNU objects before using their instruction bytes.
 
 ## References and relocation
 
@@ -126,11 +130,40 @@ Moves that depend on a sequential address beyond the address space fail.
 Other operations that require their original context include exception
 returns, wait and stop, copy/paste sequences, branch history,
 changes to instruction visibility, translation or execution mode, and
-synchronization. SPR moves depend on the register and direction. Transfers
-of XER, LR, CTR, VRSAVE, SPRG0–3 and TAR and reads of TB, TBU, PVR, PPR
-and PPR32 can move. MFTB follows the MFSPR rules. SPR numbers 808–811 are no-ops, as
-are trap comparisons whose operands preclude every selected condition.
-Other SPR accesses stay in place.
+synchronization. Trap comparisons whose operands preclude every selected
+condition are no-ops.
+
+### Special-purpose registers
+
+The [selector inventory](../../test/isa/manual/power_spr.txt) follows
+Book III Table 5.1. It gives separate placement rules for reads and writes.
+Each move assumes the same privilege, facilities and register state.
+For example, `mfspr 4,26` (`7c9a02a6`) reads the saved SRR0 value and
+retains its bytes at a new PC. An exception return through SRR0 stays
+fixed. Transfers of ordinary saved state, scratch registers and data
+stream controls can move in either direction. Reads of translation and
+priority controls can move even where changing them would affect execution.
+Register transfers with special state stay out of shared arithmetic bodies.
+
+CFAR, the instruction counter, performance samples and event counters can
+observe an added branch or instruction. These accesses and writes that
+alter execution, translation, interrupt delivery, timekeeping, monitoring
+or priority stay fixed (Book III §§8.8, 10.2, 11.4 and Tables 13.1–2).
+Undefined directions, unassigned selectors and implementation-specific
+accesses also stay fixed. SPRs 808–811 are unconditional no-ops. MTSPR 158
+checks MSR.PR and can interrupt in problem state (Book III pp. 1105–7).
+It can move in an unchanged privilege context. Its MSR dependency rules
+out reordering and call outlining.
+
+The [selector test](../../test/isa/test_powerpc_manual_31.py) checks
+all 1,024 selectors for MFSPR, MTSPR and the phased-out MFTB encoding.
+MFTB behaves as MFSPR (Book II p. 1032). GNU as accepts the old mnemonic
+only for TBR 268 and 269. The test checks the other encodings against
+independently assembled MFSPR words with the one differing XO bit.
+Vulkan tests check both range decoders on the same inputs. The
+[hook tests](../../test/test_recr_powerpc.py) execute the user SPRG3 view
+on PPC64 under QEMU and check privileged SRR0 trampolines by inspecting
+the relocated instruction and its return branch.
 
 All eight condition fields alias `cr`. A record form, comparison or
 partial field mask preserves the other fields, so it reads and writes
@@ -227,9 +260,12 @@ reachable with those instructions.
 
 ## End-to-end checks
 
-Run `make -C test e2e-powerpc-pcre2` for [PCRE2 on all four ELF targets](../../test/e2e/README.md#powerpc-pcre2).
+Run `make -C test e2e-powerpc-pcre2` for [PCRE2 on all five ELF targets](../../test/e2e/README.md#powerpc-pcre2).
 Run `make -C test e2e-recr-powerpc-pcre2` to hook both matchers and verify
-patch replay on all four targets plus little-endian PPC64 ELFv1.
+patch replay on those targets. To check little-endian ELFv1 separately,
+use `make -C test e2e-ppc64le-elfv1` for PCRE2 and
+`make -C test e2e-outline-audit ARCH=ppc64le_elfv1` for the
+[generated outlining audit](../../test/e2e/outline_audit.md).
 Use `make -C test e2e-powerpc` for the graph workload and
 `make -C test e2e-recr-powerpc` to include a Ghidra hook. Compiler and emulator
 overrides are listed in the [test guide](../../test/e2e/README.md).

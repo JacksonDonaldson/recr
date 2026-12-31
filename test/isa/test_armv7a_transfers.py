@@ -294,13 +294,17 @@ def test_a32_adr_pc_wrap_and_retarget(thumb: bool) -> None:
     assert patched.flows_to == [destination]
     assert patched.original_data == (0xE28FF01B if thumb else 0xE28FF018).to_bytes(4, "little")
     for target in (Address.unknown_local(), Address.absolute(33), Address.absolute(0x100000000),
-                   Address.absolute(0x414), *(() if thumb else (Address.absolute(34),))):
+                   Address.absolute(0x200000C), Address.absolute(0x414 if thumb else 34)):
         with pytest.raises(ValueError):
             isa.set_instruction_target(moved, target)
-    assert not isa.can_encode(moved, 1036)
-    for action in (isa.required_length, isa.relocate_instruction):
-        with pytest.raises(ValueError):
-            action(moved, 1036)
+    if not thumb:
+        # A plain B reaches the gap in ADR immediates, preserving ARM state.
+        branch = isa.set_instruction_target(moved, Address.absolute(0x414))
+        assert branch.original_data == bytes.fromhex("030100ea")
+    assert isa.can_encode(moved, 1036)
+    literal = isa.relocate_instruction(moved, 1036)
+    assert literal.original_data == (0xE3A0F008 | thumb).to_bytes(4, "little")
+    assert literal.flows_to == moved.flows_to
 
 
 def test_a32_adr_pc_alignment() -> None:

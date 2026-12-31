@@ -18,12 +18,13 @@ import yaml
 from binary.binary import Binary
 from binary.elf import ELF
 from binary.permissions import PermissionRange
+from binary.raw import RawBinary, Region
 from ir import Address
 from isa import create_isa
 from recr import Hook, _trampoline, _trampoline_window, main
-from recompiler import compaction_cache
+from recompiler import compaction_cache, riscv
 from recompiler.growth import Growth
-from recompiler.placement import Object, Section, Space, Symbol, _Image, place
+from recompiler.placement import Object, Relocation, Section, Space, Symbol, _Image, place
 from recompiler.raw import read_raw_input
 from recompiler.target import raw_target
 from test.test_recr import _apply_patchstream, _assert_ghidra_matches_elf
@@ -126,6 +127,73 @@ def test_rv32_trampoline_can_wrap_the_auipc_displacement() -> None:
     assert trampoline.address == slot
     assert trampoline.data[:4] == bytes.fromhex("97 07 00 80")
     assert (slot - 0x80000000) & 0xffffffff == original + 0x7ffff000
+
+
+@pytest.mark.parametrize("bits,abi", [(32, "ilp32"), (64, "lp64")])
+@pytest.mark.parametrize("pc", [0x1000, 0x1002])
+@pytest.mark.parametrize("lead", ["", "0100"])
+def test_misa_trampoline_placement(bits: int, abi: str, pc: int, lead: str) -> None:
+    target = raw_target(f"riscv{bits}", {"march": f"rv{bits}ic_zicsr", "abi": abi})
+    isa = create_isa(target.isa, march=target.march)
+    for raw, clears_c in (("73701230", True), ("73700230", False)):
+        code = bytes.fromhex(lead + raw)
+        instructions = []
+        offset = 0
+        while offset < len(code):
+            item = isa.disassemble(_Image(code), offset)
+            item.address += pc
+            instructions.append(item)
+            offset += item.length
+        hook = Hook("worker", pc, tuple(instructions), b"")
+        window = _trampoline_window(hook, isa, target)
+        assert (window.alignment, window.residue) == ((4, pc % 4) if clears_c else (2, 0))
+        size = len(code) + 4
+        start = pc + 0x102
+        for extra in (0, 4):
+            space = Space([PermissionRange(start, start + size + extra, 5)])
+            if clears_c and extra == 0:
+                before = space.ranges.copy()
+                with pytest.raises(ValueError, match="misa"):
+                    _trampoline(hook, space, isa, target)
+                assert space.ranges == before
+                continue
+            fragment = _trampoline(hook, space, isa, target)
+            assert fragment.address == start + (2 if clears_c else 0)
+            assert fragment.data[:-4] == code
+            _assert_jal_zero(fragment.data[-4:], fragment.address + len(code), hook.resume)
+
+
+@pytest.mark.parametrize("bits,abi", [(32, "ilp32"), (64, "lp64")])
+@pytest.mark.parametrize("prefix", [6, 8], ids=["suppressed", "effective"])
+@pytest.mark.parametrize("split", [False, True])
+def test_misa_section_placement(bits: int, abi: str, prefix: int, split: bool) -> None:
+    """Keep a compiled write at its section-relative word position, even across a bridge."""
+    target = raw_target(f"riscv{bits}", {"march": f"rv{bits}ic_zicsr", "abi": abi})
+    isa = create_isa(target.isa, march=target.march)
+    lead = bytes.fromhex("0100") * (prefix // 2)
+    for op, sensitive in (("73701230", True), ("73601230", False)):
+        tail = bytes.fromhex(op + "67800000")
+        section = Section(".text.worker", lead + tail, 6, 2)
+        if split:
+            # The larger range fits the prefix and a JAL. The smaller
+            # range fits the write and RET at two adjacent halfwords.
+            slot = 0x2000 + ((prefix + 2) % 4)
+            ranges = [PermissionRange(0x1000, 0x100c, 5), PermissionRange(slot, slot + 10, 5)]
+        else:
+            slot = 0x1002
+            ranges = [PermissionRange(slot, slot + len(section.data) + 2, 5)]
+        fragments = place(Object({1: section}, {}), Space(ranges), {}, isa, target)
+        address = slot + (2 if sensitive else 0)
+        if split:
+            first, second = fragments
+            assert first.data[:-4] == lead and second.data == tail
+            assert second.address == address
+            _assert_jal_zero(first.data[-4:], first.address + prefix, second.address)
+        else:
+            fragment, = fragments
+            assert fragment.address == address and fragment.data == section.data
+        if sensitive:
+            assert section.address(prefix) % 4 == prefix % 4
 
 
 @pytest.mark.parametrize("bits,abi", [(32, "ilp32"), (64, "lp64")])
@@ -823,3 +891,574 @@ def test_zicfilp_trampoline_alignment(length: int) -> None:
         result = _trampoline(hook, space, isa, target)
         assert result.address == 0x2004
         assert result.data[:4] == pad
+
+
+@pytest.mark.parametrize("bits,abi", [(32, "ilp32"), (64, "lp64")])
+def test_misa_hook_preserves_outputs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], bits: int, abi: str,
+) -> None:
+    image, manifest, source = (tmp_path / name for name in ("image.bin", "raw.yaml", "hook.re.c"))
+    output, receipt = tmp_path / "output", tmp_path / "receipt"
+    source.write_text("int @worker(void) { return worker() + 1; }")
+    args = [str(manifest), str(source), "--codezipless", "--cc", shlex.join(RISCV64_CC),
+            "-o", str(output), "-r", str(receipt)]
+    base = 0x400000
+
+    def prepare(slot: int, size: int, restore: str = "73601230", text_offset: int = 0x2000) -> None:
+        # A compressed hook can return from the original after it restores C.
+        code = bytes.fromhex("73701230" + restore + "67800000")
+        image.write_bytes(code + bytes(8 + size))
+        regions = [dict(start_address=base, file_offset=0, length=len(code), permissions="rx")]
+        freed = []
+        for start, offset, length in ((slot, len(code), 8), (base + text_offset, len(code) + 8, size)):
+            regions.append(dict(start_address=start, file_offset=offset, length=length, permissions="rx"))
+            freed.append(dict(address=start, length=length, permissions="rx"))
+        manifest.write_text(yaml.safe_dump({
+            "binary": image.name, "isa": f"riscv{bits}",
+            "riscv": {"march": f"rv{bits}ic_zicsr", "abi": abi}, "regions": regions, "freed": freed,
+            "functions": {"worker": dict(start_address=base, length=len(code), declaration="int worker(void);")},
+        }))
+
+    prepare(base + 0x1000, 512)
+    assert main(["--plan", *args]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    text, = [s for s in plan["sections"] if s["permissions"] == "rx" and s["size"]]
+    assert text["size"] > 8
+    prepare(base + 0x1000, text["size"])
+    assert main(args) == 0
+    previous = output.read_bytes(), receipt.read_bytes()
+    assert previous[0][4:12] == bytes.fromhex("73601230 67800000")
+    assert previous[0][12:16] == bytes.fromhex("73701230")
+    _assert_jal_zero(previous[0][16:20], base + 0x1004, base + 4)
+    capsys.readouterr()
+    prepare(base + 0x1002, text["size"])
+    for options in (["--plan"], []):
+        assert main([*options, *args]) == 1
+        # Rejecting the eight-byte slot forces the trampoline into the
+        # only space large enough for the compiled hook.
+        failure = capsys.readouterr()
+        assert "insufficient cleared executable space" in failure.err
+        if options:
+            replay = json.loads(failure.out)["trampolines"]["worker"]
+            assert (replay["address"], replay["alignment"], replay["residue"]) == (base + 0x2000, 4, 0)
+        assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+    # With no alternative slot the diagnostic fallback attempts the
+    # misaligned address. The encoder itself must reject this move.
+    prepare(base + 0x1002, 2)
+    assert main(args) == 1
+    assert "misa" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+    # A word-aligned trampoline alone does not protect the compiled
+    # continuation. Try no restore, the wrong mask and another CSR.
+    for restore in ("", "73601130", "73600234"):
+        prepare(base + 0x1000, 512, restore)
+        assert main(args) == 1
+        assert "misa.C" in capsys.readouterr().err
+        assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+    # Make the object alignment two, even though every instruction is a word.
+    # The original only changes misa, so t0 can hold the outer return address.
+    source.write_text(
+        '__attribute__((naked, aligned(2))) int @worker(void) {'
+        ' __asm__(".option norvc\\n mv t0,ra\\n call worker\\n addi a0,a0,1\\n jr t0"); }'
+    )
+    for restore, alignment in (("73601230", 2), ("", 4)):
+        prepare(base + 0x1000, 22, restore, 0x2002)
+        assert main(["--plan", *args]) == 0
+        text, = [s for s in json.loads(capsys.readouterr().out)["sections"] if s["permissions"] == "rx"]
+        assert (text["size"], text["alignment"], text["placement_alignment"]) == (20, 2, alignment)
+        assert text["placements"] == [dict(address=base + 0x2000 + alignment, size=20)]
+    assert main(args) == 0
+    code = output.read_bytes()
+    _assert_jal_zero(code[:4], base, base + 0x2004)
+    assert code[4:12] == bytes.fromhex("67800000 73701230")
+    _assert_jal_zero(code[12:16], base + 0x1004, base + 4)
+    # The AUIPC/JALR pair at +0x2008 targets +0x1000 with link +0x2010.
+    assert code[16:] == bytes.fromhex("0000 93820000 97f0ffff e78080ff 13051500 67800200")
+    previous = code, receipt.read_bytes()
+    capsys.readouterr()
+    prepare(base + 0x1000, 20, "", 0x2002)
+    assert main(args) == 1
+    assert "insufficient cleared executable space" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+
+@pytest.mark.parametrize("bits,abi", [(32, "ilp32"), (64, "lp64")])
+def test_misa_growth_retry(tmp_path: Path, capsys: pytest.CaptureFixture[str], bits: int, abi: str) -> None:
+    """Retry the call to remote at the page boundary after compact growth exceeds JAL reach."""
+    image, export, source, output = (tmp_path / name for name in ("elf", "image.xml", "hook.re.c", "out"))
+    subprocess.run([
+        *RISCV64_CC, f"-march=rv{bits}ic_zicsr", f"-mabi={abi}", "-nostdlib", "-static", "-no-pie",
+        "-Wl,--no-relax,-Ttext=0x400000,--section-start=.far=0x4ff000", "-x", "assembler", "-", "-o", image,
+    ], input=b"""
+        .text
+        .option norvc
+        .org 0x100
+        csrci misa,4
+        ret
+        .org 0x800
+        .globl _start
+    _start:
+        nop
+        ret
+        nop
+        ret
+        .section .far,"a"
+        .byte 1
+    """, check=True)
+    # The first JAL would be at 0x50061c, out of range of 0x400100.
+    original = image.read_bytes()
+    image.write_bytes(original + bytes((0x600 - len(original)) % 4096))
+    root = ET.Element("PROGRAM")
+    ET.SubElement(root, "PROCESSOR", LANGUAGE_PROVIDER=f"RISCV:LE:{bits}:default:gcc")
+    functions = ET.SubElement(root, "FUNCTIONS")
+    for name, start in (("remote", 0x400100), ("target", 0x400800), ("other", 0x400808)):
+        node = ET.SubElement(functions, "FUNCTION", NAME=name, ENTRY_POINT=f"{start:x}")
+        ET.SubElement(node, "ADDRESS_RANGE", START=f"{start:x}", END=f"{start + 7:x}")
+        ET.SubElement(node, "TYPEINFO_CMT").text = f"int {name}(void)"
+    ET.ElementTree(root).write(export)
+    # The unrelated hook gets 22 bytes. Its successor needs an extra
+    # two-byte gap on the retry even though its ELF alignment is two.
+    source.write_text(
+        '__attribute__((naked, aligned(2))) int @other(void) {'
+        ' __asm__(".option rvc\\n .rept 10\\n c.nop\\n .endr\\n c.jr ra"); }\n'
+        '__attribute__((naked, aligned(2))) int @target(void) {'
+        ' __asm__(".option norvc\\n mv t0,ra\\n jal ra,remote\\n jr t0"); }'
+    )
+    args = [str(image), str(export), str(source), "--cc", shlex.join(RISCV64_CC), "-o", str(output)]
+    assert main(["--plan", *args]) == 0
+    sections = {s["size"]: s for s in json.loads(capsys.readouterr().out)["sections"]}
+    assert (sections[12]["alignment"], sections[12]["placement_alignment"]) == (2, 4)
+    assert sections[22]["placements"] == [dict(address=0x500000, size=22)]
+    assert sections[12]["placements"] == [dict(address=0x500018, size=12)]
+    assert main(args) == 0
+    result = ELF(output)
+    _assert_jal_zero(result.read(0x400800, 4), 0x400800, 0x500018)
+    # Clear rd=ra after checking it, then use the same independent J decoder.
+    jump = result.read(0x50001c, 4)
+    assert jump[0] == 0xef
+    _assert_jal_zero(b"\x6f" + jump[1:], 0x50001c, 0x400100)
+
+
+@pytest.mark.parametrize("bits,abi", [(32, "ilp32"), (64, "lp64")])
+@pytest.mark.parametrize("transfer", ["tail", "call", "incoming", "entry", "import", "local", "resume"])
+def test_misa_hook_call_chain(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], bits: int, abi: str, transfer: str,
+) -> None:
+    """The writer can be in a separate, even unlisted, function on either side of a hook."""
+    image, manifest, source = (tmp_path / name for name in ("image.bin", "raw.yaml", "hook.re.c"))
+    output, receipt = tmp_path / "output", tmp_path / "receipt"
+    callee = "helper" if transfer == "import" else "worker"
+    marker = "@@" if transfer == "local" else "@"
+    source.write_text(f"int {marker}worker(void) {{ return {callee}() + 1; }}")
+    args = [str(manifest), str(source), "--codezipless", "--cc", shlex.join(RISCV64_CC),
+            "-o", str(output), "-r", str(receipt)]
+    base = 0x400000
+
+    def prepare(mask: str, slot: int = 0x1000, size: int = 512) -> None:
+        # JAL x0,+0x100 or save ra in t0 and JAL ra,+0xfc.
+        leaf = mask + "67800000"
+        worker = {"tail": "6f000010", "call": "93820000 ef00c00f 67800200"}.get(transfer, "13051500 67800000")
+        if transfer == "resume":
+            worker = "ef000010 73601230 6f000000"  # JAL ra,+0x100, restore C, loop
+        if transfer == "local":
+            # JR a0 can enter the second block, which is otherwise unreachable.
+            worker, leaf = "67000500" + leaf, "67800000"
+        incoming = transfer in ("entry", "incoming")
+        if incoming:
+            # Helper precedes worker. Its JAL x0,+0xfc enters the hook.
+            leaf = mask + "6f00c00f"
+        parts = {"worker": bytes.fromhex(worker), "helper": bytes.fromhex(leaf)}
+        regions, functions, data = [], {}, bytearray()
+        order = ("helper", "worker") if incoming else ("worker", "helper")
+        for index, name in enumerate(order):
+            address = base + 0x100 * index
+            code = parts[name]
+            regions.append(dict(start_address=address, file_offset=len(data), length=len(code), permissions="rx"))
+            data.extend(code)
+            if name == "worker" or transfer not in ("call", "entry"):
+                functions[name] = dict(start_address=address, length=len(code), declaration=f"int {name}(void);")
+        regions.append(dict(start_address=base + slot, file_offset=len(data), length=size, permissions="rx"))
+        image.write_bytes(data + bytes(size))
+        manifest.write_text(yaml.safe_dump({
+            "binary": image.name, "isa": f"riscv{bits}", "functions": functions, "regions": regions,
+            "riscv": {"march": f"rv{bits}ic_zicsr", "abi": abi},
+            "entry_points": [base] if transfer == "entry" else [],
+            "freed": [dict(address=base + slot, length=size, permissions="rx")],
+        }))
+
+    prepare("73700230")
+    assert main(args) == 0
+    if transfer in ("tail", "call", "import"):
+        prepare("73701230 73601230")
+        assert main(args) == 0
+    previous = output.read_bytes(), receipt.read_bytes()
+    capsys.readouterr()
+    if transfer == "resume":
+        # The helper returns to a relocated continuation before the original
+        # restores C. The compiled caller itself cannot see C disabled.
+        prepare("73701230", 0x1002)
+        assert main(["--plan", *args]) == 0
+        planned = json.loads(capsys.readouterr().out)
+        replay = planned["trampolines"]["worker"]
+        assert (replay["alignment"], replay["address"]) == (4, base + 0x1004)
+        assert planned["sections"][0]["placement_alignment"] == 2
+        return
+    prepare("73701230")
+    for options in (["--plan"], []):
+        assert main([*options, *args]) == 1
+        assert "misa.C" in capsys.readouterr().err
+        assert (output.read_bytes(), receipt.read_bytes()) == previous
+    if transfer == "incoming":
+        # An uncompressed extension can accept this transfer. Its call to
+        # the displaced ADDI still needs a word-aligned trampoline.
+        plain = [*args, "--", f"-march=rv{bits}i_zicsr"]
+        prepare("73701230", 0x1002)
+        assert main(["--plan", *plain]) == 0
+        replay = json.loads(capsys.readouterr().out)["trampolines"]["worker"]
+        assert (replay["alignment"], replay["address"]) == (4, base + 0x1004)
+        prepare("73701230", 0x1002, 8)
+        assert main(plain) == 1
+        assert "changes instruction alignment with misa.C disabled" in capsys.readouterr().err
+        assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+
+@pytest.mark.parametrize("bits,abi", [(32, "ilp32"), (64, "lp64")])
+def test_misa_suppressed_hook(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], bits: int, abi: str,
+) -> None:
+    """The entry can never disable C at this PC, so only its own residue protects it."""
+    base = 0x400002
+    image, manifest, source = (tmp_path / name for name in ("image.bin", "raw.yaml", "hook.re.c"))
+    output, receipt = tmp_path / "output", tmp_path / "receipt"
+    source.write_text("int @worker(void) { return worker() + 1; }")
+    args = [str(manifest), str(source), "--codezipless", "--cc", shlex.join(RISCV64_CC),
+            "-o", str(output), "-r", str(receipt)]
+
+    def prepare(slot: int, size: int) -> None:
+        image.write_bytes(bytes.fromhex("73701230 0545 8280") + bytes(size))  # csrci, c.li a0,1, c.ret
+        manifest.write_text(yaml.safe_dump({
+            "binary": image.name, "isa": f"riscv{bits}", "riscv": {"march": f"rv{bits}ic_zicsr", "abi": abi},
+            "functions": {"worker": dict(start_address=base, length=8, declaration="int worker(void);")},
+            "regions": [dict(start_address=base, file_offset=0, length=8, permissions="rx"),
+                        dict(start_address=slot, file_offset=8, length=size, permissions="rx")],
+            "freed": [dict(address=slot, length=size, permissions="rx")],
+        }))
+
+    slot = 0x401000
+    prepare(slot, 512)
+    assert main(["--plan", *args]) == 0
+    replay = json.loads(capsys.readouterr().out)["trampolines"]["worker"]
+    assert (replay["alignment"], replay["residue"], replay["address"]) == (4, 2, slot + 2)
+    assert main(args) == 0
+    previous = output.read_bytes(), receipt.read_bytes()
+    assert previous[0][10:14] == bytes.fromhex("73701230")
+    _assert_jal_zero(previous[0][14:18], slot + 6, base + 4)
+    capsys.readouterr()
+    prepare(slot, 8)
+    assert main(args) == 1
+    assert "changes IALIGN suppression" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+
+@pytest.mark.parametrize("bits,abi", [(32, "ilp32"), (64, "lp64")])
+def test_misa_branch_promotion(bits: int, abi: str) -> None:
+    """Promoting C.BEQZ by six bytes must not suppress a following write."""
+    target = raw_target(f"riscv{bits}", {"march": f"rv{bits}ic_zicsr", "abi": abi})
+    isa = create_isa(target.isa, march=target.march)
+    # C.BEQZ a0,+8 skips C.NOP and CSRRCI. Its promoted inverse skips JAL.
+    tail = bytes.fromhex("73701230 13000000 13000000 13000000 67800000")
+    section = Section(".text.worker", bytes.fromhex("01c5 0100") + tail, 6, 2)
+    space = Space([PermissionRange(0x1000, 0x1016, 5), PermissionRange(0x2000, 0x2014, 5)])
+    first, second = place(Object({1: section}, {}), space, {}, isa, target)
+    assert first.address == 0x1000 and second.address == 0x2000
+    assert first.data[:4] == bytes.fromhex("63140500")  # bne a0,zero,+8
+    _assert_jal_zero(first.data[4:8], 0x1004, 0x2004)
+    assert first.data[8:10] == bytes.fromhex("0100")
+    _assert_jal_zero(first.data[10:], 0x100a, 0x2000)
+    assert second.data == tail
+
+
+@pytest.mark.parametrize("bits,abi", [(32, "ilp32"), (64, "lp64")])
+def test_misa_bridge_target(bits: int, abi: str) -> None:
+    """A bridge following an effective misa write must still land on a word."""
+    target = raw_target(f"riscv{bits}", {"march": f"rv{bits}ic_zicsr", "abi": abi})
+    isa = create_isa(target.isa, march=target.march)
+    code = bytes.fromhex("73701230 13000000 13000000 13000000 67800000")
+    section = Section(".text.worker", code, 6, 2)
+    space = Space([PermissionRange(0x1002, 0x1010, 5), PermissionRange(0x2002, 0x2010, 5)])
+    first, second = place(Object({1: section}, {}), space, {}, isa, target)
+    assert first.address % 4 == second.address % 4 == 0
+    assert first.data[:-4] + second.data == code
+    _assert_jal_zero(first.data[-4:], first.address + 8, second.address)
+
+
+@pytest.mark.parametrize("bits,abi", [(32, "ilp32"), (64, "lp64")])
+def test_misa_jump_over_promotion(bits: int, abi: str) -> None:
+    """A JAL can bypass compressed code and reach a word before C is restored."""
+    target = raw_target(f"riscv{bits}", {"march": f"rv{bits}ic_zicsr", "abi": abi})
+    isa = create_isa(target.isa, march=target.march)
+    head = bytes.fromhex("73701230 6f008000 01c5 0100")  # csrci, jal +8, c.beqz, c.nop
+    tail = bytes.fromhex("13000000 73601230 13000000 13000000 13000000 67800000")
+    section = Section(".text.worker", head + tail, 6, 2)
+    space = Space([PermissionRange(0x1000, 0x101c, 5), PermissionRange(0x2000, 0x2018, 5)])
+    fragments = place(Object({1: section}, {}), space, {}, isa, target)
+    assert section.address(12) % 4 == 0
+    _assert_jal_zero(fragments[0].data[4:8], 0x1004, section.address(12))
+    assert all(section.address(i) % 4 == 0 for i in range(12, len(head + tail), 4))
+
+
+@pytest.mark.parametrize("condition", ["first-excluded", "later-entry", "halfword-start"])
+def test_misa_split_constraints(condition: str) -> None:
+    """A hook bound or an excluded entry must not drop an earlier alignment constraint."""
+    target = raw_target("riscv64", {"march": "rv64ic_zicsr", "abi": "lp64"})
+    isa = create_isa(target.isa, march=target.march)
+    lead = bytes.fromhex("0100") * 7
+    tail = bytes.fromhex("73701230 67800000")
+    entries = {}
+    excluded = {}
+    if condition == "halfword-start":
+        # The second fragment begins with C.NOP just before an effective write.
+        tail = bytes.fromhex("0100") + tail
+        site = 0x2002
+    elif condition == "first-excluded":
+        # The suppressed write must retain its residue while skipping 0x2002.
+        entries[Symbol("hook", 1, 14)] = 0x4000
+        excluded[14] = frozenset({0x2002})
+        site = 0x2006
+    else:
+        # The second entry must be >= 0x2008. The first address that
+        # also preserves the write's residue is 0x200a.
+        entries[Symbol("hook", 1, 18)] = 0x102008
+        site = 0x2006
+    section = Section(".text.worker", lead + tail, 6, 2, excluded_entries=excluded)
+    space = Space([PermissionRange(0x1000, 0x1012, 5), PermissionRange(0x2000, site + len(tail), 5)])
+    first, second = place(Object({1: section}, {}), space, {}, isa, target, hook_entries=entries)
+    assert first.data[:-4] == lead and second.data == tail
+    assert second.address == site
+    _assert_jal_zero(first.data[-4:], 0x100e, site)
+
+
+@pytest.mark.parametrize("bits,abi", [(32, "ilp32"), (64, "lp64")])
+@pytest.mark.parametrize("layout", ["intact", "split", "trial"])
+def test_misa_cross_section_placement(bits: int, abi: str, layout: str, riscv64_sample: Path) -> None:
+    """A JAL can enter a helper with C disabled, including through a second section."""
+    target = raw_target(f"riscv{bits}", {"march": f"rv{bits}ic_zicsr", "abi": abi})
+    isa = create_isa(target.isa, march=target.march)
+    for op, effective in (("73701230", True), ("73700230", False)):
+        # R_RISCV_JAL uses the section symbol plus the relocation addend.
+        writer = Section(".text.writer", bytes.fromhex(op + "6f000000"), 6, 2,
+                         [Relocation(4, 17, Symbol("", 2, 0), 0)])
+        relay = Section(".text.relay", bytes.fromhex("6f000000"), 6, 2,
+                        [Relocation(0, 17, Symbol("helper", 3, 0), 0)])
+        helper = Section(".text.helper", bytes.fromhex("13000000" * 4 + "67800000"), 6, 2)
+        unrelated = Section(".text.other", bytes.fromhex("8280"), 6, 2)
+        obj = Object({1: writer, 2: relay, 3: helper, 4: unrelated}, {})
+        ranges = [PermissionRange(0x1000, 0x1008, 5), PermissionRange(0x1802, 0x1808, 5),
+                  PermissionRange(0x802, 0x804, 5)]
+        if layout == "intact":
+            ranges.append(PermissionRange(0x2002, 0x2018, 5))
+        else:
+            ranges.extend([PermissionRange(0x2002, 0x2010, 5), PermissionRange(0x3002, 0x3010, 5)])
+        growth = Growth(ELF(riscv64_sample)) if layout == "trial" else None
+        place(obj, Space(ranges, growth), {}, isa, target)
+        residue = 0 if effective else 2
+        assert writer.address(0) == 0x1000 and relay.address(0) == 0x1802 + (2 if effective else 0)
+        _assert_jal_zero(writer.fragments[0].data[4:], 0x1004, relay.address(0))
+        _assert_jal_zero(relay.fragments[0].data, relay.address(0), helper.address(0))
+        assert unrelated.address(0) == 0x802
+        assert len(helper.fragments) == (1 if layout == "intact" else 2)
+        assert all(fragment.address % 4 == residue for fragment in helper.fragments)
+        if layout != "intact":
+            first, second = helper.fragments
+            assert first.data[:-4] + second.data == helper.data
+            _assert_jal_zero(first.data[-4:], first.address + 8, second.address)
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("writer", ["extension", "original"])
+def test_misa_extension_imports(tmp_path: Path, bits: int, writer: str) -> None:
+    """Only connected sections and original callees inherit the word fetch constraint."""
+    isa = create_isa(f"riscv{bits}", march=f"rv{bits}ic_zicsr")
+    image = tmp_path / "raw"
+    first = "73701230" if writer == "original" else "13000000"
+    # First import can disable C. Second import jumps to a third function
+    # whose first word restores C. Split the possible write across mappings.
+    image.write_bytes(bytes.fromhex(first + "67800000 6f004000 73601230 67800000"))
+    binary = RawBinary(image, [Region(0x1000, 0, 2, 5), Region(0x1002, 2, 18, 5)])
+    imports = {"first": 0x1000, "second": 0x1008}
+    # The caller invokes helper, which calls both imports via R_RISCV_CALL.
+    prefix = "73701230" if writer == "extension" else "13000000"
+    pair = "97000000 e7800000"
+    helper = Section(".text.helper", bytes.fromhex(prefix + pair * 2 + "67800000"), 6, 2, [
+        Relocation(4, 18, Symbol("first", "SHN_UNDEF", 0), 0),
+        Relocation(12, 18, Symbol("second", "SHN_UNDEF", 0), 0),
+    ])
+    caller = Section(".text.caller", bytes.fromhex(pair + "67800000"), 6, 2,
+                     [Relocation(0, 19, Symbol("helper", 1, 0), 0)])
+    other = Section(".text.other", bytes.fromhex("8280"), 6, 2)
+    extension = Object({1: helper, 2: caller, 3: other}, {})
+    fetch, sections = riscv.extension_fetch(isa, binary, [], extension, imports, {})
+    riscv.check_word_fetch(extension, sections)
+    assert fetch.returns_disabled == ({0x1000} if writer == "original" else set())
+    assert 0x1008 in fetch.disabled and 0x100c in fetch.disabled and 0x1010 not in fetch.disabled
+    assert caller.word_fetch and not other.word_fetch
+    if writer == "original":
+        assert sections == {1, 2}
+        for raw in ("01000100", "0300"):
+            caller.data = bytes.fromhex(pair + raw)
+            with pytest.raises(ValueError, match=r"\.text.caller.*misa.C"):
+                riscv.check_word_fetch(extension, sections)
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("writer", ["extension", "original", "shared", "none"])
+def test_misa_import_table(tmp_path: Path, bits: int, writer: str) -> None:
+    """A call can load its import address from a read-only pointer table."""
+    isa = create_isa(f"riscv{bits}", march=f"rv{bits}ic_zicsr")
+    image = tmp_path / "raw"
+    first = "73701230" if writer in ("original", "shared") else "13000000"
+    # An original JAL at 0x1010 calls the replaced function at 0x101c.
+    # Both its continuation and the replaced entry restore C.
+    image.write_bytes(bytes.fromhex(
+        first + "67800000 73601230 67800000 ef00c000 73601230 6f000000 73601230 67800000",
+    ))
+    binary = RawBinary(image, [Region(0x1000, 0, 36, 5)])
+    binary.entry_points = frozenset((0x1010,))
+    prefix = "73701230" if writer == "extension" else "13000000"
+    # Load both pointers from the table, call the first, then either
+    # return or jump to the second. The first import preserves t3 and t4.
+    loads = "03a30200 83ae4200" if bits == 32 else "03b30200 83be8200"
+    pointer = Symbol("table", 2, 0)
+    code = bytes.fromhex(prefix + "138e0000 b7020000 93820200" + loads + "e7000300 93000e00 63040500 67800e00 67800000")
+    caller = Section(".text.caller", code, 6, 2, [
+        Relocation(8, riscv.HI20, pointer, 0), Relocation(12, riscv.LO12_I, pointer, 0),
+    ])
+    width = bits // 8
+    kind = riscv.ABS32 if bits == 32 else riscv.ABS64
+    imports = {"first": 0x1000, "second": 0x1008, "other": 0x100c}
+    table = Section(".rodata", bytes(width * 2), 2, width, [
+        Relocation(0, kind, Symbol("first", "SHN_UNDEF", 0), 0),
+        Relocation(width, kind, Symbol("second", "SHN_UNDEF", 0), 0),
+    ])
+    other = Section(".rodata.other", bytes(width), 2, width, [
+        Relocation(0, kind, Symbol("other", "SHN_UNDEF", 0), 0),
+    ])
+    extension = Object({1: caller, 2: table, 3: other}, {})
+    # Another component can already reach both imports with C disabled.
+    # The new return to 0x1014 must propagate even without a new import.
+    if writer == "shared":
+        pair = "97000000 e7800000"
+        extension.sections[4] = Section(".text.shared", bytes.fromhex("73701230" + pair * 2 + "6f000000"), 6, 2, [
+            Relocation(4, riscv.CALL, Symbol("first", "SHN_UNDEF", 0), 0),
+            Relocation(12, riscv.CALL, Symbol("second", "SHN_UNDEF", 0), 0),
+        ])
+    fetch, sections = riscv.extension_fetch(isa, binary, [], extension, imports, {0x101c: 1})
+    assert (0x1008 in fetch.disabled) == (writer != "none")
+    assert (0x1014 in fetch.disabled) == (writer != "none")
+    assert 0x1018 not in fetch.disabled
+    assert 0x100c not in fetch.disabled
+    assert sections == {"original": {1}, "shared": {1, 4}}.get(writer, set())
+    riscv.check_word_fetch(extension, sections)
+    assert not table.word_fetch and not other.word_fetch
+
+
+@pytest.mark.parametrize("bits,abi", [(32, "ilp32"), (64, "lp64")])
+@pytest.mark.parametrize("link", ["", "jal", "jalr"])
+@pytest.mark.parametrize("wrap", [False, True])
+def test_adjacent_entry_compaction(tmp_path: Path, bits: int, abi: str, wrap: bool, link: str) -> None:
+    """Compaction must retain the function reached only by an omitted LUI/JR pair."""
+    image, manifest, source = (tmp_path / name for name in ("image.bin", "raw.yaml", "hook.re.c"))
+    output, receipt = tmp_path / "output", tmp_path / "receipt"
+    upper = (1 << bits) - 4 if wrap else 0x1004
+    pc = 0 if wrap else 0x1008
+    target = bytes.fromhex("13051500 67800000")
+    data = bytes.fromhex("b7220000 6780c200") + target + bytes.fromhex("13000000 67800000" * 2) + bytes(64)
+    regions = [(upper, 0, 4), (pc, 4, 4), (0x200c, 8, 8), (0x3000, 16, 8), (0x4000, 24, 8), (0x5000, 32, 64)]
+    start = upper
+    if link:
+        # JAL t1,+16 or AUIPC t1,0 and JALR t1,20(t1). JR t1 returns to the pair.
+        call = bytes.fromhex("6f030001" if link == "jal" else "17030000 67034301")
+        start -= len(call)
+        regions.extend([(start, len(data), len(call)), (pc + 8, len(data) + len(call), 4)])
+        data += call + bytes.fromhex("67000300")
+    image.write_bytes(data)
+    manifest.write_text(yaml.safe_dump({
+        "binary": image.name, "isa": f"riscv{bits}", "riscv": {"march": f"rv{bits}ic", "abi": abi},
+        "regions": [dict(start_address=at, file_offset=offset, length=length, permissions="rx")
+                    for at, offset, length in regions],
+        "functions": {name: dict(start_address=at, length=8, declaration=f"int {name}(void);")
+                      for name, at in (("target", 0x200c), ("spare", 0x3000), ("worker", 0x4000))},
+        "entry_points": [start],
+        "freed": [dict(address=0x5000, length=64, permissions="rx")],
+    }))
+    source.write_text("int @worker(void) { return 1; }")
+    args = [str(manifest), str(source), "--cc", shlex.join(RISCV64_CC), "-o", str(output), "-r", str(receipt)]
+    assert main(args) == 0
+    assert output.read_bytes()[8:16] == target
+    freed = {item["address"] for item in yaml.safe_load(receipt.read_text())["freed"]}
+    assert 0x3000 in freed and 0x200c not in freed
+
+
+@pytest.mark.parametrize("bits,abi", [(32, "ilp32"), (64, "lp64")])
+@pytest.mark.parametrize("caller", [False, True])
+def test_misa_extension_callee_compaction(tmp_path: Path, bits: int, abi: str, caller: bool) -> None:
+    """Word fetches can reach an outline candidate by an import or by a replacement's return."""
+    image, manifest, source = (tmp_path / name for name in ("image.bin", "raw.yaml", "hook.re.c"))
+    output, receipt = tmp_path / "output", tmp_path / "receipt"
+    args = [str(manifest), str(source), "--cc", shlex.join(RISCV64_CC), "-o", str(output), "-r", str(receipt)]
+    base = 0x400000
+    body = bytes.fromhex("13051500 13052500 13053500 13054500 13055500 13056500 67800000")
+    # Save ra in t0, JAL ra,-0x404 to worker, restore ra and jump over
+    # a NOP. Keep the observed return address outside the common block.
+    lead = bytes.fromhex("93820000 eff0dfbf 93800200 6304a500 13000000") if caller else b""
+    relay = bytes.fromhex("67800000" if caller else "6f000030")
+    data, functions, regions = bytearray(), {}, []
+    # Relay jumps from +0x100 to +0x400. Three identical tails are profitable.
+    for index, (name, code) in enumerate((
+        ("worker", bytes.fromhex("13000000 67800000")), ("relay", relay),
+        ("other", body), ("second", body), ("candidate", lead + body),
+    )):
+        address = base + 0x100 * index
+        regions.append(dict(start_address=address, file_offset=len(data), length=len(code), permissions="rx"))
+        functions[name] = dict(start_address=address, length=len(code), declaration=f"int {name}(void);")
+        data.extend(code)
+    # Calls from an unlisted root keep the three candidates live without
+    # making their entries protected roots of the compaction pass.
+    end = len(data)
+    regions.append(dict(start_address=base + 0x180, file_offset=end, length=16, permissions="rx"))
+    data.extend(bytes.fromhex("ef000008 ef00c017 ef008027 6f000000"))
+    regions.append(dict(start_address=base + 0x1002, file_offset=len(data), length=512, permissions="rx"))
+    image.write_bytes(data + bytes(512))
+    manifest.write_text(yaml.safe_dump({
+        "binary": image.name, "isa": f"riscv{bits}", "functions": functions, "regions": regions,
+        "riscv": {"march": f"rv{bits}ic_zicsr", "abi": abi},
+        "entry_points": [base + 0x180],
+        "freed": [dict(address=base + 0x1002, length=512, permissions="rx")],
+    }))
+    for mask in (3, 4):
+        operation = f"csrci misa,{mask}\\n ret" if caller else (
+            f"mv t3,ra\\n csrci misa,{mask}\\n call relay\\n csrsi misa,4\\n jr t3"
+        )
+        source.write_text(
+            '__attribute__((naked)) int @worker(void) {'
+            f' __asm__(".option norvc\\n {operation}"); }}'
+        )
+        assert main(args) == 0
+        result = output.read_bytes()
+        # Three tails retain the middle copy. With the candidate excluded
+        # only two are left, so the first copy wins the tie.
+        retained = base + (0x200 if mask == 4 else 0x300)
+        for region in regions[2:5]:
+            pc, offset = region["start_address"], region["file_offset"]
+            candidate = pc == base + 0x400
+            if candidate:
+                assert result[offset:offset + len(lead)] == lead
+                pc += len(lead)
+                offset += len(lead)
+            if pc == retained or (mask == 4 and candidate):
+                assert result[offset:offset + len(body)] == body
+            else:
+                _assert_jal_zero(result[offset:offset + 4], pc, retained)

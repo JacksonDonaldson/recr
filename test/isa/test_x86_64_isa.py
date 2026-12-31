@@ -4,11 +4,15 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+import subprocess
 
 import pytest
+import unicorn
+from unicorn import x86_const as x86
 
 from binary.raw import RawBinary, Region
-from ir import Address, Instruction, InstructionType
+from ir import Address, BasicBlock, Function, Instruction, InstructionType
+from isa.isa import DecodedFlow
 from isa.x86_64 import X86_64ISA
 from test.isa.intel_manual import expectation
 from test.isa.manual_cases import BASE, MOVE, Image, check_encoding, check_prefixes
@@ -141,6 +145,150 @@ def test_relocation_cannot_create_call_next(x86_64_isa: X86_64ISA, prefix: str, 
         moved = x86_64_isa.relocate_instruction(item, pc)
         assert moved == x86_64_isa.disassemble(Image(op + bytes.fromhex(disp), pc), pc)
         assert moved.flows_to == [item.flows_to[0], Address.absolute(pc + len(raw))]
+
+
+RIP_SPACE = 1 << 64
+
+
+@pytest.mark.parametrize("source,target", [(0x10, RIP_SPACE - 16), (RIP_SPACE - 32, 16)])
+@pytest.mark.parametrize("assembly,opcode,width,tail", [
+    ("jmp short {}", "eb", 1, ""),
+    ("jne short {}", "75", 1, ""),
+    ("loop {}", "e2", 1, ""),
+    ("jmp near {}", "e9", 4, ""),
+    ("jne near {}", "0f85", 4, ""),
+    ("call {}", "e8", 4, ""),
+    ("xbegin {}", "c7f8", 4, ""),
+    ("data16 xbegin {}", "66c7f8", 2, ""),
+    ("lea rax,[rel {}]", "488d05", 4, ""),
+    ("mov rdx,[rel {}]", "488b15", 4, ""),
+    ("mov [rel {}],rdx", "488915", 4, ""),
+    ("cmp dword [rel {}],byte 1", "833d", 4, "01"),
+])
+def test_rip_wrap(
+    x86_64_isa: X86_64ISA, tmp_path: Path, source: int, target: int, assembly: str, opcode: str, width: int, tail: str,
+) -> None:
+    """SDM vol. 2A §§2.2.1.6, CALL/Jcc/JMP, XBEGIN. Signed fields add to the next 64-bit RIP."""
+    isa = x86_64_isa
+    head, end = bytes.fromhex(opcode), bytes.fromhex(tail)
+    length = len(head) + width + len(end)
+    limit = 1 << (width * 8 - 1)
+    # Use NASM's local offsets on both sides of zero. A linear subtraction
+    # of the unsigned absolute addresses would give a distance near 2**64.
+    delta = -32 if source == 0x10 else 48
+    controls = "rel" not in assembly
+    kind = (InstructionType.CALL if opcode == "e8" else InstructionType.BRANCH) if controls else InstructionType.ARITHMETIC
+    displacements = [delta - length, (16 if source == 0x10 else -16) - length, -limit, limit - 1]
+    symbol = "." if width == 2 else "$"
+    lines = [assembly.format(f"{symbol}+({distance + length})") for distance in displacements]
+    asm, binary = tmp_path / "rip.asm", tmp_path / "rip.bin"
+    if width == 2:
+        # NASM 3.02 does not support XBEGIN rel16 in long mode.
+        obj = tmp_path / "rip.o"
+        subprocess.run(["as", "--64", "-o", obj], input="\n".join(lines) + "\n", text=True, check=True)
+        subprocess.run(["objcopy", "-O", "binary", "-j", ".text", obj, binary], check=True)
+    else:
+        asm.write_text("bits 64\n" + "\n".join(lines) + "\n")
+        subprocess.run(["nasm", "-f", "bin", asm, "-o", binary], check=True)
+    encodings = [head + value.to_bytes(width, "little", signed=True) + end for value in displacements]
+    assert binary.read_bytes() == b"".join(encodings)
+    original = isa.disassemble(Image(encodings[0], source), source)
+    for distance, data in zip(displacements, encodings, strict=True):
+        pc = (target - length - distance) % RIP_SPACE
+        assert isa.can_encode(original, pc)
+        assert isa.required_length(original, pc) == length
+        moved = isa.relocate_instruction(original, pc)
+        image = Image(data, pc)
+        assert moved == isa.disassemble(image, pc)
+        assert moved.modifies == original.modifies and moved.depends_on == original.depends_on
+        flows = (Address.absolute(target),) if controls else ()
+        if not assembly.startswith("jmp"):
+            flows += (Address.absolute((pc + length) % RIP_SPACE),)
+        assert isa.decode_flows(image, pc) == DecodedFlow(pc, length, kind, flows)
+        assert tuple(moved.flows_to) == flows
+        if controls:
+            assert list(isa.iter_control_flow_references(image, pc, pc + 1, {target})) == [(pc, target)]
+            assert isa.set_instruction_target(moved, Address.absolute(target)).original_data == data
+        else:
+            assert isa.outline_key(original) == isa.outline_key(moved)
+            path = tmp_path / "image"
+            path.write_bytes(data)
+            raw = RawBinary(path, [Region(pc, 0, length, 5)])
+            assert list(isa.iter_rip_references(raw, pc, pc + 1, {target})) == [(pc, target)]
+    for distance in (-limit - 1, limit):
+        pc = (target - length - distance) % RIP_SPACE
+        assert not isa.can_encode(original, pc)
+        with pytest.raises(ValueError):
+            isa.required_length(original, pc)
+        with pytest.raises(ValueError):
+            isa.relocate_instruction(original, pc)
+        if controls:
+            with pytest.raises(ValueError):
+                isa.set_instruction_target(original, Address.absolute((source + length + distance) % RIP_SPACE))
+
+
+def test_wrapped_lea_execution(x86_64_isa: X86_64ISA) -> None:
+    """Observe the unsigned address as data, without dereferencing the high page."""
+    pc = 16
+    raw = bytes.fromhex("488d05d9ffffff")  # RIP after LEA is 23, disp32 is -39.
+    item = x86_64_isa.disassemble(Image(raw, pc), pc)
+    assert x86_64_isa.can_encode(item, 80)
+    for ins in (item, x86_64_isa.relocate_instruction(item, 80)):
+        cpu = unicorn.Uc(unicorn.UC_ARCH_X86, unicorn.UC_MODE_64)
+        cpu.mem_map(0, 4096)
+        cpu.mem_write(ins.address, ins.original_data)
+        cpu.emu_start(ins.address, ins.address + len(raw), count=1)
+        assert cpu.reg_read(x86.UC_X86_REG_RAX) == RIP_SPACE - 16
+        assert list(ins.flows_to) == [Address.absolute(cpu.reg_read(x86.UC_X86_REG_RIP))]
+
+
+@pytest.mark.parametrize("raw", ["90", "7407", "e808000000", "488d0507000000"])
+def test_rip_end_of_address_space(x86_64_isa: X86_64ISA, raw: str) -> None:
+    data = bytes.fromhex(raw)
+    pc = RIP_SPACE - len(data)
+    image = Image(data, pc)
+    item = x86_64_isa.disassemble(image, pc)
+    assert item.flows_to[-1] == Address.absolute(0)
+    assert x86_64_isa.fallthrough_target(item) == 0
+    assert x86_64_isa.decode_flows(image, pc).flows_to == tuple(item.flows_to)
+    if item.type is InstructionType.CALL:
+        assert list(x86_64_isa.iter_control_flow_references(image, pc, pc + 1, {0, 8})) == [(pc, 8)]
+        following = x86_64_isa.disassemble(Image(b"\x90", 0), 0)
+        function = Function("wrap", 0, pc, len(data) + 1)
+        function.basic_blocks = [BasicBlock(Address.absolute(i.address), function, [i]) for i in (item, following)]
+        assert x86_64_isa._block_entry_states(function) == {pc: {(0, None)}, 0: {(0, None)}}
+    assert x86_64_isa.can_encode(item, pc)
+    for invalid in (-1, pc + 1, RIP_SPACE):
+        assert not x86_64_isa.can_encode(item, invalid)
+        with pytest.raises(ValueError):
+            x86_64_isa.required_length(item, invalid)
+        with pytest.raises(ValueError):
+            x86_64_isa.relocate_instruction(item, invalid)
+
+
+def test_wrapped_call_next_and_66h(x86_64_isa: X86_64ISA) -> None:
+    # A wrapped nonzero displacement must not become zero (CET).
+    for pc, delta in ((16, -32), (RIP_SPACE - 16, 32)):
+        data = b"\xe8" + delta.to_bytes(4, "little", signed=True)
+        item = x86_64_isa.disassemble(Image(data, pc), pc)
+        dest = (pc + delta) % RIP_SPACE
+        assert not x86_64_isa.can_encode(item, dest)
+        with pytest.raises(ValueError, match="CALL"):
+            x86_64_isa.required_length(item, dest)
+        with pytest.raises(ValueError, match="CALL"):
+            x86_64_isa.relocate_instruction(item, dest)
+        assert x86_64_isa.can_encode(item, dest + 1)
+        assert x86_64_isa.relocate_instruction(item, dest + 1).original_data == bytes.fromhex("e8ffffffff")
+    # Intel and AMD agree exactly when the wrapped taken target fits IP.
+    pc = RIP_SPACE - 16
+    data = bytes.fromhex("66eb0d")
+    item = x86_64_isa.disassemble(Image(data, pc), pc)
+    assert item.flows_to == [Address.absolute(0)]
+    for invalid in (-1, RIP_SPACE):
+        with pytest.raises(ValueError):
+            x86_64_isa.set_instruction_target(item, Address.absolute(invalid))
+    with pytest.raises(ValueError, match="66H"):
+        x86_64_isa.decode_flows(Image(data, pc - 1), pc - 1)
 
 
 def test_outline_call_next_placeholder(x86_64_isa: X86_64ISA) -> None:

@@ -6,7 +6,7 @@ from bisect import bisect_left, bisect_right
 from collections import deque
 from collections.abc import Sequence
 from functools import partial
-from itertools import chain, pairwise
+from itertools import chain
 from typing import AbstractSet
 
 from binary.binary import Binary
@@ -26,7 +26,7 @@ from isa import (
     ISA, AArch64ISA, ARMv7AThumbISA, ArmISA, MIPS32ISA, PPC32ISA, RISCV32ISA, RISCV64ISA, X86_32ISA, X86_64ISA,
     create_isa,
 )
-from isa.riscv.call_targets import adjacent_jump_target, indirect_targets
+from isa.riscv.call_targets import adjacent_jump_target, indirect_targets, jump_writes_link, linked_branch
 from isa.x86_64.isa import AmbiguousNearTransfer
 
 
@@ -266,6 +266,8 @@ class Uplifter:
         elif isinstance(self.binary, RawBinary):
             pending.extend((pc, 0) for pc in sorted(self.binary.entry_points))
 
+        riscv = isinstance(self.isa, (RISCV32ISA, RISCV64ISA))
+
         def follow(source: int, target: int, itstate: int = 0) -> None:
             callee = owner(target)
             if callee is None:
@@ -280,33 +282,65 @@ class Uplifter:
             if target in endings:
                 endings[target].tail_referenced = True
 
+        def riscv_target(source: int, target: int) -> None:
+            # The sliding scan can miss a return PC or an indirect target.
+            address = Address.absolute(target)
+            entry = self.function_map.get(address)
+            if entry is not None:
+                _append_unique(entry.incoming_references, Reference(Address.absolute(source), address))
+            else:
+                follow(source, target)
+
         for function in functions:
             if function.arm_state and function.arm_state != self.isa.name:
                 continue
+            end = function.start_address + function.length
+            if riscv:
+                end &= self.isa.address_mask
             for ref in function.outgoing_references:
                 if ref.to.kind is not AddressKind.ABSOLUTE or not in_code(ref.from_.value):
                     continue
                 # The CFG retains the continuation even for a final call to
                 # a known non-returning function. It need not lead to code.
-                if self.noreturn_entries and ref.to.value == function.start_address + function.length:
+                if self.noreturn_entries and ref.to.value == end:
                     last = function.basic_blocks[-1].instructions[-1]
                     if (ref.from_.value == last.address and last.type is InstructionType.CALL
                             and last.flows_to[0] != ref.to and self.extent_fallthrough(last) is None):
                         continue
-                follow(ref.from_.value, ref.to.value)
+                if riscv and ref.to.value == end:
+                    riscv_target(ref.from_.value, end)
+                else:
+                    follow(ref.from_.value, ref.to.value)
 
-        if isinstance(self.isa, (RISCV32ISA, RISCV64ISA)):
-            # A tail JALR is an unresolved local branch in the lifted CFG.
-            # The adjacent pair still proves a transfer on one path.
+        lengths: dict[int, int] = {}
+        jumps: set[int] = set()
+
+        def riscv_pairs(pc: int, length: int, kind: InstructionType, data: bytes | None = None) -> None:
+            # Both starts must be known. Either one may be discovered first,
+            # including across an extent boundary or address zero.
+            lengths[pc] = length
+            if kind in (InstructionType.CALL_INDIRECT, InstructionType.BRANCH, InstructionType.RET):
+                jumps.add(pc)
+            mask = self.isa.address_mask
+            if kind is InstructionType.BRANCH and length == 4 and in_code(pc, length):
+                # A nonstandard link does not appear in flows_to. The
+                # callee can return through it to another unlisted pair.
+                word = int.from_bytes(data or self.binary.read(pc, length), "little")
+                if jump_writes_link(word):
+                    riscv_target(pc, (pc + length) & mask)
+            for jump, width in ((pc, 4), (pc, 2), ((pc + length) & mask, length)):
+                upper = (jump - width) & mask
+                if (jump in jumps and lengths.get(upper) == width
+                        and in_code(upper, width) and in_code(jump, lengths[jump])):
+                    resolved = adjacent_jump_target(self.binary, jump, lengths[jump], self.isa.xlen, width)
+                    if resolved is not None:
+                        riscv_target(jump, resolved)
+
+        if riscv:
             for function in functions:
-                instructions = chain.from_iterable(b.instructions for b in function.basic_blocks)
-                for previous, item in pairwise(instructions):
-                    if (item.type in (InstructionType.CALL_INDIRECT, InstructionType.BRANCH)
-                            and previous.length == 4 and previous.address + 4 == item.address
-                            and in_code(previous.address, 4 + item.length)):
-                        resolved = adjacent_jump_target(self.binary, item.address, item.length, self.isa.xlen)
-                        if resolved is not None:
-                            follow(item.address, resolved)
+                for block in function.basic_blocks:
+                    for item in block.instructions:
+                        riscv_pairs(item.address, item.length, item.type, item.original_data)
             # A branch can separate AUIPC from its consumer in file order.
             for call, target in indirect_targets(functions, self.isa.xlen):
                 callee = self.function_map.get(Address.absolute(target))
@@ -325,8 +359,6 @@ class Uplifter:
         if mixed_arm:
             return
         visited: set[tuple[int, int]] = set()
-        lengths: dict[int, int] = {}
-        jumps: set[int] = set()
         while pending:
             pc, itstate = pending.pop()
             if (pc, itstate) in visited or owner(pc) is not None or not in_code(pc):
@@ -356,17 +388,8 @@ class Uplifter:
             next_itstate = 0
             if isinstance(self.isa, ArmISA) and self.isa.thumb:
                 flow, next_itstate = self.isa.apply_flow_context(self.binary, flow, itstate)
-            if isinstance(self.isa, (RISCV32ISA, RISCV64ISA)):
-                lengths[pc] = flow.length
-                # Both instructions must be known starts. A second path can
-                # reach JALR before the path through its base instruction.
-                if flow.type in (InstructionType.CALL_INDIRECT, InstructionType.BRANCH):
-                    jumps.add(pc)
-                for jump in (pc, pc + 4):
-                    if jump in jumps and lengths.get(jump - 4) == 4:
-                        resolved = adjacent_jump_target(self.binary, jump, lengths[jump], self.isa.xlen)
-                        if resolved is not None:
-                            follow(jump, resolved)
+            if riscv:
+                riscv_pairs(pc, flow.length, flow.type)
             for index, target in enumerate(flow.flows_to):
                 if target.kind is not AddressKind.ABSOLUTE:
                     continue
@@ -588,6 +611,7 @@ class Uplifter:
         leaders = {start}
         visited: set[int] = set()
         pending = deque([start])
+        riscv = isinstance(self.isa, (RISCV32ISA, RISCV64ISA))
         accepted_unknown_local = False
         possible_entries = None
 
@@ -620,6 +644,13 @@ class Uplifter:
             instruction = instructions[address]
             visited.add(address)
             source = Address.absolute(address)
+
+            # Retain an independent return region without adding an
+            # unproven successor or predecessor to the raw branch.
+            if riscv and linked_branch(instruction):
+                resume = (address + instruction.length) & self.isa.address_mask
+                if resume in instructions and resume not in visited:
+                    pending.append(resume)
 
             # Each source is visited once, so only repeated targets of this
             # instruction can add the same predecessor twice.

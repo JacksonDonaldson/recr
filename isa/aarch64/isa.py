@@ -12,6 +12,7 @@ from capstone import CS_ARCH_AARCH64, CS_MODE_LITTLE_ENDIAN, Cs, CsInsn, aarch64
 
 import gpu
 from ir import Address, AddressKind, Instruction, InstructionType, JumpRange, StateSpace, StateSpaceKind
+from isa.aarch64 import system
 from isa.aarch64.encoding import (
     ADDRESS_MASK, ADR, ADRP, BRANCH26, LITERAL, PAGE_MASK, branch_immediate, check_address,
     data_immediate, jump, literal_span, load_store_scale,
@@ -75,7 +76,6 @@ _SELECTS = {
     aarch64.AARCH64_INS_CSEL, aarch64.AARCH64_INS_CSINC, aarch64.AARCH64_INS_CSINV,
     aarch64.AARCH64_INS_CSNEG, aarch64.AARCH64_INS_FCSEL,
 }
-_STATUS_REGISTERS = (0xDA10, 0xDA20, 0xDA21)  # NZCV, FPCR, FPSR
 _DAIF = (0xD50340DF, 0xD50340FF)  # MSR DAIFSet/DAIFClr, #imm
 _BL = 0x94000000
 _RET = bytes.fromhex("c0035fd6")
@@ -256,7 +256,9 @@ def _uses_pauth(insn: CsInsn) -> bool:
 
 
 def _status_effects(insn: CsInsn, word: int, depends: set[StateSpace], modifies: set[StateSpace]) -> None:
-    if insn.update_flags:
+    # Capstone reports flag updates for MSR PMOVSCLR/PMOVSSET. Only the
+    # specific selectors below read or write NZCV on a system transfer.
+    if insn.update_flags and insn.id not in (aarch64.AARCH64_INS_MRS, aarch64.AARCH64_INS_MSR):
         modifies.add(_FLAGS)
     if insn.id == aarch64.AARCH64_INS_RMIF:
         # Only a partial mask merges old and new NZCV.
@@ -291,12 +293,18 @@ def _status_effects(insn: CsInsn, word: int, depends: set[StateSpace], modifies:
         state = _FLAGS if sysreg == 0xDA10 else _FP if sysreg in (0xDA20, 0xDA21) else _SYSTEM
         if insn.id == aarch64.AARCH64_INS_MRS:
             depends.add(state)
+            if sysreg in system.CONSUMING_READS:
+                modifies.add(_SYSTEM)
+            elif sysreg in system.RANDOM:
+                modifies.add(_FLAGS)
         else:
             if state is _FP:
                 # MSR replaces only one of FPCR and FPSR in their shared view.
                 depends.add(_FP)
             elif word & 0xFFFFF0FF in _DAIF:
                 depends.add(_SYSTEM)
+            elif sysreg == 0xC210 or word & 0xFFFFFEFF == 0xD50040BF:  # SPSel
+                modifies.add(_SP)
             modifies.add(state)
     if op in ("wfe", "wfi", "sev", "sevl", "esb", "psb", "tsb"):
         depends.add(_SYSTEM)
@@ -309,8 +317,7 @@ def _status_effects(insn: CsInsn, word: int, depends: set[StateSpace], modifies:
 def _unsafe_context(insn: CsInsn) -> bool:
     if insn.id == aarch64.AARCH64_INS_MRS:
         sysreg = (int.from_bytes(insn.bytes, "little") >> 5) & 0xFFFF
-        if sysreg == 0xDE82 or sysreg in _STATUS_REGISTERS:  # TPIDR_EL0 or application status
-            return False
+        return sysreg != 0xDE82 and sysreg not in system.STATUS  # TPIDR_EL0 or application status
     return (
         insn.id in _TRAPS | _EXCEPTION_RETURNS
         or insn.alias_id == aarch64.AARCH64_INS_ALIAS_BTI
@@ -323,9 +330,11 @@ def _unsafe_context(insn: CsInsn) -> bool:
 def _movable_in_context(insn: CsInsn) -> bool:
     """Preserve the register bank, keys and privilege level. Hooks still reject these."""
     word = int.from_bytes(insn.bytes, "little")
+    if insn.id == aarch64.AARCH64_INS_MRS:
+        return (word >> 5) & 0xFFFF in system.MOVABLE_READS
     if insn.id == aarch64.AARCH64_INS_MSR:
         return (
-            word & 0xFFF00000 == 0xD5100000 and (word >> 5) & 0xFFFF in _STATUS_REGISTERS
+            word & 0xFFF00000 == 0xD5100000 and (word >> 5) & 0xFFFF in system.MOVABLE_WRITES
             or word & 0xFFFFF0FF in _DAIF
             or word & 0xFFFFFEFF in (0xD500407F, 0xD500409F)  # UAO, PAN
         )
@@ -584,6 +593,12 @@ class AArch64ISA(LinkRegisterISA):
         immediate = branch_immediate(word) or data_immediate(word)
         if immediate is not None:
             target = immediate.target(word, instruction.address)
+            # BL .+4 exposes the calling PC through X30. Creating it would
+            # also make a normal return jump back into the callee.
+            if instruction.type is InstructionType.CALL and target in (
+                (instruction.address + 4) & ADDRESS_MASK, (address + 4) & ADDRESS_MASK,
+            ):
+                raise ValueError("cannot move a BL to or from its continuation")
             word = immediate.encode(word, address, target, wrap=instruction.type is not InstructionType.OUTLINE_RESULT_CALL)
         elif instruction.type is InstructionType.PC_RELATIVE:
             raise ValueError("unsupported AArch64 PC-relative instruction")
@@ -767,9 +782,12 @@ class AArch64ISA(LinkRegisterISA):
         flow = self._batch_flow(address, word, _DEFER, 0)
         if flow is None or flow.type in _STRAIGHT:
             return
-        if flow.type is InstructionType.CALL and flow.flows_to[0].value == address + 4 and address + 4 in targets:
-            yield address, address + 4  # BL can explicitly call its continuation.
-        yield from flow.references(targets)
+        # The continuation can wrap to zero or equal the explicit callee.
+        if flow.type is InstructionType.CALL:
+            if (callee := flow.flows_to[0].value) in targets:
+                yield address, callee
+        elif flow.type is InstructionType.BRANCH:
+            yield from flow.references(targets)
 
     def iter_literal_references(
         self, binary: Binary, start: int, end: int, targets: AbstractSet[int],

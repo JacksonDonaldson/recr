@@ -13,14 +13,13 @@ _IMPLIES = {
     "v": "zve64d", "zve64d": "zve64f d", "zve64f": "zve64x zve32f",
     "zve64x": "zve32x", "zve32f": "zve32x f", "zve32x": "zicsr",
     "zvfh": "zvfhmin zfhmin", "zvfhmin": "zve32f",
-    # Vector crypto §31.2. An individual extension can imply an integer
-    # element width even if its own opcodes are outside our coverage.
-    "zvbb": "zvkb", "zvkb": "zve32x", "zvbc": "zve64x", "zvknhb": "zve64x",
+    # Vector crypto §31.2. Zvknhb extends the Zvknha operations to SEW=64.
+    "zvbb": "zvkb", "zvkb": "zve32x", "zvbc": "zve64x", "zvknhb": "zvknha zve64x",
     "zvkg": "zve32x", "zvkned": "zve32x", "zvknha": "zve32x",
     "zvksed": "zve32x", "zvksh": "zve32x", "zvkt": "zve32x",
     # §§31.2.9–14. Each composite also includes the Zvkb subset.
-    "zvkn": "zvkb zve64x", "zvknc": "zvkn", "zvkng": "zvkn",
-    "zvks": "zvkb", "zvksc": "zvks zve64x", "zvksg": "zvks",
+    "zvkn": "zvkned zvknhb zvkb zvkt", "zvknc": "zvkn zvbc", "zvkng": "zvkn zvkg",
+    "zvks": "zvksed zvksh zvkb zvkt", "zvksc": "zvks zvbc", "zvksg": "zvks zvkg",
     "zvfbfmin": "zve32f", "zvfbfwma": "zvfbfmin zfbfmin",
     "c": "zca", "zce": "zca zcb zcmp zcmt", "zcb": "zca", "zcd": "zca d",
     "zcf": "zca f", "zcmp": "zca", "zcmt": "zca zicsr", "zclsd": "zca zilsd",

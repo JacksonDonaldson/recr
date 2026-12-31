@@ -7,6 +7,7 @@ for aliasing and the conservative AAPCS64 call and exception projections.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 import re
 
@@ -35,6 +36,32 @@ _MEMORY = {"asisdlse", "asisdlsep", "asisdlso", "asisdlsop", "comswap", "comswap
 _AUTH_BRANCH = "the signed control transfer requires its original link, key and branch-target context"
 _EXCEPTION = "the exception or debug transfer can expose the instruction or return PC"
 _EXCLUSIVE = "a move in isolation can break the linked exclusive access sequence"
+_TRANSLATION = (
+    "sctlr_", "tcr_", "ttbr0_", "ttbr1_", "mair_", "amair_", "hcr_", "scr_",
+    "vttbr_", "vtcr_", "vsttbr_", "vstcr_", "dacr32_",
+)
+_DEBUG_CONTROL = (
+    "dbgbcr", "dbgbvr", "dbgwcr", "dbgwvr", "mdscr_", "mdcr_", "oslar_", "osdlr_", "contextidr_",
+)
+
+
+def _register_constraint(name: str, write: bool) -> str:
+    """Arm DDI 0595 (2019-06), register access descriptions, in unchanged processor context."""
+    if name in {"dlr_el0", "dspsr_el0"}:
+        return "DLR and DSPSR require instruction injection in Debug state"
+    if not write:
+        return ""
+    if name.startswith(_TRANSLATION):
+        return "the write can change translation or permissions of an instruction fetch"
+    if name.startswith(_DEBUG_CONTROL):
+        return "a debugger can match the new execution address or context immediately after this write"
+    if name.startswith(("actlr_", "hacr_")):
+        return "implementation-defined processor controls can change instruction execution"
+    if name.startswith("rmr_"):
+        return "a reset request can terminate execution in the original context"
+    if name == "spsel":
+        return "the write can change the active SP bank"
+    return ""
 
 
 @dataclass(frozen=True)
@@ -173,15 +200,17 @@ def _system(row: Encoding, op: str, operands: str) -> Expectation:
     if op in ("mrs", "msr"):
         sysreg = operands.lower().split(", ")[op == "mrs"]
         state = {"nzcv": "nzcv", "fpcr": "fpstate", "fpsr": "fpstate"}.get(sysreg, "system")
-        reason = ""
-        if sysreg.startswith("dbgbvr"):
-            reason = "debug breakpoint updates and reads require the original debug execution context"
+        reason = _register_constraint(sysreg, op == "msr")
         if op == "mrs":
+            if sysreg in {"dbgdtr_el0", "dbgdtrrx_el0", "icc_iar0_el1", "icc_iar1_el1"}:
+                regs.add("system")  # Consume DCC input or acknowledge a pending interrupt.
+            if sysreg in {"rndr", "rndrrs"}:
+                regs.add("nzcv")  # Random number generation reports success through NZCV.
             return _case(row, {state}, regs, reason=reason)
         if sysreg in {"daifset", "daifclr", "fpcr", "fpsr"}:
             # The selected fields replace only part of the shared state.
             regs.add(state)
-        return _case(row, regs, {state}, reason=reason)
+        return _case(row, regs, {state, "sp"} if sysreg == "spsel" else {state}, reason=reason)
     if op in ("wfe", "wfi", "sev", "sevl", "psb", "tsb", "esb"):
         return _case(row, {"system"}, {"system"})
     assert op in ("yield", "hint", "csdb"), row
@@ -273,3 +302,23 @@ def expectation(row: Encoding, moved: bytes) -> Expectation:
     if row.group in _DATA or row.group.startswith(("asimd", "asisd", "float", "crypto")):
         return _data_processing(row, op, operands)
     raise AssertionError(f"missing A64 operation rule for {row.page}/{row.group}")
+
+
+def system_registers(rt: int) -> Iterator[tuple[str, str, Expectation]]:
+    """Build both directions from the named Armv8.5-A accessors and DDI 0602 encoding fields."""
+    reg = "xzr" if rt == 31 else f"x{rt}"
+    for line in lines("aarch64_registers.txt"):
+        *fields, read, write = line.split()
+        if read.startswith(("ZCR_", "ID_AA64ZFR")):
+            continue  # The LP64 inventory excludes SVE.
+        op0, op1, crn, crm, op2 = map(int, fields)
+        numeric = f"S{op0}_{op1}_C{crn}_C{crm}_{op2}"
+        selector = op0 << 19 | op1 << 16 | crn << 12 | crm << 8 | op2 << 5
+        for op, name in (("mrs", read), ("msr", write)):
+            if name == "-":
+                continue
+            base = 0xD5200000 if op == "mrs" else 0xD5000000
+            operands = f"{reg}, {name}" if op == "mrs" else f"{name}, {reg}"
+            asm = f"{op} {operands}"
+            row = Encoding(op, "systemmove", "-", 0xFFF00000, base | 0x100000, (), base | selector | rt, asm)
+            yield asm, asm.replace(name, numeric), _system(row, op, operands)

@@ -110,6 +110,37 @@ and tries another aligned position. The same checks apply to hooks
 that do not call the original. A body containing the marker stays
 unavailable for reuse.
 
+An entry instruction that can clear [`misa.C`](../isa/riscv/README.md)
+must retain its position modulo four. The trampoline search preserves
+that residue, including for a write after a compressed instruction.
+Compiled RISC-V sections preserve such writes' section-relative positions
+modulo four. A split can require a new fragment after a compressed branch
+expands. Bridge destinations must remain word-aligned when an earlier
+write can increase IALIGN.
+
+The [RISC-V fetch analysis](../isa/riscv/README.md#decoding-and-relocation)
+tracks direct calls, tail jumps and returns between the original functions.
+It checks the actual site for an interior assembly patch. When control can
+enter a handler or hook, or return from an import, with C disabled, the
+connected executable sections must use only four-byte instructions.
+Use an uncompressed compiler profile or assembler `.option norvc` for
+those sections. Recr aligns their fragments and any affected replay,
+including a call's return to a trampoline jump. Direct assembly handlers
+cannot write `misa` before their private continuation. The straight-line
+handler check excludes those instructions.
+
+For compiled code, relocations connect sections in both directions
+because callers and callees can each pass on a change to IALIGN.
+Data sections can carry imported addresses, including pointer tables.
+They participate in this search without acquiring instruction alignment
+requirements. An effective write preserves word positions across linked
+code and protects original callees reached through imports from compaction.
+A replacement can return with C disabled even when it imports nothing.
+Recr protects the original caller containing that continuation as well.
+Disconnected sections retain their normal alignment. Assembly authors
+must align the entry labels themselves and use legal instructions while
+C is disabled.
+
 On ARM and AArch64, inspection and builds check the full width of direct
 literal loads, including loads in executable ranges outside the supplied
 function list. Reading any byte of an entry window blocks both `@` and
@@ -142,6 +173,11 @@ declared free ranges with reclaimed space and protect overlapping functions.
 recr can [add ELF or PE sections](faq.md#what-space-can-recr-use) for code,
 data, trampolines and PE loader tables. Raw images and builds requesting
 either patch stream stay fixed-size.
+
+When a handler requires a different replay address, placement removes
+previously tried starts before choosing the nearest address and range
+endpoints. A span can still contain a usable interior start after both
+ends have been tried. The same exclusion applies to new sections.
 
 When splitting x86-64 ELF code, recr treats a direct `CALL` as unlinked only
 if one `R_X86_64_PC32` or `R_X86_64_PLT32` relocation covers the entire

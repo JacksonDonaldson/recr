@@ -5,6 +5,7 @@ Run the complete audit from the project root, or select one build.
 ```sh
 make -C test e2e-outline-audit
 make -C test e2e-outline-audit ARCH=ppc64_elfv1
+make -C test e2e-outline-audit ARCH=ppc64le_elfv1
 make -C test e2e-outline-audit ARCH=cortex_m7_sp_hard
 ```
 
@@ -22,7 +23,7 @@ After verifying the rewritten images, the audit checks the
 ## ABI coverage
 
 The [target list](outline_corpus.py) includes every registered ISA and
-17 additional ABI configurations. Existing `ARCH` names still work.
+18 additional ABI configurations. Existing `ARCH` names still work.
 
 - Cortex-M3 runs soft float. Cortex-M4, M7, M33, ARMv7-A ARM and
   ARMv7-A Thumb use soft float by default. Append `_softfp` or `_hard`
@@ -32,11 +33,12 @@ The [target list](outline_corpus.py) includes every registered ISA and
 - `riscv32` and `riscv64` use ILP32D and LP64D. Select the integer or
   single-float ABI with `riscv32_ilp32`, `riscv32_ilp32f`,
   `riscv64_lp64` or `riscv64_lp64f`.
-- `ppc64` and `ppc64le` use ELFv2. Big-endian `ppc64_elfv1` uses Zig
-  assembly output and GNU `powerpc64-linux-gnu-as` and
-  `powerpc64-linux-gnu-ld`. The driver calls through function descriptors.
-  The audit lifts the code at each descriptor's first address and checks
-  that the complete `.opd` section is unchanged.
+- `ppc64` and `ppc64le` use ELFv2. Big-endian `ppc64_elfv1` and
+  little-endian `ppc64le_elfv1` use Zig assembly output and GNU
+  `powerpc64-linux-gnu-as` and `powerpc64-linux-gnu-ld`. The driver
+  calls through function descriptors. The audit reads the first word of
+  each descriptor in ELF byte order, lifts the code at that address and
+  checks that the complete `.opd` section is unchanged.
 
 The runner checks each ARM, RISC-V and PowerPC ELF before execution. ARM and
 RISC-V C cases pass an unsigned integer, a float and a double across
@@ -99,7 +101,7 @@ cases against regression. Extend it as additional families start passing.
 
 ## Results with tail sharing
 
-Zig 0.17.1 generated 3,732 measured functions. All 35 rewritten
+Zig 0.17.1 generated 3,822 measured functions. All 36 rewritten
 images reproduced the original outputs under QEMU. Each row shows
 per-image counts. Grouped targets had identical results.
 
@@ -122,13 +124,13 @@ per-image counts. Grouped targets had identical results.
 | mips32, mips32le | 39/39 | 39 | 42/42 | 9/9 | 1,104 |
 | mips64, mips64le | 39/39 | 39 | 42/42 | 9/9 | 1,160 |
 | ppc32 | 39/39 | 39 | 42/42 | 6/9 | 1,352 |
-| ppc64, ppc64le, ppc64_elfv1 | 39/39 | 39 | 42/42 | 9/9 | 1,428 |
+| ppc64, ppc64le, ppc64_elfv1, ppc64le_elfv1 | 39/39 | 39 | 42/42 | 9/9 | 1,428 |
 
-Of 3,710 functions in profitable matches, 2,705 were rewritten using
-1,130 shared bodies. The outliner retained 609 of those bodies in place.
-Net savings totaled 45,308 bytes. All 1,659 positive windows shared
-their complete sequence and all 1,758 live controls passed. The compiler
-scan identified 287 candidates and the outliner rewrote 284 C functions.
+Of 3,800 functions in profitable matches, 2,765 were rewritten using
+1,157 shared bodies. The outliner retained 627 of those bodies in place.
+Net savings totaled 46,736 bytes. All 1,698 positive windows shared
+their complete sequence and all 1,800 live controls passed. The compiler
+scan identified 296 candidates and the outliner rewrote 293 C functions.
 
 ### What changed
 

@@ -212,7 +212,7 @@ def test_random_words_and_slots(isa: MIPS32ISA) -> None:
 
 def test_system_fields(isa):
     for bit in range(3, 11):
-        for base in (0x40026000, 0x40826000, 0x40226000, 0x40a26000):
+        for base in (0x40026000, 0x40826000, 0x40226000, 0x40a26000, 0x40027800, 0x40224000):
             _reject(isa, base | 1 << bit)
     for bit in range(11):
         for base in (0x41441000, 0x41c41000):

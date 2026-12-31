@@ -4,14 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-import subprocess
 
-from elftools.elf.elffile import ELFFile
 import pytest
 
 from isa import create_isa
-from test.isa.manual_cases import check_encoding, check_names, check_placements, lines
-from test.isa.powerpc_manual import expectation
+from test import powerpc_toolchain
+from test.isa.manual_cases import Expectation, check_encoding, check_names, check_placements, lines
+from test.isa.powerpc_assembly import assemble_gnu
+from test.isa.powerpc_manual import TARGETS, expectation
 from test.isa.test_powerpc import cases
 from test.powerpc_toolchain import assemble
 
@@ -60,17 +60,18 @@ INDEX = [row for line in lines("powerpc.txt") for row in _expand(line)]
 WORDS = dict(line.split() for line in lines("powerpc.words"))
 
 
-def _assemble(path: Path, target: str, rows: list[Form]) -> bytes:
-    source = "\n".join(r.assembly for r in rows) + "\n"
-    if target != "elfv1":
-        return assemble(path, target, source)
-    asm, obj = path / "manual.s", path / "manual.o"
-    asm.write_text(".abiversion 1\n.text\n" + source)
-    subprocess.run(["powerpc64-linux-gnu-as", "-a64", "-mbig", "-many", "-o", obj, asm], check=True)
-    with obj.open("rb") as stream:
-        elf = ELFFile(stream)
-        assert elf.header["e_flags"] & 3 == 1
-        return elf.get_section_by_name(".text").data()
+def assembled_cases(path: Path, target: str) -> list[tuple[str, Expectation]]:
+    rows = [r for r in INDEX if target != "ppc32" or not r.wide]
+    if target.endswith("_elfv1"):
+        data = assemble_gnu(path, target, ((r.assembly, WORDS[r.key]) for r in rows), alignment=4)
+    else:
+        data = assemble(path, target, "\n".join(r.assembly for r in rows) + "\n")
+    assert len(data) == 4 * len(rows)
+    assert len({data[i:i + 4] for i in range(0, len(data), 4)}) == len(rows)
+    cases = [(r.assembly, expectation(r.assembly, WORDS[r.key], target, move=32)) for r in rows]
+    for i, (label, case) in enumerate(cases):
+        assert data[4 * i:4 * i + 4] == case.data, label
+    return cases
 
 
 @pytest.mark.parametrize("wide", [False, True])
@@ -91,14 +92,32 @@ def test_powerpc_manual_index(wide: bool) -> None:
     check_names(supplements, entries - covered)
 
 
-@pytest.mark.parametrize("target", ["ppc32", "elfv1", "ppc64", "ppc64le"])
+@pytest.mark.parametrize("target", TARGETS)
 def test_powerpc_manual_encodings(tmp_path: Path, target: str) -> None:
-    isa = create_isa("ppc64" if target == "elfv1" else target)
-    rows = [r for r in INDEX if target != "ppc32" or not r.wide]
-    data = _assemble(tmp_path, target, rows)
-    assert len(data) == 4 * len(rows)
-    assert len({data[i:i + 4] for i in range(0, len(data), 4)}) == len(rows)
-    examples = [expectation(row.assembly, WORDS[row.key], target, move=32) for row in rows]
-    check_placements(examples, (278, 10, 43) if target == "ppc32" else (346, 10, 48))
-    for i, (row, case) in enumerate(zip(rows, examples, strict=True)):
-        check_encoding(isa, row.key, data[4 * i:4 * i + 4], case)
+    isa = create_isa(target.removesuffix("_elfv1"))
+    cases = assembled_cases(tmp_path, target)
+    check_placements((case for _, case in cases), (278, 10, 43) if target == "ppc32" else (346, 10, 48))
+    for label, case in cases:
+        check_encoding(isa, label, case.data, case)
+
+
+@pytest.mark.parametrize("field", ["machine", "class", "order", "sysv", "elfv2"])
+def test_classic_object_header(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str) -> None:
+    # Give assemble() a real object with just one mismatched header field.
+    target = {"sysv": "ppc32", "elfv2": "ppc64le"}.get(field, "ppc64")
+    actual = {"class": "ppc32", "order": "ppc64le"}.get(field, target)
+    obj = powerpc_toolchain.build(tmp_path, actual, "nop\n", "wrong.o", "-c")
+    raw = bytearray(obj.read_bytes())
+    if field == "machine":
+        raw[18:20] = (18).to_bytes(2, "big")  # EM_PPC instead of EM_PPC64.
+    elif field == "class":
+        raw[18:20] = (21).to_bytes(2, "big")
+        raw[36:40] = (2).to_bytes(4, "big")
+    elif field == "sysv":
+        raw[36:40] = (1).to_bytes(4, "big")
+    elif field == "elfv2":
+        raw[48:52] = (1).to_bytes(4, "little")
+    obj.write_bytes(raw)
+    monkeypatch.setattr(powerpc_toolchain, "build", lambda *args: obj)
+    with pytest.raises(ValueError, match=f"expected PowerPC object for {target}"):
+        assemble(tmp_path, target, "nop\n")

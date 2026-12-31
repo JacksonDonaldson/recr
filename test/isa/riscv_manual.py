@@ -10,8 +10,8 @@ from collections.abc import Iterator
 import re
 
 from ir import InstructionType as Kind
-from test.isa.manual_cases import MOVE, Expectation
-from test.isa.riscv_listing import ZVBB, vector_listing
+from test.isa.manual_cases import MOVE, Expectation, lines
+from test.isa.riscv_listing import ZVBB, ZV_COMPOSITES, ZV_CRYPTO, vector_listing
 
 
 def _bank(prefix: str, count: int) -> set[str]:
@@ -224,7 +224,7 @@ def parcel_references(data: bytes, pc: int, bits: int) -> tuple[int, ...]:
 
 
 def _vector_case(mnemonic: str, operands: str, data: bytes) -> Expectation:
-    """V §§3–8 and 10–17, plus Zvbb, Zvkb, Zvfbfmin and Zvfbfwma.
+    """V §§3–8 and 10–17, vector crypto §31, Zvfbfmin and Zvfbfwma.
 
     Scalar operands keep their ABI names. vtype, vl, vstart, masks and the
     tail policy are dynamic, so the IR keeps the vector bank live even on
@@ -261,7 +261,7 @@ def extension_variants(assembly: str, data: bytes) -> Iterator[tuple[str, bytes]
     """Expand selector fields using their architectural positions before assembly."""
     mnemonic, separator, operands = assembly.partition(" ")
     word = int.from_bytes(data, "little")
-    if mnemonic in ZVBB:
+    if mnemonic in ZVBB or mnemonic in ZV_CRYPTO["zvbc"]:
         # OP-V integer immediates occupy vs1. VROR adds bit 26 on both XLENs.
         shifts = {"vror.vi": 64, "vwsll.vi": 32}.get(mnemonic, 1)
         for n in range(shifts):
@@ -269,6 +269,10 @@ def extension_variants(assembly: str, data: bytes) -> Iterator[tuple[str, bytes]
             shifted = word | (n & 31) << 15 | (n >> 5) << 26
             yield label, shifted.to_bytes(4, "little")
             yield label + ",v0.t", (shifted & ~(1 << 25)).to_bytes(4, "little")
+    elif mnemonic in ("vaeskf1.vi", "vaeskf2.vi", "vsm3c.vi", "vsm4k.vi"):
+        # §§31.3.5–6, 23 and 25 include remapped and ignored immediate bits.
+        for n in range(32):
+            yield f"{assembly.rsplit(',', 1)[0]},{n}", (word | n << 15).to_bytes(4, "little")
     elif mnemonic in ("mop.r.0", "mop.rr.0"):
         # Zimop §9.1, split n across bit 30, bits 27:26 and (R only) 21:20.
         single = mnemonic == "mop.r.0"
@@ -292,6 +296,22 @@ def extension_variants(assembly: str, data: bytes) -> Iterator[tuple[str, bytes]
             yield assembly[:-3] + mode, (word | code << 12).to_bytes(4, "little")
     else:
         yield assembly, data
+
+
+def vector_crypto_cases(extension: str) -> list[tuple[str, bytes, bool]]:
+    """§31.2 includes no additional encodings for the latency-only Zvkt."""
+    enabled = ZV_COMPOSITES.get(extension, {extension})
+    names = set().union(*(ZV_CRYPTO.get(ext, set()) for ext in enabled))
+    rows = {}
+    for line in lines("riscv_extensions.txt"):
+        width, arch, raw, asm = line.split(" ", 3)
+        if arch.removeprefix("i_") not in ZV_CRYPTO:
+            continue
+        assert width == "both"
+        for label, data in extension_variants(asm, bytes.fromhex(raw)):
+            rows[label] = (label, data, label.split()[0] in names)
+    assert len(rows) == 153  # Zvknha and Zvknhb share three encodings.
+    return list(rows.values())
 
 
 def extension_case(bits: int, arch: str, assembly: str, data: bytes) -> Expectation:

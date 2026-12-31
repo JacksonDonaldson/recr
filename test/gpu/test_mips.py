@@ -60,6 +60,15 @@ def test_mips_vulkan_manual(vulkan, name: str) -> None:
         # Vol II pp. 192 / 275. The zero slot is independently a NOP,
         # even when the preceding instruction is unsupported on O32.
         words.append(DecodedFlow(pc + 4, 4, InstructionType.NOP, (Address.absolute(pc + 8),)))
+    # Vol II MFC0, DMFC0, MTC0, DMTC0. None of the rd/sel pairs
+    # specify a control transfer. Only N64 has the doubleword opcodes.
+    for opcode in (0x40020000, 0x40220000, 0x40820000, 0x40a20000):
+        for rd in range(32):
+            for sel in range(8):
+                pc = base + len(data)
+                data.extend((opcode | rd << 11 | sel).to_bytes(4, order))
+                flow = DecodedFlow(pc, 4, InstructionType.ARITHMETIC, (Address.absolute(pc + 4),))
+                words.append(None if bits == 32 and opcode in (0x40220000, 0x40a20000) else flow)
     for slot in EXCEPTIONS:
         for transfer in TRANSFERS:
             pc = base + len(data)

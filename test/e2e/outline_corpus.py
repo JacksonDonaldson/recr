@@ -36,7 +36,8 @@ for isa, base in (("riscv32", "ilp32"), ("riscv64", "lp64")):
     TARGETS[isa] = Variant(isa, base + "d")
     for abi in (base, base + "f"):
         TARGETS[f"{isa}_{abi}"] = Variant(isa, abi)
-TARGETS[powerpc_toolchain.ELFV1] = Variant("ppc64", "elfv1")
+for name in powerpc_toolchain.ELFV1_TARGETS:
+    TARGETS[name] = Variant(name.removesuffix("_elfv1"), "elfv1")
 
 
 @dataclass(frozen=True)
@@ -392,7 +393,7 @@ def _write_sources(directory: Path, t: Target) -> int:
     return size
 
 
-def _build_elfv1(directory: Path, cc: list[str]) -> None:
+def _build_elfv1(directory: Path, cc: list[str], *, little: bool) -> None:
     # Zig emits ELFv1 descriptors but its object writer sets the ELFv2
     # flag. Assemble the compiler output and link with GNU binutils.
     for unit, flags in {**LEVELS, "driver": ["-Os"]}.items():
@@ -400,9 +401,9 @@ def _build_elfv1(directory: Path, cc: list[str]) -> None:
                        cwd=directory, check=True)
     units = ("cases", "driver", *LEVELS)
     for unit in units:
-        subprocess.run(["powerpc64-linux-gnu-as", "-a64", unit + ".s", "-o", unit + ".o"],
+        subprocess.run(["powerpc64-linux-gnu-as", "-a64", "-le" if little else "-be", unit + ".s", "-o", unit + ".o"],
                        cwd=directory, check=True)
-    subprocess.run(["powerpc64-linux-gnu-ld", "-melf64ppc", *(unit + ".o" for unit in units),
+    subprocess.run(["powerpc64-linux-gnu-ld", "-melf64lppc" if little else "-melf64ppc", *(unit + ".o" for unit in units),
                     "-o", "original"], cwd=directory, check=True)
 
 
@@ -416,7 +417,7 @@ def build(directory: Path, t: Target) -> tuple[Path, int]:
     cc = [os.environ.get("ZIG", "zig"), "cc", "-target", *target, "-g", "-fno-pic",
           "-fno-stack-protector", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables"]
     if t.abi == "elfv1":
-        _build_elfv1(directory, cc)
+        _build_elfv1(directory, cc, little=t.triple == "powerpc64le")
         return directory / "original", size
     for level, flags in LEVELS.items():
         subprocess.run([*cc, *flags, "-c", level + ".c", "-o", level + ".o"], cwd=directory, check=True)

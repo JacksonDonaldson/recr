@@ -263,6 +263,11 @@ def test_slot_entry_rejected(isa):
     ([0x0320f809, 0], True), ([0x0c100001, 0], False),
     ([0x0c200000, 0xc0820000], False), ([0x0320f809, 0x000000c0], False),
     ([0x0c200000, 0x0000000c], False), ([0x0320f809, 0x7000003f], False),
+    # PRId is read-only. EBase shares rd=15 but can change before the read.
+    ([0x401f7800], True), ([0x401f7801], False), ([0x40027800], False),
+    ([0x0c200000, 0x40027800], True), ([0x0c200000, 0x40027801], False),
+    ([0x54000001, 0x401f7800], False),  # Annulled, leaving ra live.
+    ([0x40826000, 0x401f7800], False),  # A Status write still bars the whole function.
     ([0x54000001, 0x0000000d, 0x0100f825], True),
     ([0x54850001, 0x0000000d, 0x0100f825], False),
     # Overwrite ra before the fixed branch-and-link. BLTZALL zero

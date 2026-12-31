@@ -12,17 +12,18 @@ import pytest
 
 from ir import InstructionType
 from isa import create_isa
+from recompiler.arm_target import elf_arm_abi
 from test.isa.arm_manual import Effects, effects
 from test.isa.cortex_m3_cases import GROUPS
 from test.isa.manual_cases import BASE, Expectation, Image, check_encoding, check_names, check_placements, lines
 
 
-# AAPCS float argument conventions do not change instruction decoding.
 PROFILES = {
     "m3": ("cortex_m3", "cortex-m3", "softvfp", "t m"),
     "m4": ("cortex_m4", "cortex-m4", "softvfp", "t m dsp"),
     "m4f": ("cortex_m4", "cortex-m4", "fpv4-sp-d16", "t m dsp fp"),
     "m7": ("cortex_m7", "cortex-m7", "fpv5-d16", "t m dsp fp dp v5 v5d"),
+    "m7sp": ("cortex_m7", "cortex-m7", "fpv5-sp-d16", "t m dsp fp v5"),
     "m33": ("cortex_m33", "cortex-m33", "fpv5-sp-d16", "t m dsp fp v5 m33"),
     "thumb": ("armv7a_thumb", "cortex-a15", "vfpv4", "t dsp fp dp at"),
     "arm": ("armv7a", "cortex-a15", "vfpv4", "a fp dp"),
@@ -46,12 +47,21 @@ class Form:
 INDEX = [Form(*line.split(maxsplit=5)) for line in lines("arm.txt")]
 
 
-def _assemble(path: Path, profile: str, rows: list[Form], *, neon: bool = False) -> list[bytes]:
+def _assemble(
+    path: Path, profile: str, rows: list[Form], *, neon: bool = False, abi: str | None = None,
+) -> list[bytes]:
     name, cpu, fpu, _ = PROFILES[profile]
+    if abi == "soft":
+        fpu = "softvfp"
     if neon:
         fpu = "neon-vfpv4"
+    if abi is None:
+        abi = "soft" if fpu == "softvfp" else "softfp"
     mode = ".arm" if name == "armv7a" else ".thumb"
     instructions = [".syntax unified", mode, ".text"]
+    # GAS accepts -mfloat-abi=hard without emitting Tag_ABI_VFP_args.
+    if abi == "hard":
+        instructions.append(".eabi_attribute 28, 1")
     for i, row in enumerate(rows):
         # End the IT block in the assembler, keeping just IT for the scalar decoder.
         assembly = row.assembly
@@ -64,9 +74,15 @@ def _assemble(path: Path, profile: str, rows: list[Form], *, neon: bool = False)
             instructions.append("nop" + row.assembly.split()[1])
     source, obj = path / "manual.s", path / "manual.o"
     source.write_text("\n".join(instructions) + "\n")
-    subprocess.run(["arm-none-eabi-as", "-mcpu=" + cpu, "-mfpu=" + fpu, "-o", obj, source], check=True)
+    subprocess.run(["arm-none-eabi-as", "-mcpu=" + cpu, "-mfpu=" + fpu,
+                    "-mfloat-abi=" + abi, "-o", obj, source], check=True)
     with obj.open("rb") as stream:
         elf = ELFFile(stream)
+        target, actual = elf_arm_abi(elf)
+        # Without FPv5 the v7E-M ELF attributes select the M4/M7 common subset.
+        assert target == ("cortex_m4" if profile == "m7" and abi == "soft" else name)
+        assert actual.float_abi == abi
+        assert actual.single_only == (profile == "m7sp")
         data = elf.get_section_by_name(".text").data()
         symbols = {s.name: s for s in elf.get_section_by_name(".symtab").iter_symbols()}
         result = []
@@ -85,19 +101,23 @@ def assembled(
     rows = list(forms)
     mode = "arm" if profile == "armv7a" else "thumb"
     sources = [Form(mode, "-", section, "-", "-", asm) for section, asm, _ in rows]
-    for (section, source, case), raw in zip(rows, _assemble(tmp_path, mode, sources, neon=True), strict=True):
+    encodings = _assemble(tmp_path, mode, sources, neon=True)
+    assert encodings == _assemble(tmp_path, mode, sources, neon=True, abi="hard")
+    for (section, source, case), raw in zip(rows, encodings, strict=True):
         assert raw == case.data, (profile, section, source, raw.hex(), case.data.hex())
         yield f"{section} {source}", case
 
 
 TOTALS = {
-    "m3": (146, 331), "m4": (215, 421), "m4f": (245, 490), "m7": (252, 574),
-    "m33": (265, 527), "thumb": (248, 536), "arm": (268, 482),
+    "m7sp": (251, 512),
+    "m3": (146, 332), "m4": (215, 422), "m4f": (245, 491), "m7": (252, 575),
+    "m33": (267, 530), "thumb": (248, 537), "arm": (268, 484),
 }
 
 PLACEMENTS = {
-    "m3": (262, 46, 23), "m4": (352, 46, 23), "m4f": (419, 48, 23), "m7": (503, 48, 23),
-    "m33": (456, 48, 23), "thumb": (460, 48, 28), "arm": (414, 28, 40),
+    "m7sp": (440, 49, 23),
+    "m3": (262, 47, 23), "m4": (352, 47, 23), "m4f": (419, 49, 23), "m7": (503, 49, 23),
+    "m33": (458, 49, 23), "thumb": (460, 49, 28), "arm": (415, 30, 39),
 }
 
 
@@ -133,7 +153,7 @@ def test_arm_manual_section_assignments() -> None:
                        for op in headings[section]), (row, section)
             used.add(f"{row.group}/{section}")
     check_names(groups, used)
-    check_names(set("lda ldab ldah stl stlb stlh ldaex ldaexb ldaexh stlex stlexb stlexh mrs msr".split()),
+    check_names(set("lda ldab ldah stl stlb stlh ldaex ldaexb ldaexh stlex stlexb stlexh mrs msr tt ttt".split()),
                 {r.m for r in INDEX if r.group == "m33"})
 
 
@@ -155,18 +175,20 @@ def test_arm_manual_indexes() -> None:
 def test_m3_existing_corpus_coverage() -> None:
     corpus = {case.asm for group in GROUPS.values() for case in group}
     assert len(corpus) == 5695
-    supplemental = {"add.w r8,sp,#255", "sub.w r8,sp,#255", "dbg #3", "csdb", "pssbb", "ssbb"}
+    supplemental = {"add.w r8,sp,#255", "sub.w r8,sp,#255", "dbg #3", "csdb", "pssbb", "ssbb", "mov.n r0,pc"}
     supplemental.update("it " + c for c in "eq ne cs cc mi pl vs vc hi ls ge lt gt le".split())
     check_names(supplemental, {r.assembly for r in _forms("m3")} - corpus)
 
 
-def assembled_cases(tmp_path: Path, profile: str) -> Iterator[tuple[str, Expectation, Effects]]:
+def assembled_cases(tmp_path: Path, profile: str, abi: str | None = None) -> Iterator[tuple[str, Expectation, Effects]]:
     rows = _forms(profile)
-    encodings = _assemble(tmp_path, profile, rows)
+    if abi == "soft":
+        rows = [row for row in rows if row.group not in {"fp", "dp", "v5", "v5d"}]
+    encodings = _assemble(tmp_path, profile, rows, abi=abi)
     assert len(set(encodings)) == len(rows)
     rules = [effects(profile, row.assembly) for row in rows]
     adjusted = [replace(row, assembly=rule.fixup) for row, rule in zip(rows, rules, strict=True) if rule.fixup]
-    moved = iter(_assemble(tmp_path, profile, adjusted))
+    moved = iter(_assemble(tmp_path, profile, adjusted, abi=abi))
     for row, raw, rule in zip(rows, encodings, rules, strict=True):
         pin = bytes.fromhex(row.arm_bytes if profile == "arm" else row.thumb_bytes)
         expected = rule.expectation(pin, next(moved) if rule.fixup else None)
@@ -174,11 +196,21 @@ def assembled_cases(tmp_path: Path, profile: str) -> Iterator[tuple[str, Expecta
         yield row.key, expected, rule
 
 
-@pytest.mark.parametrize("profile", PROFILES)
-def test_arm_manual_encodings(tmp_path: Path, profile: str) -> None:
+SOFT_PLACEMENTS = {
+    "m3": PLACEMENTS["m3"], "m4": PLACEMENTS["m4"], "m7": PLACEMENTS["m4"],
+    "m33": (370, 47, 23), "thumb": (355, 47, 28), "arm": (310, 28, 39),
+}
+
+
+@pytest.mark.parametrize("profile,abi", [
+    *((profile, "soft") for profile in SOFT_PLACEMENTS),
+    *((profile, abi) for profile in ("m4f", "m7", "m7sp", "m33", "thumb", "arm") for abi in ("softfp", "hard")),
+])
+def test_arm_manual_encodings(tmp_path: Path, profile: str, abi: str) -> None:
     isa = create_isa(PROFILES[profile][0])
-    cases = list(assembled_cases(tmp_path, profile))
-    check_placements((case for _, case, _ in cases), PLACEMENTS[profile])
+    cases = list(assembled_cases(tmp_path, profile, abi))
+    counts = SOFT_PLACEMENTS if abi == "soft" else PLACEMENTS
+    check_placements((case for _, case, _ in cases), counts[profile])
     for label, expected, rule in cases:
         raw = expected.data
         check_encoding(isa, label, raw, expected)

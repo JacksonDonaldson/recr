@@ -34,6 +34,15 @@ An earlier 66H, F2H, F3H or long-mode REX prefix makes the encoding
 invalid. The decoder remembers the presence of these prefixes even when
 a second prefix changes the operand size again. Memory examples exercise
 legal 67H address overrides and FS or GS segment overrides.
+[Table 2-42](https://cdrdv2-public.intel.com/843847/253666-sdm-vol-2a-dec-24.pdf#page=74)
+requires a nonzero writemask for EVEX.z. A memory or mask-register
+destination cannot use zeroing. A store-direction opcode with a vector
+register destination can still use zeroing when it supports writemasking.
+In both modes, unused EVEX.vvvv and V′ must encode ones. VSIB uses V′
+as an index extension and has separate rules. The data moves, compressions
+and expansions in the [EVEX tests](../../test/isa/test_x86_evex.py)
+reserve EVEX.b. For VMOVSH, VMOVSS and VMOVSD, the register form uses
+vvvv/V′ for a source while the memory form reserves it.
 
 Source tag:
 [`Ghidra_12.2_build`](https://github.com/NationalSecurityAgency/ghidra/releases/tag/Ghidra_12.2_build),
@@ -100,6 +109,17 @@ outcomes of a conditional jump in Unicorn, including a second shared
 sequence between the branch and its target.
 
 ## Near transfers in long mode
+
+Direct transfers, continuations and RIP-relative operands use unsigned
+64-bit addresses. Adding a signed displacement to the next RIP can wrap
+through zero. Relocation takes the signed difference modulo 2⁶⁴ and checks
+the original field width. For example, `eb de` at `0x10` and `eb 0e` at
+`0xffffffffffffffe0` both jump to `0xfffffffffffffff0`. The instruction
+bytes themselves must fit a contiguous address range. The
+[boundary tests](../../test/isa/test_x86_64_isa.py) cover both directions,
+including XBEGIN rel16, RIP-relative LEA and a trailing immediate.
+An address-size override truncates a relative memory address to 32 bits.
+It leaves the PC width of a direct transfer unchanged.
 
 The `x86_64` target has no CPU vendor setting.
 [Intel SDM vol. 1 §6.4.7](https://www.intel.com/content/dam/develop/external/us/en/documents-tps/253665-sdm-vol-11.pdf#page=160)
@@ -219,7 +239,7 @@ The [emulation tests](../../test/optimizers/test_x86_barriers.py) exercise
 both settings before and after tail sharing.
 
 An ordinary fence or XSETBV can relocate in the same execution context.
-MOV to CR0, CR3 or CR4 and WRMSR stay fixed and exclude their functions
+MOV to CR0, CR3 or CR4, WRMSR and VMFUNC stay fixed and exclude their functions
 from outlining. Changing page tables or execution permissions can leave
 the next instruction at a trampoline address inaccessible. For WRMSR the
 value in ECX can select IA32_EFER, which includes NXE
@@ -240,6 +260,18 @@ saved tag word when EMMS separates two parts of a candidate outline.
 The [extension tests](../../test/isa/test_x86_extensions.py) cover the
 following encodings from the [Intel SDM 325462-090US](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
 
+- In both modes the [VMX instructions](https://cdrdv2-public.intel.com/774497/326019-sdm-vol-3c.pdf#page=167)
+  retain their order because the current VMCS, its contents and VMX
+  operation are implicit. VMREAD and VMWRITE use native-width operands
+  and report success or failure in the status flags. VMREAD writes its
+  destination only on success. VMPTRST stores eight bytes even without
+  a current VMCS. INVEPT and INVVPID read a 16-byte descriptor and a
+  native-width type register, including under a 67H address override.
+  VMFUNC function zero uses EAX and ECX to select an eight-byte EPTP-list
+  entry and can change the translation of the next fetch. VMCALL,
+  VMLAUNCH, VMRESUME and the SMX instruction GETSEC stay fixed as opaque
+  transfers. The IR retains the ordinary continuation for cases that
+  return locally.
 - In both modes the SGX opcode selects ENCLS, ENCLV or ENCLU and EAX
   selects the leaf. All three have opaque effects. ENCLS and ENCLV can
   move within the original execution context. ENCLU can transfer through
@@ -278,7 +310,7 @@ following encodings from the [Intel SDM 325462-090US](https://cdrdv2-public.inte
   register selectors and distinctness. Actual tile shapes and processor
   enablement are run-time conditions.
 
-These instructions stay out of shared bodies. MOVDIRI, WRSS, WRUSS,
+These instructions stay out of shared bodies. VMX memory forms, MOVDIRI, WRSS, WRUSS,
 RSTORSSP, CLRSSBSY, LDTILECFG and STTILECFG with RIP-relative operands
 require signed disp32 fixups. The 67H override selects wrapping EIP-relative
 addressing. The [C hook window checks](../../test/test_patch_x86.py) intersect
@@ -415,8 +447,8 @@ still exclude INVPCID from outlining.
 VSIB stack and frame bases always count as indexed. Index 4 is a vector
 register and any signed lane can select the temporary return slot.
 The scalar and GPU stack walks require a definite store covering the
-entire slot before a later read. Masked EVEX stores and VEX mask moves
-can leave all bytes untouched. For stack-relative EVEX disp8 the walk
+entire slot before a later read. Masked EVEX stores, VEX mask moves
+and a failed VMREAD can leave all bytes untouched. For stack-relative EVEX disp8 the walk
 also declines to infer a range without the tuple size, even on a store
 outside the outlined window.
 

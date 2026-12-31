@@ -25,19 +25,19 @@ from run_e2e import (
 )
 from arm_pcre2 import PROFILES, arm_compiler, join_thumb_aliases
 import cache
-import elfv1_musl
 from binary.binary import Binary
 from binary.pe import GUARD_CF, GUARD_FUNCTION_TABLE, LOAD_CONFIG, GuardCF, PE
 from binary.permissions import format_permissions
 from binary.raw import RawBinary, Region
 from test import mips_toolchain, powerpc_toolchain
+from test.e2e import elfv1_musl
 
 HERE = Path(__file__).resolve().parent
 PE_CFG = "pe-x86_64-cfg"
 PE_DLLS = ("pe-x86_64-dll", PE_CFG)
 PE_ARCHES = ("pe-x86_64", "pe-x86_64-aslr", *PE_DLLS)
 ELF_ARCHES = ("x86_64", "x86", "riscv32", "riscv64", *PROFILES, "aarch64")
-ARCHES = (*ELF_ARCHES, *mips_toolchain.TARGETS, *powerpc_toolchain.RECR_PCRE2_TARGETS, *PE_ARCHES)
+ARCHES = (*ELF_ARCHES, *mips_toolchain.TARGETS, *powerpc_toolchain.PCRE2_TARGETS, *PE_ARCHES)
 RV32_FLAGS = ("-march=rv32imafdc", "-mabi=ilp32d")
 QEMU_RUNNERS = {
     **{arch: (f"{arch.upper()}_QEMU", f"qemu-{cpu}") for arch, cpu in mips_toolchain.TARGETS.items()},
@@ -132,7 +132,7 @@ def _build(layout: Layout, arch: str) -> tuple[Path, list[str], tuple[str, ...]]
     rv64 = arch == "riscv64"
     aarch64 = arch == "aarch64"
     mips = arch in mips_toolchain.TARGETS
-    powerpc = arch in powerpc_toolchain.RECR_PCRE2_TARGETS
+    powerpc = arch in powerpc_toolchain.PCRE2_TARGETS
     pe = arch in PE_ARCHES
     if pe:
         compiler = shlex.split(os.environ.get("MINGW64_CC", "x86_64-w64-mingw32-gcc"))
@@ -661,7 +661,7 @@ def _check(layout: Layout, arch: str, *, backend: str | None) -> None:
     binary, compiler, flags = _build(layout, arch)
     if arch in PROFILES:
         PROFILES[arch].verify(binary)
-    if arch in powerpc_toolchain.RECR_PCRE2_TARGETS:
+    if arch in powerpc_toolchain.PCRE2_TARGETS:
         with binary.open("rb") as stream:
             powerpc_toolchain.verify_abi(ELFFile(stream), arch)
     _check_output(binary, arch, patched=False)
@@ -712,7 +712,7 @@ def _check(layout: Layout, arch: str, *, backend: str | None) -> None:
     _replay(binary, output, patch, receipt, bits)
     if arch == "x86_64":
         _check_interval_patch(binary, output)
-    if arch in powerpc_toolchain.RECR_PCRE2_TARGETS:
+    if arch in powerpc_toolchain.PCRE2_TARGETS:
         _check_powerpc_hooks(binary, output)
     if arch in PE_ARCHES:
         original, hooked = PE(binary), PE(output)

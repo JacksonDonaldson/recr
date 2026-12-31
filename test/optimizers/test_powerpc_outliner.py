@@ -26,6 +26,19 @@ _BODY = """
 """
 
 
+def _three_sites(tmp_path: Path, name: str, site: bytes) -> tuple[bytes, RawBinary, Uplifter, list[int]]:
+    original = bytes(128) + site * 3
+    path = tmp_path / "image"
+    path.write_bytes(original)
+    image = RawBinary(path, [Region(BASE, 0, len(original), 5)])
+    uplifter = Uplifter(name, image)
+    starts = [BASE + 128 + i * len(site) for i in range(3)]
+    for index, start in enumerate(starts):
+        uplifter.uplift_function(Function(str(index), start - BASE, start, len(site)))
+    uplifter.build_xrefs()
+    return original, image, uplifter, starts
+
+
 def _execute_logical_sites(tmp_path: Path, name: str, operation: str, offsets: list[int], raw: bytes) -> int:
     # All branches inside the image are relative. Run every copy in
     # sequence, feeding each result into the next invocation.
@@ -37,6 +50,7 @@ def _execute_logical_sites(tmp_path: Path, name: str, operation: str, offsets: l
     read_priority = "mfspr 4,898\nsrwi 4,4,18\nandi. 4,4,7\nxor 3,3,4" if observe else ""
     exe = build(tmp_path, name, f"""
         .global _start
+        .p2align 6
     _start:
         li 3,3
         li 4,7
@@ -67,15 +81,7 @@ def test_special_logical_operations_preserve_order(tmp_path: Path, name: str, op
     # separately. A single operand change gives an ordinary, shareable OR.
     body = f"addi 3,3,17\nmulli 3,3,5\n{operation}\nxor 3,3,6\nsubf 3,4,3"
     site = assemble(tmp_path, name, f"mflr 0\n{body}\nmtlr 0\nblr")
-    original = bytes(128) + site * 3
-    path = tmp_path / "image"
-    path.write_bytes(original)
-    image = RawBinary(path, [Region(BASE, 0, len(original), 5)])
-    uplifter = Uplifter(name, image)
-    starts = [BASE + 128 + i * len(site) for i in range(3)]
-    for index, start in enumerate(starts):
-        uplifter.uplift_function(Function(str(index), start - BASE, start, len(site)))
-    uplifter.build_xrefs()
+    original, image, uplifter, starts = _three_sites(tmp_path, name, site)
     space = FreeSpace(Address.absolute(BASE), 128)
     result = outliner.run_optimizer(image, uplifter, uplifter.isa, [space])
     value = 3
@@ -106,6 +112,57 @@ def _stack_frame(name: str) -> tuple[str, str]:
     return f"mflr 0\n{save}", f"{load}\naddi 1,1,32"
 
 
+@pytest.mark.parametrize("name", ["ppc64", "ppc64le"])
+@pytest.mark.parametrize("selector", [259, 8], ids=["sprg3", "lr"])
+@pytest.mark.usefixtures("call_outlining")
+def test_spr_after_call_window(tmp_path: Path, name: str, selector: int) -> None:
+    # The added BL changes LR, but leaves the user view of SPRG3 intact.
+    # Read the low six bits before restoring LR, then use them in the result.
+    operation = f"mfspr 4,{selector}"
+    tail = assemble(tmp_path, name, f"{operation}\nandi. 4,4,63\nxor 3,3,4\nmtlr 0\nblr")
+    site = assemble(tmp_path, name, f"mflr 0\n{_BODY}") + tail
+    original, image, up, starts = _three_sites(tmp_path, name, site)
+    result = outliner.run_optimizer(image, up, up.isa, [FreeSpace(Address.absolute(BASE), 128)])
+    if selector == 8:
+        assert not result.selected_matches and image.image_bytes() == original
+    else:
+        block, = result.extracted_instructions
+        assert image.read(block.start_location.value, 28) == assemble(tmp_path, name, _BODY + "\nblr")
+        for start in starts:
+            call = up.isa.decode_flows(image, start + 4)
+            assert call.type is InstructionType.CALL and call.flows_to[0] == block.start_location
+            assert image.read(start + 8, len(tail)) == tail
+    value, prior = 3, 7
+    for i in range(3):
+        value = ((((value + 17) * 5 ^ prior) << 2) - prior) | 3
+        # The aligned driver executes four LI instructions, then three BLs.
+        prior = 20 + 4 * i if selector == 8 else 0
+        value ^= prior
+    offsets = [start - BASE for start in starts]
+    for data in (original, image.image_bytes()):
+        assert _execute_logical_sites(tmp_path, name, operation, offsets, data) == value % 256
+
+
+@pytest.mark.parametrize("name", TARGETS)
+@pytest.mark.parametrize("selector", [158, 808], ids=["privileged", "unconditional"])
+@pytest.mark.usefixtures("call_outlining")
+def test_privileged_noop_blocks_outline(tmp_path: Path, name: str, selector: int) -> None:
+    # III p. 1105. The privilege check can interrupt while LR is live.
+    # Neither pair of operations beside this instruction pays for a body.
+    body = f"addi 3,3,17\nmulli 3,3,5\nmtspr {selector},4\nxor 3,3,6\nsubf 3,4,3"
+    site = assemble(tmp_path, name, f"mflr 0\n{body}\nmtlr 0\nblr")
+    original, image, up, starts = _three_sites(tmp_path, name, site)
+    result = outliner.run_optimizer(image, up, up.isa, [FreeSpace(Address.absolute(BASE), 128)])
+    if selector == 158:
+        assert not result.selected_matches and image.image_bytes() == original
+        return
+    block, = result.extracted_instructions
+    assert image.read(block.start_location.value, 24) == assemble(tmp_path, name, body + "\nblr")
+    for start in starts:
+        assert up.isa.decode_flows(image, start + 4).flows_to == (block.start_location, Address.absolute(start + 8))
+        assert image.read(start + 8, 8) == site[-8:]
+
+
 @pytest.mark.parametrize("name", TARGETS)
 @pytest.mark.parametrize("reachable", [True, False])
 @pytest.mark.parametrize("call", ["", "bl .+1024", "bctrl"], ids=["leaf", "direct", "indirect"])
@@ -118,15 +175,7 @@ def test_outline_or_reject_placement(name, reachable, call, tmp_path):
         suffix = f"{restore}\n{suffix}"
     site = assemble(tmp_path, name, f"{prefix}\n{_BODY}\n{suffix}")
     offset = 16 if call else 4
-    original = bytes(128) + site * 3
-    path = tmp_path / "image"
-    path.write_bytes(original)
-    image = RawBinary(path, [Region(BASE, 0, len(original), 5)])
-    uplifter = Uplifter(name, image)
-    starts = [BASE + 128 + i * len(site) for i in range(3)]
-    for i, start in enumerate(starts):
-        uplifter.uplift_function(Function(str(i), start - BASE, start, len(site)))
-    uplifter.build_xrefs()
+    original, image, uplifter, starts = _three_sites(tmp_path, name, site)
     for function in uplifter.function_map.values():
         assert all(ref.to.value == function.start_address for ref in function.incoming_references)
     space = BASE if reachable else BASE + (1 << 26)
@@ -273,6 +322,9 @@ def test_subset_keeps_local_and_successor_lr_restores(tmp_path, live_suffix):
     ("sync", "", True),
     ("isync", "eieio", True),
     ("sync", "lwarx 5,0,6", False),
+    ("mfspr 4,26", "mtspr 27,5", True),  # saved exception state
+    ("mfspr 4,28", "mtspr 27,5", False),  # CFAR records an inserted branch
+    ("mfspr 4,26", "mtspr 29,5", False),  # AMR changes access checks
     ("lwarx 5,0,6,1", "", False),
     ("lwarx 5,0,6\nstwcx. 5,0,6", "", False),
 ])

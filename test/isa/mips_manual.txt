@@ -4,6 +4,8 @@
 # Words are in instruction bit order. Branches have a separate NOP delay slot.
 # RDHWR uses CPUNum in both indexes. The optional UserLocal selector is
 # checked separately against MIPS64 Vol III rev 3.12 sections 9.9 and 9.14.
+# MFC0 reads PRId. The doubleword transfers use 64-bit BadVAddr and EPC
+# because MIPS64 Volume II pp. 150 and 153 exclude 32-bit CP0 registers.
 # See mips_cases.py for the operand effects and reasons to preserve a PC.
 # 32  64  ABI     word      instruction
   44  37  both    46201005  abs.d $f0,$f2
@@ -139,10 +141,10 @@
  118 148  both    46241003  div.d $f0,$f2,$f4
  118 148  both    46041003  div.s $f0,$f2,$f4
  119 149  both    0085001b  divu $0,$4,$5
-   - 150  n64     40226000  dmfc0 $2,$12
+   - 150  n64     40224000  dmfc0 $2,$8,0
    - 151  n64     44241000  dmfc1 $4,$f2
    - 152  n64     48221000  dmfc2 $2,$2
-   - 153  n64     40a26000  dmtc0 $2,$12
+   - 153  n64     40a27000  dmtc0 $2,$14,0
    - 154  n64     44a41000  dmtc1 $4,$f2
    - 155  n64     48a21000  dmtc2 $2,$2
    - 156  n64     0085001c  dmult $4,$5
@@ -204,7 +206,7 @@
  157 232  both    4cc41026  madd.ps $f0,$f6,$f2,$f4
  157 232  both    4cc41020  madd.s $f0,$f6,$f2,$f4
  158 234  both    70850001  maddu $4,$5
- 159 235  both    40026000  mfc0 $2,$12
+ 159 235  both    40027800  mfc0 $2,$15,0
  160 236  both    44041000  mfc1 $4,$f2
  161 237  both    48021000  mfc2 $2,$2
  162 238  both    44641000  mfhc1 $4,$f2

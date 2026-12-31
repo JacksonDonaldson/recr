@@ -76,6 +76,25 @@ def scalar_listing(xlen: int) -> dict[str, set[str]]:
 # Vector bit-manipulation 1.0. Zvkb is a proper subset of Zvbb.
 ZVKB = _family("vandn vrol vror", "vv vx") | {"vbrev8.v", "vrev8.v", "vror.vi"}
 ZVBB = ZVKB | _family("vwsll", "vv vx vi") | {"vbrev.v", "vclz.v", "vctz.v", "vcpop.v"}
+# Vector crypto 1.0 §§31.2.2, 31.2.4–8. Zvknha and Zvknhb share
+# encodings. The latter also permits SEW=64 at execution time.
+ZV_CRYPTO = {
+    "zvbc": _family("vclmul vclmulh", "vv vx"),
+    "zvkg": {"vghsh.vv", "vgmul.vv"},
+    "zvkned": _family("vaesdf vaesdm vaesef vaesem", "vv vs") | {"vaesz.vs", "vaeskf1.vi", "vaeskf2.vi"},
+    "zvknha": _family("vsha2ms vsha2ch vsha2cl", "vv"),
+    "zvknhb": _family("vsha2ms vsha2ch vsha2cl", "vv"),
+    "zvksed": {"vsm4k.vi", "vsm4r.vv", "vsm4r.vs"},
+    "zvksh": {"vsm3c.vi", "vsm3me.vv"},
+}
+ZV_COMPOSITES = {
+    "zvkn": {"zvkned", "zvknhb"},
+    "zvknc": {"zvkned", "zvknhb", "zvbc"},
+    "zvkng": {"zvkned", "zvknhb", "zvkg"},
+    "zvks": {"zvksed", "zvksh"},
+    "zvksc": {"zvksed", "zvksh", "zvbc"},
+    "zvksg": {"zvksed", "zvksh", "zvkg"},
+}
 # Vector crypto §§31.2.9–14. Each group includes Zvkb. The flag selects
 # the profiles that also require support for 64-bit vector elements.
 ZVKB_COMPOSITES = (
@@ -236,7 +255,7 @@ def _arithmetic(op: str, mode: str, f3: int, f6: int) -> dict[str, tuple[int, in
 
 @cache
 def vector_listing(xlen: int) -> dict[str, tuple[int, int]]:
-    """Mnemonic to mask and value for V, vector BF16 and Zvbb forms."""
+    """Mnemonic to mask and value for V, vector BF16 and vector crypto."""
     # V §§30.1.6–7. Configuration has funct3=111. Unit-stride loads
     # and stores select lumop/sumop. Other modes use the field for rs2/vs2.
     forms = {
@@ -282,6 +301,22 @@ def vector_listing(xlen: int) -> dict[str, tuple[int, int]]:
             forms.update(_arithmetic(op, mode, _FUNCT3[0][mode], code))
     forms["vror.vi"] = 0xF800707F, 0x50003057
     assert ZVBB <= forms.keys()
+    # OP-V uses a variable vm for Zvbc. OP-VE fixes bit 25 for
+    # element groups and uses a vs1 selector in two funct6 rows.
+    for code, op in ((12, "vclmul"), (13, "vclmulh")):
+        for suffix, column in (("vv", 2), ("vx", 6)):
+            forms[f"{op}.{suffix}"] = 0xFC00707F, code << 26 | column << 12 | 0x57
+    for code, name in (
+        (0x20, "vsm3me.vv"), (0x21, "vsm4k.vi"), (0x22, "vaeskf1.vi"),
+        (0x2A, "vaeskf2.vi"), (0x2B, "vsm3c.vi"), (0x2C, "vghsh.vv"),
+        (0x2D, "vsha2ms.vv"), (0x2E, "vsha2ch.vv"), (0x2F, "vsha2cl.vv"),
+    ):
+        forms[name] = 0xFE00707F, code << 26 | _VM | 0x2077
+    for selector, op in ((0, "vaesdm"), (1, "vaesdf"), (2, "vaesem"), (3, "vaesef"),
+                         (7, "vaesz"), (16, "vsm4r"), (17, "vgmul")):
+        for code, suffix in ((0x28, "vv"), (0x29, "vs")):
+            if (op, suffix) not in {("vaesz", "vv"), ("vgmul", "vs")}:
+                forms[f"{op}.{suffix}"] = 0xFE0FF07F, code << 26 | _VM | selector << 15 | 0x2077
     return forms
 
 
@@ -301,7 +336,8 @@ def supplement_listing(xlen: int) -> dict[str, set[str]]:
     groups = {
         "gq_zfh_zfa": fp,
         "g_zfbfmin": {"fcvt.bf16.s", "fcvt.s.bf16"},
-        "gcv": vector - bf16 - ZVBB,
+        "gcv": (vector - bf16 - ZVBB).difference(*ZV_CRYPTO.values()),
+        **{f"i_{ext}": names for ext, names in ZV_CRYPTO.items()},
         "i_zvbb": ZVBB,
         "i_zvkb": ZVKB,
         "gcv_zvfbfmin_zvfbfwma": bf16,

@@ -140,6 +140,18 @@ def adr_offset(word: int, length: int) -> int | None:
     return None
 
 
+def moves_pc(word: int, length: int) -> bool:
+    """MOV T1 with Rm = PC, excluding the invalid MOV PC,PC."""
+    return length == 2 and word & 0xFF78 == 0x4678 and word != 0x46FF
+
+
+def pc_move_adr(word: int, address: int) -> int | None:
+    """MOV reads PC + 4 without the word alignment of ADR T1."""
+    if address & 2 or word & 0x80:
+        return None
+    return 0xA000 | (word & 7) << 8
+
+
 def dcc_literal(word: int) -> bool:
     """T32 LDC p14,c5,[PC,#offset] (DDI 0406C.c A8.8.56 and C6-1)."""
     return word & 0xFF00FF7F == 0x5E00ED1F

@@ -88,10 +88,14 @@ class StateSpace:
     On PowerPC, floating-point and vector views alias their
     full VSX registers, accumulators overlap four VSX registers, and all
     condition fields share CR. Partial CR updates depend on the old CR.
+    PowerPC SPR placement depends on the selector and transfer direction.
+    Reading saved exception state such as SRR0 permits a move in order.
     MIPS floating conditions share FCSR. MIPS FPR state covers the full
     64-bit register.
     O32 scalar doubles cover an aligned pair. FR=1-only operations name
-    individual registers. CP0 and CP2 each use one shared state. RISC-V F,
+    individual registers. CP0 and CP2 each use one shared state. Isolated
+    MFC0 reads of PRId, BadVAddr, Config1 and Config3 and native DMFC0
+    reads of BadVAddr can move in order in the same context. RISC-V F,
     D and Q use the full 32-, 64- or 128-bit FP register respectively.
     Zfinx uses integer state and RV32 pairs name both
     registers unless the pair starts at zero. Dynamic RISC-V vector groups
@@ -102,6 +106,8 @@ class StateSpace:
     state, including side effects on reads. MRS CPSR also reads flags.
     On AArch64, FPCR and FPSR alias fpstate. Writing either register
     preserves the other and depends on the incoming fpstate.
+    RNDR and RNDRRS also write NZCV. A DCC or ICC_IAR read changes
+    system state. A write to SPSel can change the visible SP.
     """
 
     kind: StateSpaceKind
@@ -153,8 +159,10 @@ class Instruction:
     ENCLU stays fixed and has an unknown local branch and a continuation.
     ENCLS and ENCLV can relocate. Enclave state effects cover every leaf.
     TDCALL, SEAMCALL and SEAMRET stay fixed. SEAMOPS can relocate in order.
-    MOV to CR0, CR3 or CR4 and WRMSR stay fixed because they can change
-    instruction fetch. MOV with DR4 or DR5 stays fixed because CR4.DE can
+    MOV to CR0, CR3 or CR4, WRMSR and VMFUNC stay fixed because they can
+    change instruction fetch. VMX operations preserve order. VMREAD
+    reports status in flags and may leave its destination unchanged.
+    MOV with DR4 or DR5 stays fixed because CR4.DE can
     cause an invalid-opcode exception. Ordering barriers such as fences,
     locked operations and floating-point control transfers cannot be
     outlined or reordered.
@@ -166,12 +174,16 @@ class Instruction:
     carry the static chain of a nested function.
     A decoded x86-64 CALL rel32 to the next instruction stays fixed and
     pushes eight bytes. Relocating another call must not create this form.
+    RIP-relative targets and continuations wrap modulo 2**64. A 67H
+    memory operand uses EIP and wraps modulo 2**32.
     A stack adjustment or frame restore can expose an earlier return
     slot to a read even when no operand addresses memory below RSP.
     RISC-V call analysis can prove an indirect target without changing these flows.
     A move of an original JAL or JALR through ra or t0, or RV32 C.JAL,
     must not remove or create a call to its own continuation. This
     includes known JALR targets with a zero base.
+    RISC-V writes that can clear misa.C retain their PC modulo four
+    because an IALIGN increase can suppress the write.
     On RISC-V all GPRs are live at every original RET. A synthesized
     outline call modifies the chosen link register and the matching
     return depends on it, even when raw decoding would report a branch.
@@ -180,8 +192,14 @@ class Instruction:
     entry marker keeps both contributing instructions at their original PCs.
     A branch target change must preserve the presence or absence of that
     marker. Reads of either marker can cross function boundaries.
-    On ARM, moving a Thumb BL must not remove or create a call to its
-    own continuation. A literal access can cover several instruction
+    On ARM, moving a decoded Thumb or A64 BL must not remove or create
+    a call to its own continuation. Thumb MOV from PC can become narrow
+    ADR. An A32 ALU operation can materialize a constant PC-derived
+    result if width, predicate and observable flags are preserved.
+    An A32 ALU branch preserves the target instruction state. Its
+    unresolved edge, if present, precedes known addresses in carry
+    order. A failed predicate adds the continuation last.
+    A literal access can cover several instruction
     words or Thumb halfwords, including a movable function entry.
     A32 ALU exception returns preserve raw results for each input carry.
     Known targets use restored alignment. Predicate failure follows the explicit

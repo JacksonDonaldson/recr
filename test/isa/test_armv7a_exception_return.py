@@ -17,6 +17,23 @@ from test.isa.test_arm_manual import assembled
 from test.isa.test_arm_profiles import _assemble
 
 
+@pytest.mark.parametrize("condition,targets", [
+    (2, (0x100C,)), (3, (0x1008, 0x100A)), (8, (0x100C,)), (9, (0x1008, 0x100A, 0x100C)),
+], ids=("cs", "cc", "hi", "ls"))
+def test_predicated_return_carry(condition: int, targets: tuple[int, ...]) -> None:
+    """ADCS PC,PC,#3 uses the incoming C before restoring ARM or Thumb state."""
+    isa = create_isa("armv7a")
+    pc = 0x1000
+    image = Image((condition << 28 | 0x02BFF003).to_bytes(4, "little"), pc)
+    item = isa.disassemble(image, pc)
+    assert item.type is InstructionType.RET
+    assert item.flows_to == list(map(Address.absolute, (*targets, pc + 4)))
+    assert isa.decode_flows(image, pc).flows_to == tuple(item.flows_to)
+    assert list(isa.iter_control_flow_references(image, pc, pc + 1, {0x1008, 0x100A, 0x100C})) == [
+        (pc, address) for address in targets
+    ]
+
+
 @pytest.mark.parametrize("register", [False, True], ids=["A1", "A2"])
 def test_static_return_references(tmp_path: Path, register: bool) -> None:
     """Both restored modes and both possible input carry values can affect the target."""
@@ -235,9 +252,13 @@ def test_return_operand_validation() -> None:
         assert not list(isa.iter_control_flow_references(image, BASE, BASE + 1, {
             0, BASE + 8, 0x200004, 0x80200004, 0xFFBFFFF4, 0xFFBFFFF6, 0xFFDFFFFA,
         }))
-    for word in (0xF1B0F00F, 0xF1B0F06F, 0xE1B0000F, 0xE1A0F00F):
+    for word in (0xF1B0F00F, 0xF1B0F06F, 0xE1B0000F):
         image = Image(encoded(isa.name, word), BASE)
         assert not list(isa.iter_control_flow_references(image, BASE, BASE + 1, {BASE + 8, 0x200004}))
+    # S=0 uses ALUWritePC. It is an ordinary branch to PC+8.
+    image = Image(encoded(isa.name, 0xE1A0F00F), BASE)
+    assert isa.disassemble(image, BASE).type is InstructionType.BRANCH
+    assert list(isa.iter_control_flow_references(image, BASE, BASE + 1, {BASE + 8, 0x200004})) == [(BASE, BASE + 8)]
 
 
 @pytest.mark.parametrize("start", [BASE, 0x81234564, 0xFFFFFFFC])

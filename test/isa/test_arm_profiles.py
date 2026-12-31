@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
+from capstone import arm
 import pytest
 
 from binary.raw import RawBinary, Region
@@ -12,7 +14,7 @@ from ir import Address, InstructionType
 from isa import create_isa
 from isa.armv7a import arm_jump
 from isa.cortex_m3.encoding import jump as thumb_jump
-from isa.cortex_m3.isa import _valid_cps
+from isa.cortex_m3.isa import _valid_cps, _valid_operands
 from isa.isa import DecodedFlow
 from test.isa.manual_cases import BASE, Expectation, check_encoding
 from test.isa.test_cortex_m3 import Image, assemble
@@ -286,16 +288,20 @@ def test_arm_pc_data(tmp_path, mnemonic):
     expected = _assemble(tmp_path, isa.name, "sub r3,pc,#8" if adr else mnemonic + "[pc,#-8]")
     assert isa.can_encode(original, 0x1020)
     assert isa.relocate_instruction(original, 0x1020).original_data == expected
-    assert not isa.can_encode(original, 0x201C)
+    if adr:
+        assert isa.can_encode(original, 0x201C)
+        assert isa.relocate_instruction(original, 0x201C).original_data == _assemble(tmp_path, isa.name, "movw r3,#0x1020")
+    else:
+        assert not isa.can_encode(original, 0x201C)
 
 
 @pytest.mark.parametrize(("word", "reads"), [
-    (0xE3A0F00D, "-"),   # MOV pc,#13
+    (0xE1A0F001, "r1"),  # MOV pc,r1
     (0xE1A0F10E, "lr"),  # MOV pc,lr,LSL #2
     (0xE12FFF10, "r0"),  # BX r0
 ])
 def test_arm_unknown_jump_is_not_return(word: int, reads: str) -> None:
-    """A8.8.27, .102, .105. Each writes PC and uses no PC-relative operand."""
+    """A8.8.27, .94, .104. Each writes PC and uses no PC-relative operand."""
     isa = create_isa("armv7a")
     data = word.to_bytes(4, "little")
     check_encoding(isa, hex(word), data, Expectation(data, InstructionType.BRANCH, "?", "=", reads, "pc", move=4))
@@ -323,11 +329,41 @@ def test_acquire_release_requires_m33_and_preserves_order(tmp_path, source):
         create_isa("cortex_m7").disassemble(Image(raw), 0x1000)
 
 
-@pytest.mark.parametrize("source", ["sg", "tt r0,r1", "bxns r1", "blxns r2"])
+@pytest.mark.parametrize("source", ["sg", "tta r0,r1", "ttat r0,r1", "bxns r1", "blxns r2"])
 def test_m33_security_transitions_excluded(tmp_path, source):
     raw = _assemble(tmp_path, "cortex_m33", source)
     with pytest.raises(ValueError):
         create_isa("cortex_m33").disassemble(Image(raw), 0x1000)
+
+
+@pytest.mark.parametrize("name", ["cortex_m3", "cortex_m4", "cortex_m7", "cortex_m33", "armv7a_thumb"])
+def test_arm_target_queries(name: str) -> None:
+    """DDI 0553A.e C2.4.213. Only alternate-domain queries require Secure state."""
+    isa = create_isa(name)
+    registers = [getattr(arm, f"ARM_REG_R{reg}") for reg in range(16)]
+    names = [*(f"r{reg}" for reg in range(13)), "sp", "lr", "pc"]
+    for rd in range(16):
+        for rn in range(16):
+            for variant in range(4):
+                raw = bytes((0x40 | rn, 0xE8, variant << 6, 0xF0 | rd))
+                image = Image(raw)
+                if name == "cortex_m33" and variant < 2:
+                    # Exercise the operand rule independently. Capstone
+                    # already marks SP destinations and PC operands illegal.
+                    insn = SimpleNamespace(id=arm.ARM_INS_TTT if variant else arm.ARM_INS_TT, size=4, bytes=raw,
+                                           operands=[SimpleNamespace(reg=registers[r]) for r in (rd, rn)])
+                    assert _valid_operands(insn, m_class=True) == (rd not in (13, 15) and rn != 15)
+                if name != "cortex_m33" or variant >= 2 or rd in (13, 15) or rn == 15:
+                    for decode in (isa.disassemble, isa.decode_flows):
+                        with pytest.raises(ValueError):
+                            decode(image, image.base)
+                    continue
+                item = isa.disassemble(image, image.base)
+                assert {s.name for s in item.depends_on} == {names[rn], "system"}
+                assert {s.name for s in item.modifies} == {names[rd]}
+                assert not isa.is_outlinable(item) and not isa.can_reorder_across(item)
+                assert isa.can_encode(item, 0x2000) and isa.required_length(item, 0x2000) == 4
+                assert isa.relocate_instruction(item, 0x2000) == isa.disassemble(Image(raw, 0x2000), 0x2000)
 
 
 def test_arm_range_and_mapping_edges(tmp_path):
@@ -629,7 +665,7 @@ def test_armv7a_mode_changes_require_original_context(tmp_path: Path, name: str,
 
 
 @pytest.mark.parametrize(("name", "source"), [
-    ("armv7a", "mov r1,pc"), ("armv7a", "mov pc,pc"), ("armv7a", "add pc,pc,r1"),
+    ("armv7a", "movs r1,pc"), ("armv7a", "rrx pc,pc"), ("armv7a", "add pc,pc,r1"),
     ("armv7a", "ldr pc,[pc,r1]"), ("armv7a_thumb", "add.n pc,r1"),
     ("cortex_m3", "tbh [r1,r0,lsl #1]"),
 ])

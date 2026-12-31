@@ -285,12 +285,15 @@ ISA contract:
         ENDBR32 in IA-32 and ENDBR64 in 64-bit mode must remain at the
         original indirect target. No instruction can move across them.
 
-        On both x86 targets MOV to CR0, CR3 or CR4 and WRMSR can change
+        On both x86 targets MOV to CR0, CR3 or CR4, WRMSR and VMFUNC can change
         mappings or permissions for the next fetch. They stay fixed and
         exclude the function from outlining. Fences, serializing operations,
         port I/O, locked instructions (including memory XCHG), x87 controls,
         MXCSR transfers and XGETBV cannot enter an outline window or move
         across one. A barrier can still permit relocation in program order.
+        VMX operations are ordering barriers. VMREAD and VMWRITE update
+        status flags. VMREAD failure can leave its destination intact,
+        so a memory destination cannot prove a return slot overwritten.
         MOVDIRI, shadow-stack operations and enclave operations are also
         ordering barriers. RDSSP reads CR4, SSP and its old destination,
         which it preserves when the shadow stack is disabled. INCSSP
@@ -419,6 +422,10 @@ ISA contract:
         Each floating-point register has a canonical 64-bit state. Ordinary
         O32 doubles alias an even/odd pair. N64 and FR=1-only operations
         use individual registers. CP0 and CP2 each use one shared state.
+        MFC0 can read PRId, Config1, Config3 and BadVAddr at a new PC
+        in the same execution context. Native DMFC0 can read BadVAddr.
+        These accesses retain their order. Writes and transfers subject
+        to CP0 hazards remain fixed.
         Exception returns ERET and DERET are fixed four-byte RETs without
         a delay slot. ERET also clears the reservation. All floating
         condition codes and exception flags alias FCSR. FIR is a separate
@@ -540,7 +547,16 @@ ISA contract:
         does not create fallthrough for a jump or return. A handler can
         bypass a no-return call, so retain the call's continuation.
 
-        On ARMv7-A an A32 ALU exception return with an immediate or shifted
+        On ARMv7-A an A32 ALU branch can have more than one explicit
+        destination. ALUWritePC uses bit zero to select instruction state.
+        List UNK_LOCAL first if an outcome is unresolved or unpredictable,
+        then each known address once with bit zero cleared, considering
+        carry clear before carry set when both can satisfy the predicate.
+        A failed predicate adds the continuation last even when it repeats
+        a destination. An unconditional branch never has fallthrough.
+        The MOV PC,LR return idiom retains its RET classification.
+
+        An A32 ALU exception return with an immediate or shifted
         register operand lists known targets after restoring the instruction
         state. Ignore bit zero when deciding whether a target is known.
         Consider carry clear before carry set when both satisfy the
@@ -624,6 +640,9 @@ ISA contract:
         materializing a Thumb function pointer. A32 pointers are word aligned.
 
         On PowerPC, r0-r31, lr, ctr, xer and pc use the native width.
+        SPR transfers use the selector and direction to determine whether
+        they can move in order. A read of SRR0 observes a saved address.
+        A return through SRR0 or a write changing translation stays fixed.
         A zero RA field in base-or-zero operands omits the base read.
         All condition fields alias cr. Partial updates read the incoming
         cr to preserve the unselected fields. Scalar floating registers alias the
@@ -639,7 +658,10 @@ ISA contract:
         scalar and lane views of SIMD registers alias the full 128-bit V
         register. XZR and WZR contribute no state. NZCV is one flag state.
         FPCR and FPSR share fpstate. Writing either register reads the
-        incoming fpstate to preserve the other. Calls read the AAPCS64 integer
+        incoming fpstate to preserve the other. RNDR and RNDRRS write
+        NZCV. DCC reads that consume input and ICC_IAR reads that
+        acknowledge interrupts modify system state. MSR SPSel can
+        change the visible SP. Calls read the AAPCS64 integer
         and SIMD argument registers and conservatively clobber all V
         registers because even the preserved V8–V15 preserve only their
         low 64 bits. The reference scan recognizes direct branches, ADR,
@@ -668,6 +690,10 @@ ISA contract:
             The x86-32 backend keeps call sites fixed because the callee
             can consume the pushed EIP. A relative rel32 reaches any
             32-bit address through wrapping EIP arithmetic.
+            On x86-64, RIP-relative operands, direct targets and
+            continuations wrap at 64 bits. The signed displacement must
+            still fit after wrapping. A 67H relative memory operand uses
+            EIP arithmetic and zero-extends the 32-bit result.
             RISC-V re-encodes B, J, CB, and CJ displacements from the current
             PC. For original JAL and JALR calls through x1 or x5 and
             RV32 C.JAL, a known callee must differ from both the original
@@ -677,12 +703,18 @@ ISA contract:
             This includes JALR with base x0 after clearing bit zero of
             the target. AUIPC can move only when its original result
             remains encodable in the existing upper-immediate field,
-            without changing a consumer.
+            without changing a consumer. Writes that can clear misa.C
+            keep the original PC modulo four because the alignment of
+            the next PC determines whether an IALIGN increase takes
+            effect. An effective write can invalidate halfword-aligned
+            outline entries, returns and bridge destinations.
             Thumb direct branches use PC + 4. Supported Thumb literal loads
             and ADR forms use word-aligned PC + 4. Both retain their original
             instruction width. A Thumb BL to the next instruction stays
             fixed because LR can supply the original PC. Moving a BL
-            must not create this form either.
+            must not create this form either. Thumb MOV of PC + 4 to a
+            low register can use narrow ADR if the original value is
+            word-aligned and in reach.
             A32 direct branches and supported literal loads and stores
             use PC + 8. A store of PC itself must preserve the original
             PC value. The original A32 call PC stays fixed. A32 and Thumb
@@ -691,6 +723,11 @@ ISA contract:
             from PC has an option field and cannot adjust the address.
             A move of an A32 exception return must preserve its result
             for every possible input carry, before target alignment.
+            An A32 PC-derived constant can use ADR, MOV, MVN or MOVW
+            when the destination, predicate, flags and width agree.
+            For an ALU branch, preserve the instruction-state bit too.
+            MOVW cannot write PC. Only a known ARM-state destination
+            can use an ordinary A32 B with the same condition.
             Interworking BLX stays fixed.
             PowerPC B and BC use the current instruction address or a
             sign-extended absolute target and retain their four-byte width.
@@ -704,6 +741,8 @@ ISA contract:
             AArch64 branches, ADR, and literal loads use the current
             instruction address. ADRP uses its 4 KiB page address. All
             relocated AArch64 instructions retain their 4-byte width.
+            Moving a decoded BL must not create or remove a call to
+            PC + 4 modulo 2**64. Such a call can expose the PC in X30.
 
         set_instruction_target returns the re-encoded instruction and fails if the
             new target does not fit (e.g. jmp rel8 out of range).

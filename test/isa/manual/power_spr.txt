@@ -1,0 +1,132 @@
+# Power ISA v3.1C Book III Table 5.1 and pp. 1105–1107.
+# Decimal SPR, canonical register, MFSPR/MFTB placement, MTSPR placement,
+# then any additional MTSPR inputs for masks or preserved bits. See also
+# Book III §§4, 5.3.5, 8.1 and 11.4 for restricted or partial writes.
+# "=" copies in the same privilege and facility context, "-" is an
+# undefined direction. Nop is unconditional. Privileged checks MSR.PR
+# even though it does not transfer data. Other codes explain fixed accesses.
+# Book II p. 1032 specifies MFSPR semantics for the original MFTB encoding.
+1 xer = =
+3 dscr = =
+8 lr = =
+9 ctr = =
+13 amr = access amr amor uamor
+17 dscr = =
+18 dsisr = =
+19 dar = =
+22 dec = timer
+26 srr0 = =
+27 srr1 = =
+28 cfar branch branch
+29 amr = access amr amor
+48 pidr = access
+61 iamr = access iamr amor
+136 ctrl = -
+152 ctrl - context
+153 fscr = context
+157 uamor = access amor
+158 - - privileged msr
+159 pspb = priority
+176 dpdes = event
+180 dawr0 = access
+181 dawr1 = access
+186 rpr = priority
+187 ciabr = context
+188 dawrx0 = access
+189 dawrx1 = access
+190 hfscr = context
+256 vrsave = =
+259 sprg3 = -
+268 tb = -
+269 tb = -
+272 sprg0 = =
+273 sprg1 = =
+274 sprg2 = =
+275 sprg3 = =
+284 tb - timer tb
+285 tb - timer tb
+286 tb - timer tb
+287 pvr = -
+304 hsprg0 = =
+305 hsprg1 = =
+306 hdsisr = =
+307 hdar = =
+308 spurr = timer
+309 purr = timer
+310 hdec = timer
+313 hrmor = access
+314 hsrr0 = =
+315 hsrr1 = =
+318 lpcr = context
+319 lpidr = access
+336 hmer = event hmer
+337 hmeer = event
+338 pcr = context
+339 heir = =
+349 amor = access
+446 tir = -
+455 hdexcr = -
+464 ptcr = access
+468 hashkeyr = context
+469 hashpkeyr = context
+471 hdexcr = context
+496 usprg0 = =
+497 usprg1 = =
+505 urmor = access
+506 usrr0 = =
+507 usrr1 = =
+511 smfctrl = context
+736 sier2 monitor -
+737 sier3 monitor -
+738 mmcr3 monitor -
+752 sier2 monitor monitor
+753 sier3 monitor monitor
+754 mmcr3 monitor monitor
+768 sier monitor -
+769 mmcr2 = monitor mmcr2
+770 mmcra monitor monitor mmcra
+771 pmc1 monitor monitor
+772 pmc2 monitor monitor
+773 pmc3 monitor monitor
+774 pmc4 monitor monitor
+775 pmc5 monitor monitor
+776 pmc6 monitor monitor
+779 mmcr0 monitor monitor mmcr0
+780 siar monitor -
+781 sdar monitor -
+782 mmcr1 = -
+784 sier monitor monitor
+785 mmcr2 = monitor
+786 mmcra monitor monitor
+787 pmc1 monitor monitor
+788 pmc2 monitor monitor
+789 pmc3 monitor monitor
+790 pmc4 monitor monitor
+791 pmc5 monitor monitor
+792 pmc6 monitor monitor
+795 mmcr0 monitor monitor
+796 siar monitor monitor
+797 sdar monitor monitor
+798 mmcr1 = monitor
+800 bescr = event bescr
+801 bescr = event bescr
+802 bescr = event bescr
+803 bescr = event bescr
+804 ebbhr = event
+805 ebbrr = event
+806 bescr = event
+808 - nop nop
+809 - nop nop
+810 - nop nop
+811 - nop nop
+812 dexcr = -
+815 tar = =
+816 asdr = =
+823 psscr = power psscr
+828 dexcr = context
+848 ic count count
+849 vtb = timer
+855 psscr = power
+896 ppr = priority ppr
+898 ppr = priority ppr
+1023 pir = -

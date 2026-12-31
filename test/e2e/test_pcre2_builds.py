@@ -120,7 +120,7 @@ def test_recr_cpu_cold_launch(prepared: bool, tmp_path: Path, monkeypatch: pytes
 
 @pytest.mark.parametrize(("arch", "selector"), [
     ("mips32", "~3"), ("mips64le", "~3"),
-    ("ppc32", "~3"), ("ppc64", "~3"), ("ppc64le", "~3"), ("ppc64_elfv1", ""),
+    ("ppc32", "~3"), ("ppc64", "~3"), ("ppc64le", "~3"), ("ppc64_elfv1", ""), ("ppc64le_elfv1", "~3"),
     ("x86", "~3"), ("riscv32", "~3"), ("aarch64", "~3"),
     ("x86_64", ""), ("riscv64", ""),
 ])
@@ -394,6 +394,7 @@ def test_powerpc_pcre2_targets(arch: str, cpu: str, compiler: str, monkeypatch: 
 
 def test_little_endian_elfv1_pcre2_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     arch = powerpc_toolchain.ELFV1_LE
+    assert arch in run_e2e.ARCHES and arch in run_e2e.MIPS_AND_POWERPC
     assert arch in run_recr_pcre2.ARCHES and arch not in run_recr_pcre2.ELF_ARCHES
     monkeypatch.delenv("PPC64LE_ELFV1_CC", raising=False)
     monkeypatch.delenv("PPC64LE_ELFV1_QEMU", raising=False)
@@ -404,6 +405,11 @@ def test_little_endian_elfv1_pcre2_build(tmp_path: Path, monkeypatch: pytest.Mon
     monkeypatch.setenv("PPC64LE_ELFV1_CC", "le-gcc")
     monkeypatch.setenv("PPC64LE_ELFV1_QEMU", "custom-le")
     assert run_recr_pcre2._runner(arch) == powerpc_toolchain.emulator(arch) == "custom-le"
+    target = run_e2e._target(arch)
+    assert target.configure_host == "powerpc64le-linux-musl"
+    assert target.compiler == "le-gcc" and target.runner == "custom-le"
+    assert {"-mabi=elfv1", "-mlittle-endian", "-mlong-double-64"} <= set(target.cflags)
+    assert {"-no-pie", "-static"} <= set(target.ldflags)
     layout = run_e2e.Layout(tmp_path, tmp_path, tmp_path, tmp_path, tmp_path)
     commands = []
     monkeypatch.setattr(run_recr_pcre2, "_run", lambda command, **kwargs: commands.append(command))
@@ -416,6 +422,50 @@ def test_little_endian_elfv1_pcre2_build(tmp_path: Path, monkeypatch: pytest.Mon
     assert link.index(str(tmp_path / "crt1.o")) < link.index(str(tmp_path / "build/libpcre2-8.a")) < link.index(
         str(tmp_path / "libc.a")
     )
+
+
+def test_little_endian_elfv1_compaction_uses_musl_and_rejects_elfv2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    arch = "ppc64le_elfv1"
+    monkeypatch.setattr(run_e2e, "BUILD_ROOT", tmp_path)
+    monkeypatch.setenv("PPC64LE_ELFV1_CC", "sdk-gcc -m64")
+    layout = run_e2e._layout(arch)
+    layout.source.mkdir(parents=True)
+    (layout.source / "configure").touch()
+    runtime = layout.root / "musl"
+    wrong = powerpc_toolchain.build(tmp_path, "ppc64le", ".globl _start\n_start: blr\n", "elfv2")
+    commands = []
+
+    def build_musl(paths: run_e2e.Layout, compiler: list[str], flags: tuple[str, ...]) -> Path:
+        assert paths == layout and compiler == ["sdk-gcc", "-m64"]
+        assert {"-mabi=elfv1", "-mlittle-endian", "-mlong-double-64", "-fasynchronous-unwind-tables"} <= set(flags)
+        assert "-fno-unwind-tables" not in flags and "-fno-asynchronous-unwind-tables" not in flags
+        return runtime
+
+    def run(command: list[str], **kwargs: object) -> None:
+        commands.append(command)
+        if command[0] == "make" and command[1].startswith("-j"):
+            for name in run_e2e.PROGRAMS:
+                (layout.source / name).write_bytes(wrong.read_bytes())
+
+    monkeypatch.setattr(run_recr_pcre2.elfv1_musl, "build", build_musl)
+    monkeypatch.setattr(run_e2e, "_check_tools", lambda *_: None)
+    monkeypatch.setattr(run_e2e, "_checkout", lambda *_: None)
+    monkeypatch.setattr(run_e2e, "_run", run)
+    monkeypatch.setattr(run_e2e, "_run_check", lambda *_: pytest.fail("ELFv2 reached the ELFv1 suite"))
+    with pytest.raises(ValueError, match="expected PowerPC target ppc64le_elfv1, got ppc64le"):
+        run_e2e.main(["--arch", arch])
+    configure, clean, make = commands
+    assert clean == ["make", "clean"]
+    assert "--host=powerpc64le-linux-musl" in configure
+    cflags = next(arg for arg in configure if arg.startswith("CFLAGS="))
+    assert "-fno-unwind-tables -fno-asynchronous-unwind-tables" in cflags
+    assert f"-nostdinc -isystem {runtime / 'include'}" in cflags
+    link = f"LDFLAGS=-no-pie -static -nostdlib -Wl,{runtime / 'crt1.o'}"
+    assert link in configure and link + " -all-static" in make
+    assert f"LIBS={runtime / 'libc.a'}" in configure
+    assert run_e2e._read_json(layout.baseline_manifest)["build"]["libs"] == [str(runtime / "libc.a")]
 
 
 @pytest.mark.parametrize("cached", [True, False])
@@ -459,7 +509,7 @@ def test_powerpc_make_targets() -> None:
     ], text=True)
     assert [shlex.split(line) for line in output.splitlines()] == [
         [str(run_e2e.TEST_DIR / "e2e/run_e2e.py"), "--arch", arch, "--vulkan", "--raise-minima"]
-        for arch in ("ppc32", "ppc64", "ppc64le", "ppc64_elfv1")
+        for arch in ("ppc32", "ppc64", "ppc64le", "ppc64_elfv1", "ppc64le_elfv1")
     ] + [[str(run_e2e.TEST_DIR / "e2e/run_recr_pcre2.py"), "--arch", "ppc32", "--arch", "ppc64",
           "--arch", "ppc64le", "--arch", "ppc64_elfv1", "--arch", "ppc64le_elfv1", "--vulkan"]]
 
@@ -561,7 +611,7 @@ def test_elfv1_matcher_export_and_hooks(arch: str, tmp_path: Path, capsys: pytes
     with binary.open("rb") as stream:
         elf = ELFFile(stream)
         powerpc_toolchain.verify_abi(elf, arch)
-        for wrong in set(powerpc_toolchain.RECR_PCRE2_TARGETS) - {arch}:
+        for wrong in set(powerpc_toolchain.PCRE2_TARGETS) - {arch}:
             with pytest.raises(ValueError, match="expected PowerPC target"):
                 powerpc_toolchain.verify_abi(elf, wrong)
         symbols = elf.get_section_by_name(".symtab")
@@ -579,6 +629,17 @@ def test_elfv1_matcher_export_and_hooks(arch: str, tmp_path: Path, capsys: pytes
     image.write_to_disk(output)
     with pytest.raises(SystemExit):
         run_recr_pcre2._check_powerpc_hooks(binary, output)
+    assert "changed the ELFv1 descriptors" in capsys.readouterr().err
+    # A receipt must not authorize changes to descriptors, even if it
+    # accounts for every changed byte in the file.
+    image = Binary(binary)
+    toc = image.symbol_address(names[0]) + 8
+    image.write(toc, bytes(8))
+    image.write_to_disk(output)
+    receipt = tmp_path / "receipt.yaml"
+    receipt.write_text(f"freed: []\nmodified:\n- address: {toc:#x}\n  length: 0x8\n")
+    with pytest.raises(SystemExit):
+        run_e2e._verify_codezipped(binary, output, receipt)
     assert "changed the ELFv1 descriptors" in capsys.readouterr().err
 
 

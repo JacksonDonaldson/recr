@@ -6,7 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 import re
 
-from ir import Address, InstructionType, StateSpace, StateSpaceKind
+from ir import Address, Instruction, InstructionType, StateSpace, StateSpaceKind
 from isa.isa import DecodedFlow
 from isa.sleigher.sleigher import Sleigher
 from isa.sleigher.x86_vsib import decode_vsib
@@ -16,6 +16,7 @@ DEFAULT_SPEC_PATH = (
     Path(__file__).resolve().parent.parent / "x86_64" / "ghidra" / "intel64.sla"
 )
 
+RIP_MASK = (1 << 64) - 1
 _PREFIXES_64 = b"\x26\x2e\x36\x3e\x64\x65\x66\x67\xf0\xf2\xf3" + bytes(range(0x40, 0x50))
 _MXCSR = StateSpace(StateSpaceKind.REGISTER, "MXCSR", 4)
 _FPU_CONTROL = StateSpace(StateSpaceKind.REGISTER, "FPUControlWord", 2)
@@ -101,7 +102,7 @@ def ambiguous_near_transfer(data: bytes, address: int) -> bool:
     if 0x70 <= op[0] <= 0x7f or op[0] in (0xeb, 0xe0, 0xe1, 0xe2, 0xe3):
         # Both use rel8. Only the taken destination can differ.
         target = address + len(prefix) + 2 + int.from_bytes(op[1:2], "little", signed=True)
-        return not 0 <= target <= 0xffff
+        return (target & RIP_MASK) > 0xffff
     return False
 
 
@@ -219,6 +220,10 @@ class X86Spec(SlaSpec):
                 # leave both the destination and mask partially updated.
                 return tuple(states[:2]), (*states, StateSpace(StateSpaceKind.MEMORY, self.default_space, 1))
         writes, reads = super()._compute_state_effects(data, flow, resolved, address)
+        if name == "VMFUNC":
+            # SDM vol. 3C §26.5.6.3. Function 0 reads one eight-byte
+            # EPTP-list entry selected by ECX, leaving registers intact.
+            reads = (*reads, StateSpace(StateSpaceKind.MEMORY, self.default_space, 8))
         if name.startswith("PREFETCH"):
             # A cache hint consumes the address even in [base] forms whose
             # constructor exports the register directly, with no P-code.
@@ -325,6 +330,10 @@ class X86Spec(SlaSpec):
         return super()._find_relative_displacement(resolved)
 
     @staticmethod
+    def next_address(address: int, length: int) -> int:
+        return (address + length) & RIP_MASK
+
+    @staticmethod
     def _relative_to_eip(resolved: ResolvedConstructor) -> bool:
         # 67H does not change the PC width of a direct branch. Match the
         # address operand itself, including a displacement before an imm8.
@@ -339,15 +348,16 @@ class X86Spec(SlaSpec):
     ) -> int:
         # Intel SDM vol. 2A §2.2.1.6. A 32-bit address size truncates
         # the sum, so the zero-extended target may be above or below RIP.
-        return target & 0xffffffff if self._relative_to_eip(resolved) else target
+        return target & (0xffffffff if self._relative_to_eip(resolved) else RIP_MASK)
 
     def relative_displacement(
         self, resolved: ResolvedConstructor, data: bytes, target: int, address: int, size: int,
     ) -> int:
+        # Compute a signed difference in the address width first. The
+        # encoder still requires that difference to fit the original field.
+        sign = 1 << (31 if self._relative_to_eip(resolved) else 63)
         displacement = target - (address + resolved.length)
-        if self._relative_to_eip(resolved):
-            return (displacement + 2**31) % 2**32 - 2**31
-        return displacement
+        return (displacement + sign) % (2 * sign) - sign
 
 
 class X86Sleigher(Sleigher):
@@ -363,6 +373,12 @@ class X86Sleigher(Sleigher):
 
     def __init__(self, spec_path: str | Path | None = None) -> None:
         super().__init__(spec_path or DEFAULT_SPEC_PATH)
+
+    def reassemble(self, instruction: Instruction, new_address: int) -> Instruction | None:
+        # Targets wrap, but an instruction must occupy a contiguous range.
+        if not 0 <= new_address < new_address + instruction.length <= 1 << 64:
+            return None
+        return super().reassemble(instruction, new_address)
 
     def _resolve_first(self, data: bytes, address: int) -> tuple[bytes, ResolvedConstructor | None]:
         # A short transfer's validity depends on the PC, which is not

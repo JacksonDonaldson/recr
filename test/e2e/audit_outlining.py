@@ -272,12 +272,13 @@ def audit(name: str) -> list[dict]:
         if target.abi == "elfv1":
             opd = elf.get_section_by_name(".opd")
             descriptors = opd.data()
+            order = "little" if elf.little_endian else "big"
             for family in groups:
                 for i in range(3):
                     label = f"{family}_{i}"
                     offset = addresses[label] - opd["sh_addr"]
                     assert 0 <= offset <= len(descriptors) - 24 and offset % 8 == 0
-                    start = int.from_bytes(descriptors[offset:offset + 8], "big")
+                    start = int.from_bytes(descriptors[offset:offset + 8], order)
                     assert any(lo <= start < start + lengths[label] <= hi for lo, hi in image.executable_file_ranges())
                     addresses[label] = start
 

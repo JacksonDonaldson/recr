@@ -42,10 +42,39 @@ def specs(request: pytest.FixtureRequest) -> dict[int, tuple[SlaSpec, int]]:
     "f20fd603", "f30fd603", "0fc50303", "660fc50303", "660ff703",
     "62f27d087a00",  # VPBROADCASTB, 7A requires a GPR source.
     "62f27d08920c9b",  # VGATHERDPS, EVEX k0 is reserved.
+    "62f17c8858c1", "62f17c891103", "62f17dc97f03",  # EVEX.z with K0 or a memory destination.
+    "62f17c89c2c100", "62f27e0929c1",  # A mask result cannot zero. VPMOVB2M has no writemask.
+    "62f26d0963c1", "62f17d016fc1", "62f56e091103",  # Reserved EVEX.vvvv and V'.
+    "62f27d1963c1", "62f57e191103",  # VPCOMPRESSB and VMOVSH have no EVEX.b modifier.
+    "660f01d4", "f20fc733", "660fc73b", "f30fc73b",  # NP VMX and register-only RDPID.
+    "660f78030100", "f20f7903",  # EXTRQ and INSERTQ require registers.
 ])
 def test_reserved_selectors(specs, bits: int, raw: str) -> None:
     spec, context = specs[bits]
     assert spec.resolve(bytes.fromhex(raw), context) is None
+
+
+@pytest.mark.parametrize("bits", TARGETS)
+def test_vmread_status(specs, bits: int) -> None:
+    """SDM vol. 3C §§31.2–3. VMREAD writes CF, PF, AF, ZF, SF and OF."""
+    spec, context = specs[bits]
+    data = bytes.fromhex("0f78c1")
+    resolved = spec.resolve(data, context)
+    assert resolved is not None
+    item = spec.make_instruction(data, BASE, resolved, context)
+    assert "flags" in {s.name for s in item.modifies}
+
+
+@pytest.mark.parametrize("bits,inputs", [(32, {"EAX", "ECX"}), (64, {"RAX", "RCX"})])
+def test_vmfunc_inputs(specs, bits: int, inputs: set[str]) -> None:
+    """SDM vol. 3C §26.5.6.3. EPTP switching uses a function number and a list index."""
+    spec, context = specs[bits]
+    data = bytes.fromhex("0f01d4")
+    resolved = spec.resolve(data, context)
+    assert resolved is not None
+    item = spec.make_instruction(data, BASE, resolved, context)
+    assert {s.name for s in item.depends_on if s.name != "ram"} == inputs
+    assert not item.modifies
 
 
 @pytest.mark.parametrize("raw", ["440f20c8", "440f22c8", "440f21c0", "440f23c0"])
@@ -284,7 +313,21 @@ def test_register_merge_in_store_direction(specs) -> None:
     assert {s.name for s in item.depends_on} == {"ZMM1", "ZMM3", "K1"}
 
 
+@pytest.mark.parametrize("bits", TARGETS)
+@pytest.mark.parametrize("raw", ["62f27d0963c1", "62f2fd0963c1", "62f57e091103"])
+def test_compress_merge_and_scalar_store(specs, bits: int, raw: str) -> None:
+    """Merging reads the old register, a masked memory store never reads the old data."""
+    spec, context = specs[bits]
+    data = bytes.fromhex(raw)
+    resolved = spec.resolve(data, context)
+    assert resolved is not None
+    item = spec.make_instruction(data, BASE, resolved, context)
+    previous = ("EBX" if bits == 32 else "RBX") if data[-1] == 3 else "ZMM1"
+    assert {s.name for s in item.depends_on} == {"ZMM0", previous, "K1"}
+
+
 @pytest.mark.parametrize("bits,raw,width,store", [
+    (32, "0fc73b", 8, True), (64, "0fc73b", 8, True),  # VMPTRST stores a pointer.
     (64, "660f3a174c24f803", 4, True),  # EXTRACTPS reg/m32
     (64, "480f004424f8", 2, True),  # SLDT r64/m16
     (64, "480f016424f8", 2, True),  # SMSW r64/m16
@@ -312,6 +355,7 @@ def test_memory_operand_width(specs, bits: int, raw: str, width: int, store: boo
 
 
 @pytest.mark.parametrize("bits,raw,name", [
+    (64, "67660f388003", "INVEPT"), (64, "67660f388103", "INVVPID"),
     (32, "0f01cf", "ENCLS"), (32, "0f01c0", "ENCLV"), (32, "0f01d7", "ENCLU"),
     (32, "f30f1ec8", "RDSSPD"), (64, "f30f1ec8", "RDSSPD"),
     (64, "0f38f903", "MOVDIRI"), (64, "c4e2784900", "LDTILECFG"),

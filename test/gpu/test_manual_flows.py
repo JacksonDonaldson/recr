@@ -19,9 +19,11 @@ from isa import create_isa
 from isa.isa import DecodedFlow, ISA
 from test.gpu.test_gpu_decode import _ImageBinary
 from test.isa import intel_encodings, intel_manual, powerpc_manual, riscv_manual
+from test.isa import powerpc_assembly as power31
 from test.isa import riscv_assembly as rv
 from test.isa import test_aarch64_manual as a64
 from test.isa import test_arm_manual as arm
+from test.isa.test_arm_profile_boundaries import write_preloads
 from test.isa import test_powerpc_manual as power
 from test.isa import test_rip_relative as rip
 from test.isa import test_riscv_extensions as rv_ext
@@ -29,7 +31,7 @@ from test.isa import test_x86_evex as evex
 from test.isa import test_x86_memory as memory
 from test.isa import test_x86_mmx as mmx
 from test.isa import test_x86_system_moves as system
-from test.isa.manual_cases import BASE, Expectation, lines
+from test.isa.manual_cases import BASE, Expectation
 
 
 def _check(isa: ISA, backend: str, rows: Iterable[tuple[str, Expectation]], stride: int) -> None:
@@ -112,6 +114,7 @@ def test_intel_evex_prefixes(gpu_backend: str, bits: int) -> None:
     isa = create_isa(intel_encodings.TARGETS[bits])
     _check(isa, gpu_backend, ((label, case) for label, case, _ in evex.vector_prefixes(bits)), 16)
     invalid = evex.invalid_evex_bytes(bits)
+    invalid.extend(raw for _, raw in evex.reserved_evex_fields(bits))
     data = b"".join(raw.ljust(16, b"\x90") for raw in invalid)
     with gpu.require_backend(gpu_backend):
         flows = list(isa.decode_range(_ImageBinary(data, BASE), BASE, BASE + len(data)))
@@ -143,10 +146,43 @@ def test_arm_manual_range(gpu_backend: str, profile: str, tmp_path: Path) -> Non
     _check(create_isa(arm.PROFILES[profile][0]), gpu_backend, rows, 4)
 
 
+def test_arm_m33_write_preloads(gpu_backend: str) -> None:
+    _check(create_isa("cortex_m33"), gpu_backend, write_preloads(), 4)
+
+
+@pytest.mark.parametrize("name", ["cortex_m3", "cortex_m4", "cortex_m7", "cortex_m33", "armv7a", "armv7a_thumb"])
+def test_arm_reserved_coprocessors(gpu_backend: str, name: str) -> None:
+    """A decoder configured for later architectures can call these FP16 or BF16."""
+    isa = create_isa(name)
+    data = bytearray()
+    for word in (0xEE121803, 0xED921901, 0xED9F1901, 0xED821901, 0xFE121D03):
+        raw = word.to_bytes(4, "little")
+        data.extend(raw if name == "armv7a" else raw[2:] + raw[:2])
+    image = _ImageBinary(bytes(data), BASE)
+    with gpu.require_backend(gpu_backend):
+        assert list(isa.decode_range(image, BASE, BASE + len(data)))[::4] == [None] * 5
+
+
 def test_aarch64_manual_range(gpu_backend: str, tmp_path: Path) -> None:
     original = set(a64.INDEX)
     rows = a64.INDEX + [r for r in a64.condition_variants() if r not in original]
     _check(create_isa("aarch64"), gpu_backend, a64.assembled_cases(tmp_path, rows), 4)
+
+
+def test_aarch64_system_registers(gpu_backend: str) -> None:
+    rows = ((asm, case) for rt in (0, 30, 31) for asm, _, case in a64.system_registers(rt))
+    _check(create_isa("aarch64"), gpu_backend, rows, 4)
+
+
+def test_aarch64_bl_continuation(gpu_backend: str) -> None:
+    """A BL explicitly targeting its return address supplies just one reference."""
+    isa = create_isa("aarch64")
+    image = _ImageBinary(bytes.fromhex("01000094 02000094 00000094"), BASE)
+    targets = {BASE + i for i in (4, 8, 12)}
+    with gpu.require_backend(gpu_backend):
+        assert list(isa.iter_control_flow_references(image, BASE, BASE + 12, targets)) == [
+            (BASE, BASE + 4), (BASE + 4, BASE + 12), (BASE + 8, BASE + 8)
+        ]
 
 
 @pytest.mark.parametrize("bits", [32, 64])
@@ -164,18 +200,12 @@ def test_riscv_manual_range(gpu_backend: str, bits: int, tmp_path: Path) -> None
         _check(isa, gpu_backend, cases, 4)
 
 
-@pytest.mark.parametrize("target", ["ppc32", "ppc64", "ppc64le"])
-def test_powerpc_manual_range(gpu_backend: str, target: str) -> None:
+@pytest.mark.parametrize("target", powerpc_manual.TARGETS)
+def test_powerpc_manual_range(tmp_path: Path, gpu_backend: str, target: str) -> None:
     if gpu_backend != "vulkan":
         pytest.skip("PowerPC instruction range decoding on the device requires Vulkan")
-    cases = []
-    for line in lines("power31.txt"):
-        _, _, width, raw, asm = line.split(maxsplit=4)
-        if width == "both" or target != "ppc32":
-            cases.append((asm, powerpc_manual.expectation(asm, raw, target)))
-    for row in power.INDEX:
-        if not row.wide or target != "ppc32":
-            cases.append((row.assembly, powerpc_manual.expectation(
-                row.assembly, power.WORDS[row.key], target, move=32,
-            )))
-    _check(create_isa(target), gpu_backend, cases, 8)
+    _, rows, appendix = power31.assembled_appendix(tmp_path, target)
+    cases = [(row[-1], case) for row, case in zip(rows, appendix, strict=True)]
+    cases.extend(power.assembled_cases(tmp_path, target))
+    cases.extend(power31.assembled_sprs(tmp_path, target))
+    _check(create_isa(target.removesuffix("_elfv1")), gpu_backend, cases, 8)

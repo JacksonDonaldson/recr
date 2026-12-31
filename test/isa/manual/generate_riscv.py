@@ -9,7 +9,8 @@ import sys
 SOURCES = """
 rv_f rv_d rv_q rv64_f rv64_d rv64_q rv_zfh rv64_zfh rv_zfhmin rv_d_zfhmin rv_q_zfhmin
 rv_f_zfa rv_d_zfa rv_q_zfa rv_zfh_zfa rv32_d_zfa rv64_q_zfa rv_zfbfmin
-rv_v rv_zvbb rv_zvfbfmin rv_zvfbfwma rv_zba rv64_zba rv_zbb rv32_zbb rv64_zbb rv_zbc
+rv_v rv_zvbb rv_zvbc rv_zvkg rv_zvkned rv_zvknha rv_zvksed rv_zvksh
+rv_zvfbfmin rv_zvfbfwma rv_zba rv64_zba rv_zbb rv32_zbb rv64_zbb rv_zbc
 rv_zbs rv32_zbs rv64_zbs rv_zicond rv_zcb rv64_zcb rv_zcmp rv_zcmt rv_zcmop
 rv32_zilsd rv32_zclsd rv_zabha rv_zabha_zacas rv_zacas rv64_zacas rv_zalasr rv64_zalasr rv_zawrs
 rv_zicbo rv_zihintntl rv_c_zihintntl rv_zimop rv_zicfilp rv_zicfiss rv64_zicfiss

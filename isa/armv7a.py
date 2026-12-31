@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from functools import cache
 from struct import Struct
 from typing import AbstractSet, Iterator, Mapping, Sequence, TYPE_CHECKING
 
@@ -11,7 +10,10 @@ from capstone import CS_ARCH_ARM, CS_MODE_ARM, Cs, arm
 
 import gpu
 from ir import Address, AddressKind, Function, Instruction, InstructionType, JumpRange
-from isa.cortex_m3.armv7a_alu import encode_add_sub, encode_return, return_targets, rotate
+from isa.cortex_m3.armv7a_alu import (
+    encode_add_sub, encode_pc_alu, encode_pc_target, encode_return, pc_alu, pc_values, pc_write,
+    pc_write_values, register_alu, return_targets, rotate, unchanged_pc_write,
+)
 from isa.cortex_m3.armv7a_cp14 import unindexed_pc
 from isa.cortex_m3.armv7a_system import RFE, a32_exception_return, alu_exception_return, user_multiple
 from isa.cortex_m3.encoding import sign_extend, signed_delta
@@ -70,13 +72,6 @@ def _branch_flow(address: int, word: int, target: int) -> DecodedFlow:
     return DecodedFlow(address, 4, InstructionType.BRANCH, (Address.absolute(target), *fallback))
 
 
-@cache
-def adr_offsets() -> frozenset[int]:
-    """All A32 ADR byte offsets from either ADD or SUB (DDI 0406C.c A5.2.4)."""
-    return frozenset(sign * rotate(byte, rotation)
-                     for byte in range(256) for rotation in range(0, 32, 2) for sign in (1, -1))
-
-
 def _constant(word: int) -> int | None:
     if word >> 28 == 15 or word & 0x0FE00000 not in (0x03A00000, 0x03E00000):
         return None
@@ -96,20 +91,32 @@ def _adr(word: int) -> bool:
     return word >> 28 != 15 and word & 0x0FFF0000 in (0x028F0000, 0x024F0000)
 
 
-def _adr_pc(word: int) -> bool:
-    return (word >> 12) & 15 == 15 and _adr(word)
-
-
 def _adr_offset(word: int) -> int:
     value = rotate(word & 255, (word >> 7) & 30)
     return value if word & 0x800000 else -value
 
 
-def _adr_target(address: int, word: int) -> int | None:
-    # A8.8.12, A2.3.2. ALUWritePC interworks. Bit zero selects Thumb,
-    # and an even result with bit one set cannot select ARM state.
-    target = (address + 8 + _adr_offset(word)) & _MASK
-    return None if target & 3 == 2 else target & ~1
+def _write_target(word: int, address: int, value: int) -> bytes:
+    if (raw := encode_pc_target(word, address, value)) is not None:
+        return raw
+    # B preserves ARM state and the predicate. It cannot select Thumb.
+    if value & 1:
+        raise ValueError("cannot encode the interworking ARM ALU target")
+    return arm_jump(address, value, (word & 0xF0000000) | 0x0A000000, wrap=True)
+
+
+def _move_pc_write(word: int, address: int, destination: int) -> bytes:
+    if unchanged_pc_write(word, address, destination):
+        return word.to_bytes(4, "little")
+    values = pc_write_values(word, address)
+    if len(values) == 1 and values[0] is not None:
+        return _write_target(word, destination, values[0])
+    # The return encoder also preserves S=0 and both complete ALU results.
+    # These include the low bit that chooses ARM or Thumb for ALUWritePC.
+    try:
+        return encode_return(word, address, destination)
+    except ValueError as exc:
+        raise ValueError("cannot preserve both ARM ALU branch results") from exc
 
 
 def _split_literal(word: int) -> bool:
@@ -217,10 +224,13 @@ def _valid_a32_encoding(insn) -> bool:
         # Capstone rejects shifted PC and SP operands. B9.3.20 A2
         # deprecates these uses but still defines their results.
         return alu_exception_return(word)
+    if pc_write(word):
+        # BXWritePC rejects a known ARM destination with bit one set.
+        return any(value is None or value & 3 != 2 for value in pc_write_values(word, insn.address))
     if insn.illegal:
-        return False
-    if _adr_pc(word):
-        return _adr_target(insn.address, word) is not None
+        # A5.2.1 allows the same deprecated immediate shifts for ordinary
+        # operations. Do not extend that allowance to register shifts.
+        return register_alu(word)
     if user_multiple(word):
         # B9.3.5–6, .17. Only exception return permits writeback, and
         # only if the saved register list does not include the base.
@@ -268,8 +278,6 @@ class ARMv7AISA(ARMv7AThumbISA):
         fallback = (following,) if conditional else ()
         if (target := _branch_target(address, word)) is not None:
             return _branch_flow(address, word, target)
-        elif _adr_pc(word) and (target := _adr_target(address, word)) is not None:
-            return _branch_flow(address, word, target)
         elif word >> 25 == 0x7D:  # BLX immediate, including its H bit
             kind, flows = InstructionType.CALL, (Address.absolute(insn.operands[0].imm & _MASK), following)
         elif insn.id in _EXCEPTIONS or insn.id == arm.ARM_INS_BLX:
@@ -281,6 +289,15 @@ class ARMv7AISA(ARMv7AThumbISA):
               or word & 0x0FFFFFFF in (0x012FFF1E, 0x01A0F00E, 0x049DF004)
               or word & 0x0FFF8000 == 0x08BD8000):
             kind, flows = InstructionType.RET, fallback
+        elif pc_write(word):
+            values = pc_write_values(word, address)
+            explicit = dict.fromkeys(value & ~1 for value in values if value is not None and value & 3 != 2)
+            # A variable or unpredictable alternative still blocks direct
+            # replay. Retain any independently known edge for the scan.
+            unknown = any(value is None or value & 3 == 2 for value in values)
+            indirect = (Address.unknown_local(),) if unknown else ()
+            kind = InstructionType.BRANCH
+            flows = (*indirect, *map(Address.absolute, explicit), *fallback)
         elif unindexed_pc(word):
             # The option byte is not a post-index. Capstone reports a PC write.
             kind, flows = InstructionType.PC_RELATIVE, (following,)
@@ -308,9 +325,9 @@ class ARMv7AISA(ARMv7AThumbISA):
         pass
 
     def fallthrough_target(self, instruction: Instruction) -> int | None:
-        # BranchWritePC can explicitly target the next instruction. Only
-        # failing the predicate continues without restoring the CPSR.
-        if instruction.type is InstructionType.RET and instruction.original_data[3] >> 4 == 14:
+        # Multiple explicit results can include PC+4. An unconditional
+        # transfer never falls through, even if it targets the next word.
+        if instruction.type in (InstructionType.RET, InstructionType.BRANCH) and instruction.original_data[3] >> 4 == 14:
             return None
         return super().fallthrough_target(instruction)
 
@@ -334,7 +351,11 @@ class ARMv7AISA(ARMv7AThumbISA):
                 self._gpu_failed(binary, exc)
                 break
             if entries is not None:
-                for address, word in sorted(hits):
+                # scanA32 already reports ADR and exception returns. Other
+                # ALU writes to PC also need operand and carry resolution.
+                candidates = dict(hits)
+                candidates.update((pc, word) for pc, word in _words(binary, start, stop) if pc_write(word))
+                for address, word in sorted(candidates.items()):
                     yield address, word, _branch_target(address, word)
             else:
                 for i, (word, kind, target) in enumerate(_ROW.iter_unpack(rows)):
@@ -368,8 +389,14 @@ class ARMv7AISA(ARMv7AThumbISA):
         for address, word, target in self._rows(binary, start, end, targets):
             if word >> 25 == 0x7D:
                 target = (address + 8 + sign_extend(word & 0xFFFFFF, 24) * 4 + ((word >> 23) & 2)) & _MASK
-            elif _adr_pc(word):
-                target = _adr_target(address, word)
+            elif pc_write(word):
+                try:
+                    flow = self._flow(self._decode(word.to_bytes(4, "little"), address))
+                except ValueError:
+                    continue
+                if flow.type is InstructionType.BRANCH:
+                    yield from flow.references(targets)
+                continue
             elif alu_exception_return(word):
                 for destination in return_targets(address, word):
                     if destination in targets:
@@ -449,12 +476,16 @@ class ARMv7AISA(ARMv7AThumbISA):
         for target in targets:
             halves.setdefault(target & 0xFFFE, []).append(target)
         for address, word in _words(binary, start, end):
-            if _adr_pc(word) or alu_exception_return(word):
+            if pc_write(word) or alu_exception_return(word):
                 continue  # These instructions only form control targets.
             offset = pc_offset(word)
             if offset is not None:
                 width = _fp_list_bytes(word) if _fp_list_literal(word) else 8
                 yield from self._pc_references(address, word, 4, offset, targets, max_width=width)
+            elif word & 15 == 15 or word & 0xF0000 == 0xF0000:
+                for target in dict.fromkeys(value & ~1 for value in pc_values(word, address)):
+                    if target in targets:
+                        yield address, target, False
             constant = _constant(word)
             if constant is not None:
                 if constant in targets:
@@ -580,6 +611,10 @@ class ARMv7AISA(ARMv7AThumbISA):
             raw = arm_jump(new_base_address, instruction.flows_to[0].value, word, wrap=True)
         elif alu_exception_return(word):
             raw = encode_return(word, instruction.address, new_base_address)
+        elif pc_write(word):
+            raw = _move_pc_write(word, instruction.address, new_base_address)
+        elif pc_alu(word):
+            raw = encode_pc_alu(word, instruction.address, new_base_address)
         elif instruction.type is InstructionType.PC_RELATIVE or (
                 instruction.type is InstructionType.BRANCH and _PC in instruction.depends_on):
             offset = pc_offset(word)
@@ -596,13 +631,16 @@ class ARMv7AISA(ARMv7AThumbISA):
         word = int.from_bytes(instruction.original_data, "little")
         if new_target_address.kind is not AddressKind.ABSOLUTE or instruction.context_dependent:
             raise ValueError("expected a direct ARM branch and an absolute target")
-        if _adr_pc(word):
-            state = _adr_offset(word) & 1
+        if pc_write(word):
+            values = pc_write_values(word, instruction.address)
+            if len(values) != 1 or values[0] is None:
+                raise ValueError("expected a single static ARM ALU branch result")
+            state = values[0] & 1
             address = new_target_address.value
             if not 0 <= address <= _MASK or address % (2 if state else 4):
-                raise ValueError("target cannot preserve the ARM ADR branch state")
-            delta = signed_delta((address | state) - instruction.address - 8)
-            return self._instruction(self._decode(_encode_pc(word, delta), instruction.address))
+                raise ValueError("target cannot preserve the ARM ALU branch state")
+            raw = _write_target(word, instruction.address, address | state)
+            return self._instruction(self._decode(raw, instruction.address))
         if not _branch(word):
             raise ValueError("expected a direct ARM branch and an absolute target")
         raw = arm_jump(instruction.address, new_target_address.value, word,

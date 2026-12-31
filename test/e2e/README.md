@@ -23,8 +23,7 @@ Set `X86_CC` or `X86_QEMU` to override the compiler or emulator.
 
 ```sh
 make -C test e2e-x86
-make -C test e2e-riscv
-make -C test e2e-riscv32
+make -C test e2e-riscv-pcre2
 make -C test e2e-aarch64
 ```
 
@@ -38,8 +37,8 @@ Run `make -C test <target>` from the repository root. See the
 | --- | --- | --- |
 | x86-32 | `e2e-x86` | `e2e-recr ARCH=x86` |
 | x86-64 ELF | `e2e` | `e2e-recr ARCH=x86_64` |
-| RV32 | `e2e-riscv32` | `e2e-recr ARCH=riscv32` |
-| RV64 | `e2e-riscv` | `e2e-recr ARCH=riscv64` |
+| [RV32](#risc-v-pcre2) | `e2e-riscv32`, `e2e-riscv32-ilp32`, `e2e-riscv32-ilp32f` | `e2e-recr ARCH=riscv32` |
+| [RV64](#risc-v-pcre2) | `e2e-riscv`, `e2e-riscv64-lp64`, `e2e-riscv64-lp64f` | `e2e-recr ARCH=riscv64` |
 | Cortex-M3 | `e2e-cortex-m3` | `e2e-recr ARCH=cortex_m3` |
 | [Cortex-M and ARMv7-A](#arm-pcre2-firmware) | `e2e-arm-pcre2` runs both workloads | `e2e-recr-arm` also checks hooks and outlining |
 | AArch64 | `e2e-aarch64` | `e2e-recr ARCH=aarch64` |
@@ -91,6 +90,26 @@ Confirm the input change is intentional before recording it.
 `make -C test e2e-outline-audit` compares generated function families on
 every registered ISA. See the [method, results and remaining gaps](outline_audit.md).
 
+## RISC-V PCRE2
+
+`make -C test e2e-riscv-pcre2` runs all six Linux calling conventions.
+The existing `e2e-riscv32` and `e2e-riscv` targets use ILP32D and LP64D.
+The four additional targets in the table use static Zig musl builds.
+Each target checks the ELF class, machine, byte order and ABI flags of
+all three linked programs before starting the upstream suite, including
+when restoring cached binaries. Each has its own build and minima.
+
+Zig selects its runtime from the CPU features. The integer builds disable
+F and D. The single-float builds disable D. Zig 0.17.1's bundled musl
+otherwise tries to assemble double-width register saves and restores in
+`setjmp.S` and `longjmp.S`. The [build helper](riscv_pcre2.py) uses a
+temporary library directory for those two files. It preserves the slot
+offsets and uses FSW and FLW for the 32-bit registers required by the
+[single-float convention](https://docs.riscv.org/reference/abi/v1.0/riscv-cc-procedure-calling-convention.html).
+The installed Zig tree stays unchanged. The [ABI probes](test_riscv_pcre2.py)
+exercise a non-local return and a floating-point call across object files
+in QEMU.
+
 ## MIPS pcre2
 
 Run both checks on MIPS32 O32 and MIPS64 N64 in both byte orders.
@@ -136,9 +155,8 @@ ELF when Ghidra omits spare space. Add `VULKAN=1` to require Vulkan.
 
 ## PowerPC PCRE2
 
-Run the compaction benchmark on four targets and the
-[recr hook checks](#recr-hooks-in-upstream-pcre2test) on all five.
-Little-endian ELFv1 has a recr workload only.
+Run the compaction benchmark and the
+[recr hook checks](#recr-hooks-in-upstream-pcre2test) on all five targets.
 
 ```sh
 make -C test e2e-powerpc-pcre2
@@ -155,7 +173,7 @@ build use `make -C test e2e-recr ARCH=ppc64le_elfv1` or set `ARCH` to
 | `e2e-ppc64` | Big-endian PPC64 ELFv2 | Zig, musl | ppc64 |
 | `e2e-ppc64le` | Little-endian PPC64 ELFv2 | Zig, musl | ppc64le |
 | `e2e-ppc64-elfv1` | Big-endian PPC64 ELFv1 | GCC, glibc | ppc64 |
-| `e2e-recr ARCH=ppc64le_elfv1` | Little-endian PPC64 ELFv1 | GCC, static musl fixture | ppc64le |
+| `e2e-ppc64le-elfv1` | Little-endian PPC64 ELFv1 | GCC, static musl fixture | ppc64le |
 
 Both runners verify the static executable, byte order, ABI flags and
 descriptor section before running under QEMU. The compiler and
@@ -165,17 +183,23 @@ The little-endian fixture defaults to the same GCC with `-mlittle-endian`
 and the PPC64LE emulator. Override these with `PPC64LE_ELFV1_CC` and
 `PPC64LE_ELFV1_QEMU`. See [tool setup](../setup.md).
 
-The little-endian ELFv1 runner [builds a static test runtime](elfv1_musl.py)
+Both little-endian ELFv1 runners [build a static test runtime](elfv1_musl.py)
 from [musl 1.2.5](https://musl.libc.org/releases/musl-1.2.5.tar.gz).
-It verifies the archive checksum, compiles libc with the same byte order
-and ABI as PCRE2 and supplies a [descriptor-based entry](ppc64le_elfv1/crt_arch.h)
-for musl's crt1. The archive and runtime are cached under
-`test/build/e2e/recr-pcre2/ppc64le_elfv1/`. For an offline run place the
-pinned archive there as `musl-1.2.5.tar.gz` and cache the PCRE2 source.
+They verify the archive checksum, compile libc with the same byte order
+and ABI as PCRE2 and supply a [descriptor-based entry](ppc64le_elfv1/crt_arch.h)
+for musl's crt1. The compaction build uses the same headers and runtime
+for the configure probes and the final executables. For offline runs, cache
+the PCRE2 source and `musl-1.2.5.tar.gz` in each build directory under
+`test/build/e2e/`, using `ppc64le_elfv1/` for compaction and
+`recr-pcre2/ppc64le_elfv1/` for hooks.
 
-The big-endian ELFv1 compaction build uses libtool's `-all-static`.
-The ELFv1 grep corpus uses the C locale because static glibc cannot load
-the host locale archive. The upstream tests retain their locale selection.
+Both ELFv1 compaction builds use libtool's `-all-static`.
+They keep unwind records for libc and compile PCRE2 without unwind tables.
+With no runtime records GNU ld can leave an empty `.eh_frame` outside
+the load segments, preventing codezip from establishing unwind coverage.
+The big-endian grep corpus uses the C locale because static glibc cannot
+load the host locale archive. The little-endian build uses the same
+locale adjustments as the other musl builds.
 
 The codezip runner saves full Ghidra XML for both executables. It decodes all
 parsed function ranges, including split functions and the static runtime.
@@ -191,10 +215,12 @@ when the symbol records that offset and accounts for LLVM's trailing
 `pcre2_match_8` in each binary. Every selected function goes through the
 normal codezip CLI. The full images run under QEMU before and after
 compaction, including both plain and UTF grep patterns. Each binary must
-reclaim space, pass receipt validation and meet its own minimum.
+reclaim space, pass receipt validation and meet its own minimum. On ELFv1,
+the entire `.opd` section must also remain byte-for-byte identical.
 
 See `test/build/e2e/<arch>/results/summary.json` for the full export and
-compaction function counts. The ELFv1 directory is `ppc64_elfv1`.
+compaction function counts. The ELFv1 directories are `ppc64_elfv1`
+and `ppc64le_elfv1`.
 The graph checks below exercise outlining separately.
 
 The recr runner links its own `pcre2test` with spare functions and builds
@@ -307,8 +333,9 @@ In addition to Ghidra and the JDK, this target needs CMake, GCC and binutils,
 executables. x86-32 builds pcre2 with Zig and compiles the extension with
 `gcc -m32`. RV32 uses `zig cc` for its musl sysroot and GCC for the
 extension. Its typed XML uses ELF symbol extents for the hooks, imported
-function, and spare functions. AArch64, MIPS and PowerPC use Zig for both builds and
-use ELF symbol extents in their typed XML. The other ELF targets use Ghidra
+function, and spare functions. AArch64, MIPS and PowerPC use ELF symbol
+extents in their typed XML. They use Zig for both builds except on PPC64
+ELFv1, which uses GCC in both byte orders. The other ELF targets use Ghidra
 analysis.
 The 32-bit ARM builds need `arm-none-eabi-gcc`, newlib and Unicorn 2.
 Set `ZIG`, `RISCV32_CC`, `RISCV32_QEMU`, `RISCV64_CC`, `RISCV64_QEMU`,
@@ -480,9 +507,10 @@ running the targets.
 - Ghidra 12.2 with JDK 25, at `~/opt/ghidra` by default. Override the location
   with `GHIDRA_HOME`.
 - Network access the first time the source checkout is created.
-- For `--arch riscv32`, use Zig with `riscv32-linux-musl` support and either
-  `qemu-riscv32-static` or `qemu-riscv32`. Use `ZIG` and `RISCV32_QEMU` to
-  override the tool locations. The RV32 fixture links musl statically.
+- All RV32 builds and the LP64 and LP64F builds need Zig with
+  `riscv32-linux-musl` or `riscv64-linux-musl` support and the corresponding
+  QEMU user emulator. Use `ZIG`, `RISCV32_QEMU` and `RISCV64_QEMU`
+  to override the tool locations.
 - For `--arch riscv64`: `riscv64-linux-gnu-gcc` and either
   `qemu-riscv64-static` or `qemu-riscv64` on `PATH`, plus the matching
   `/usr/riscv64-linux-gnu` sysroot. On Ubuntu:

@@ -123,12 +123,45 @@ def classify(word: int, wide: bool) -> Form:
     raise ValueError(f"invalid or unsupported PowerPC instruction {word:#010x}")
 
 
+# Book III Table 5.1. Accesses to saved exception state copy register
+# contents, independently of the current instruction address. Exception
+# returns and the instructions that implicitly save a PC remain fixed.
+_SPR_TRANSFERS = {
+    1: "xer", 3: "dscr", 8: "lr", 9: "ctr", 17: "dscr", 18: "dsisr", 19: "dar",
+    26: "srr0", 27: "srr1", 256: "vrsave", 272: "sprg0", 273: "sprg1", 274: "sprg2",
+    275: "sprg3", 304: "hsprg0", 305: "hsprg1", 306: "hdsisr", 307: "hdar",
+    314: "hsrr0", 315: "hsrr1", 339: "heir", 496: "usprg0", 497: "usprg1",
+    506: "usrr0", 507: "usrr1", 815: "tar", 816: "asdr",
+}
+# Read-only views and reads of controls whose writes can change access,
+# execution, priority, event delivery or timekeeping (III Tables 13.1–2).
+_SPR_READS = {
+    13: "amr", 22: "dec", 29: "amr", 48: "pidr", 61: "iamr", 136: "ctrl", 153: "fscr",
+    157: "uamor", 159: "pspb", 176: "dpdes", 180: "dawr0", 181: "dawr1", 186: "rpr",
+    187: "ciabr", 188: "dawrx0", 189: "dawrx1", 190: "hfscr", 259: "sprg3",
+    268: "tb", 269: "tb", 287: "pvr", 308: "spurr", 309: "purr", 310: "hdec",
+    313: "hrmor", 318: "lpcr", 319: "lpidr", 336: "hmer", 337: "hmeer", 338: "pcr",
+    349: "amor", 446: "tir", 455: "hdexcr", 464: "ptcr", 468: "hashkeyr", 469: "hashpkeyr",
+    471: "hdexcr", 505: "urmor", 511: "smfctrl",
+    769: "mmcr2", 782: "mmcr1", 785: "mmcr2", 798: "mmcr1", 800: "bescr", 801: "bescr",
+    802: "bescr", 803: "bescr", 804: "ebbhr", 805: "ebbrr", 806: "bescr", 812: "dexcr",
+    823: "psscr", 828: "dexcr", 849: "vtb", 855: "psscr", 896: "ppr", 898: "ppr", 1023: "pir",
+}
+# Write-only controls and registers that can observe a trampoline's
+# extra branches, completed instructions and samples (III §§8.8, 10.2, 11).
+_SPR_NAMES = _SPR_TRANSFERS | _SPR_READS | {
+    28: "cfar", 152: "ctrl", 284: "tb", 285: "tb", 286: "tb", 848: "ic",
+    736: "sier2", 737: "sier3", 752: "sier2", 753: "sier3", 768: "sier", 784: "sier",
+    738: "mmcr3", 754: "mmcr3", 770: "mmcra", 786: "mmcra", 779: "mmcr0", 795: "mmcr0",
+    780: "siar", 796: "siar",
+    781: "sdar", 797: "sdar", **{base + n: f"pmc{n}" for base in (770, 786) for n in range(1, 7)},
+}
+_SPR_32 = {18, 48, 136, 152, 159, 188, 189, 256, 287, 306, 319, *range(771, 777), *range(787, 793), 1023}
+
+
 def spr_requires_context(number: int, *, read: bool) -> bool:
-    # XER, LR, CTR, VRSAVE, SPRG0-3 and TAR are ordinary register
-    # transfers. Reading TB, TBU, PVR or either PPR view cannot change
-    # the fetch context.
-    return (number not in (1, 8, 9, 256, 272, 273, 274, 275, 815)
-            and not (read and number in (268, 269, 287, 896, 898)))
+    # Never infer placement for an unassigned direction or implementation-specific SPR.
+    return number not in _SPR_TRANSFERS and not (read and number in _SPR_READS)
 
 
 class State:
@@ -165,14 +198,8 @@ class State:
             return self.ppr
         if number in (1, 8, 9):
             return {1: self.xer, 8: self.lr, 9: self.ctr}[number]
-        names = {
-            26: "srr0", 27: "srr1", 256: "vrsave", 268: "tb", 269: "tb",
-            314: "hsrr0", 315: "hsrr1", 468: "hashkeyr", 469: "hashpkeyr",
-            506: "usrr0", 507: "usrr1",
-            800: "bescr", 801: "bescr", 802: "bescr", 803: "bescr",
-            805: "ebbrr", 806: "bescr", 815: "tar",
-        }
-        return self.system_register(names.get(number, f"spr{number}"))
+        name = _SPR_NAMES.get(number, f"spr{number}")
+        return StateSpace(StateSpaceKind.REGISTER, name, 4 if number in _SPR_32 else self.pc.size)
 
     def effects(self, word: int, form: Form) -> tuple[list[StateSpace], list[StateSpace], bool]:
         op, xo = word >> 26, (word >> 1) & 1023
@@ -279,13 +306,22 @@ class State:
             writes.add(self.vector[t + 32 * (word & 1)])
         elif form is Form.SPECIAL:
             number = a + 32 * b
+            if number == 158 and xo == 467:
+                # Book III p. 1105. MTSPR 158 tests MSR.PR but ignores RS.
+                return [self.system_register("msr")], [], False
             spr = self.spr(number)
             fixed = spr_requires_context(number, read=xo == 339)
             reads.add(spr if xo == 339 else rt)
             writes.add(rt if xo == 339 else spr)
-            if xo == 467 and spr == self.ppr:
-                # Book III §5.3.5. A denied priority can leave PRI unchanged.
-                reads.add(self.ppr)
+            if xo == 467:
+                # Book III §§4, 5.3–4, 11.4. Restricted views, partial writes
+                # and denied priorities can retain bits of the full register.
+                if number in (13, 29, 61, 284, 285, 286, 336, 769, 770, 779, 800, 801, 802, 803, 823, 896, 898):
+                    reads.add(spr)
+                if number in (13, 29, 61, 157):
+                    reads.add(self.spr(349))  # AMOR masks privileged updates.
+                if number == 13:
+                    reads.add(self.spr(157))  # UAMOR masks problem-state updates.
         elif form is Form.MOVE_CR:
             if xo == 19:
                 reads.add(self.cr)

@@ -22,16 +22,21 @@ def binutils(command: str, *args: str) -> str:
     ).stdout
 
 
-def assemble(path: Path, xlen: int, source: str, extensions: str = "") -> Path:
+def assemble(path: Path, xlen: int, source: str, extensions: str = "", *, abi: str | None = None) -> Path:
     asm, obj = path / "fixture.s", path / "fixture.o"
     asm.write_text(".text\n.option norelax\n" + source)
-    binutils("as", f"-march=rv{xlen}gc{extensions}", "-mno-relax", "-o", str(obj), str(asm))
+    flags = [f"-mabi={abi}"] if abi else []
+    binutils("as", f"-march=rv{xlen}gc{extensions}", *flags, "-mno-relax", "-o", str(obj), str(asm))
     return obj
 
 
-def text_bytes(obj: Path) -> bytes:
+def text_bytes(obj: Path, *, abi: str | None = None) -> bytes:
     with obj.open("rb") as stream:
-        return ELFFile(stream).get_section_by_name(".text").data()
+        elf = ELFFile(stream)
+        if abi is not None:
+            assert elf.elfclass == (32 if abi.startswith("ilp32") else 64)
+            assert elf["e_flags"] & 14 == {"d": 4, "f": 2}.get(abi[-1], 0), abi
+        return elf.get_section_by_name(".text").data()
 
 
 @dataclass(frozen=True)
@@ -76,17 +81,17 @@ def _expand(line: str) -> list[Form]:
 INDEX = [row for line in lines("riscv.txt") for row in _expand(line)]
 
 
-def assemble_forms(path: Path, xlen: int, rows: list[Form]) -> list[bytes]:
+def assemble_forms(path: Path, xlen: int, rows: list[Form], *, abi: str | None = None) -> list[bytes]:
     source = "".join((".option rvc\n" if r.extension == "C" else ".option norvc\n")
                      + r.assembly + "\n" for r in rows)
     try:
-        obj = assemble(path, xlen, source, "h_zba_zbb_zbc_zbs")
+        obj = assemble(path, xlen, source, "h_zba_zbb_zbc_zbs", abi=abi)
         linked = path / "manual.elf"
         binutils("ld", "-m", f"elf{xlen}lriscv", "--no-relax", f"-Ttext={BASE:#x}",
                  "-e", "0", "-o", str(linked), str(obj))
     except subprocess.CalledProcessError as error:
         pytest.fail(error.stderr)
-    data = text_bytes(linked)
+    data = text_bytes(linked, abi=abi)
     result = []
     offset = 0
     for row in rows:
@@ -108,7 +113,7 @@ TOTALS = {
 }
 
 
-def assembled_cases(tmp_path: Path, xlen: int) -> Iterator[tuple[str, Expectation]]:
+def assembled_cases(tmp_path: Path, xlen: int, *, abi: str | None = None) -> Iterator[tuple[str, Expectation]]:
     rows = [r for r in INDEX if r.width in ("both", str(xlen))]
     assert len({r.key for r in rows}) == len(rows)
     listing = scalar_listing(xlen)
@@ -118,9 +123,9 @@ def assembled_cases(tmp_path: Path, xlen: int) -> Iterator[tuple[str, Expectatio
         group = [r.mnemonic for r in rows if r.extension == extension]
         check_names(listing[extension], set(group))
         assert (len(set(group)), len(group)) == counts[xlen == 64], extension
-    encodings = assemble_forms(tmp_path, xlen, rows)
+    encodings = assemble_forms(tmp_path, xlen, rows, abi=abi)
     moved_rows = [replace(r, assembly=moved_assembly(r.assembly)) for r in rows]
-    relocated = assemble_forms(tmp_path, xlen, moved_rows)
+    relocated = assemble_forms(tmp_path, xlen, moved_rows, abi=abi)
     assert len(set(encodings)) == len(rows)
     for row, raw, moved in zip(rows, encodings, relocated, strict=True):
         expected = scalar_case(row.assembly, row.data(xlen), moved)

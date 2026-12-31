@@ -7,21 +7,32 @@ from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 
+from capstone import CS_ARCH_AARCH64, CS_MODE_ARM, Cs
 import pytest
 from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM
 from unicorn.arm64_const import (
     UC_ARM64_REG_FPCR, UC_ARM64_REG_FPSR, UC_ARM64_REG_Q2, UC_ARM64_REG_Q5,
-    UC_ARM64_REG_X2, UC_ARM64_REG_X3,
+    UC_ARM64_REG_TPIDRRO_EL0, UC_ARM64_REG_X0, UC_ARM64_REG_X2, UC_ARM64_REG_X3, UC_ARM64_REG_X30,
 )
 
 from ir import Address, InstructionType as Kind
 from isa import create_isa
+from isa.aarch64 import system
 from isa.aarch64.encoding import jump
 from isa.isa import DecodedFlow
 from test.aarch64_toolchain import build, section
-from test.isa.aarch64_manual import INDEX, PAGE_COUNTS, ROLES, Encoding, expectation
-from test.isa.manual_cases import BASE, MOVE, Expectation, Image, check_encoding, check_placements
+from test.isa.aarch64_manual import INDEX, PAGE_COUNTS, ROLES, Encoding, expectation, system_registers
+from test.isa.manual_cases import BASE, MOVE, Expectation, Image, check_encoding, check_placements, lines
 from test.isa.test_aarch64 import RELATIVE_FORMS, STATE_CASES
+
+
+@pytest.mark.parametrize("word", [0xD51B9C60, 0xD51B9E60], ids=["PMOVSCLR_EL0", "PMOVSSET_EL0"])
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Capstone 6.0.0a11 reports a spurious NZCV write")
+def test_capstone_pmovs_flags(word: int) -> None:
+    decoder = Cs(CS_ARCH_AARCH64, CS_MODE_ARM)
+    decoder.detail = True
+    insn = next(decoder.disasm(word.to_bytes(4, "little"), BASE, 1))
+    assert not insn.update_flags
 
 
 def test_a64_manual_index() -> None:
@@ -69,7 +80,7 @@ def _check_forms(directory: Path, rows: list[Encoding], counts: tuple[int, int, 
 
 
 def test_a64_manual_encodings(tmp_path: Path) -> None:
-    _check_forms(tmp_path, INDEX, (1466, 18, 52))
+    _check_forms(tmp_path, INDEX, (1467, 18, 51))
 
 
 def test_a64_existing_cases_have_manual_entries(tmp_path: Path) -> None:
@@ -264,7 +275,8 @@ def test_a64_pc_relative_wrap(tmp_path: Path, direction: int) -> None:
     cases = []
     top = 1 << 64
     for form, kind, bits, scale, _, _, continues in RELATIVE_FORMS:
-        step = max(scale, 4)
+        # A BL to its continuation is a link-value materialization, tested separately.
+        step = max(scale, 8 if kind is Kind.CALL else 4)
         offset = direction * step
         source = 0 if direction < 0 else top - step
         cases.append((form, kind, bits, scale, source, offset, continues))
@@ -298,6 +310,146 @@ def test_a64_pc_relative_wrap(tmp_path: Path, direction: int) -> None:
             isa.required_length(item, outside)
         with pytest.raises(ValueError, match="displacement"):
             isa.relocate_instruction(item, outside)
+
+
+@pytest.mark.parametrize("target", [0, BASE, 1 << 47])
+@pytest.mark.parametrize("before,after", [(4, 8), (8, 4), (0, 4), (4, 0), (8, 0), (0, 8)])
+def test_a64_bl_continuation(tmp_path: Path, target: int, before: int, after: int) -> None:
+    """DDI 0602 BL. X30 receives PC + 4, including at the last aligned 64-bit PC."""
+    isa = create_isa("aarch64")
+    source, destination = ((target - offset) % (1 << 64) for offset in (before, after))
+    words = _assemble(tmp_path, [f"bl #{offset}" for offset in (before, after)])
+    raw, expected = (word.to_bytes(4, "little") for word in words)
+    image = Image(raw, source)
+    item = isa.disassemble(image, source)
+    continuation = (source + 4) % (1 << 64)
+    edges = (Address.absolute(target), Address.absolute(continuation))
+    assert item.type is Kind.CALL and tuple(item.flows_to) == edges
+    assert isa.decode_flows(image, source) == DecodedFlow(source, 4, Kind.CALL, edges)
+    assert list(isa.iter_control_flow_references(image, source, source + 4, {target, continuation})) == [
+        (source, target)
+    ]
+    assert not isa.is_outlinable(item) and not isa.can_reorder_across(item)
+    assert isa.can_encode(item, source) and isa.required_length(item, source) == 4
+    assert isa.relocate_instruction(item, source) == item
+    if 4 in (before, after):
+        assert not isa.can_encode(item, destination)
+        for operation in (isa.required_length, isa.relocate_instruction):
+            with pytest.raises(ValueError, match="continuation"):
+                operation(item, destination)
+    else:
+        assert isa.can_encode(item, destination) and isa.required_length(item, destination) == 4
+        moved = isa.relocate_instruction(item, destination)
+        assert moved.original_data == expected and moved == isa.disassemble(Image(expected, destination), destination)
+        assert moved.flows_to == [Address.absolute(target), Address.absolute((destination + 4) % (1 << 64))]
+
+
+def test_a64_bl_observable_link_and_placeholders(tmp_path: Path) -> None:
+    """Reading the link after BL .+4 exposes the original continuation address."""
+    first, second = _assemble(tmp_path, ["bl #4", "mov x0, x30"])
+    cpu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+    cpu.mem_map(BASE, 4096)
+    cpu.mem_write(BASE, first.to_bytes(4, "little") + second.to_bytes(4, "little"))
+    cpu.emu_start(BASE, BASE + 8, count=2)
+    assert cpu.reg_read(UC_ARM64_REG_X0) == cpu.reg_read(UC_ARM64_REG_X30) == BASE + 4
+
+    isa = create_isa("aarch64")
+    placeholder = isa.make_call_instruction()
+    assert isa.can_encode(placeholder, BASE)
+    call = isa.relocate_instruction(placeholder, BASE)
+    assert not call.flows_to
+    call = isa.set_instruction_target(call, Address.absolute(BASE + 64))
+    assert isa.can_encode(call, BASE + 8)
+    moved = isa.relocate_instruction(call, BASE + 8)
+    assert moved.type is Kind.OUTLINE_RESULT_CALL
+    assert moved.flows_to == [Address.absolute(BASE + 64), Address.absolute(BASE + 12)]
+    provisional = isa.set_instruction_target(call, Address.absolute(BASE + 4))
+    assert isa.can_encode(provisional, BASE + 8)
+    assert isa.relocate_instruction(provisional, BASE + 8).flows_to[0] == Address.absolute(BASE + 4)
+
+
+def test_a64_wrapped_call_references(tmp_path: Path) -> None:
+    isa = create_isa("aarch64")
+    source = (1 << 64) - 4
+    for op, word in zip(("bl", "blr", "brk", "adr"), _assemble(
+        tmp_path, ["bl #-4", "blr x0", "brk #0", "adr x0, #4"]
+    ), strict=True):
+        image = Image(word.to_bytes(4, "little"), source)
+        expected = [(source, source - 4)] if op == "bl" else []
+        assert list(isa.iter_control_flow_references(image, source, source + 4, {source - 4, 0})) == expected
+
+
+@pytest.mark.parametrize("immediate", [0, 1])
+def test_a64_stack_bank_immediate(tmp_path: Path, immediate: int) -> None:
+    isa = create_isa("aarch64")
+    instructions = [f"msr {state}, #{immediate}" for state in ("SPSel", "UAO", "PAN")]
+    for name, word in zip(instructions, _assemble(tmp_path, instructions), strict=True):
+        data = word.to_bytes(4, "little")
+        stack = "SPSel" in name
+        case = Expectation(data, Kind.ARITHMETIC, "+", "fixed" if stack else "=", "-",
+                           "sp,system" if stack else "system", "Changes active SP bank" if stack else "")
+        check_encoding(isa, name, data, case)
+
+
+def test_a64_mrs_tpidrro(tmp_path: Path) -> None:
+    """DDI 0595 TPIDRRO_EL0, selector S3_3_C13_C0_3. The thread stays the same."""
+    isa = create_isa("aarch64")
+    word, = _assemble(tmp_path, ["mrs x0, TPIDRRO_EL0"])
+    data = bytes.fromhex("60d03bd5")
+    assert word.to_bytes(4, "little") == data
+    check_encoding(isa, "TPIDRRO_EL0", data, Expectation(data, Kind.ARITHMETIC, "+", "=", "system", "x0"))
+    item = isa.disassemble(Image(data, BASE), BASE)
+    assert item.context_dependent and not isa.is_outlinable(item) and not isa.can_reorder_across(item)
+    for pc in (BASE, BASE + MOVE):
+        assert isa.can_encode(item, pc)
+        moved = isa.relocate_instruction(item, pc)
+        cpu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+        cpu.mem_map(BASE, 4096)
+        cpu.mem_write(pc, moved.original_data)
+        value = 0xAABBCCDD11223344
+        cpu.reg_write(UC_ARM64_REG_TPIDRRO_EL0, value)
+        cpu.emu_start(pc, pc + 4, count=1)
+        assert cpu.reg_read(UC_ARM64_REG_X0) == value
+
+
+@pytest.mark.parametrize("rt", [0, 30, 31])
+def test_a64_system_register_selectors(tmp_path: Path, rt: int) -> None:
+    """Verify each Armv8.5-A named selector and access direction, including X30 and XZR."""
+    isa = create_isa("aarch64")
+    rows = list(system_registers(rt))
+    assert len(lines("aarch64_registers.txt")) == 563
+    assert Counter(label[:3] for label, _, _ in rows) == {"mrs": 550, "msr": 467}
+    assert len({case.data for _, _, case in rows}) == len(rows)
+    check_placements((case for _, _, case in rows), (903, 0, 114))
+    words = _assemble(tmp_path, [numeric for _, numeric, _ in rows])
+    for (label, _, case), word in zip(rows, words, strict=True):
+        check_encoding(isa, label, word.to_bytes(4, "little"), case)
+        item = isa.disassemble(Image(case.data, BASE), BASE)
+        allowed = label.startswith("mrs ") and label.split()[-1] in {"NZCV", "FPCR", "FPSR", "TPIDR_EL0"}
+        assert item.context_dependent == (not allowed), label
+        assert not isa.is_outlinable(item) and not isa.can_reorder_across(item), label
+
+
+def test_a64_unverified_system_selector_or_direction() -> None:
+    """A generic numeric encoding alone cannot justify moving an unsupported access."""
+    isa = create_isa("aarch64")
+    for mnemonic, supported in (("mrs", system.MOVABLE_READS), ("msr", system.MOVABLE_WRITES)):
+        # Account for holes between architectural fields as well as reversed directions.
+        assert supported == {
+            int.from_bytes(rule.data, "little") >> 5 & 0xFFFF
+            for name, _, rule in system_registers(0) if name.startswith(mnemonic) and rule.relocation == "="
+        }
+    verified = {int.from_bytes(rule.data, "little") for _, _, rule in system_registers(0)}
+    unchecked = {word ^ (1 << 21) for word in verified} - verified
+    assert len(unchecked) == 99  # Read-only or write-only in this edition of the manual.
+    for word in sorted(unchecked | {0xD53FFFFF, 0xD51FFFFF, 0xD53BD080, 0xD51BD080, 0xD53854E0, 0xD51854E0}):
+        data = word.to_bytes(4, "little")
+        item = isa.disassemble(Image(data, BASE), BASE)
+        assert item.context_dependent and not isa.is_outlinable(item)
+        assert isa.can_encode(item, BASE) and not isa.can_encode(item, BASE + MOVE)
+        for operation in (isa.required_length, isa.relocate_instruction):
+            with pytest.raises(ValueError, match="execution context"):
+                operation(item, BASE + MOVE)
 
 
 def test_a64_generated_transfers_respect_linear_bounds() -> None:

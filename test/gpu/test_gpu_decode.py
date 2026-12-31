@@ -1527,6 +1527,9 @@ def test_gpu_outline_stack_slots_match_cpu(
         ("e800100000 eb00 488926 c3", True),  # A call kills the slot before the spill.
         ("488d4424f8 c3", False),           # LEA lets the stack address escape.
         ("48894424f8 488b4424f8 c3", True),  # Covering write kills the slot.
+        ("0f784424f8 488b4424f8 c3", False),  # VMfail leaves the old slot intact.
+        ("0fc77c24f8 488b4424f8 c3", True),   # VMPTRST always stores eight bytes.
+        ("0f01d4 c3", False),               # VMFUNC can change the translation of the next fetch.
         ("c4e27a4b4c24f8 488b4424f8 c3", False),  # TILESTORED width is dynamic.
         ("c4e27b4b4c0c10 c3", False),  # TILELOADD with negative stride can read the slot.
         ("c4e27b4b0c0a c3", True),  # No stack register supplies a tile row address.
@@ -1709,6 +1712,8 @@ def test_x86_32_gpu_stack_slots_match_cpu(gpu_backend: str, monkeypatch: pytest.
     isa = create_isa("x86")
     cases = [
         ("894424fc 8b4424fc c3", True),   # The full four-byte slot is overwritten.
+        ("0f784424fc 8b4424fc c3", False),  # VMREAD can fail without writing.
+        ("0fc77c24f8 8b4424fc c3", True),   # VMPTRST writes a full qword even in IA-32.
         ("66894424fc 8b4424fc c3", False),  # A partial store leaves the slot live.
         ("8b4424f8 c3", True),           # Four bytes immediately below the slot.
         ("8b4424fc c3", False),          # Reads the slot before any write.
@@ -1717,7 +1722,7 @@ def test_x86_32_gpu_stack_slots_match_cpu(gpu_backend: str, monkeypatch: pytest.
         ("0fb403 c3", True),             # LFS leaves the stack segment alone.
     ]
     # Whole-function barriers must be rejected before dispatch to the device.
-    blocked = [("66fb 90 c3", False), ("0fb203 c3", False)]  # STI, LSS
+    blocked = [("66fb 90 c3", False), ("0fb203 c3", False), ("0f01d4 c3", False)]  # STI, LSS, VMFUNC
     functions = []
     sites = []
     for index, (suffix, expected) in enumerate(cases + blocked):
@@ -1791,18 +1796,20 @@ def test_gpu_decode_handles_carry_truncation_and_deferred_forms(gpu_backend: str
 
 
 @pytest.mark.parametrize(("base", "branch", "target"), [
-    (0, "eb f0", -14),
+    (0, "eb f0", (1 << 64) - 14),
+    (0x10, "eb de", (1 << 64) - 16),
     ((1 << 63) - 32, "eb 20", (1 << 63) + 2),
 ])
 def test_x86_relative_targets_across_signed_limits(
     gpu_backend: str, base: int, branch: str, target: int,
 ) -> None:
-    # Both displacements yield a packed target with its high bit set. Only
-    # a backward branch near zero has a negative target in the scalar ISA.
+    # Absolute targets use unsigned RIP, including a borrow through zero.
     image = _ImageBinary(bytes.fromhex(branch), base)
     isa = X86_64ISA()
     expected = DecodedFlow(base, 2, InstructionType.BRANCH, (Address.absolute(target),))
     assert _cpu_flow(isa, image, base) == expected
+    with gpu.require_backend(gpu_backend):
+        assert list(isa.decode_range(image, base, base + 1)) == [expected]
     with gpu.require_backend(gpu_backend):
         assert list(isa.decode_control_flow_range(image, base, base + 1)) == [expected]
 

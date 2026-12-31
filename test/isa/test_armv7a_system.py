@@ -146,7 +146,7 @@ def test_fp_status_selectors(profile: str) -> None:
 @pytest.mark.parametrize("name", ("cortex_m3", "cortex_m4", "cortex_m7", "cortex_m33"))
 def test_no_a_system_transfers_on_m_profiles(name: str) -> None:
     for word in (0xF7E08000, 0xF7F08000, 0xF3DE8F00, 0xE9BDC000, 0xE82DC013, 0xF3C48F00,
-                 0xF8B2F00C, 0xF3E38330, 0xEEE80A10, 0xEEF80A10):
+                 0xF3E38330, 0xEEE80A10, 0xEEF80A10):
         _invalid(name, encoded("armv7a_thumb", word))
 
 

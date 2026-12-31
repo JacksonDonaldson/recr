@@ -51,10 +51,21 @@ Zvksed, Zvksh and Zvkt imply Zve32x. These individual declarations
 enable ordinary integer vector instructions. Adding Zvbb or Zvkb keeps
 the wider element support, so RV32I_Zvbb_Zvbc permits VLE64.V.
 
-The composite extensions in §§31.2.9–14 also include Zvkb. Zvkn,
-Zvknc, Zvkng and Zvksc require Zve64x. Zvks and Zvksg require Zve32x.
-These profile implications cover the supported vector and bit-manipulation
-instructions. Other opcodes of the listed extensions remain unsupported.
+The decoder handles all four Zvbc multiply forms, the two Zvkg operations,
+eleven Zvkned forms, the three instructions shared by Zvknha and Zvknhb,
+three Zvksed forms and two Zvksh forms. Zvkt adds a latency requirement
+without adding an opcode. The composite extensions in §§31.2.9–14
+enable their constituent instructions, including Zvkb. Zvkn, Zvknc,
+Zvkng and Zvksc require Zve64x. Zvks and Zvksg require Zve32x.
+
+The [operand tests](../../test/isa/test_riscv_extensions.py) exercise
+both values of vm on Zvbc, the fixed vm bit on OP-VE, all 32 values of
+each immediate and forbidden group overlaps from §31.1.5. For example,
+VAESDM.VV can alias its source but VAESDM.VS cannot. Equal group starts
+prove overlap independently of VLEN and LMUL. Checks that require the
+runtime element or group size remain execution conditions. These operations
+preserve their bytes during relocation in the same vector context and
+remain barriers to outlining and reordering.
 
 The [profile tests](../../test/isa/test_riscv_extensions.py) check all
 371 RV32 and 375 RV64 V examples under each individual declaration and
@@ -129,6 +140,66 @@ has an unresolved jump target and CM.JALT has an indirect call target and a
 continuation. A Zicfilp hook preserves a leading LPAD and aligns its
 trampoline to four bytes. Replacing an entry can still succeed when a
 trampoline importing the original would require moving a fixed instruction.
+
+The [machine ISA's `misa` rule](https://docs.riscv.org/reference/isa/v20250508/priv/machine.html)
+suppresses a write that increases IALIGN when the following instruction
+would be misaligned. CSRRW, CSRRC with a nonzero source register, CSRRWI
+with bit 2 clear and CSRRCI with bit 2 set can clear `misa.C`. Moving
+one of these writes must preserve the PC modulo four. Reads, set-only
+operations and masks that preserve C retain normal placement. On a
+compressed target a word-aligned write that can disable C prevents
+outlining and tail merging in the function, since an added transfer
+could lead to a halfword-aligned instruction.
+
+The [fetch analysis](fetch.py) also protects other functions reached
+with C disabled, including a caller's continuation after a callee or
+tail chain clears C. Recr includes [replacement hooks](../../recompiler/README.md#entry-checks)
+that can return with a different IALIGN from the original function.
+The analysis follows direct control flow from listed functions,
+raw and ELF entry points, and imports, including through unlisted code.
+It follows adjacent AUIPC, LUI or C.LUI and JALR pairs, including
+compressed jumps and pairs split across address zero. A JR through ra or
+t0 can be both a return and a jump through a preceding upper immediate.
+A jump can skip that definition and leave another link register intact.
+An indirect JALR can then return through that register even while
+writing a new link. The analysis checks the ordinary call's continuation
+separately for a restore of C.
+If the high parcel of a word is another possible C.LUI, the fetch analysis
+considers both destinations. For known instruction starts the uplifter
+records the jump as a reference to the destination entry, including
+across mappings. Interior control-flow warnings require known instruction
+starts for both halves of each pair.
+
+JAL and JALR can write the return PC to any nonzero destination
+register. The uplifter follows that PC at XLEN width in both listed
+and omitted callers. For example, a callee entered by `jal t1,callee`
+can return through `jr t1` to a LUI and JR pair. The function reached by
+the pair must remain live. A jump writing `zero` supplies no return PC.
+
+The outliner also checks register targets within the same function.
+For example, `lui ra,2` followed by `ret` jumps to `0x2000`. If that
+address is in the movable interior, both call and tail outlining keep
+the layout fixed. Retargeting an ordinary branch to the same instruction
+would leave the register transfer pointing at the old bytes. The check
+tracks constants on the fallthrough path, including compressed forms,
+and drops a value when its register is overwritten. Transfers to the
+fixed entry or outside the function do not impose this restriction.
+
+The analysis also includes statically resolved calls in the lifted
+functions. A lifted unresolved local jump can enter
+any instruction in its function. A JALR writing a link retains both
+the resolved callee and these possible local targets. A return from
+any of them can reach the link PC, including across address zero.
+An explicit word-aligned CSRRSI setting
+bit 2 stops propagation of the disabled state along that path.
+
+An ordinary call through ra is assumed to return to its continuation.
+A different link can bypass that continuation by returning through ra.
+For an unresolved external transfer, code outside the recovered graph
+must preserve the image's instruction alignment on entry and return.
+Images that change IALIGN across opaque function pointers or traps
+require the author to establish this condition separately. The analysis
+does not simulate the writable bits of a particular processor's CSR.
 
 For large function sets, CUDA batches SLEIGH resolution and state recovery
 for common scalar arithmetic and integer memory operations, including
@@ -241,12 +312,32 @@ that register to compute the target. Only calls that write `ra` use the
 callee's return summary. A `ret` can bypass the continuation of a call
 that writes `t0`.
 
+The callee's `ret` or `c.jr ra` must still use the original return PC.
+For example, `lui ra,2` followed by `ret` can enter a helper at 0x2000
+that reads a caller's live registers. The analysis tracks exact register
+copies made by ADDI with a zero immediate or C.MV. Every incoming path
+must preserve the copy, including across nested calls and loop backedges.
+On RV64 a matching C.SDSP and C.LDSP can also prove a restore. The
+analysis follows the 64 doubleword slots relative to the current SP.
+Another C.SDSP updates its own slot. A call, a change to SP or another
+possible memory write invalidates the saved slots. An unproven restore
+keeps surviving inputs live. A branch that writes a nonstandard link can also return
+through a separate local region. Its only guaranteed overwrite is the
+link itself, and JALR can read that register before writing it.
+
 For each instruction order, the planner compares savings from the sites
 that can use each register. This applies to full matches and subsets.
 A four-byte `jal zero` skips reclaimed bytes before a later call, preserving
 the original return PC. The planner charges that jump to the site. The
-patched call supplies the register for the shared return. Input JALs
-outside the conventional `ra` and `t0` pair retain their branch classification.
+patched call supplies the register for the shared return. Input JAL and
+JALR instructions writing a link outside the conventional `ra` and `t0`
+pair retain their branch classification. A possible local continuation
+starts an independent region without adding an edge to the decoded
+branch. Such a function keeps its original layout. When a direct edge
+also reaches the continuation, its register values can differ from
+those on return. The [call-target analysis](call_targets.py) retains a
+possible callee for function removal and requires the base to be known
+on every incoming path before using the callee's liveness summary.
 
 The outliner emits C.J only when the matched ending contains compressed
 code. If the retained ending moves during layout, the outliner can retry with

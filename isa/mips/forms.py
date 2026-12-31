@@ -193,10 +193,16 @@ def _may_trap(rs: int, op: int, immediate: int) -> bool:
 def _coprocessor_zero(word: int, wide: bool, s: int, rt: int, rd: int, fn: int) -> Form:
     cp0 = Operand.CP0
     if (s in (0, 4) or wide and s in (1, 5)) and not (word & 0x7f8):
+        selector = rd, word & 7
         # CP0 register 4, select 2 is also visible via RDHWR.
-        control = (cp0, Operand.USERLOCAL) if rd == 4 and word & 7 == 2 else (cp0,)
+        control = (cp0, Operand.USERLOCAL) if selector == (4, 2) else (cp0,)
         if s < 4:
-            return Form(control, (rt,), fixed=True)
+            # PRA rev 3.12 chs. 8–9. BadVAddr changes on exception entry,
+            # which clears hazards. PRId, Config1 and Config3 are read-only
+            # 32-bit registers. DMFC0 requires a 64-bit register (Vol II p. 150).
+            # Keep reads ordered, including those that can move unchanged.
+            movable = selector == (8, 0) or s == 0 and selector in {(15, 0), (16, 1), (16, 3)}
+            return Form(control, (rt,), fixed=not movable)
         return Form((rt, cp0), control, fixed=True)
     if s == 11 and word & 0xffdf == 0x6000:  # DI, EI
         return Form((cp0,), (cp0, rt), fixed=True)

@@ -41,16 +41,19 @@ from input_parser import ParseError, ParseResult, parse_re_file
 from ir import Address, AddressKind, FreeSpace, Function, Instruction, InstructionType
 from isa import AArch64ISA, ArmISA
 from isa.aarch64.encoding import branch_immediate as a64_branch_immediate, data_immediate as a64_data_immediate
-from isa.armv7a import adr_offsets, literal_displacement_limit, pc_offset as arm_pc_offset
+from isa.armv7a import literal_displacement_limit, pc_offset as arm_pc_offset
+from isa.cortex_m3.armv7a_alu import (
+    needs_copy_search, pc_alu_period, pc_alu_sites, pc_copy_offset, pc_write, pc_write_branch_target, pc_write_sites,
+)
 from isa.cortex_m3.encoding import (
-    branch_encoding as thumb_branch_encoding, it_mask, pc_data_displacement_range, pc_data_offset,
-    signed_delta as arm_signed_delta,
+    branch_encoding as thumb_branch_encoding, it_mask, moves_pc, pc_data_displacement_range, pc_data_offset,
+    pc_move_adr, signed_delta as arm_signed_delta,
 )
 from isa.isa import ISA
 from isa.mips import MIPS32ISA, encoding as mips_enc
 from isa.powerpc import PPC32ISA, encoding as ppc_enc
 from isa.riscv import RISCV32ISA, RISCV64ISA
-from isa.riscv.encoding import UPPER, relocation_immediate
+from isa.riscv.encoding import UPPER, may_disable_compressed, relocation_immediate
 from isa.x86_64 import X86_64ISA, X86ISA
 from optimizers.outliner import FunctionRewrite
 from parsers.alignment import join_alignment_gaps
@@ -60,6 +63,7 @@ from parsers.ghidra_project import locate_database, project_directory
 from parsers.yaml import EXTENSIONS as YAML_EXTENSIONS
 from recompiler import (
     assembly_patches as assembly, compaction_cache, patch_arm, patch_sites, patch_x86, pe as pe_link, powerpc, powerpc_elfv1,
+    riscv,
 )
 from recompiler.arm_target import A_PROFILE, ArmMapping, application_mapping, context_mapping
 from recompiler.c_source import HOOK_PREFIX, HookScan, scan_hooks, template_prototypes
@@ -123,6 +127,7 @@ class Hook:
     plt_slot: int | None = None
     preserved_ranges: tuple[tuple[int, int], ...] = ()
     direct: bool = False
+    word_fetch: bool = False
 
     @property
     def resume(self) -> int:
@@ -960,7 +965,105 @@ def _resolved_hook_errors(
         )
 
 
-def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow:
+def _arm_alu_candidates(
+    space: Space, size: int, bounds: tuple[int, int], near: int, period: int, excluded: Set[int],
+    combined: list[tuple[int, int]],
+) -> Iterator[int]:
+    """Find ordinary and periodic placements alongside sparse A32 ALU fixups."""
+    residue = near % period
+
+    def candidates(ranges: Space) -> Iterator[int]:
+        for _, first, last in ranges.spans(
+            size, period, 5, bounds, residue=residue, excluded_starts=frozenset(excluded),
+        ):
+            if first < near < last:
+                yield near
+            for left, right in ((first, last), (last, first)):
+                if not combined:
+                    yield left
+                elif (offset := pc_copy_offset(combined, left - near, right - near, period)) is not None:
+                    yield near + offset
+
+    yield from candidates(space)
+    if space.growth is not None:
+        # Growth.allocate bypasses file-offset compaction when given a
+        # list of starts. Probe the same first address without reserving it.
+        trial = copy(space.growth)
+        trial.compact = False
+        trial.sections = deepcopy(space.growth.sections)
+        try:
+            region = trial.allocate(size, period, 5, bounds=bounds, residue=residue)
+        except ValueError:
+            return  # The real allocation still checks the sparse sites and reports any failure.
+        yield from candidates(Space([PermissionRange(region.start, min(1 << 32, bounds[1] + size), 5)]))
+
+
+def _arm_window(
+    hook: Hook, isa: ISA, size: int, bounds: tuple[int, int], space: Space | None, excluded: Set[int],
+) -> tuple[int, int, set[int] | None]:
+    """Intersect A32 literal bounds, branch ranges and disjoint ALU placements."""
+    lower, upper = bounds
+    base = hook.start - len(hook.landing_pad)
+    sparse: set[int] | None = None
+    alu: list[tuple[Instruction, set[int]]] = []
+    combined = []
+    branch_windows = []
+    periods = {4}
+    for instruction in hook.instructions:
+        if instruction.type not in (InstructionType.PC_RELATIVE, InstructionType.BRANCH):
+            continue
+        word = int.from_bytes(instruction.original_data, "little")
+        offset = arm_pc_offset(word)
+        writes_pc = pc_write(word)
+        if instruction.type is InstructionType.BRANCH and not writes_pc and offset is None:
+            # The return jump keeps the trampoline near the original
+            # PC even when a displaced branch crosses address zero.
+            delta = arm_signed_delta(instruction.flows_to[0].value - instruction.address)
+            lo, hi = isa.jump_displacement_range().sources(base + delta)
+            lower, upper = max(lower, lo), min(upper, hi)
+            continue
+        if offset is not None and (distance := literal_displacement_limit(word)) is not None:
+            lower = max(lower, base + offset - distance)
+            upper = min(upper, base + offset + distance)
+            continue
+        sites = (pc_write_sites if writes_pc else pc_alu_sites)(word, instruction.address)
+        period = pc_alu_period(word)
+        if sites is None and (space is None or period == 4):
+            continue
+        starts = {(site - instruction.address + base) & 0xffffffff for site in sites or ()}
+        if offset is not None and not writes_pc:
+            # A data ADR that cannot become MOV/MVN/MOVW has only sparse offsets.
+            sparse = starts if sparse is None else sparse & starts
+            continue
+        if writes_pc and (dest := pc_write_branch_target(word, instruction.address)) is not None:
+            # A plain B can reach a known ARM-state destination even
+            # from gaps in the set of encodable ADR displacements.
+            delta = arm_signed_delta(dest - instruction.address)
+            branch_windows.append(isa.jump_displacement_range().sources(base + delta))
+        periods.add(period)
+        if needs_copy_search(word, instruction.address):
+            combined.append((word, instruction.address))
+        alu.append((instruction, starts))
+    if alu:
+        # Include copies that lose the changed bits in a shift or mask.
+        if sparse is None:
+            sparse = set().union(*(starts for _, starts in alu))
+            if space is not None:
+                for lo, hi in branch_windows:
+                    sparse.update(_arm_alu_candidates(
+                        space, size, (max(lower, lo), min(upper, hi)), base, 4, excluded, [],
+                    ))
+                for period in periods:
+                    sparse.update(_arm_alu_candidates(space, size, (lower, upper), base, period, excluded, combined))
+        sparse = {at for at in sparse if all(
+            at in starts or isa.can_encode(item, at + item.address - base) for item, starts in alu
+        )}
+    return lower, upper, sparse
+
+
+def _trampoline_window(
+    hook: Hook, isa: ISA, target: Target, space: Space | None = None, excluded: Set[int] = frozenset(),
+) -> TrampolineWindow:
     return_offset = len(hook.landing_pad) + hook.size
     size = return_offset + target.jump_size
     lower, upper = isa.jump_displacement_range().sources(hook.resume)
@@ -980,10 +1083,12 @@ def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow
         pad = len(hook.landing_pad)
         lower, upper = max(lower, lo - pad), min(upper, hi - pad)
     elif target.machine == "EM_RISCV":
-        if hook.landing_pad:
+        if hook.landing_pad or hook.word_fetch:
             alignment = 4
         for instruction in hook.instructions:
             word = int.from_bytes(instruction.original_data, "little")
+            if may_disable_compressed(word):
+                alignment = max(alignment, 4)
             immediate = relocation_immediate(word, instruction.length, target.bits)
             if immediate is None:
                 continue
@@ -997,26 +1102,7 @@ def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow
                 lower = max(lower, base - (limit - immediate.alignment))
                 upper = min(upper, base + limit)
     elif target.isa == "armv7a":
-        for instruction in hook.instructions:
-            word = int.from_bytes(instruction.original_data, "little")
-            offset = arm_pc_offset(word)
-            if instruction.type is InstructionType.BRANCH and offset is None:
-                # The return jump bounds the trampoline near the original
-                # PC, even if a displaced branch crosses address zero.
-                delta = arm_signed_delta(instruction.flows_to[0].value - instruction.address)
-                lo, hi = isa.jump_displacement_range().sources(hook.start + delta)
-                lower, upper = max(lower, lo), min(upper, hi)
-            elif instruction.type in (InstructionType.PC_RELATIVE, InstructionType.BRANCH):
-                if offset is None:
-                    continue
-                if (distance := literal_displacement_limit(word)) is not None:
-                    lower = max(lower, unchanged_base + offset - distance)
-                    upper = min(upper, unchanged_base + offset + distance)
-                else:
-                    # ADR has gaps between representable offsets. The +8
-                    # PC bias and the instruction's offset cancel on replay.
-                    starts = {(unchanged_base + offset - delta) & 0xffffffff for delta in adr_offsets()}
-                    sparse = starts if sparse is None else sparse & starts
+        lower, upper, sparse = _arm_window(hook, isa, size, (lower, upper), space, excluded)
     elif target.thumb:
         for instruction in hook.instructions:
             word = int.from_bytes(instruction.original_data, "little")
@@ -1031,6 +1117,14 @@ def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow
                 continue
             if instruction.type is not InstructionType.PC_RELATIVE:
                 continue
+            if moves_pc(word, instruction.length):
+                adr = pc_move_adr(word, instruction.address)
+                if adr is None:
+                    # MOV with a high destination or an unaligned PC value
+                    # cannot become a two-byte ADR.
+                    sparse = set()
+                    break
+                word = adr
             offset = pc_data_offset(word, instruction.length)
             if offset is None:
                 continue
@@ -1090,20 +1184,23 @@ def _trampoline_window(hook: Hook, isa: ISA, target: Target) -> TrampolineWindow
 def _trampoline(
     hook: Hook, space: Space, isa: ISA, target: Target, excluded: Set[int] = frozenset(),
 ) -> Fragment:
-    window = _trampoline_window(hook, isa, target)
+    window = _trampoline_window(hook, isa, target, space, excluded)
     failure = None
+    # Split the available spans before sampling their endpoints. A retry
+    # can exclude both ends and still leave a usable interior address.
+    tried = frozenset(excluded)
     candidates = space.candidates(
         window.size, window.alignment, 5, bounds=window.bounds, near=hook.start,
-        endpoints=True, residue=window.residue, allowed_starts=window.allowed_starts,
+        endpoints=True, residue=window.residue, allowed_starts=window.allowed_starts, excluded_starts=tried,
     )
     prefixed = target.machine in PPC_MACHINES and hook.size == 8
     if prefixed:
         # Both endpoints can be at byte 60 of a fetch block. Any interior
         # eight-byte-aligned start avoids the forbidden prefix position.
-        candidates = chain(candidates, space.candidates(window.size, 8, 5, bounds=window.bounds, near=hook.start))
+        candidates = chain(candidates, space.candidates(
+            window.size, 8, 5, bounds=window.bounds, near=hook.start, excluded_starts=tried,
+        ))
     for index, address in candidates:
-        if address in excluded:
-            continue
         try:
             fragment = _trampoline_at(hook, address, isa, target)
         except ValueError as exc:
@@ -1116,9 +1213,9 @@ def _trampoline(
         # A candidate that meets only the return constraints can explain
         # which entry instruction ruled out the remaining range.
         candidate = next(space.candidates(
-            window.size, target.alignment, 5, bounds=window.return_bounds, near=hook.start,
+            window.size, target.alignment, 5, bounds=window.return_bounds, near=hook.start, excluded_starts=tried,
         ), None)
-        if candidate is not None and candidate[1] not in excluded:
+        if candidate is not None:
             index, address = candidate
             try:
                 fragment = _trampoline_at(hook, address, isa, target)
@@ -1129,15 +1226,10 @@ def _trampoline(
                 return fragment
     if space.growth is not None:
         try:
-            starts = window.allowed_starts
-            if starts is not None and excluded:
-                starts = tuple(at for at in starts if at not in excluded)
             region = space.growth.allocate(
                 window.size, 8 if prefixed else window.alignment, 5, bounds=window.bounds, residue=window.residue,
-                allowed_starts=starts,
+                allowed_starts=window.allowed_starts, excluded_starts=tried,
             )
-            if region.start in excluded:
-                raise ValueError("no more growth placements")
             fragment = _trampoline_at(hook, region.start, isa, target)
             fragment.permissions = region.flags
             return fragment
@@ -1426,7 +1518,7 @@ def _check_trampoline_space(
 
 
 def _trampoline_space_error(hook: Hook, possible: Space, isa: ISA, target: Target) -> HookError | None:
-    window = _trampoline_window(hook, isa, target)
+    window = _trampoline_window(hook, isa, target, possible)
     for _, first, last in possible.spans(
         window.size, window.alignment, 5, window.bounds, residue=window.residue, allowed_starts=window.allowed_starts,
     ):
@@ -1451,6 +1543,8 @@ def _trampoline_at(hook: Hook, address: int, isa: ISA, target: Target) -> Fragme
     # instruction alignment. LPAD always requires four-byte alignment.
     if target.machine == "EM_RISCV" and hook.landing_pad and address % 4:
         raise ValueError(f"LPAD trampoline at {address:#x} requires four-byte alignment")
+    if hook.word_fetch and (address + len(hook.landing_pad) - hook.start) % 4:
+        raise ValueError(f"trampoline at {address:#x} changes instruction alignment with misa.C disabled")
     data = bytearray(hook.landing_pad)
     for instruction in hook.instructions:
         destination = address + len(data)
@@ -2065,11 +2159,35 @@ def _build(
     for hook_name in original_aliases.values():
         imports[hook_name] = selected[hook_name].start_address
 
-    def bind_descriptors(obj: Object) -> None:
+    word_sections: set[int] = set()
+    word_entries: set[int] = set()
+    if target.compressed:
+        hook_sections = {
+            fn.start_address: extension.symbols[HOOK_PREFIX + name].section for name, fn in selected.items()
+            if HOOK_PREFIX + name in extension.symbols
+        }
+        handler_sections = {s.start: h.symbol.section for s, h in zip(sites, handlers, strict=True)}
+        functions = [*parsed.functions, *(s.function for s in parsed.split_functions)]
+        fetch, word_sections = riscv.extension_fetch(
+            isa, image, functions, extension, imports, hook_sections, handler_sections,
+        )
+        if fetch.disabled:
+            # A replacement can leave C disabled at an interior return PC.
+            disabled = sorted(fetch.disabled)
+            word_entries = {
+                fn.start_address for fn in parsed.functions
+                if bisect_left(disabled, fn.start_address) < bisect_left(disabled, fn.start_address + fn.length)
+            }
+            hooks = [replace(hook, word_fetch=fetch.requires_word_replay(hook.instructions)) for hook in hooks]
+            replays = [replace(hook, word_fetch=fetch.requires_word_replay(hook.instructions)) for hook in replays]
+
+    def bind_extension(obj: Object) -> None:
         if target.elfv1:
             powerpc_elfv1.bind_imports(obj, target.elfv1, imports, set(exports.functions), set(selected), original_aliases)
+        if word_sections:
+            riscv.check_word_fetch(obj, word_sections)
 
-    bind_descriptors(extension)
+    bind_extension(extension)
     if plan is not None:
         plan.compiled(extension, target)
     fixed_imports = {
@@ -2114,7 +2232,7 @@ def _build(
                 RAW_PIE,
             )
     protected = frozenset((
-        *imports.values(), *(f.start_address for name in names for f in exports.functions[name]),
+        *imports.values(), *word_entries, *(f.start_address for name in names for f in exports.functions[name]),
         *(f.start_address for f in exported_entries.values()),
         *(f.start_address for f in selected.values()), *(s.owner.start_address for s in sites),
     ))
@@ -2363,7 +2481,7 @@ def _build(
         growth = Growth(image, compact=False)
         space = Space(free, growth)
         extension = Object.read(compiled, target)
-        bind_descriptors(extension)
+        bind_extension(extension)
         image, extension, trampolines, placed, patches = layout(space, extension, imports)
     if growth is not None:
         for section in growth.sections.values():

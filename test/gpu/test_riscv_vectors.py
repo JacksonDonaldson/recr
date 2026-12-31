@@ -9,7 +9,10 @@ from ir import Address, InstructionType
 from isa import create_isa
 from isa.isa import DecodedFlow
 from test.gpu.test_gpu_decode import _ImageBinary, vulkan_kernels
-from test.isa.riscv_listing import VECTOR_FP_PROFILES, ZVE_PROFILES, ZVKB_COMPOSITES, vector_fp_cases, zve_cases
+from test.isa.riscv_listing import (
+    VECTOR_FP_PROFILES, ZVE_PROFILES, ZVKB_COMPOSITES, ZV_COMPOSITES, ZV_CRYPTO, vector_fp_cases, zve_cases,
+)
+from test.isa.riscv_manual import vector_crypto_cases
 
 
 def _check_flows(bits: int, arch: str, kernels: list[str], rows: list[tuple[str, bool]]) -> None:
@@ -23,6 +26,19 @@ def _check_flows(bits: int, arch: str, kernels: list[str], rows: list[tuple[str,
         pc = base + i * 4
         expected = DecodedFlow(pc, 4, InstructionType.ARITHMETIC, (Address.absolute(pc + 4),))
         assert actual == (expected if legal else None), raw
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("extension", [*ZV_CRYPTO, *ZV_COMPOSITES, "zvkt"])
+def test_riscv_vector_crypto(bits: int, extension: str, vulkan_kernels: list[str]) -> None:
+    rows = [(raw.hex(), legal) for _, raw, legal in vector_crypto_cases(extension)]
+    rows.extend((
+        ("772480a5", False),  # VAESDM.VS requires vm=1
+        ("772480a6", False),  # VAESDM.VS v8,v8
+        ("772484b7", False),  # VSHA2MS.VV v8,v24,v8
+        ("772480ae", False),  # VSM3C.VI v8,v8,0
+    ))
+    _check_flows(bits, f"i_{extension}1p0", vulkan_kernels, rows)
 
 
 @pytest.mark.parametrize("bits", [32, 64])

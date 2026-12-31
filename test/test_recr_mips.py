@@ -439,6 +439,32 @@ def test_unsafe_hook(firmware, tmp_path, capsys, fault, diagnostic):
     assert (output.read_bytes(), receipt.read_bytes()) == (b"saved", b"previous")
 
 
+def test_cp0_hook(firmware, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Move a PRId read, then refuse the adjacent EBase selector without changing outputs."""
+    name, _, _, manifest, records, _ = firmware
+    source, output, receipt = (tmp_path / part for part in ("test.re.c", "out", "receipt"))
+    source.write_text("int @transform(int value) { return transform(value) + 1; }")
+    path = tmp_path / "image.bin"
+    data = bytearray(path.read_bytes())
+    base = records["_start"]["start_address"]
+    offset = records["transform"]["start_address"] - base
+    order = MIPS_TARGETS[name].byteorder
+    args = [str(manifest), str(source), "--cc", shlex.join(compiler(name)), "-o", str(output), "-r", str(receipt)]
+    data[offset:offset + 4] = (0x40027800).to_bytes(4, order)
+    path.write_bytes(data)
+    assert main(["--plan", *args]) == 0
+    replay = json.loads(capsys.readouterr().out)["trampolines"]["transform"]["address"] - base
+    assert main(args) == 0
+    previous = output.read_bytes(), receipt.read_bytes()
+    assert previous[0][replay:replay + 8] == data[offset:offset + 8]
+    capsys.readouterr()
+    data[offset:offset + 4] = (0x40027801).to_bytes(4, order)
+    path.write_bytes(data)
+    assert main(args) == 1
+    assert "cannot move MIPS" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+
 @pytest.mark.parametrize("name", TARGETS)
 def test_static_relocations(name):
     from recompiler import mips

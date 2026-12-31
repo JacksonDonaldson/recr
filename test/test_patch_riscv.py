@@ -154,6 +154,80 @@ def test_direct_riscv_patch(
     assert all(path.read_bytes() == data for path, data in outputs.items())
 
 
+@pytest.mark.parametrize("bits,abi", [(32, "ilp32"), (64, "lp64")])
+@pytest.mark.parametrize("incoming", [False, True])
+def test_misa_assembly_patch(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], bits: int, abi: str, incoming: bool,
+) -> None:
+    """A patch inside a word-only path needs an aligned handler and replay."""
+    image, manifest, source = (tmp_path / name for name in ("image", "raw.yaml", "inc.re.s"))
+    output, receipt = tmp_path / "output", tmp_path / "receipt"
+    args = [str(manifest), str(source), "--codezipless", "--cc", shlex.join(RISCV64_CC),
+            "-o", str(output), "-r", str(receipt)]
+    base = 0x400000
+    prefix = bytes.fromhex("6f004000 13053500") if incoming else b""
+    site = base + 4 + len(prefix)
+
+    def prepare(clear: bool, compressed: bool, operation: str = "addi a0,a0,2") -> None:
+        mask = bytes.fromhex("73701230" if clear else "73700230")
+        code = mask + prefix + bytes.fromhex("13051500 73601230 67800000")
+        image.write_bytes(code + bytes(20))
+        owner = base + (8 if incoming else 0)
+        functions = {"worker": dict(start_address=owner, length=base + len(code) - owner)}
+        if incoming:
+            functions["caller"] = dict(start_address=base, length=8)
+        slots = [base + 0x1002, base + 0x2002]
+        regions = [dict(start_address=base, file_offset=0, length=len(code), permissions="rx")]
+        regions.extend(dict(start_address=at, file_offset=len(code) + 10 * i, length=10, permissions="rx")
+                       for i, at in enumerate(slots))
+        manifest.write_text(yaml.safe_dump({
+            "binary": image.name, "isa": f"riscv{bits}", "riscv": {"march": f"rv{bits}ic_zicsr", "abi": abi},
+            "regions": regions, "functions": functions,
+            "freed": [dict(address=at, length=10, permissions="rx") for at in slots],
+        }))
+        source.write_text(f"""
+            @{{{site:#x}}} -> inc
+            .section .text.inc,"ax",@progbits
+            .globl inc
+            .type inc,@function
+        inc:
+            {".option rvc" if compressed else ".option norvc"}
+            {operation}
+            .option norvc
+            j __recr_resume_inc
+            .size inc,.-inc
+        """)
+
+    prepare(False, True)
+    assert main(args) == 0
+    capsys.readouterr()
+    prepare(True, False)
+    assert main(["--plan", *args]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    patch, = plan["assembly_patches"]
+    assert patch["trampoline_alignment"] == 4
+    assert (patch["trampoline_address"], patch["handler_address"]) == (base + 0x1004, base + 0x2004)
+    assert main(args) == 0
+    previous = output.read_bytes(), receipt.read_bytes()
+    slots = previous[0][-20:]
+    assert slots[:6] == bytes.fromhex("0000 13051500")
+    assert slots[10:16] == bytes.fromhex("0000 13052500")
+    capsys.readouterr()
+    prepare(True, True)
+    for options in (["--plan"], []):
+        assert main([*options, *args]) == 1
+        assert "misa.C" in capsys.readouterr().err
+        assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+    # A handler cannot change IALIGN between the site and its private
+    # continuation. The straight-line handler check rejects system writes.
+    prepare(False, False, "csrci misa,4")
+    for options in (["--plan"], []):
+        assert main([*options, *args]) == 1
+        assert "expected straight-line RISC-V assembly" in capsys.readouterr().err
+        assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+
 _RV32 = raw_target("riscv32", {"march": "rv32iac", "abi": "ilp32"})
 _RESUME = Symbol("__recr_resume_twice", "SHN_UNDEF", 0)
 

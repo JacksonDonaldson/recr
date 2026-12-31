@@ -6,8 +6,8 @@ from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
-from ir import Address, AddressKind, Function, Instruction, InstructionType, StateSpace
-from isa.riscv.call_targets import indirect_targets
+from ir import Address, AddressKind, Function, Instruction, InstructionType, StateSpace, StateSpaceKind
+from isa.riscv.call_targets import indirect_targets, linked_branch
 from isa.riscv.sleigher import _GPRS
 
 # Bit n represents xn. Never borrow zero, sp, gp or tp.
@@ -15,6 +15,7 @@ LINKS = (5, 1, 6, 7, 28, 29, 30, 31, *range(10, 18), 8, 9, *range(18, 28))
 _BITS = {_GPRS[n]: 1 << n for n in LINKS}
 ALL = sum(_BITS.values())
 T0 = _BITS["t0"]
+_RA = _BITS["ra"]
 # Each effect describes the registers read before a definite write, and
 # those that can survive unchanged without a read.
 Effect = tuple[int, int]
@@ -70,7 +71,7 @@ def link_transfer(
     reads = register_mask(instruction.depends_on)
     if instruction.type is InstructionType.OUTLINE_RESULT_CALL:
         return reads, ALL & ~(reads | register_mask(instruction.modifies))
-    if instruction.type in _CALLS:
+    if instruction.type in _CALLS or linked_branch(instruction):
         # Only the explicit link write is guaranteed. JALR reads its base
         # before writing rd, including when both operands name the same GPR.
         word = int.from_bytes(instruction.original_data, "little")
@@ -90,20 +91,52 @@ def link_transfer(
     return reads, ALL & ~(reads | writes)
 
 
+def _return_copies(item: Instruction, copies: int, passes: int, xlen: int) -> int:
+    """Keep only registers and stack slots proven to hold the original return PC."""
+    if item.type in _CALLS:
+        return copies & passes
+    # Bits 32..95 represent the 64 doubleword slots addressable by
+    # C.SDSP and C.LDSP at the current SP (RV64C, CSS and CI formats).
+    word = int.from_bytes(item.original_data, "little")
+    compressed = xlen == 64 and item.length == 2
+    if compressed and word & 0xe003 == 0xe002:
+        slot = (word >> 10) & 7 | (word >> 7 & 7) << 3
+        saved = 1 << (32 + slot)
+        return copies | saved if copies & (1 << (word >> 2 & 31)) else copies & ~saved
+    if any(s.kind is StateSpaceKind.MEMORY or s.name == "sp" for s in item.modifies):
+        copies &= ALL  # A different base or a possibly aliasing store invalidates the slots.
+    writes = register_mask(item.modifies)
+    if not writes:
+        return copies
+    if compressed and word & 0xe003 == 0x6002:
+        source = 32 + ((word >> 5) & 3 | (word >> 10) & 4 | (word >> 2 & 7) << 3)
+    elif item.length == 4 and word & 0xfff0707f == 0x13:  # ADDI rd,rs,0
+        source = (word >> 15) & 31
+    elif item.length == 2 and word & 0xf003 == 0x8002:  # C.MV
+        source = (word >> 2) & 31
+    else:
+        return copies & ~writes
+    return copies | writes if copies & (1 << source) else copies & ~writes
+
+
 def _entry_transfer(
-    function: Function, definite_write: Callable[[Instruction], bool], calls: CallLinks,
+    function: Function, definite_write: Callable[[Instruction], bool], calls: CallLinks, xlen: int,
 ) -> Effect:
     """Track each incoming value until a read, overwrite or ordinary return."""
     instructions = {i.address: i for block in function.basic_blocks for i in block.instructions}
-    pending = [(function.start_address, ALL)]
-    seen: dict[int, int] = {}
+    pending = [(function.start_address, ALL, _RA)]
+    seen: dict[int, tuple[int, int]] = {}
     used = kept = 0
     while pending:
-        address, incoming = pending.pop()
-        incoming &= ~(used | seen.get(address, 0))
+        address, incoming, copies = pending.pop()
+        previous, known = seen.get(address, (0, copies))
+        copies &= known
+        # Losing a return-address copy on a backedge invalidates the
+        # earlier return proof even for values already seen at this PC.
+        incoming = (incoming & ~previous if copies == known else incoming | previous) & ~used
         if not incoming:
             continue
-        seen[address] = seen.get(address, 0) | incoming
+        seen[address] = previous | incoming, copies
         item = instructions.get(address)
         if item is None:
             used |= incoming
@@ -114,7 +147,7 @@ def _entry_transfer(
         if not incoming:
             continue
         if item.type is InstructionType.RET:
-            if item.original_data in (b"\x67\x80\x00\x00", b"\x82\x80"):
+            if copies & _RA and item.original_data in (b"\x67\x80\x00\x00", b"\x82\x80"):
                 kept |= incoming
             else:
                 used |= incoming
@@ -123,7 +156,8 @@ def _entry_transfer(
         if not targets or any(target.kind is not AddressKind.ABSOLUTE for target in targets):
             used |= incoming
             continue
-        pending.extend((target.value, incoming) for target in targets)
+        copies = _return_copies(item, copies, passes, xlen)
+        pending.extend((target.value, incoming, copies) for target in targets)
     return used, kept & ~used
 
 
@@ -156,7 +190,7 @@ def analyze_calls(
     pending = candidates.copy()
     while pending:
         entry = pending.pop()
-        transfer = _entry_transfer(entries[entry], definite_write, calls)
+        transfer = _entry_transfer(entries[entry], definite_write, calls, xlen)
         if transfer != calls.transfers.get(entry, UNKNOWN):
             calls.transfers[entry] = transfer
             pending.update(parents[entry] & candidates)

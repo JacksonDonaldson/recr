@@ -30,9 +30,10 @@ from recompiler.compiler import compile_rec, rewrite_hooks
 from recompiler.exports import read_exports
 from recompiler.growth import Growth
 from recompiler.patchstream import build_patch_output, select_patch_ranges
-from recompiler.placement import Object, Relocation, Section, Space, Symbol, _Image, place
+from recompiler.placement import Object, Relocation, Section, Space, Symbol, place
 from recompiler.target import X86_64
 from recompiler.x86 import plt_addresses, plt_hooks
+from test.isa.manual_cases import Image
 
 
 TEST = Path(__file__).resolve().parent
@@ -1061,9 +1062,12 @@ def test_split_section_promotes_a_short_branch_to_a_distant_fragment():
     assert len(fragments) == 2
     assert {fragment.address: fragment.permissions for fragment in fragments} == {0x10000: 5, 0x20000: 7}
     first = fragments[0]
-    branch = isa.disassemble(_Image(bytes(first.data)), 2)
+    branch = isa.disassemble(Image(bytes(first.data), first.address), first.address + 2)
     assert branch.length == 6
-    assert branch.flows_to[0] == Address.absolute(fragments[1].address - first.address)
+    assert branch.flows_to == [Address.absolute(fragments[1].address), Address.absolute(first.address + 8)]
+    # At an artificial origin of zero the same backward displacement wraps.
+    relative = isa.disassemble(Image(bytes(first.data), 0), 2)
+    assert relative.flows_to[0] == Address.absolute((fragments[1].address - first.address) % (1 << 64))
 
 
 @pytest.mark.parametrize(("head", "size"), [

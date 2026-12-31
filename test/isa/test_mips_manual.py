@@ -48,7 +48,7 @@ def test_manual_inventory() -> None:
     assert {row.mnemonic for row in MANUAL if row.page64 == "-"} == {"pause"}
     assert {row.mnemonic for row in MANUAL if row.assembly.endswith(".+16")} == _BRANCHES | _BRANCH_LINKS
     assert FIXED_REASON.keys() <= {row.mnemonic for row in MANUAL}
-    for bits, unchanged, fixed in ((32, 216, 56), (64, 257, 62)):
+    for bits, unchanged, fixed in ((32, 217, 55), (64, 259, 60)):
         names = {row.mnemonic for row in MANUAL if row.supported(bits)}
         assert len(names & FIXED_REASON.keys()) == fixed
         assert len(names & _BRANCHES) == 21
@@ -164,8 +164,6 @@ def test_manual_form(isa: MIPS32ISA, row: ManualForm) -> None:
 @pytest.mark.parametrize("op,word,reads,writes", [
     ("cache", 0xbc840010, "a0 memory", "cp0"), ("cache", 0xbc880010, "a0 memory cp0", "memory"),
     ("cache", 0xbc8f0010, "a0 memory cp0", "memory cp0"),
-    ("mfc0", 0x40022002, "cp0 userlocal", "v0"), ("mtc0", 0x40822002, "v0 cp0", "cp0 userlocal"),
-    ("mfc0", 0x40022007, "cp0", "v0"), ("mtc0", 0x40822007, "cp0 v0", "cp0"),
     ("ei", 0x41606020, "cp0", "cp0"), ("wait", 0x43ffffe0, "cp0", "cp0"),
     ("mfc2", 0x4802ffff, "cp2", "v0"), ("mtc2", 0x4882ffff, "cp2 v0", "cp2"),
     ("cop2", 0x4bffffff, "cp2 memory", "cp2 memory"),

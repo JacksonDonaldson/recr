@@ -12,7 +12,8 @@ from ir import Address, InstructionType
 from isa import create_isa
 from isa.sleigher import SlaSpec
 from isa.x86_64.isa import X86ISA
-from test.isa.manual_cases import BASE, Expectation, check_encoding, check_prefixes
+from test.isa.intel_encodings import pins, rows_for
+from test.isa.manual_cases import BASE, Expectation, check_encoding, check_placements, check_prefixes
 from test.isa.test_x86_32_isa import Image
 
 EVEX = {
@@ -52,17 +53,133 @@ ADDS = (
 )
 
 
+def store_variants(bits: int) -> Iterator[tuple[str, str, Expectation, int]]:
+    """Intel SDM vol. 2, VPCOMPRESS[BWDQ] and VMOVS[HSD], store opcodes."""
+    base = "ebx" if bits == 32 else "rbx"
+    # Map, W/vvvv/pp for register and memory destinations, opcode, scalar size.
+    encodings = (
+        ("VPCOMPRESSB", "f2", "7d", "7d", "63", 0),
+        ("VPCOMPRESSW", "f2", "fd", "fd", "63", 0),
+        ("VPCOMPRESSD", "f2", "7d", "7d", "8b", 0),
+        ("VPCOMPRESSQ", "f2", "fd", "fd", "8b", 0),
+        ("VMOVSH", "f5", "6e", "7e", "11", 2),
+        ("VMOVSS", "f1", "6e", "7e", "11", 4),
+        ("VMOVSD", "f1", "ef", "ff", "11", 8),
+    )
+    for name, opcode_map, reg, mem, opcode, scalar in encodings:
+        for ll, vector in enumerate(("xmm",) if scalar else ("xmm", "ymm", "zmm")):
+            for mask, p2 in (("", 8), ("{k1}", 9), ("{k1}{z}", 0x89)):
+                reads = {"ZMM0", "K1"} if mask else {"ZMM0"}
+                for memory in (False, True):
+                    if memory and p2 & 128:
+                        continue
+                    inputs = reads.copy()
+                    if memory:
+                        inputs.add(base.upper())
+                        operands = f"[{base}]{mask}, {vector}0"
+                    else:
+                        if p2 == 9:
+                            inputs.add("ZMM1")
+                        if scalar:
+                            inputs.add("ZMM2")
+                        operands = f"{vector}1{mask}, " + ("xmm2, " if scalar else "") + vector + "0"
+                    raw = bytes.fromhex(f"62{opcode_map}{mem if memory else reg}{p2 | ll << 5:02x}{opcode}"
+                                        + ("03" if memory else "c1"))
+                    case = Expectation(raw, InstructionType.ARITHMETIC, "+", "=", ",".join(sorted(inputs)),
+                                       "ram" if memory else "ZMM1")
+                    yield name, f"{{evex}} {{store}} {name} {operands}", case, (scalar or 16 << ll) if memory else 0
+
+
+def reserved_evex_fields(bits: int) -> Iterator[tuple[str, bytes]]:
+    """SDM 325383-064US p. 3-4 and Table 2-35. Flip one reserved bit at a time."""
+    indexed = pins(bits)
+    forms = []
+    for row in rows_for(bits):
+        # NDS, NDD and DDS use vvvv. VSIB has a separate V' index bit.
+        if (not row.opcode.startswith("EVEX.") or row.opcode.split(".")[1] in {"NDS", "NDD", "DDS"}
+                or "GATHER" in row.form or "SCATTER" in row.form):
+            continue
+        move = row.form.startswith(("VMOV", "VCOMPRESS", "VPCOMPRESS", "VEXPAND", "VPEXPAND", "VPMOV"))
+        forms.append((row.key, indexed[row.key], True, move))
+    assert len(forms) == (470 if bits == 32 else 484)
+    for name, asm, case, width in store_variants(bits):
+        # VMOVSH/SS/SD carry a third operand only in the register form.
+        forms.append((asm, case.data, bool(width) or name.startswith("VPCOMPRESS"), True))
+    for label, data, reserved, move in forms:
+        if reserved:
+            assert data[2] & 0x78 == 0x78 and data[3] & 8
+            for offset, bit in ((2, 8), (2, 16), (2, 32), (2, 64), (3, 8)):
+                yield label, data[:offset] + bytes([data[offset] ^ bit]) + data[offset + 1:]
+        if move:
+            assert not data[3] & 16
+            yield label, data[:3] + bytes([data[3] | 16]) + data[4:]
+
+
 def invalid_evex_bytes(bits: int) -> list[bytes]:
-    """SDM vol. 2A §2.7. A preceding REX, F2, F3 or 66 causes #UD."""
+    """SDM vol. 2A §2.7. Check both the preceding prefixes and the embedded mask."""
     prefixes = ["66", "f2", "f3", "6666", "666766", "6466", "6566", "6764f2", "6765f3", "f266", "66f3"]
     if bits == 64:
         prefixes.extend(f"{rex:02x}" for rex in range(0x40, 0x50))
     invalid = [*INVALID_EVEX, *(p + evex + "580b" for p in prefixes for _, evex, _, _ in ADDS)]
+    # SDM 253666-086US Table 2-42. Zeroing requires a nonzero mask and
+    # a vector register destination. Include all pp values, memory sources,
+    # embedded rounding, and examples from the 0F38 and 0F3A maps.
+    invalid.extend((
+        "62f17c8858c1", "62f17cf858c1", "62f27d8863c1", "62f36d8827cb01",
+        "62f17c891103", "62f17ca91103", "62f1fdc92903", "62f17dc97f03", "62f27d896303", "62f37d891d0301",
+        "62f17c89c2c100", "62f17d8974c1", "62f27e8929c1",
+        # VPMOVB2M and VCOMISS do not have a writemask.
+        "62f27e0929c1", "62f17c092fc1",
+    ))
+    invalid.extend(
+        prefix + evex[:6] + "8858" + modrm
+        for _, evex, _, _ in ADDS for prefix in ("", "64", "67") for modrm in ("cb", "0b")
+    )
+    for _, _, case, width in store_variants(bits):
+        if width and case.data[3] & 7:
+            invalid.append((case.data[:3] + bytes([case.data[3] | 128]) + case.data[4:]).hex())
     return [bytes.fromhex(raw) for raw in dict.fromkeys(invalid)]
 
 
 def vector_prefixes(bits: int) -> Iterator[tuple[str, Expectation, int]]:
     """Legal EVEX and VEX analogues, with SDM Tables 2-1 and 2-2 addressing."""
+    for name, _, case, width in store_variants(bits):
+        yield name, case, width
+    # Encoding XMM0 as the third operand gives the same vvvv/V' bits
+    # as the reserved pattern on the memory form. ModR/M must distinguish
+    # the two before a memory-only constructor can hide a register form.
+    for name, prefix in (("VMOVSS", "f17e"), ("VMOVSD", "f1ff"), ("VMOVSH", "f57e")):
+        for opcode in ("10cb", "11d9"):
+            for p2, reads in (("08", "ZMM0,ZMM3"), ("09", "K1,ZMM0,ZMM1,ZMM3"), ("89", "K1,ZMM0,ZMM3")):
+                yield name, Expectation(bytes.fromhex("62" + prefix + p2 + opcode),
+                                        InstructionType.ARITHMETIC, "+", "=", reads, "ZMM1"), 0
+    for mask in range(8):
+        for zero in range(2 if mask else 1):
+            p2 = 8 | mask | (zero << 7)
+            reads = {"MXCSR", "ZMM2", "ZMM3"}
+            if mask:
+                reads.add(f"K{mask}")
+                if not zero:
+                    reads.add("ZMM1")
+            yield "VADDPS", Expectation(
+                bytes.fromhex(f"62f16c{p2:02x}58cb"), InstructionType.ARITHMETIC, "+", "=",
+                ",".join(sorted(reads)), "MXCSR,ZMM1",
+            ), 0
+    # Store-direction opcodes can still zero an inactive register lane.
+    yield "VMOVDQA32", Expectation(
+        bytes.fromhex("62f17dc97fc1"), InstructionType.ARITHMETIC, "+", "=", "K1,ZMM0", "ZMM1",
+    ), 0
+    yield "VPCMPEQB", Expectation(
+        bytes.fromhex("62f17d0974c1"), InstructionType.ARITHMETIC, "+", "=", "K1,ZMM0,ZMM1", "K0",
+    ), 0
+    yield "VPMOVB2M", Expectation(
+        bytes.fromhex("62f27e0829c1"), InstructionType.ARITHMETIC, "+", "=", "ZMM1", "K0",
+    ), 0
+    if bits == 32:
+        # 62 /r with Mod != 11 is BOUND, even if its disp32 resembles EVEX.z.
+        yield "BOUND", Expectation(
+            bytes.fromhex("62817c8858c1"), InstructionType.ARITHMETIC, "+", "=", "EAX,ECX,ram", "-",
+        ), 8
     yield "VPACKSSWB", Expectation(
         bytes.fromhex("62f17d0863c1"), InstructionType.ARITHMETIC, "+", "=", "ZMM0,ZMM1", "ZMM0",
     ), 0
@@ -106,6 +223,28 @@ def test_invalid_evex_prefix(bits: int, raw: str) -> None:
         with pytest.raises(ValueError, match="cannot decode"):
             decode(image, BASE)
     assert list(decoder.decode_range(image, BASE, BASE + 1)) == [None]
+
+
+def test_reserved_evex_fields(isa: X86ISA) -> None:
+    for label, data in reserved_evex_fields(32 if isa.name == "x86" else 64):
+        image = Image(data, BASE)
+        assert list(isa.decode_range(image, BASE, BASE + 1)) == [None], (label, data.hex())
+        for decode in (isa.disassemble, isa.decode_flows):
+            with pytest.raises(ValueError, match="cannot decode"):
+                decode(image, BASE)
+
+
+def test_store_encodings(isa: X86ISA, tmp_path: Path) -> None:
+    """Force opcode 11 even when the assembler prefers the load direction."""
+    bits = 32 if isa.name == "x86" else 64
+    rows = list(store_variants(bits))
+    assert len({name for name, *_ in rows}) == 7
+    check_placements((case for _, _, case, _ in rows), (75, 0, 0))
+    source = ".intel_syntax noprefix\n" + "".join(asm + "\n" for _, asm, _, _ in rows)
+    obj, raw = tmp_path / "stores.o", tmp_path / "stores.bin"
+    subprocess.run(["as", f"--{bits}", "-o", obj], text=True, input=source, check=True)
+    subprocess.run(["objcopy", "-O", "binary", "-j", ".text", obj, raw], check=True)
+    assert raw.read_bytes() == b"".join(case.data for _, _, case, _ in rows)
 
 
 def test_legal_vector_prefixes(isa: X86ISA) -> None:

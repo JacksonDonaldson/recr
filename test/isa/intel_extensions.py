@@ -1,4 +1,4 @@
-"""Independent SGX, CET, MOVDIRI, TDX and AMX expectations.
+"""Independent VMX, SMX, SGX, CET, MOVDIRI, TDX and AMX expectations.
 
 The opcode rows follow Intel SDM 325462-090US volumes 1–3 and
 TDX 343754-002 chapter 2. AMX uses palette 1 and the exception
@@ -27,6 +27,77 @@ DOT_PRODUCTS = {
 
 def state_names(names: set[str]) -> str:
     return ",".join(sorted(names)) or "-"
+
+
+def vmx_forms(bits: int) -> Iterator[tuple[str, Expectation]]:
+    """Intel SDM 326019-079US §§26.5.6 and 31, and volume 2D GETSEC."""
+    alu = Kind.ARITHMETIC
+    opaque = state_names(set(tracked(bits)))
+    ax, bx, cx = (native(bits, reg) for reg in ("AX", "BX", "CX"))
+    # Leave actual VM entries, VM exits and SMX transitions opaque. The
+    # instruction has a normal continuation on failure or for other leaves.
+    for name, opcode, reason in (
+        ("GETSEC", "0f37", "EAX can select ENTERACCS or SENTER and change the execution context"),
+        ("VMCALL", "0f01c1", "a VM exit saves the guest instruction pointer"),
+        ("VMLAUNCH", "0f01c2", "VM entry loads the guest state and instruction pointer"),
+        ("VMRESUME", "0f01c3", "VM entry resumes the guest at its saved instruction pointer"),
+    ):
+        yield name, Expectation(bytes.fromhex(opcode), alu, "+", "fixed", opaque, opaque, reason)
+    yield "VMFUNC", Expectation(
+        bytes.fromhex("0f01d4"), alu, "+", "fixed", state_names({ax, cx, "ram"}), "-",
+        "EPTP switching changes the translation used for the next instruction fetch",
+    )
+    yield "VMXOFF", Expectation(bytes.fromhex("0f01c4"), alu, "+", "=", opaque, opaque)
+    # VMREAD uses r/m as the destination and reg as the VMCS field.
+    # VMWRITE takes both operands as inputs. Section 31.2 defines the
+    # arithmetic status flags on both VMsucceed and VMfail.
+    yield f"VMREAD {cx},{ax}", Expectation(bytes.fromhex("0f78c1"), alu, "+", "=", ax, f"{cx},flags")
+    yield f"VMWRITE {ax},{cx}", Expectation(bytes.fromhex("0f79c1"), alu, "+", "=", f"{ax},{cx}", "flags")
+    for relative in (False, True) if bits == 64 else (False,):
+        base = set() if relative else {bx}
+        # The VMXON and VMCS regions are addressed indirectly by physical
+        # pointers. Include the explicit m64 read alongside opaque effects.
+        for form, opcode, modrm, reads, writes in (
+            ("INVEPT {reg},{mem}", "660f3880", 0, {ax, "ram"}, {"flags"}),
+            ("INVVPID {reg},{mem}", "660f3881", 0, {ax, "ram"}, {"flags"}),
+            ("VMCLEAR {mem}", "660fc7", 6, None, None),
+            ("VMPTRLD {mem}", "0fc7", 6, None, None),
+            ("VMPTRST {mem}", "0fc7", 7, set(), {"ram", "flags"}),
+            ("VMREAD {mem},{reg}", "0f78", 0, {ax}, {"ram", "flags"}),
+            ("VMWRITE {reg},{mem}", "0f79", 0, {ax, "ram"}, {"flags"}),
+            ("VMXON {mem}", "f30fc7", 6, None, None),
+        ):
+            head = bytes.fromhex(opcode) + bytes([(modrm << 3) | (5 if relative else 3)])
+            data = head + (bytes.fromhex("40000000") if relative else b"")
+            moved = head.hex() + "20000000" if relative else "="
+            mem = f"[rel $+{64 + len(data)}]" if relative else f"[{bx}]"
+            yield form.format(reg=ax, mem=mem), Expectation(
+                data, alu, "+", moved, opaque + ",ram" if reads is None else state_names(reads | base),
+                opaque if writes is None else state_names(writes),
+            )
+
+
+def invalid_vmx_forms(bits: int) -> Iterator[bytes]:
+    """SDM vol. 3C §31.3. NP excludes 66/F2/F3. Descriptors require memory."""
+    for _, case in vmx_forms(bits):
+        yield b"\xf0" + case.data
+    for prefix in ("66", "6666", "f2", "f3"):
+        yield bytes.fromhex(prefix + "0f01d4")
+        for op in ("78", "79"):
+            # F2/66 may select AMD INSERTQ/EXTRQ, which require registers.
+            yield bytes.fromhex(prefix + "0f" + op + "03")
+        yield bytes.fromhex(prefix + "0fc73b")
+    yield bytes.fromhex("f20fc733")
+    # A mandatory prefix cannot carry a second, conflicting selector.
+    for prefix in ("66f3", "f366", "66f2", "f266"):
+        yield bytes.fromhex(prefix + "0fc733")
+        for opcode in ("80", "81"):
+            yield bytes.fromhex(prefix + "0f38" + opcode + "03")
+    for opcode in ("80", "81"):
+        for prefix in ("", "f2", "f3"):
+            yield bytes.fromhex(prefix + "0f38" + opcode + "03")
+        for rm in range(8):
+            yield bytes.fromhex("660f38" + opcode) + bytes([0xc0 | rm])
 
 
 def tdx_forms(bits: int) -> Iterator[tuple[str, Expectation]]:

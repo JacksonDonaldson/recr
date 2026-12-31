@@ -309,6 +309,19 @@ def test_addr32_wrapping_window() -> None:
 
 
 @pytest.mark.parametrize("name,target", [("x86", X86_32), ("x86_64", X86_64)])
+def test_vmfunc_replay(name: str, target: Target) -> None:
+    """An EPTP switch can change the mapping before the trampoline jumps back."""
+    isa = create_isa(name)
+    base = 0x400000
+    for opcode in ("0f01d4", "670f01d4"):
+        raw = bytes.fromhex(opcode)
+        item = isa.disassemble(Image(raw, base), base)
+        hook = Hook("switch", base, (item,), b"", direct=True)
+        with pytest.raises(ValueError, match="cannot relocate entry instruction"):
+            _trampoline_at(hook, base + 64, isa, target)
+
+
+@pytest.mark.parametrize("name,target", [("x86", X86_32), ("x86_64", X86_64)])
 def test_sgx_replay(name: str, target: Target) -> None:
     # EENTER exposes the PC. The other two opcodes dispatch management
     # leaves which can replay without changing the saved PC.
@@ -698,6 +711,12 @@ def test_hook_extension_replay_and_enclu_refusal(
     image.write_bytes((bytes.fromhex("0f01d7") + b"\x90" * 6 + b"\xc3").ljust(512, b"\0"))
     assert main(args) == 1
     assert "unresolved local control flow" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == previous
+
+    # VMFUNC continues locally but can change the mapping of the replay PC.
+    image.write_bytes((bytes.fromhex("0f01d4") + b"\x90" * 6 + b"\xc3").ljust(512, b"\0"))
+    assert main(args) == 1
+    assert "cannot move VMFUNC" in capsys.readouterr().err
     assert (output.read_bytes(), receipt.read_bytes()) == previous
 
 
