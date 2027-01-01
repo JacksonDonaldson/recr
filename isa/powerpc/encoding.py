@@ -38,13 +38,19 @@ def data_offset(word: int) -> int:
     return signed(imm, 16) << 16
 
 
+def data_address_bits(word: int, bits: int) -> int:
+    # ADDPCIS and PADDI produce full-width GPR results in both modes.
+    # Prefixed memory operations use the mode's effective address width.
+    return 64 if word <= 0xffffffff or word >> 26 & 63 == 14 else bits
+
+
 def relocate_data(word: int, source: int, address: int, bits: int, order: str) -> bytes:
     # Both NIA biases cancel for ADDPCIS. Preserve the full displacement
     # when possible, including the upper two bits of a PPC32 prefix.
     offset = data_offset(word) + source - address
     bounds = PREFIXED if word > 0xffffffff else ADDPCIS
     if not bounds.minimum <= offset <= bounds.maximum:
-        offset = signed(offset, bits)
+        offset = signed(offset, data_address_bits(word, bits))
         if not bounds.minimum <= offset <= bounds.maximum:
             raise ValueError("PowerPC PC-relative data displacement is out of range")
     if word > 0xffffffff:

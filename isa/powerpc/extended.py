@@ -39,6 +39,9 @@ def is_noop(word: int, name: str) -> bool:
             return word >> 16 & 31 == word >> 11 & 31 and not tests & 4
         # An unsigned value cannot be less than zero or greater than all ones.
         return (tests, word & 0xffff) in ((2, 0), (1, 0xffff))
+    if name == "wait":
+        # Book II p. 1029. Only WC=2 defines a reserved PL as a no-op.
+        return word >> 21 & 3 == 2 and bool(word & 0x30000)
     if name in ("mfspr", "mtspr", "mftb"):
         return 808 <= (word >> 16 & 31) + 32 * (word >> 11 & 31) <= 811
     return False
@@ -76,6 +79,7 @@ class XAccess(NamedTuple):
     offset: int | None = None  # None selects RB as the index.
     alignment: int = 1
     update: bool = False
+    requires_alignment: bool = False
 
 
 def x_access(word: int, wide: bool) -> XAccess | None:
@@ -85,6 +89,12 @@ def x_access(word: int, wide: bool) -> XAccess | None:
     except ValueError:
         return None
     b = word >> 11 & 31
+    if name == "dcbz":
+        # Book II §1.1 and Book III §6.7. The cache block size is unknown.
+        # All possible aligned blocks fit in the smallest supported page.
+        return XAccess(4096, alignment=4096)
+    if name in ("copy", "paste."):
+        return XAccess(128, alignment=128, requires_alignment=True)
     if name in ("lswi", "stswi"):
         return XAccess(b or 32, offset=0)
     if name in ("lxvl", "lxvll", "stxvl", "stxvll"):
@@ -133,7 +143,7 @@ def _forbidden_suffix(word: int) -> bool:
     if word & 0xfc0007fe == 0x200:
         return True
     try:
-        name = lookup(word, wide=True).name
+        name = lookup(word, mode64=True).name
     except ValueError:
         return False
     return (name in RETURNS or name in ("b", "bc", "bclr", "bcctr", "bctar", "sc", "scv")
@@ -144,6 +154,13 @@ def validate(word: int, opcode: Opcode) -> None:
     """Check constraints between operand fields that masks cannot express."""
     name = opcode.name
     t, a, b = word >> 21 & 31, word >> 16 & 31, word >> 11 & 31
+    if name == "wait" and t & 3 == 3:
+        raise ValueError("reserved PowerPC WAIT WC")
+    if name in ("bclr", "bcctr", "bctar"):
+        # Book I Figure 2.7 reserves BH=2 and BH=1 outside BCLR.
+        hint = word >> 11 & 3
+        if hint == 2 or hint == 1 and name != "bclr":
+            raise ValueError("reserved PowerPC indirect branch hint")
     if name == "sc" and (word >> 5 & 127) > 2:  # Book I §2.6. SCV uses all 128 levels.
         raise ValueError("reserved PowerPC SC level")
     if displacement_form(name) and word & (1 << 52) and a:

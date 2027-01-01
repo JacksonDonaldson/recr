@@ -87,8 +87,9 @@ class StateSpace:
     values and updates conditional on processor features and exceptions.
     In both x86 modes, instructions recording their own x87 PC stay fixed
     when an environment save can expose that address.
-    On PowerPC, floating-point and vector views alias their
-    full VSX registers, accumulators overlap four VSX registers, and all
+    On PowerPC, GPRs, LR, CTR and XER are 64-bit in both computation
+    modes. PC uses the effective address width. Floating-point and vector
+    views alias full VSX registers, accumulators overlap four VSX registers, and all
     condition fields share CR. Partial CR updates depend on the old CR.
     PowerPC SPR placement depends on the selector and transfer direction.
     Reading saved exception state such as SRR0 permits a move in order.

@@ -313,7 +313,7 @@ def test_control_flow_and_call_state(isa, tmp_path):
 def test_invalid_indexed_transfer_low_bit(word: int) -> None:
     # Check the structural rule independently of the opcode mask.
     with pytest.raises(ValueError, match="invalid PowerPC indexed transfer"):
-        classify(word, wide=True)
+        classify(word)
 
 
 def test_malformed_encodings_and_context(isa, tmp_path):
@@ -322,9 +322,6 @@ def test_malformed_encodings_and_context(isa, tmp_path):
         0x4E80E020, 0x7C0803A7, 0x7C6420D0, 0x7C64292C, 0x2C400000, 0xE8630001,
         0xE8600003, 0xF8600002, 0xF8600001,
     ]
-    if isa.bits == 32:
-        invalid.extend([0xE8010010, 0xF821FFE1, 0x7C6307B4, 0x790807C6, 0x2C230000])
-        invalid.extend([0x7C6120A8, 0x7C6120A9])  # ldarx with either hint
     for word in invalid:
         image = Image(word.to_bytes(4, isa.byteorder))
         assert list(isa.decode_range(image, BASE, BASE + 4)) == [None] * 4, hex(word)

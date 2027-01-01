@@ -82,12 +82,12 @@ convention without repeating the decoder checks does not add a run.
 | MIPS64 R2 N64 | 2 | 246 | 340 | 262 | 21 | 57 | [MIPS](../test_mips_manual.py) |
 | MIPS32 CP0, either byte order | 2 | 256 | 512 | 4 | 0 | 508 | [CP0](../test_mips_cp0.py) |
 | MIPS64 CP0, either byte order | 2 | 256 | 1,024 | 5 | 0 | 1,019 | [CP0](../test_mips_cp0.py) |
-| Power ISA v3.1C, native PPC32 | 1 | 1,093 | 1,289 | 1,248 | 3 | 38 | [Appendix H](../test_powerpc_manual_31.py) |
+| Power ISA v3.1C, PPC32 mode | 1 | 1,182 | 1,404 | 1,350 | 3 | 51 | [Appendix H](../test_powerpc_manual_31.py) |
 | Power ISA v3.1C, PPC64 ELFv1 and ELFv2, BE and LE | 4 | 1,184 | 1,406 | 1,350 | 3 | 53 | [Appendix H](../test_powerpc_manual_31.py) |
 | Classic PPC32 operands | 1 | 165 | 331 | 278 | 10 | 43 | [PowerPC](../test_powerpc_manual.py) |
 | Classic PPC64 operands, each ABI and byte order above | 4 | 209 | 404 | 346 | 10 | 48 | [PowerPC](../test_powerpc_manual.py) |
 | Power ISA special-register selectors, all five configurations | 5 | 1,024 | 3,072 | 210 | 0 | 2,862 | [SPR](../test_powerpc_manual_31.py) |
-| **Total** | — | — | 72,696 | 51,532 | 1,495 | 19,669 | [Totals](../test_manual_cases.py) |
+| **Total** | — | — | 72,811 | 51,634 | 1,495 | 19,682 | [Totals](../test_manual_cases.py) |
 
 The counts exclude other operand sweeps, range and alignment boundaries,
 malformed inputs and repeat checks on the device.
@@ -561,9 +561,10 @@ profile, big-endian words and assembly. It expands the bracketed
 record, link, absolute, round-to-odd and exact variants. Separate overflow
 rows remain separate. These totals count the manual's entries and
 mnemonic variants, not every possible combination of operand bits.
-The native PPC32 profile preserves the existing integer width restrictions.
-The `64` marker describes the backend profile. A 64-bit processor running
-in 32-bit mode can still execute many of those instructions.
+The `64` marker applies to TLBIE and TLBIEL, which Book III Appendix E
+restricts to 64-bit execution mode. The other entries also run in the 32-bit
+test corpus. Separate [operand cases](../test_powerpc_review.py) cover the
+unnamed reserved no-ops, WAIT no-op encodings and historical branch hints.
 
 The [test](../test_powerpc_manual_31.py) checks the exact inventory against
 the decoder names and checks for overlapping patterns. GNU as assembles
@@ -574,7 +575,7 @@ word with `.long`. Prefixed instructions reverse each word independently.
 The [operand fields](power_fields.txt) name the fields from each cited page.
 The [manual rules](../powerpc_manual.py) interpret the assembly operands,
 record and link bits, register aliases and implicit state. The test
-relocates 1,353 of 1,406 PPC64 rows and 1,251 of 1,289 PPC32 rows,
+relocates 1,353 of 1,406 PPC64 rows and 1,353 of 1,404 PPC32 rows,
 decodes each at the destination and moves
 it back. Every fixed row must reject a move. These totals describe the
 indexed operands. Other operands can change relocation eligibility. GNU as

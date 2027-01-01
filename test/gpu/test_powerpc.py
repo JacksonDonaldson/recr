@@ -73,6 +73,7 @@ def test_powerpc_vulkan_flow_corpus(vulkan, name, tmp_path, monkeypatch) -> None
         twi 4,3,4
         .long 0x08830004, 0x7c832088
         .long 0x4bfffffe, 0x4182fffe, 0x4c000420, 0x4e80e020, 0
+        .long 0x7c000424, 0x7c41003c, 0x4e800c20
     """)
     base = 0x1010000 if bits == 32 else 0x1fffffc00
     image = _ImageBinary(code + b"\x48\0\0", base)

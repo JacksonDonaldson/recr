@@ -824,7 +824,7 @@ def test_prefixed_trampoline_placement(name, tmp_path):
     assert placed.data[8:] == assemble(tmp_path, name, f"b .{start + 8 - 0x2048:+d}")
 
 
-@pytest.mark.parametrize("name", ["ppc64", "ppc64le"])
+@pytest.mark.parametrize("name", TARGETS)
 @pytest.mark.parametrize("first,second,side", [
     (0x06120000, 0x38800000, "upper"), (0x0611FFFF, 0x3880FFFF, "lower"),
     (0x4C808004, None, "upper"), (0x4C9F7FC5, None, "lower"),
@@ -977,3 +977,44 @@ def test_suffix_entry_preserved(name, tmp_path, capsys):
             assert main(args) == 1
             assert "may start in a PowerPC instruction suffix" in capsys.readouterr().err
             assert saved == (out.read_bytes(), receipt.read_bytes())
+
+
+@pytest.mark.parametrize("name", TARGETS)
+@pytest.mark.parametrize("operation,entry,inside,outside", [
+    (0x7C201E0C, 0x107C, 0x1000, 0x1080),  # COPY reaches the last word.
+    (0x7C201E0C, 0x107C, 0x1000, 0x1001),  # Misaligned COPY faults before reading.
+    (0x7C201F0D, 0x107C, 0x1000, 0x1080),  # PASTE. reaches the last word.
+    (0x7C001FEC, 0x1FFC, 0x1000, 0x0FFF),  # DCBZ can reach the end of the page.
+    (0x7C001FEC, 0x1000, 0x1FFF, 0x2000),  # Align downward from near the end.
+])
+def test_powerpc_block_access_protects_hook(name, operation, entry, inside, outside, tmp_path, capsys):
+    raw, manifest, source, output, receipt = (
+        tmp_path / part for part in ("image.bin", "image.yaml", "test.re.c", "out", "receipt.yaml")
+    )
+    order = create_isa(name).byteorder
+    manifest.write_text(yaml.safe_dump({
+        "isa": name, "binary": raw.name, "entry_points": [entry, 0x3000],
+        "regions": [
+            dict(start_address=entry, file_offset=0, length=520, permissions="rwx"),
+            dict(start_address=0x3000, file_offset=520, length=12, permissions="rx"),
+        ],
+        "functions": {"target": dict(start_address=entry, length=8, declaration="int target(int x);")},
+        "freed": [dict(address=entry + 8, length=512, permissions="rwx")],
+    }))
+    source.write_text("int @@target(int x) { return x + 1; }")
+    args = [str(manifest), str(source), "--codezipless", "--cc", shlex.join(compiler(name)),
+            "-o", str(output), "-r", str(receipt)]
+
+    def image(address):
+        words = (0x38630001, 0x4E800020, *(0x60000000 for _ in range(128)),
+                 0x38600000 | address, operation, 0x4E800020)
+        return b"".join(word.to_bytes(4, order) for word in words)
+
+    raw.write_bytes(image(outside))
+    assert main(args) == 0
+    previous = output.read_bytes(), receipt.read_bytes()
+    capsys.readouterr()
+    raw.write_bytes(image(inside))
+    assert main(args) == 1
+    assert f"into its entry window at {entry:#x} (memory access)" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == previous

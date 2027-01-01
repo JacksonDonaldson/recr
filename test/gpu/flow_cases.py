@@ -229,10 +229,10 @@ def powerpc_words(bits: int, base: int, lines: Sequence[str]) -> Iterator[Decode
     # Book II p. 1037, Book III pp. 1084–87, 1099 and Book I p. 120.
     yield DecodedFlow(base + 28, 4, Kind.RET, ())  # RFEBB
     for offset in (32, 36, 40, 44):  # RFID, HRFID, URFID, RFSCV
-        yield DecodedFlow(base + offset, 4, Kind.RET, ()) if bits == 64 else None
+        yield DecodedFlow(base + offset, 4, Kind.RET, ())
     yield _indirect_call(base + 48)  # SCV 0
     for offset in (52, 56):  # HASHCHK and HASHCHKP can trap.
-        yield _indirect_call(base + offset) if bits == 64 else None
+        yield _indirect_call(base + offset)
 
     yield from _straight_line(base + 60, lines)
     pc = base + 60 + 4 * len(lines)
@@ -252,10 +252,13 @@ def powerpc_words(bits: int, base: int, lines: Sequence[str]) -> Iterator[Decode
     for offset in (44, 48, 52, 56, 60):  # BLRL, BCTRL, SC, TW, TWI (Book I pp. 41, 45, 94)
         yield _indirect_call(pc + offset)
     for offset in (64, 68):  # TDI, TD (Book I p. 95)
-        yield _indirect_call(pc + offset) if bits == 64 else None
+        yield _indirect_call(pc + offset)
     minus_four = absolute((1 << bits) - 4)
     yield DecodedFlow(pc + 72, 4, Kind.BRANCH, (minus_four,))  # BA
     yield DecodedFlow(pc + 76, 4, Kind.BRANCH, (minus_four, absolute(pc + 80)))  # BCA
     yield None  # BCCTR cannot decrement CTR (BO[2]=0).
     yield None  # BCLR has reserved bits 16–18 set.
     yield None  # All zero.
+    yield _sequential(pc + 92, Kind.NOP)  # Book I §1.8.3, reserved no-op.
+    yield _sequential(pc + 96, Kind.NOP)  # Book II p. 1029, WAIT with WC=2 and PL=1.
+    yield None  # Book I Figure 2.7 reserves BCCTR BH=1.

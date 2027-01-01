@@ -82,7 +82,7 @@ def _shape(target: str, profile: str, name: str) -> tuple[Kind, int | None]:
             return Kind.REGISTER, 4
         if re.fullmatch(r"(?:f|vs)\d+", name):
             return Kind.REGISTER, 16
-        return Kind.REGISTER, 4 if target == "ppc32" else 8
+        return Kind.REGISTER, 4 if target == "ppc32" and name == "pc" else 8
     raise AssertionError(f"missing canonical register rules for {target}")
 
 

@@ -93,11 +93,14 @@ class PPC32ISA(WordScanISA, LinkRegisterISA):
             word = word << 32 | int.from_bytes(data[4:], self.byteorder)
         elif len(data) != 4:
             raise ValueError(f"invalid PowerPC instruction length at {address:#x}")
+        if word >> 26 == 31 and (word >> 1 & 1023) in (530, 562, 594, 626):
+            # Book I §1.8.3 assigns the complete extended opcodes as no-ops.
+            return word, Form.NOP, self._flow(word, address, "nop")
         opcode = lookup(word, self.bits == 64)
         extended.validate(word, opcode)
         if extended.is_noop(word, opcode.name):
             return word, Form.NOP, self._flow(word, address, "nop")
-        form = classify(word, self.bits == 64) if opcode.reads is None else opcode
+        form = classify(word) if opcode.reads is None else opcode
         return word, form, self._flow(word, address, opcode.name)
 
     def _instruction(self, data: bytes, address: int) -> Instruction:
@@ -231,7 +234,7 @@ class PPC32ISA(WordScanISA, LinkRegisterISA):
             word = int.from_bytes(item.original_data, self.byteorder)
             if item.length != 4 or lookup(word, self.bits == 64).reads is not None:
                 return False
-            if classify(word, self.bits == 64) is Form.BARRIER:
+            if classify(word) is Form.BARRIER:
                 continue
             if not enc.is_link_branch(word):
                 return False
@@ -526,7 +529,11 @@ class PPC32ISA(WordScanISA, LinkRegisterISA):
             indexes = values.get(b, set()) if transfer.offset is None else {transfer.offset}
             if len(bases) * len(indexes) > _MAX_ADDRESS_COMBINATIONS:
                 raise ValueError(f"too many possible PowerPC index addresses at {address:#x}")
-            results = {(base + index) & self.mask & -transfer.alignment for base in bases for index in indexes}
+            results = {(base + index) & self.mask for base in bases for index in indexes}
+            if transfer.requires_alignment:
+                results = {result for result in results if result % transfer.alignment == 0}
+            elif transfer.alignment > 1:
+                results = {result & -transfer.alignment for result in results}
             if not results:
                 return
             dest = None

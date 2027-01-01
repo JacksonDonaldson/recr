@@ -1153,7 +1153,7 @@ def _trampoline_window(
             if instruction.type is InstructionType.PC_RELATIVE:
                 if instruction.length == 4:
                     alignment = 65536
-                if target.bits == 64:
+                if ppc_enc.data_address_bits(word, target.bits) == 64:
                     bounds = ppc_enc.ADDPCIS if instruction.length == 4 else ppc_enc.PREFIXED
                     lo, hi = bounds.sources(unchanged_base + ppc_enc.data_offset(word))
                     lower, upper = max(lower, lo), min(upper, hi)

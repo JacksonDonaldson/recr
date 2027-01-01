@@ -62,7 +62,7 @@ def _check_state(states: list[StateSpace], names: str, wide: bool, label: str) -
             elif name.startswith(("f", "vs")):
                 assert state.size == 16, label
             elif name in ("lr", "pc", "ctr", "xer") or name.removeprefix("r").isdecimal():
-                assert state.size == (8 if wide else 4), label
+                assert state.size == (4 if name == "pc" and not wide else 8), label
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -70,9 +70,9 @@ def test_all_instructions(tmp_path: Path, target: str) -> None:
     isa = create_isa(target.removesuffix("_elfv1"))
     wide = target != "ppc32"
     code, rows, cases = assembled_appendix(tmp_path, target)
-    assert len(rows) == (1406 if wide else 1289)
-    assert len({r[1] for r in rows}) == (1184 if wide else 1093)
-    check_placements(cases, (1350, 3, 53) if wide else (1248, 3, 38))
+    assert len(rows) == (1406 if wide else 1404)
+    assert len({r[1] for r in rows}) == (1184 if wide else 1182)
+    check_placements(cases, (1350, 3, 53) if wide else (1350, 3, 51))
     for index, (row, case) in enumerate(zip(rows, cases, strict=True)):
         ref, entry, _, raw, asm = row
         assert lookup(int(raw, 16), wide).name == entry.split("[")[0], asm
@@ -205,12 +205,13 @@ def test_constructed_addresses(target: str) -> None:
     assert list(isa.iter_address_references(Image(data, BASE), BASE, BASE + len(data), targets)) == expected
 
 
-def test_native_ppc32_profile() -> None:
+def test_powerpc_64_only_mode() -> None:
     isa = create_isa("ppc32")
-    for _, _, width, raw, asm in INDEX:
-        if width == "64":
-            with pytest.raises(ValueError, match="invalid PowerPC instruction"):
-                isa.disassemble(Image(bytes.fromhex(raw), BASE), BASE)
+    cases = {asm.split()[0]: bytes.fromhex(raw) for _, _, width, raw, asm in INDEX if width == "64"}
+    assert set(cases) == {"tlbie", "tlbiel"}  # Book III Appendix E.
+    for raw in cases.values():
+        with pytest.raises(ValueError, match="invalid PowerPC instruction"):
+            isa.disassemble(Image(raw, BASE), BASE)
 
 
 @pytest.mark.parametrize("target", ["ppc64", "ppc64le"])
@@ -343,10 +344,8 @@ def test_addpcis_relocation(tmp_path: Path, name: str) -> None:
             new_imm = imm - delta
             destination = source + delta * 65536
             if not -32768 <= new_imm <= 32767:
-                if isa.bits == 64:
-                    rejected.append(destination)
-                    continue
-                new_imm -= 65536 if new_imm > 0 else -65536
+                rejected.append(destination)
+                continue
             if new_imm not in words:
                 continue
             assert isa.can_encode(item, destination) and isa.required_length(item, destination) == 4

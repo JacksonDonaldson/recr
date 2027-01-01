@@ -656,7 +656,8 @@ ISA contract:
         32-bit function pointer. ELF relocation writes the Thumb bit when
         materializing a Thumb function pointer. A32 pointers are word aligned.
 
-        On PowerPC, r0-r31, lr, ctr, xer and pc use the native width.
+        On PowerPC, r0-r31, lr, ctr and xer are 64-bit state spaces in
+        both computation modes. PC uses the effective address width.
         SPR transfers use the selector and direction to determine whether
         they can move in order. A read of SRR0 observes a saved address.
         A return through SRR0 or a write changing translation stays fixed.
@@ -754,7 +755,9 @@ ISA contract:
             instructions retain both words at a four-byte-aligned address
             within one 64-byte block. PC-relative PADDI, loads and stores
             use the prefix address and a signed 34-bit byte displacement.
-            Re-encoding preserves the native-width data address.
+            ADDPCIS and PADDI preserve the full 64-bit register result in either
+            computation mode. Prefixed loads and stores preserve the effective
+            address at the width of the mode.
             AArch64 branches, ADR, and literal loads use the current
             instruction address. ADRP uses its 4 KiB page address. All
             relocated AArch64 instructions retain their 4-byte width.

@@ -17,7 +17,6 @@ _STORE = {151, 183, 215, 247, 407, 439, 662, 918, 149, 181, 660} | _STORE_CONDIT
 _FLOAT_LOAD = {535, 567, 599, 631}
 _FLOAT_STORE = {663, 695, 727, 759, 983}
 _UPDATE = {55, 119, 311, 375, 53, 373, 183, 247, 439, 181, 567, 631, 695, 759}
-_DOUBLE = {21, 53, 341, 373, 532, 84, 149, 181, 660, 214, 27, 58, 539, 794, 986, 570}
 _BINARY = {8, 10, 11, 40, 75, 136, 138, 235, 266, 459, 491, 9, 73, 233, 457, 489}
 _UNARY = {104, 200, 202, 232, 234}
 _LOGICAL = {24, 28, 60, 124, 284, 316, 412, 444, 476, 536, 792, 27, 539, 794}
@@ -57,7 +56,7 @@ def _memory_format(word: int) -> tuple[bool, bool, bool]:
     return op in (32, 33, 34, 35, 40, 41, 42, 43, 48, 49, 50, 51), op >= 48, bool(op & 1)
 
 
-def classify(word: int, wide: bool) -> Form:
+def classify(word: int) -> Form:
     """Validate operand combinations for the classic instruction families."""
     op, xo = word >> 26, word >> 1 & 1023
     t, a, b = word >> 21 & 31, word >> 16 & 31, word >> 11 & 31
@@ -65,16 +64,16 @@ def classify(word: int, wide: bool) -> Form:
         return Form.NOP
     if word == 0x63FF0000:  # EXSER (ori 31,31,0), Book III §9.2.1
         return Form.BARRIER
-    if op in (3, 17) or op == 31 and xo == 4 or wide and (op == 2 or op == 31 and xo == 68):
+    if op in (2, 3, 17) or op == 31 and xo in (4, 68):
         return Form.TRAP
     if op in (16, 18) or op == 19 and not word & 0xE000 and (xo == 16 or xo == 528 and t & 4):
         return Form.BRANCH
     if op in (7, 8, 12, 13, 14, 15):
         return Form.IMMEDIATE
     if op in (10, 11) or op == 31 and xo in (0, 32) and not word & 1:
-        if not t & 2 and (wide or not t & 1):
+        if not t & 2:
             return Form.COMPARE
-    if op in (20, 21, 23) or wide and op == 30:
+    if op in (20, 21, 23) or op == 30:
         return Form.ROTATE
     if 24 <= op <= 29:
         return Form.LOGICAL_IMMEDIATE
@@ -90,9 +89,9 @@ def classify(word: int, wide: bool) -> Form:
         if op == 31:
             # The low bit is an optional hint on lwarx and ldarx.
             invalid_bit = xo not in _LOAD_RESERVE and bool(word & 1) != (xo in _STORE_CONDITIONAL)
-            if (not wide and xo in _DOUBLE) or invalid_bit:
+            if invalid_bit:
                 raise ValueError(f"invalid PowerPC indexed transfer {word:#010x}")
-        if op in (58, 62) and (not wide or word & 3 > (2 if op == 58 else 1)):
+        if op in (58, 62) and word & 3 > (2 if op == 58 else 1):
             raise ValueError(f"invalid PowerPC DS-form transfer {word:#010x}")
         if not update or a and (not load or floating or t != a):
             return Form.MEMORY
@@ -107,12 +106,11 @@ def classify(word: int, wide: bool) -> Form:
             return Form.MOVE_CR
         code = xo & 511
         if code in _BINARY | _UNARY:
-            if (not wide and code in (9, 73, 233, 457, 489)
-                    or code in _UNARY and b or xo & 512 and code in (9, 11, 73, 75)):
+            if code in _UNARY and b or xo & 512 and code in (9, 11, 73, 75):
                 raise ValueError(f"invalid PowerPC arithmetic instruction {word:#010x}")
             return Form.ARITHMETIC
         if xo in _LOGICAL | _COUNT | {824, 826, 827}:
-            if (wide or xo not in _DOUBLE | {826, 827}) and (xo not in _COUNT or not b):
+            if xo not in _COUNT or not b:
                 return Form.LOGICAL
     elif op == 60 and word & 0x7F8 in (0x410, 0x450, 0x490, 0x4D0, 0x510):
         return Form.VSX_LOGIC
@@ -166,7 +164,7 @@ def spr_requires_context(number: int, *, read: bool) -> bool:
 
 class State:
     def __init__(self, width: int) -> None:
-        def register(name: str, size: int = width) -> StateSpace:
+        def register(name: str, size: int = 8) -> StateSpace:
             return StateSpace(StateSpaceKind.REGISTER, name, size)
 
         self.gpr = tuple(register(f"r{i}") for i in range(32))
@@ -176,7 +174,7 @@ class State:
         # Keep the original scalar names and call ABI on PPC32. Vector and
         # floating-point operands referring to the same VSR must alias.
         self.vector = self.vsr or self.fpr + tuple(register(f"vs{i}", 16) for i in range(32, 64))
-        self.pc, self.lr, self.ctr = register("pc"), register("lr"), register("ctr")
+        self.pc, self.lr, self.ctr = register("pc", width), register("lr"), register("ctr")
         self.cr = StateSpace(StateSpaceKind.FLAG, "cr", 4)
         self.xer = register("xer")
         self.ppr = register("ppr", 8)
@@ -191,7 +189,7 @@ class State:
         }
 
     def system_register(self, name: str) -> StateSpace:
-        return StateSpace(StateSpaceKind.REGISTER, name, 4 if name in ("vrsave", "vscr") else self.pc.size)
+        return StateSpace(StateSpaceKind.REGISTER, name, 4 if name in ("vrsave", "vscr") else 8)
 
     def spr(self, number: int) -> StateSpace:
         if number in (896, 898):  # Book II Fig. 3.1, PPR32 is the upper word.
@@ -199,7 +197,7 @@ class State:
         if number in (1, 8, 9):
             return {1: self.xer, 8: self.lr, 9: self.ctr}[number]
         name = _SPR_NAMES.get(number, f"spr{number}")
-        return StateSpace(StateSpaceKind.REGISTER, name, 4 if number in _SPR_32 else self.pc.size)
+        return StateSpace(StateSpaceKind.REGISTER, name, 4 if number in _SPR_32 else 8)
 
     def effects(self, word: int, form: Form) -> tuple[list[StateSpace], list[StateSpace], bool]:
         op, xo = word >> 26, (word >> 1) & 1023

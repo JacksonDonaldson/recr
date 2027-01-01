@@ -34,10 +34,11 @@ assemble examples for all 1,184 entries, including the 64 prefixed entries.
 This edition excludes removed instructions and implementation-specific
 extensions such as VLE and SPE.
 
-Both PPC64 byte orders use the full table. PPC32 models native 32-bit
-registers and omits the rows marked `64` in the [inventory](../../test/isa/manual/power31.txt).
-It supports conversions between floating point and 64-bit integers held in
-floating-point registers (Book I §1.5 and pp. 171–176). SC accepts levels
+Both PPC64 byte orders use the full table. PPC32 uses the 32-bit Power ISA
+execution mode with 32-bit effective addresses and 64-bit general-purpose
+registers. Book III Appendix E restricts TLBIE and TLBIEL to 64-bit mode.
+Book I §1.8.3 also defines four unnamed no-op opcodes outside Appendix H.
+SC accepts levels
 0–2 and SCV accepts all 128 values of LEV (Book I §2.6).
 The decoder recognizes privileged and optional instructions independently
 of which facilities a particular processor or operating system enables.
@@ -95,7 +96,10 @@ unmapped gaps. The scan does not revisit backward branch targets.
 
 The scan checks indexed accesses from tracked base and index values and
 follows base updates. It uses the maximum span for string and variable-length
-vector transfers with unknown counts. For PADDI, PNOP and update-form
+vector transfers with unknown counts. COPY and PASTE. access 128 bytes at a 128-byte-aligned
+address. With an unknown cache block size, DCBZ protects the aligned 4 KiB
+page containing the tracked address. Book II §1.1 limits cache blocks to the
+minimum page size. For PADDI, PNOP and update-form
 suffixes it retains both the prefixed and standalone results. The scan
 stops with an error if a branch or prefix merge produces more than 4,096
 candidates or an indexed access exceeds 4,096 combinations.
@@ -120,8 +124,9 @@ the next word. A destination must have the same low 16 bits as the source.
 PC-relative PADDI and prefixed loads and stores use the address of the
 prefix. Their signed 34-bit byte displacement spans the low 18 bits of
 the prefix and the low 16 bits of the suffix. Relocation preserves the
-native-width target, rejects unrepresentable displacements and checks
-that both words fit in a single 64-byte block. The second word can also
+full 64-bit register result of PADDI and ADDPCIS in either mode. Prefixed
+loads and stores preserve the mode's effective address. Relocation rejects
+unrepresentable displacements and keeps both words in a single 64-byte block. The second word can also
 be entered separately. Compaction and hooks protect these alternate
 entries and check the span of displacement loads and stores through
 known bases. Branches through LR, CTR or TAR ignore the low two bits.
@@ -130,8 +135,10 @@ Moves that depend on a sequential address beyond the address space fail.
 Other operations that require their original context include exception
 returns, wait and stop, copy/paste sequences, branch history,
 changes to instruction visibility, translation or execution mode, and
-synchronization. Trap comparisons whose operands preclude every selected
-condition are no-ops.
+synchronization. WAIT with WC=2 and PL=1–3 is a movable no-op (Book II
+p. 1029). Trap comparisons whose operands preclude every selected condition
+are also no-ops. Historical a/t/z prediction bits retain their semantics under Book I p. 39.
+Reserved BH values are rejected under Figure 2.7.
 
 ### Special-purpose registers
 
