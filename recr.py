@@ -85,7 +85,7 @@ from recompiler.target import PPC_MACHINES, Target, X86_MACHINES
 from uplifter import FunctionExtentError, FunctionFallthroughError, Uplifter
 
 
-__version__ = "13"
+__version__ = "14"
 
 _ASSEMBLY_SUFFIX = ".re.s"
 _SOURCE_SUFFIXES = (".re.c", _ASSEMBLY_SUFFIX)
