@@ -276,23 +276,21 @@ EXTENDED = LONG | PAIRED.keys() | CONTROL.keys() | {"sdbbp", "bc2f", "bc2t", "bc
 # register traps compare distinct inputs and the immediate traps read a0.
 LINK = "The original link register value is PC + 8 and can be read as data."
 TRAP = "A trap can expose the faulting PC in EPC to the exception handler."
-HAZARD = "The barrier must retain its place in the surrounding CP0 hazard sequence."
 _CONTEXT = [
     ("bal bgezal bgezall bltzal bltzall jal jalr jalr.hb", LINK),
-    ("jr.hb ehb ssnop", HAZARD),
+    ("ctc1", "Cause.E or matching Cause and Enable bits can expose the CTC1 address through EPC."),
     ("teq teqi tge tgei tgeu tgeiu tlt tlti tltu tltiu tne tnei", TRAP),
     ("break syscall", "The handler uses EPC to locate the instruction and resume execution."),
     ("sdbbp", "The debug handler uses DEPC to retrieve the breakpoint code."),
     ("ll sc lld scd", "The reservation sequence must fit in a contiguous 2048-byte region."),
     ("pause", "Descheduling on LLBit records PC + 4 in EPC."),
     ("wait", "An interrupt can resume from the saved PC immediately after WAIT."),
-    ("sync", "The memory barrier orders accesses on opposite sides of this instruction."),
-    ("synci", "Instruction cache synchronization must precede the associated hazard barrier."),
+    ("synci", "A move can put the instruction stream in the line invalidated before the barrier."),
     ("cache", "Index and tag operations depend on the cache state at the original fetch site."),
     ("di ei", "Changing interrupt delivery introduces an execution hazard before the next barrier."),
     ("mtc0", "Writing Status can change the translation and privilege used by the next fetch."),
     ("dmtc0", "Writing EPC creates an execution hazard before ERET."),
-    ("rdpgpr wrpgpr", "The previous shadow register set is valid in the original exception context."),
+    ("rdpgpr wrpgpr", "Selecting the previous bank depends on the SRSCtl.PSS write hazard."),
     ("eret deret", "The return restores the saved exception PC and resolves instruction hazards."),
     ("tlbp tlbr tlbwi tlbwr", "The TLB sequence may change mappings used to fetch relocated code."),
     ("cop2 mfc2 mtc2 dmfc2 dmtc2 mfhc2 mthc2 cfc2 ctc2 lwc2 ldc2 swc2 sdc2",
@@ -339,3 +337,25 @@ def manual_effects(row: ManualForm, wide: bool) -> tuple[set[str], set[str]]:
         reads, writes = CONTROL[op] if op in CONTROL else PAIRED[op]
         return set(reads.split()), set(writes.split())
     return _assembler_effects(wide)[row.assembly]
+
+
+# Vol II Appendices A and B, R2 additions (MD00086 pp. 285–294,
+# MD00087 pp. 387–396). ROTR/V and DROTR/V/32 encode shifts in R1.
+# EHB and PAUSE encode SSNOP and SLL in earlier implementations.
+R2_ONLY = set("""
+    di ei ext ins jalr.hb jr.hb mfhc1 mfhc2 mthc1 mthc2 rdhwr rdpgpr
+    seb seh synci wrpgpr wsbh dext dextm dextu dins dinsm dinsu dsbh dshd
+""".split())
+R2_O32 = set("""
+    lwxc1 ldxc1 swxc1 sdxc1 prefx recip.s recip.d rsqrt.s rsqrt.d
+    madd.s madd.d msub.s msub.d nmadd.s nmadd.d nmsub.s nmsub.d
+""".split())
+FR_ONE = LONG | PAIRED.keys()
+
+
+def available(row: ManualForm, bits: int, release: int, fr: int | None) -> bool:
+    if not row.supported(bits) or fr == 0 and row.mnemonic in FR_ONE:
+        return False
+    if release == 1:
+        return row.mnemonic not in R2_ONLY and (bits == 64 or row.mnemonic not in R2_O32 | FR_ONE)
+    return True

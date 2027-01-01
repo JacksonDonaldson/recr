@@ -11,7 +11,7 @@ from binary.binary import Binary
 from binary.elf import ELF, reference_ranges
 import codezip
 from ir import Address, Function, Instruction, InstructionType
-from isa import AArch64ISA, ArmISA, ISA
+from isa import AArch64ISA, ArmISA, ISA, MIPS32ISA
 from isa.powerpc import PPC32ISA
 from isa.x86_64 import X86ISA
 from parsers.base import ParseResult
@@ -194,6 +194,19 @@ def _scan(image: Binary, sites: list[Site], lifters: dict[str, Uplifter]) -> Non
                 patch_x86.check_reads(image, isa, lo, hi, written)
             elif isinstance(isa, (ArmISA, AArch64ISA)):
                 patch_arm.check_reads(image, isa, lo, hi, written)
+            elif isinstance(isa, MIPS32ISA):
+                # Retain the conservative eight-byte span for addresses
+                # whose eventual use is unknown. Loads and stores report
+                # the individual words they can actually touch.
+                address_windows = dict(written)
+                for site in sites:
+                    for pc in range(max(0, site.start - 7), site.start):
+                        address_windows.setdefault(pc, site)
+                for source, dest, access in isa.iter_data_references(image, lo, hi, address_windows.keys()):
+                    site = (written if access else address_windows).get(dest)
+                    if site is not None:
+                        kind = "data" if access else "address"
+                        raise ValueError(f"{site.binding.label}: {kind} reference from {source:#x} to {dest:#x}")
             elif isinstance(isa, PPC32ISA):
                 for source, dest, access in isa.iter_data_references(image, lo, hi, written.keys()):
                     if access or dest in interior:

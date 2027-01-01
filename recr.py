@@ -482,6 +482,7 @@ def _hook(
             instruction.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT)
             or (branch and not direct)
             or instruction.context_dependent
+            or isinstance(uplifter.isa, MIPS32ISA) and uplifter.isa.has_barrier(instruction)
         ):
             arch = {"EM_ARM": "ARM", "EM_MIPS": "MIPS", "EM_AARCH64": "AArch64"}.get(target.machine, "PowerPC")
             raise HookError(
@@ -841,7 +842,7 @@ def _hook_reference_errors(
     for start, end in reference_ranges(image, ranges):
         if isinstance(isa, ArmISA):
             addresses = _arm_data_references(image, isa, start, end, interior.keys(), targets, mapping)
-        elif isinstance(isa, PPC32ISA):
+        elif isinstance(isa, (MIPS32ISA, PPC32ISA)):
             addresses = ((s, d, "memory access" if access else "address")
                          for s, d, access in isa.iter_data_references(image, start, end, targets))
         else:
@@ -1456,6 +1457,9 @@ def _replacement_tails(
     for base, end in reference_ranges(image):
         if isinstance(isa, ArmISA):
             address_hits = _arm_data_references(image, isa, base, end, owners.keys(), targets, mapping)
+        elif isinstance(isa, MIPS32ISA):
+            address_hits = ((s, d, "memory access" if access else "address")
+                            for s, d, access in isa.iter_data_references(image, base, end, targets))
         else:
             address_hits = ((s, d, "address") for s, d in scan_addresses(image, base, end, targets))
         for source, destination, kind in chain(
@@ -1476,7 +1480,9 @@ def _replacement_tails(
             if region.flags & 1:
                 starts.update(pc for pc, _ in isa.iter_literal_references(image, region.start, region.end, targets))
     for name, kind, source, destination in scanned:
-        if kind in _ARM_LITERAL_KINDS or kind == "exception return" or (kind != "pointer" and source in starts):
+        if kind in _ARM_LITERAL_KINDS or kind in ("exception return", "memory access") or (
+            kind != "pointer" and source in starts
+        ):
             owner = f" in {selected[name].name!r}" if selected[name].name != name else ""
             detail = f"{kind} from {source:#x}{exports.source_owner(source)} to {destination:#x}{owner}"
             raise ValueError(f"reference into replacement body of {name!r}: {detail}")

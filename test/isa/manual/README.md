@@ -74,8 +74,12 @@ convention without repeating the decoder checks does not add a run.
 | ARMv7-A ThumbEE transitions in Thumb state | 1 | 2 | 2 | 1 | 0 | 1 | [Transitions](../test_armv7a_transitions.py) |
 | A64 LP64 | 1 | 631 | 1,926 | 1,842 | 33 | 51 | [A64](../test_aarch64_manual.py) |
 | A64 MRS and MSR register selectors | 1 | 558 | 3,051 | 2,709 | 0 | 342 | [System](../test_aarch64_manual.py) |
-| MIPS32 O32, either byte order | 2 | 200 | 293 | 217 | 21 | 55 | [MIPS](../test_mips_manual.py) |
-| MIPS64 N64, either byte order | 2 | 246 | 340 | 259 | 21 | 60 | [MIPS](../test_mips_manual.py) |
+| MIPS32 R1 O32, FR=0 | 2 | 157 | 207 | 143 | 21 | 43 | [MIPS](../test_mips_manual.py) |
+| MIPS32 R2 O32, FR=0 | 2 | 185 | 241 | 168 | 21 | 52 | [MIPS](../test_mips_manual.py) |
+| MIPS32 R2 O32, FR=1 | 2 | 200 | 293 | 220 | 21 | 52 | [MIPS](../test_mips_manual.py) |
+| MIPS32 R2 O32, unspecified FR | 2 | 200 | 293 | 220 | 21 | 52 | [MIPS](../test_mips_manual.py) |
+| MIPS64 R1 N64 | 2 | 221 | 315 | 246 | 21 | 48 | [MIPS](../test_mips_manual.py) |
+| MIPS64 R2 N64 | 2 | 246 | 340 | 262 | 21 | 57 | [MIPS](../test_mips_manual.py) |
 | MIPS32 CP0, either byte order | 2 | 256 | 512 | 4 | 0 | 508 | [CP0](../test_mips_cp0.py) |
 | MIPS64 CP0, either byte order | 2 | 256 | 1,024 | 5 | 0 | 1,019 | [CP0](../test_mips_cp0.py) |
 | Power ISA v3.1C, native PPC32 | 1 | 1,093 | 1,289 | 1,248 | 3 | 38 | [Appendix H](../test_powerpc_manual_31.py) |
@@ -83,7 +87,7 @@ convention without repeating the decoder checks does not add a run.
 | Classic PPC32 operands | 1 | 165 | 331 | 278 | 10 | 43 | [PowerPC](../test_powerpc_manual.py) |
 | Classic PPC64 operands, each ABI and byte order above | 4 | 209 | 404 | 346 | 10 | 48 | [PowerPC](../test_powerpc_manual.py) |
 | Power ISA special-register selectors, all five configurations | 5 | 1,024 | 3,072 | 210 | 0 | 2,862 | [SPR](../test_powerpc_manual_31.py) |
-| **Total** | — | — | 70,584 | 49,966 | 1,327 | 19,291 | [Totals](../test_manual_cases.py) |
+| **Total** | — | — | 72,696 | 51,532 | 1,495 | 19,669 | [Totals](../test_manual_cases.py) |
 
 The counts exclude other operand sweeps, range and alignment boundaries,
 malformed inputs and repeat checks on the device.
@@ -104,6 +108,10 @@ The [MIPS inventory](../mips_manual.txt) uses separate
 checks. The [Volume II editions](../../../isa/mips/README.md#instruction-inventory)
 explain the shared PAUSE encoding, the 47 N64-only forms and why the N64
 case count includes one instruction from the newer MIPS32 edition.
+The [profile matrix](../test_mips_manual.py) checks Release 1 and Release 2
+in both byte orders. A reused encoding counts under its earlier operation
+in Release 1. The O32 rows distinguish paired FPRs, individual FPRs and
+the conservative union of their aliases when the mode is unspecified.
 The [delay-slot tests](../test_mips_slots.py) also check the three
 exception instructions with all 32 delayed transfers and compare moves
 of always-annulled slots against independent assembly.

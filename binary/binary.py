@@ -74,6 +74,8 @@ class Binary(ABC):
     """A binary file that can be read, patched, and written back out."""
 
     riscv_march: str | None = None
+    mips_march: str | None = None
+    mips_fr: int | None = None
 
     def __new__(
         cls, path: str | Path, *args: object, **kwargs: object

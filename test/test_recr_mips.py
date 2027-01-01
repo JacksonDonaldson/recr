@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from pathlib import Path
 import shlex
@@ -16,6 +17,7 @@ import codezip
 from input_parser import ParseError, parse_re_file
 from isa import create_isa
 from parsers import ghidra_xml
+from parsers.base import SplitFunction
 from recr import main
 from recompiler.exports import read_exports
 from recompiler.placement import Fragment, Relocation, Section, Symbol
@@ -154,7 +156,7 @@ def test_codezip_mips(firmware, tmp_path):
     parsed = parse_re_file(str(xml))
     assert parsed.isa == isa
     target = read_exports(elf, xml, parsed.functions).target
-    assert target == MIPS_TARGETS[isa]
+    assert target == replace(MIPS_TARGETS[isa], mips_fr=Binary(elf).mips_fr)
     output, receipt = tmp_path / "out", tmp_path / "receipt.yaml"
     assert codezip.main([str(elf), str(xml), "-o", str(output), "-r", str(receipt)]) == 0
     assert run(isa, output) == 19
@@ -379,6 +381,7 @@ def test_raw_jump_region(firmware, tmp_path, capsys):
     ("slot", "may start in a MIPS delay slot"), ("call", "cannot move MIPS"), ("slot-target", "entry window"),
     ("privileged", "cannot move MIPS"), ("reservation", "cannot move MIPS"), ("truncated", "extends past the function end"),
     ("forced-indirect", "cannot move MIPS"), ("slot-sync", "cannot move MIPS"), ("slot-trap", "cannot move MIPS"),
+    ("slot-ctc1", "cannot move MIPS"), ("slot-ehb", "cannot move MIPS"),
     ("slot-break", "cannot move MIPS"), ("slot-entry", "entry window"),
 ])
 def test_unsafe_hook(firmware, tmp_path, capsys, fault, diagnostic):
@@ -414,9 +417,9 @@ def test_unsafe_hook(firmware, tmp_path, capsys, fault, diagnostic):
         source.write_text("int @@transform(int value) { return value + 1; }")
         write(off, 0x03200008)  # jr $25
         write(off + 4, 0)
-    elif fault in ("slot-sync", "slot-trap"):
+    elif fault in ("slot-sync", "slot-trap", "slot-ctc1", "slot-ehb"):
         write(off, 0x10000001)  # b .+8
-        write(off + 4, 0x0000000f if fault == "slot-sync" else 0x00850036)  # sync / tne $4,$5
+        write(off + 4, {"slot-sync": 15, "slot-trap": 0x00850036, "slot-ctc1": 0x44c2f800, "slot-ehb": 0xc0}[fault])
     elif fault in ("slot-break", "slot-entry"):
         # BNEL $4,$5 can execute BREAK. BNEL $4,$4 annuls it but an
         # independent incoming call to the slot still protects the bytes.
@@ -646,17 +649,27 @@ end {symbol}
 
 
 @pytest.mark.parametrize("name", TARGETS)
-def test_fccr_trampoline(name: str, tmp_path: Path) -> None:
+def test_fccr_trampoline(name: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     # FCCR projects the eight condition bits of FCSR. The caller supplies
     # 3, the two control transfers must return 3, and indirect then adds 2.
     program = _PROGRAM.replace("addiu $2,$4,5\n    sll $2,$2,1", "ctc1 $4,$25\n    cfc1 $2,$25")
     program = program.replace("addiu $2,$2,1", "nop")
-    _, elf, xml, _, _, _ = _firmware(tmp_path, name, program=program)
+    # Only a write clearing all causes guarantees a safe replay. Even
+    # a condition-only write rechecks a pre-existing unimplemented cause.
+    safe = program.replace("ctc1 $4,$25", "ctc1 $zero,$26\n    nop\n    ctc1 $4,$25")
+    _, elf, xml, _, _, _ = _firmware(tmp_path, name, program=safe)
     assert run(name, elf) == 5
-    source, output = tmp_path / "hook.re.c", tmp_path / "out"
+    source, output, receipt = tmp_path / "hook.re.c", tmp_path / "out", tmp_path / "receipt"
     source.write_text("int @transform(int x) { return transform(x) + 7; }")
-    assert main([str(elf), str(xml), str(source), "--cc", shlex.join(compiler(name)), "-o", str(output)]) == 0
+    args = [str(elf), str(xml), str(source), "--cc", shlex.join(compiler(name)), "-o", str(output), "-r", str(receipt)]
+    assert main(args) == 0
     assert run(name, output) == 12
+    saved = output.read_bytes(), receipt.read_bytes()
+    _firmware(tmp_path, name, program=program)
+    assert run(name, elf) == 5
+    assert main(args) == 1
+    assert "cannot move MIPS" in capsys.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == saved
 
 
 @pytest.mark.parametrize("offset", [0, 4])
@@ -849,6 +862,8 @@ def test_musl_address_recovery(firmware, monkeypatch):
         section = ELFFile(stream).get_section_by_name(".got")
         slot = section["sh_addr"]
     assert -32768 <= slot - gp < 0
+    image.write(start, (0x93800000 | ((slot + 1 - gp) & 0xffff)).to_bytes(4, isa.byteorder))  # lbu zero,off(gp)
+    assert (start, slot, True) in isa.iter_data_references(image, start, start + 4, {slot})
     image.write(slot, (target + 32768).to_bytes(width, isa.byteorder))
     load = (0x8f820000 if width == 4 else 0xdf820000) | ((slot - gp) & 0xffff)
     add = 0x24428000 if width == 4 else 0x64428000
@@ -927,3 +942,176 @@ def test_extended_user_code(name: str, tmp_path: Path) -> None:
     source.write_text("int @transform(int value) { return transform(value) + 7; }")
     assert main([str(elf), str(xml), str(source), "--cc", shlex.join(compiler(name)), "-o", str(output)]) == 0
     assert run(name, output) == 26
+
+
+@pytest.mark.parametrize("name", TARGETS)
+@pytest.mark.parametrize("byte", [True, False], ids=["byte", "entry-words"])
+def test_code_as_data(tmp_path: Path, name: str, byte: bool, capsys: pytest.CaptureFixture[str]) -> None:
+    reads = ("lbu $4,%lo(transform+1)($8)" if byte else
+             "lw $4,%lo(transform)($8)\n    lw $5,%lo(indirect)($8)\n    xor $4,$4,$5")
+    body = "    addiu $2,$2,1\n" * 8 + "    jr $ra\n    nop\n"
+    program = _PROGRAM.split("begin _start")[0] + f"""begin _start
+    lui $8,%hi(transform)
+    {reads}
+    li $2,EXIT
+    syscall
+    b .
+    nop
+end _start
+.p2align 5
+begin transform
+{body}end transform
+.p2align 5
+begin indirect
+{body}end indirect
+begin spare
+    jr $ra
+    nop
+end spare
+"""
+    _, elf, xml, _, records, _ = _firmware(tmp_path, name, program=program)
+    out, receipt = tmp_path / "out", tmp_path / "receipt"
+    assert codezip.main([str(elf), str(xml), "-o", str(out), "-r", str(receipt)]) == 0
+    assert run(name, elf) == run(name, out) == (66 if byte and not name.endswith("le") else 0)
+    freed = {r["address"] for r in yaml.safe_load(receipt.read_text())["freed"]}
+    assert records["spare"]["start_address"] in freed
+    for symbol in ("transform", "indirect"):
+        start = records[symbol]["start_address"]
+        if byte and symbol == "indirect":
+            assert start in freed
+        else:
+            assert Binary(elf).read(start, 40) == Binary(out).read(start, 40)
+    source = tmp_path / "hook.re.c"
+    source.write_text("int @@transform(int x) { return x + 1; }")
+    saved = out.read_bytes(), receipt.read_bytes()
+    assert main([str(elf), str(xml), str(source), "--cc", shlex.join(compiler(name)),
+                 "-o", str(out), "-r", str(receipt)]) == 1
+    assert "memory access" in capsys.readouterr().err
+    assert (out.read_bytes(), receipt.read_bytes()) == saved
+
+
+def _split_profile(elf: Path, xml: Path, diagnostic: str | None) -> None:
+    functions = parse_re_file(str(xml)).functions
+    entry = next(f for f in functions if f.name == "transform")
+    start = entry.start_address
+    split = SplitFunction(entry, ((start, start + 4), (start + 8, start + 16)))
+    exports = read_exports(elf, xml, [f for f in functions if f is not entry], split_functions=(split,))
+    error = exports.split_import_error(start)
+    if diagnostic is None:
+        assert error is None
+    else:
+        assert error and diagnostic in error
+
+
+def test_release_flags(firmware, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    name, elf, xml, _, records, offset = firmware
+    isa = create_isa(name)
+    with elf.open("rb") as stream:
+        abi = ELFFile(stream).get_section_by_name(".MIPS.abiflags")["sh_offset"]
+    raw = bytearray(elf.read_bytes())
+    at = offset + records["transform"]["start_address"] - records["_start"]["start_address"]
+    raw[at:at + 4] = (0x7c821040).to_bytes(4, isa.byteorder)  # EXT
+    out, receipt = tmp_path / "out", tmp_path / "receipt"
+    args = [str(elf), str(xml), "-o", str(out), "-r", str(receipt)]
+    elf.write_bytes(raw)
+    _split_profile(elf, xml, None)
+    assert codezip.main(args) == 0
+    saved = out.read_bytes(), receipt.read_bytes()
+    pos = 36 if isa.bits == 32 else 48
+    flags = int.from_bytes(raw[pos:pos + 4], isa.byteorder)
+    raw[pos:pos + 4] = (flags - (2 << 28)).to_bytes(4, isa.byteorder)
+    raw[abi + 3] = 1
+    elf.write_bytes(raw)
+    assert codezip.main(args) == 1
+    _split_profile(elf, xml, "Release 1")
+    assert "Release 1" in capsys.readouterr().err
+    assert (out.read_bytes(), receipt.read_bytes()) == saved
+
+
+@pytest.mark.parametrize("name", ["mips32", "mips32le"])
+def test_o32_fp_flags(name: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _, elf, xml, _, records, offset = _firmware(tmp_path, name)
+    with elf.open("rb") as stream:
+        abi = ELFFile(stream).get_section_by_name(".MIPS.abiflags")["sh_offset"]
+    raw = bytearray(elf.read_bytes())
+    at = offset + records["transform"]["start_address"] - records["_start"]["start_address"]
+    raw[at:at + 4] = (0x44621800).to_bytes(4, create_isa(name).byteorder)  # MFHC1 v0,f3
+    out, receipt = tmp_path / "out", tmp_path / "receipt"
+    args = [str(elf), str(xml), "-o", str(out), "-r", str(receipt)]
+    raw[abi + 7] = 5  # FPXX
+    elf.write_bytes(raw)
+    assert read_exports(elf, xml, parse_re_file(str(xml)).functions).target.mips_fr is None
+    _split_profile(elf, xml, None)
+    assert codezip.main(args) == 0
+    saved = out.read_bytes(), receipt.read_bytes()
+    raw[abi + 7] = 1  # FP32
+    elf.write_bytes(raw)
+    assert read_exports(elf, xml, parse_re_file(str(xml)).functions).target.mips_fr == 0
+    assert codezip.main(args) == 1
+    _split_profile(elf, xml, "odd MIPS O32 double")
+    assert "odd MIPS O32 double" in capsys.readouterr().err
+    assert (out.read_bytes(), receipt.read_bytes()) == saved
+
+
+@pytest.mark.parametrize("name", TARGETS)
+def test_local_code_read(name: str, tmp_path: Path) -> None:
+    # Only the image-wide scan knows the GP value. Looking at the
+    # instructions of one function in isolation cannot recover it.
+    program = _PROGRAM.split("begin transform")[0]
+    program = program.replace("    jal transform", "    la $gp,transform-256\n    jal transform")
+    body = "\n".join(f"    addiu $2,$2,{n}" for n in range(1, 9))
+    for i, symbol in enumerate(("transform", "indirect", "spare")):
+        program += f"""begin {symbol}
+    lbu $2,{256 + i * 52 + 17}($gp)
+    move $8,$ra
+{body}
+    move $ra,$8
+    jr $ra
+    nop
+end {symbol}
+"""
+    _, elf, xml, _, records, _ = _firmware(tmp_path, name, program=program)
+    isa = create_isa(name)
+    raw = bytearray(elf.read_bytes())
+    gp = records["transform"]["start_address"] - 256
+    with elf.open("rb") as stream:
+        linked = ELFFile(stream)
+        if isa.bits == 32:
+            offset = linked.get_section_by_name(".reginfo")["sh_offset"] + 20
+        else:
+            offset = linked.get_section_by_name(".MIPS.options")["sh_offset"] + 32
+    raw[offset:offset + isa.pointer_size] = gp.to_bytes(isa.pointer_size, isa.byteorder)
+    elf.write_bytes(raw)
+    assert gp == Binary(elf).mips_gp
+    out, receipt = tmp_path / "out", tmp_path / "receipt"
+    assert codezip.main([str(elf), str(xml), "-o", str(out), "-r", str(receipt)]) == 0
+    assert run(name, elf) == run(name, out) == (36 if name.endswith("le") else 102)
+    for symbol in ("transform", "indirect"):
+        start = records[symbol]["start_address"]
+        assert Binary(elf).read(start, 52) == Binary(out).read(start, 52)
+    assert records["spare"]["start_address"] in {r["address"] for r in yaml.safe_load(receipt.read_text())["freed"]}
+
+
+@pytest.mark.parametrize("name", TARGETS)
+def test_unlisted_mips_replacement(name: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    source, output, receipt = (tmp_path / part for part in ("hook.re.c", "out", "receipt"))
+    source.write_text("int @@transform(int x) { return x + 1; }")
+    for offset in (16, 15):
+        program = _PROGRAM.replace("    jal transform", f"""    lui $8,%hi(transform+{offset})
+    lbu $9,%lo(transform+{offset})($8)
+    jal transform""")
+        _, elf, xml, _, _, _ = _firmware(tmp_path, name, program=program)
+        doc = ET.parse(xml)
+        functions = doc.find("FUNCTIONS")
+        functions.remove(functions.find("FUNCTION[@NAME='_start']"))
+        doc.write(xml)
+        status = main([str(elf), str(xml), str(source), "--cc", shlex.join(compiler(name)),
+                       "-o", str(output), "-r", str(receipt)])
+        if offset == 16:
+            assert status == 0
+            saved = output.read_bytes(), receipt.read_bytes()
+        else:
+            assert status == 1
+            error = capsys.readouterr().err
+            assert "reference into replacement body" in error and "memory access" in error
+            assert (output.read_bytes(), receipt.read_bytes()) == saved

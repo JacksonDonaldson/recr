@@ -7,7 +7,7 @@ import re
 
 from elftools.elf.elffile import ELFFile
 
-from binary.elf import riscv_arch
+from binary.elf import mips_fr_mode, riscv_arch
 from isa.aarch64 import encoding as a64
 from isa.armv7a import arm_jump
 from isa.cortex_m3 import encoding as thumb
@@ -41,6 +41,7 @@ class Target:
     arm: ArmABI = ArmABI()
     arm_mixed: bool = False
     elfv1: Descriptors | None = None
+    mips_fr: int | None = None
 
     @property
     def elfv2(self) -> bool:
@@ -289,6 +290,7 @@ def executable_target(elf: ELFFile, *, arm_ranges: tuple[tuple[int, int, str], .
         if not _mips_abi(elf):
             raise ValueError(f"unsupported MIPS ISA or ABI flags {elf.header.e_flags:#x}. Expected O32 or N64")
         target = MIPS_TARGETS[f"mips{elf.elfclass}" + ("le" if elf.little_endian else "")]
+        target = replace(target, mips_fr=mips_fr_mode(elf))
         if elf.header.e_flags >> 28 < 7:
             return replace(target, flags=elf.header.e_flags, march=f"mips{elf.elfclass}")
         return target

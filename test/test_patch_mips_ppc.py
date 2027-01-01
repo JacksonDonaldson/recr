@@ -130,6 +130,17 @@ def test_continuation_shape(name: str) -> None:
         with pytest.raises(ValueError, match="expected a final"):
             validate_handler(word + tail, pc, invalid, target, None)
     if mips:
+        if target.bits == 32:
+            odd = (0x44621800).to_bytes(4, target.byteorder)
+            validate_handler(odd + tail, pc, relocation, target, None)
+            with pytest.raises(ValueError, match="odd"):
+                validate_handler(odd + tail, pc, relocation, replace(target, mips_fr=0), None)
+        for barrier in (0x40, 0xc0, 0xf):
+            with pytest.raises(ValueError, match="straight-line"):
+                validate_handler(barrier.to_bytes(4, target.byteorder) + tail, pc, relocation, target, None)
+        with pytest.raises(ValueError, match="Release 1"):
+            validate_handler((0x7c821040).to_bytes(4, target.byteorder) + tail, pc, relocation,
+                             replace(target, march=f"mips{target.bits}"), None)
         with pytest.raises(ValueError, match="nop delay slot"):
             validate_handler(word + tail[:4] + word, pc, relocation, target, None)
     with pytest.raises(ValueError, match="straight-line"):
@@ -167,6 +178,9 @@ def test_unsafe_window(name: str) -> None:
         return _window(image, function, site, target, lifter)[0].address
 
     assert check(ordinary, ordinary) == pc + 4
+    if mips:
+        with pytest.raises(ValueError, match="barrier"):
+            check(ordinary, 0xf)
     with pytest.raises(ValueError, match="delay slot" if mips else "suffix"):
         check(preceding, ordinary, entry=True)
     with pytest.raises(ValueError, match="instruction context"):
@@ -186,3 +200,43 @@ def test_powerpc_handler_prefix_placement(name: str) -> None:
     validate_handler(prefix + target.jump(0x1040, 0x1080), 0x1038, relocation, target, 0x1080)
     with pytest.raises(ValueError, match="invalid prefixed"):
         validate_handler(prefix + target.jump(0x1044, 0x1080), 0x103c, relocation, target, 0x1080)
+
+
+@pytest.mark.parametrize("name", mips_toolchain.TARGETS)
+def test_mips_patch_read(name: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    source, output, receipt = (tmp_path / part for part in ("change.re.s", "out", "receipt.yaml"))
+    for offset, indirect in ((-1, False), (0, False), (0, True), (-4, True)):
+        label = f"transform{offset:+d}"
+        if indirect:
+            # The scan sees the materialized address but cannot track SUBU.
+            read = f"addiu $8,$8,%lo({label})\n    subu $9,$8,$zero\n    lw $9,{abs(offset)}($9)"
+        else:
+            read = f"lbu $9,%lo({label})($8)"
+        program = _PROGRAM.replace("    jal transform", f"""    lui $8,%hi({label})
+    {read}
+    jal transform""")
+        _, elf, xml, _, records, _ = _firmware(tmp_path, name, program=program)
+        site = records["transform"]["start_address"]
+        source.write_text(f"""@{{transform}} -> adjust expect "{Binary(elf).read(site, 8).hex(" ")}"
+.set noreorder
+.option pic0
+.section .text.adjust,"ax",@progbits
+.globl adjust
+.type adjust,@function
+adjust:
+    addiu $4,$4,4
+    j __recr_resume_adjust
+    nop
+.size adjust,.-adjust
+""")
+        status = main([str(elf), str(xml), str(source), "--cc", shlex.join(mips_toolchain.compiler(name)),
+                       "-o", str(output), "-r", str(receipt)])
+        if offset == -1:
+            assert status == 0
+            assert mips_toolchain.run(name, output) == 27
+            saved = output.read_bytes(), receipt.read_bytes()
+        else:
+            assert status == 1
+            diagnostic = "address reference" if indirect else "data reference"
+            assert diagnostic in capsys.readouterr().err
+            assert (output.read_bytes(), receipt.read_bytes()) == saved

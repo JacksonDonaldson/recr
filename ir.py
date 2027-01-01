@@ -94,8 +94,10 @@ class StateSpace:
     Reading saved exception state such as SRR0 permits a move in order.
     MIPS floating conditions share FCSR. MIPS FPR state covers the full
     64-bit register.
-    O32 scalar doubles cover an aligned pair. FR=1-only operations name
-    individual registers. CP0 and CP2 each use one shared state. Isolated
+    O32 doubles and high words cover an aligned pair when FR=0
+    is possible. FR=1 uses individual registers. Memory transfers use
+    their width in bytes, including the full unit for left/right merges.
+    CP0 and CP2 each use one shared state. Isolated
     MFC0 reads of PRId, BadVAddr, Config1 and Config3 and native DMFC0
     reads of BadVAddr can move in order in the same context. RISC-V F,
     D and Q use the full 32-, 64- or 128-bit FP register respectively.
@@ -137,6 +139,8 @@ class Instruction:
     """A single decoded machine instruction with its own mutable state and flows.
 
     A delayed MIPS transfer owns its delay slot in the same instruction.
+    An active CTC1 that can trigger an exception pins the whole bundle.
+    Standard barriers can move in order with their sequence intact.
     Both words count toward its length. State includes the slot unless
     the branch always annuls it. A reachable SYSCALL, BREAK or SDBBP
     in the slot adds an unknown nonlocal edge after the ordinary targets

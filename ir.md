@@ -427,12 +427,22 @@ ISA contract:
         256 MiB region. Conditional displacements use signed word offsets
         from PC + 4. GPRs use full-width ABI names and zero has no state.
         Each floating-point register has a canonical 64-bit state. Ordinary
-        O32 doubles alias an even/odd pair. N64 and FR=1-only operations
-        use individual registers. CP0 and CP2 each use one shared state.
+        O32 doubles and high words alias an even/odd pair in FR=0.
+        N64 and FR=1 use individual registers. For unspecified O32 FR,
+        include both aliases where FR=0 is legal for the whole word.
+        An odd double or high-word operand requires FR=1 for all operands.
+        Loads and stores use the transfer width in bytes, including the
+        aligned unit size for partial left/right transfers. Protect every
+        instruction word touched by the actual transfer. Opaque memory
+        effects retain width zero. CP0 and CP2 each use one shared state.
         MFC0 can read PRId, Config1, Config3 and BadVAddr at a new PC
         in the same execution context. Native DMFC0 can read BadVAddr.
         These accesses retain their order. Writes and transfers subject
-        to CP0 hazards remain fixed.
+        to CP0 hazards remain fixed. Standard memory and execution
+        barriers permit only ordered relocation preserving their sequence.
+        CTC1 rechecks the resulting FCSR, including the unimplemented
+        operation cause. Only a zero write to FEXR or FCSR can move.
+        Other writes fix the instruction or active slot bundle.
         Exception returns ERET and DERET are fixed four-byte RETs without
         a delay slot. ERET also clears the reservation. All floating
         condition codes and exception flags alias FCSR. FIR is a separate

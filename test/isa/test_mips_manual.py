@@ -12,10 +12,11 @@ from elftools.elf.elffile import ELFFile
 import pytest
 
 from ir import Address, InstructionType as Kind
+from isa import create_isa
 from isa.isa import DecodedFlow
 from isa.mips import MIPS32ISA
 from test.isa.mips_cases import (
-    EXTENDED, FIXED_REASON, HAZARD, LINK, LONG, MANUAL, TRAP, ManualForm, call_state, gprs, manual_effects,
+    EXTENDED, FIXED_REASON, LINK, LONG, MANUAL, TRAP, ManualForm, available, call_state, gprs, manual_effects,
 )
 from test.isa.test_mips import BASE, Image, _check_encoding, _refuse, isa
 from test.mips_toolchain import assemble
@@ -48,7 +49,7 @@ def test_manual_inventory() -> None:
     assert {row.mnemonic for row in MANUAL if row.page64 == "-"} == {"pause"}
     assert {row.mnemonic for row in MANUAL if row.assembly.endswith(".+16")} == _BRANCHES | _BRANCH_LINKS
     assert FIXED_REASON.keys() <= {row.mnemonic for row in MANUAL}
-    for bits, unchanged, fixed in ((32, 217, 55), (64, 259, 60)):
+    for bits, unchanged, fixed in ((32, 220, 52), (64, 262, 57)):
         names = {row.mnemonic for row in MANUAL if row.supported(bits)}
         assert len(names & FIXED_REASON.keys()) == fixed
         assert len(names & _BRANCHES) == 21
@@ -117,11 +118,15 @@ def _expected_flow(row: ManualForm, address: int = BASE) -> DecodedFlow:
 
 @pytest.mark.parametrize("row", MANUAL, ids=lambda row: row.mnemonic)
 def test_manual_form(isa: MIPS32ISA, row: ManualForm) -> None:
+    _check_form(isa, row, 2, None)
+
+
+def _check_form(isa: MIPS32ISA, row: ManualForm, release: int, fr: int | None) -> None:
     # Always provide a valid slot so truncation cannot hide a decoder gap.
     image = Image(row.word.to_bytes(4, isa.byteorder) + bytes(4))
-    if not row.supported(isa.bits):
+    if not available(row, isa.bits, release, fr):
         for decode in (isa.disassemble, isa.decode_flows):
-            with pytest.raises(ValueError, match=f"unsupported MIPS .*instruction {row.word:#010x}"):
+            with pytest.raises(ValueError, match=f"{row.word:#010x}"):
                 decode(image, BASE)
         assert list(isa.decode_range(image, BASE, BASE + 1)) == [None]
         return
@@ -130,6 +135,13 @@ def test_manual_form(isa: MIPS32ISA, row: ManualForm) -> None:
     flow = _expected_flow(row)
     reads, writes = manual_effects(row, isa.bits == 64)
     reason = FIXED_REASON.get(op, "")
+    if release == 1 and op == "pause":
+        op, reads, writes, reason = "sll", set(), set(), ""
+    if fr == 1 and isa.bits == 32 and "$f" in row.assembly:
+        # All indexed examples use even FPR operands. FR=1 removes the
+        # implicit halves without changing the O32 GPR or call convention.
+        halves = {f"f{i}" for i in range(1, 32, 2)}
+        reads, writes = reads - halves, writes - halves
     if op in _BRANCHES:
         # Check the original idiom's +4 move and both signed limits. Each
         # expected word preserves the upper halfword, including the FCC.
@@ -158,7 +170,7 @@ def test_manual_form(isa: MIPS32ISA, row: ManualForm) -> None:
     else:
         handlers = (Address.unknown_nonlocal(),) if op in ("syscall", "break", "sdbbp") else ()
         _check_encoding(isa, slot, DecodedFlow(BASE, 8, Kind.RET, handlers), reads | {"ra"}, writes | {"pc"},
-                        "jr $ra + " + row.assembly, reason=reason)
+                        row.assembly + " in jr $ra slot", reason=reason)
 
 
 @pytest.mark.parametrize("op,word,reads,writes", [
@@ -217,6 +229,8 @@ def test_control_selectors(isa: MIPS32ISA, op: str, selectors: tuple[int, ...]) 
                 # FCCR, FEXR and FENR leave the other FCSR fields intact.
                 reads = reg if selector == 31 else reg | {"fcsr"}
                 writes = {"fcsr"}
+                if rt or selector in (25, 28):  # Cause.E has no enable bit.
+                    reason = FIXED_REASON["ctc1"]
             word = base | (rt << 16) | (selector << 11)
             image = Image(word.to_bytes(4, isa.byteorder))
             item = _check_encoding(isa, image, flow, reads, writes, f"{op} ${rt},${selector}", reason=reason)
@@ -343,7 +357,7 @@ def test_jump_register_operands(isa: MIPS32ISA, barrier: bool) -> None:
             else:
                 flow = (DecodedFlow(BASE, 8, Kind.RET, ()) if rs == 31 else
                         DecodedFlow(BASE, 8, Kind.BRANCH, (Address.unknown_local(),)))
-                writes, reason = {"pc"}, HAZARD if barrier else ""
+                writes, reason = {"pc"}, ""
             _check_encoding(isa, image, flow, reads, writes, f"rs={rs} rd={rd} hb={barrier}", reason=reason)
 
 
@@ -379,3 +393,27 @@ def test_zero_branch_predicates(isa: MIPS32ISA, op: str, base: int) -> None:
             assert list(isa.iter_control_flow_references(image, BASE, BASE + 1, {target, resume})) == [
                 (BASE, address) for address in targets
             ]
+
+
+@pytest.mark.parametrize("bits,release,fr,entries,total,moves,fixed", [
+    (32, 1, 0, 157, 207, 143, 43), (32, 2, 0, 185, 241, 168, 52),
+    (32, 2, 1, 200, 293, 220, 52), (64, 1, 1, 221, 315, 246, 48),
+    (64, 2, 1, 246, 340, 262, 57),
+])
+@pytest.mark.parametrize("suffix", ["", "le"])
+def test_manual_profiles(bits: int, release: int, fr: int, entries: int, total: int, moves: int,
+                         fixed: int, suffix: str) -> None:
+    isa = create_isa(f"mips{bits}{suffix}", march=f"mips{bits}r{release}", fr=fr)
+    rows = [row for row in MANUAL if available(row, bits, release, fr)]
+    pages = {row.page32 if bits == 32 else row.page64 for row in rows}
+    assert len(pages - {"-"}) == entries
+    assert len(rows) == total
+    names = {row.mnemonic for row in rows}
+    pinned = names & FIXED_REASON.keys()
+    if release == 1:
+        pinned.discard("pause")
+    assert len(pinned) == fixed
+    assert len(names & _BRANCHES) == 21
+    assert len(names - pinned - _BRANCHES) == moves
+    for row in MANUAL:
+        _check_form(isa, row, release, fr)

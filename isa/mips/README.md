@@ -9,7 +9,10 @@
 
 Use static, non-PIC executables or raw images with four-byte instruction
 alignment. The ELF flags select release 1 or 2. Raw manifests select
-release 2 through the ISA name. Hooks use the standard hard-float ABI.
+release 2 through the ISA name. For direct use, pass `march="mips32"` or
+`march="mips64"` for Release 1. An explicit `r1` or `r2` suffix selects
+that release. An omitted `march` defaults to Release 2. Hooks use the
+standard hard-float ABI.
 Decoding optional instructions assumes a CPU that implements them. O32
 FP64 hook ABIs, N32, MIPS16, microMIPS, release 6, dynamic linking and
 functions requiring a PIC entry value in `$t9` are outside this backend.
@@ -25,7 +28,8 @@ indirect jumps, reservations and barriers prevent entry relocation.
 JALR and JALR.HB read PC when they write a link register with PC + 8.
 JR and JALR with a discarded link use only the register target and can
 move without a fixup. An entry hook still rejects an unresolved destination,
-including in a forced hook. A .HB transfer retains its execution context.
+including in a forced hook. A non-linking .HB transfer can move with
+its slot in order. Its hazard barrier still excludes inserted calls.
 A target inside a bundle cannot be an internal CFG entry. External
 references to a slot protect the containing function from compaction.
 
@@ -65,18 +69,43 @@ unencodable word on each side. The [Vulkan tests](../../test/gpu/test_mips.py)
 check each row's manual flow expectation and compare device range and
 control-flow scans with scalar decoding.
 
-| ABI, per byte order | Index entries | Forms in edition | Unchanged moves | Branch fixups | Fixed |
+| Profile, per byte order | Index pages | Accepted words | Unchanged moves | Branch fixups | Fixed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| MIPS32, O32 | 200 | 293 | 217 | 21 | 55 |
-| MIPS64, N64 | 246 | 339 | 259 | 21 | 60 including PAUSE |
+| MIPS32 Release 1, O32 FR=0 | 157 | 207 | 143 | 21 | 43 |
+| MIPS32 Release 2, O32 FR=0 | 185 | 241 | 168 | 21 | 52 |
+| MIPS32 Release 2, O32 FR=1 or unspecified | 200 | 293 | 220 | 21 | 52 |
+| MIPS64 Release 1, N64 | 221 | 315 | 246 | 21 | 48 |
+| MIPS64 Release 2, N64 | 246 | 340 | 262 | 21 | 57 |
 
 Both manuals give B and BAL their own entries. They encode BEQ with two
 zero registers and BGEZAL with a zero source. The newer MIPS32 manual
-also lists PAUSE, which both targets accept. The combined corpus contains
-340 distinct forms. The counts describe the indexed operands. Additional
-tests vary registers, condition fields, trap predicates, shifts, prefetch
-hints and delay slots. This inventory excludes later releases, MIPS16e
-interworking, microMIPS and separate extension manuals.
+also lists PAUSE, giving 340 distinct words across both manuals and 339
+in the MIPS64 index. The counts describe the indexed operands. A word
+that encodes an older operation in Release 1 counts once under that
+operation. Additional tests vary registers, condition fields, trap
+predicates, shifts, prefetch hints and delay slots.
+
+The [profile tests](../../test/isa/test_mips_manual.py) apply the release
+assignments in Volume II, Appendices A and B. Release 1 excludes SPECIAL3
+(bit fields, shuffles and RDHWR), SYNCI, DI, EI, shadow register moves,
+high-half coprocessor moves and the .HB transfers. The rotate selector
+encodes a shift on older cores. The EHB word acts as SSNOP and the PAUSE
+word acts as SLL zero,zero,5.
+On MIPS32, Release 1 also excludes COP1X, reciprocal and reciprocal
+square root, long conversions and paired singles. MIPS64 already has
+those operations. MIPS32 Release 1 reserves opcode 19 for user-defined
+COP3 operations, outside the portable profile (Volume II §3.1 and Table
+A.2, note 1). Both decoder paths validate the selected profile in
+each slot, including a slot whose effects are annulled.
+
+The inventory covers the classic base encodings and optional facilities
+in the two cited editions. ELF selection excludes separately advertised
+ASEs and CPU-specific ISA extensions. In particular the MIPS-3D ASE
+entries in the COP1 and COP1X tables (MIPS32 Appendix A, Tables A.13–A.20)
+include BC1ANY2, BC1ANY4, ADDR.PS and MULR.PS. They require that separate
+extension. Paired-single base operations remain in scope. JALX requires
+MIPS16e interworking. Compressed instruction streams, vendor extensions
+and later architecture releases have no profile here.
 
 The [delay-slot tests](../../test/isa/test_mips_slots.py) pair each of
 the 32 delayed transfer examples with SYSCALL, BREAK and SDBBP at both
@@ -159,19 +188,36 @@ CFC1 selector 0 reads the 32-bit, read-only FIR. CFC1 and CTC1 access
 FCSR at selector 31. FCCR, FEXR and FENR (25, 26 and 28) access parts of
 the same register. A partial write depends on the previous FCSR value.
 See MIPS32 Volume II pp. 99 and 104–105 and MIPS64 pp. 104–105 and 110–111.
-State tracking uses full 64-bit FPRs. Ordinary O32 doubles
-cover an aligned pair. Paired singles, long conversions and LUXC1/SUXC1
-require FR=1 and name a single FPR even on MIPS32. O32 high-word moves
-cover both possible aliases. MOVF, MOVT, MOVN and MOVZ retain a dependency
-on the old destination. Arithmetic and comparisons conservatively include
-FCSR updates. Floating-point instructions can relocate with their original bytes and
-stay outside shared bodies and reordering. BC1 and BC2 branches relocate
+Every CTC1 rechecks the resulting FCSR (Volume II Figure 2.23).
+A matching Cause and Enable pair or the unimplemented-operation cause
+alone can expose the PC in EPC. Even FCCR and a zero write to FENR
+preserve that cause. Only a zero-register write to FEXR or FCSR
+guarantees that all causes clear. Other CTC1 writes stay fixed, including
+in executable slots.
+
+State tracking uses full 64-bit FPRs. N64 uses FR=1. MIPS32 Release 1
+and fixed FP32 O32 ELF inputs use FR=0. Other Release 2 O32 inputs,
+including FPXX, leave the runtime mode unspecified. Direct decoders can
+select `fr=0` or `fr=1`. FR=0 doubles and high words require aligned
+pairs. FR=1 permits individual registers including odd MFHC1 and MTHC1
+operands (MIPS32 Volume II pp. 162 and 181). With unknown FR, keep both
+possible aliases unless an odd double operand requires FR=1 for the
+entire instruction. Paired singles, long conversions and LUXC1/SUXC1
+require FR=1 and name a single FPR even on MIPS32. MOVF, MOVT, MOVN and
+MOVZ retain a dependency on the old destination. Arithmetic and comparisons conservatively include
+FCSR updates. Movable FP operations keep their bytes and stay outside
+shared bodies and reordering. BC1 and BC2 branches relocate
 with their slots using the same signed displacement checks as integer branches.
 
 CP0 and CP2 each have a conservative shared state. The decoder treats the
 implementation-specific fields and operations of CP2 as opaque.
-Non-branch CP2 operations, CACHE, SYNCI, reservations and barriers stay
-fixed. PREF and PREFX hints 0, 1, 4–7 and 25 can move.
+Non-branch CP2 operations lack portable register, memory and hazard
+semantics. CACHE can inspect or change tags and lines affected by fetching
+relocated code. SYNCI can invalidate the line containing itself or the
+instructions before the corresponding hazard barrier (MIPS32 Volume II
+pp. 255–256). LL/SC and LLD/SCD require a contiguous reservation sequence
+within a 2048-byte region. These operations stay fixed.
+PREF and PREFX hints 0, 1, 4–7 and 25 can move.
 Hint 30 can zero a cache line on a miss and stays fixed. Hints 21–24,
 26–29 and 31 have implementation-specific behavior and stay fixed. The
 decoder rejects reserved hints 2–3 and 8–20. This follows the later
@@ -188,10 +234,15 @@ on a 32-bit register has unpredictable results (MIPS64 Volume II p. 150).
 The indexed examples use PRId for MFC0, BadVAddr for DMFC0, Status for
 MTC0 and EPC for DMTC0.
 
-Other CP0 transfers stay fixed. A read of a writable register can depend
+Other CP0 register transfers stay fixed. A read of a writable register can depend
 on the spacing after a previous CP0 write. Random can change as instructions
 execute. Writes may affect the next fetch, interrupt delivery or a later
-exception return. Unknown selectors have no portable move semantics.
+exception return. Config2 has implementation-specific writable fields.
+CMGCRBase reflects a memory-mapped device register. Unknown selectors
+have no portable move semantics. RDPGPR and WRPGPR depend on SRSCtl.PSS
+and its write hazards (§9.22 in MIPS32). A discarded destination or
+a read of the previous bank's zero register gives the same result in
+every bank and permits an ordered move.
 See Volume III revision 3.12, Tables 8.1–8.2 and 9.1,
 [MIPS32 §§9.14, 9.26, 9.31 and 9.33](https://riteme.site/nscscc/doc/mips/Volume%20III%3A%20MIPS32%20Privileged%20Resource%20Architecture.pdf#page=79)
 and [MIPS64 §§9.15, 9.27, 9.32 and 9.34](https://faculty.kfupm.edu.sa/COE/mudawar/coe501/tools_manuals/MIPS64_Vol3.pdf#page=86).
@@ -207,7 +258,16 @@ source compared to zero. For an immediate trap with source zero, the
 decoder tests the signed or unsigned comparison after sign extension.
 See MIPS32 Volume II pp. 258–275 and MIPS64 pp. 355–373.
 
-SLL with both registers zero has special meanings at shifts 1 (SSNOP),
+SSNOP preserves issue spacing and EHB clears execution hazards. Both
+can move unchanged in order, preserving that spacing and the surrounding
+sequence. SYNC with stype 0, 4 or 16–19 orders memory independently of PC
+(MIPS32 Volume II Table 3.32, using the later Release 2 assignments for
+both widths). Other stypes stay fixed because their semantics are reserved
+or implementation-specific. Barriers cannot be reordered, extracted into
+a shared body or displaced by a hook. An active issue or execution hazard
+barrier also excludes outlining elsewhere in its function.
+
+In Release 2, SLL with both registers zero has special meanings at shifts 1 (SSNOP),
 3 (EHB) and 5 (PAUSE). PAUSE tests the reservation bit and may save PC + 4
 in EPC. A delay slot cannot contain a branch, jump, ERET, DERET, WAIT
 or PAUSE. EHB and SYNC are legal there. An executable fixed slot keeps
@@ -245,6 +305,19 @@ offsets in linear instruction order. SLL keeps the low 32 bits of the
 shifted value and sign-extends them on MIPS64. LUXC1 and SUXC1 round the
 address down to a doubleword boundary.
 
+A computed address and a memory access have separate effects. Loads and
+stores protect every four-byte instruction word they touch, including the
+entry and individual delay slots. A byte at entry + 1 protects the entry.
+A doubleword can protect two instructions. Left/right merges use only
+the transferred side of the aligned unit in the selected byte order.
+Accesses from outside a function prevent removal and sharing. An internal
+access to its own interior prevents sharing if the function survives.
+That access alone cannot make the function reachable. Even a forced
+hook rejects memory accesses overlapping its entry window. Direct patch
+validation checks the actual touched words. A computed address with
+an unresolved use retains the conservative eight-byte overlap check.
+A load or store from an unlisted caller also protects a replacement body.
+
 The scan retains alternate values at conditional moves, shadow-set copies,
 forward branches and annulled slots. It also keeps the original base after
 an in-place SLL or an in-place ADDU, DADDU or OR with a separate nonzero
@@ -270,12 +343,23 @@ Vulkan. CUDA is unsupported.
 
 The following tests caught isolated mutations of the indicated checks.
 The [ISA tests](../../test/isa/test_mips.py) exercise the decoder and
-outliner. The [recr tests](../../test/test_recr_mips.py) cover placement
+outliner. The [profile tests](../../test/isa/test_mips_profiles.py) vary
+the release, FPR model, access bounds and hazard operands. The [recr tests](../../test/test_recr_mips.py) cover placement
 and CLI failures. The [Vulkan tests](../../test/gpu/test_mips.py) compare
 the two scan paths and the resulting builds.
 
 | Tests | Changed or disabled checks |
 | --- | --- |
+| `test_release_flags`, `test_o32_fp_flags` | Propagating the ELF release and FP mode to the uplifter, split imports and patch targets |
+| `test_release_slot`, `test_manual_profiles`, `test_odd_high_half` | Release gating, PAUSE and its slot restriction, FR=1 requirements and aliases, odd FPR rejection and acceptance |
+| `test_invalid_profile`, `test_fr_one_assembly` | Invalid release and FR combinations, mixed even and odd FR=1 operands |
+| `test_control_selectors` | Potential CTC1 exceptions, clearing causes with zero and retained Cause.E in FCCR and FENR |
+| `test_ordered_barriers`, `test_ordered_slot`, `test_link_proof` | Unknown and standard SYNC types, .HB, annulled barriers and outlining across hazards |
+| `test_unsafe_hook`, `test_unsafe_window`, `test_continuation_shape` | Hook and patch barriers, handler release and FP mode validation |
+| `test_shadow_operands` | Previous-bank reads and writes with observable effects |
+| `test_manual_form`, `test_access_boundaries`, `test_musl_address_recovery` | IR widths, byte rounding, exact unaligned targets, second words, merge direction, LDL/LDR and GP-relative byte loads |
+| `test_unlisted_mips_replacement`, `test_mips_patch_read` | Unlisted accesses to replacement bodies, adjacent and overlapping loads and unresolved addresses at patch sites |
+| `test_code_as_data`, `test_local_code_read` | Entry reads, forced hooks, protecting a live self-read and freeing a body referenced only by itself |
 | `test_wrapped_branch`, `test_wrapped_trampoline_bounds`, `test_last_instruction_fallthrough` | Native address width, PC + 4, limits, target validation, source-relative placement bounds and wrapped continuation |
 | `test_zero_branch_predicates`, `test_manual_form` | BLEZ and BGEZ variants on zero, BEQ and J flow, skippable links and extra scan references |
 | `test_register_trap_predicates`, `test_immediate_trap_predicates` | Register equality, signed versus unsigned comparisons, sign extension and zero operands |

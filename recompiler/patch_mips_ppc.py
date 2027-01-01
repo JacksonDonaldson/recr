@@ -43,11 +43,12 @@ def validate_handler(
         raise ValueError(f"expected a final {spelling} to the continuation")
 
     body = _Body(code[:offset], address)
-    isa = create_isa(target.isa)
+    isa = create_isa(target.isa, march=target.march, fr=target.mips_fr)
     pc = address
     while pc < address + offset:
         item = isa.disassemble(body, pc)
-        if item.context_dependent or item.type not in (
+        barrier = isinstance(isa, MIPS32ISA) and isa.has_barrier(item)
+        if item.context_dependent or barrier or item.type not in (
             InstructionType.NOP, InstructionType.ARITHMETIC, InstructionType.PC_RELATIVE,
         ):
             raise ValueError(f"expected straight-line assembly before continuation, invalid instruction at {pc:#x}")
@@ -64,5 +65,7 @@ def validate_window(
         raise ValueError("patch may start in a PowerPC instruction suffix")
     # Even outside the displaced bytes, a reservation or paired operation
     # in the owner can make an inserted transfer unsafe.
+    if isinstance(isa, MIPS32ISA) and any(isa.has_barrier(item) for item in instructions):
+        raise ValueError("cannot interrupt a MIPS barrier sequence")
     if not isa.tail_context(function):
         raise ValueError(f"unsafe {target.isa} instruction context in patch owner")

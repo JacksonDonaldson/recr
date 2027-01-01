@@ -73,10 +73,14 @@ class Uplifter:
     def __init__(self, isa: str, binary: "Binary", *, noreturn_entries: frozenset[int] = frozenset()) -> None:
         self.noreturn_entries = noreturn_entries
         march = getattr(binary, "riscv_march", None)
-        self.isa: ISA = create_isa(isa) if march is None else create_isa(isa, march=march)
+        if isa.startswith("mips"):
+            self.isa: ISA = create_isa(isa, march=getattr(binary, "mips_march", None), fr=getattr(binary, "mips_fr", None))
+        else:
+            self.isa = create_isa(isa) if march is None else create_isa(isa, march=march)
         self.binary = binary
         self.function_map: dict[Address, Function] = {}
         self.accessed_code: set[int] = set()
+        self.self_accessed_entries: set[int] = set()
         self.interior_control_flow: set[Reference] = set()
 
     def extent_fallthrough(self, last: Instruction) -> int | None:
@@ -472,7 +476,7 @@ class Uplifter:
         pointer_targets = targets if include_interior_pointers or self.isa.track_interior_references else entry_targets
         address_references = self.isa.iter_address_references
         memory_references: set[tuple[int, int]] = set()
-        if isinstance(self.isa, (AArch64ISA, ArmISA, PPC32ISA)):
+        if isinstance(self.isa, (AArch64ISA, ArmISA, MIPS32ISA, PPC32ISA)):
             # A local load observes an instruction even when a second
             # instruction in the function merely computes its address.
             address_references = partial(self.isa.iter_address_references, memory_references=memory_references)
@@ -532,9 +536,14 @@ class Uplifter:
                             _append_unique(literal_halves[target].incoming_references, ref)
                         continue
                     owner = interior_owners.get(target)
-                    if (not access and owner is not None
-                            and owner.start_address <= address < owner.start_address + owner.length):
-                        continue
+                    if owner is not None and owner.start_address <= address < owner.start_address + owner.length:
+                        if not access:
+                            continue
+                        if isinstance(self.isa, MIPS32ISA):
+                            # A local data access pins a surviving body, but
+                            # cannot make its own function reachable.
+                            self.self_accessed_entries.add(owner.start_address)
+                            continue
                     destination, references = entries[target]
                     known = seen.get(target)
                     if known is None:

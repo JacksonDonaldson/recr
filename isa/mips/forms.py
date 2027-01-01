@@ -38,10 +38,23 @@ class Form:
 
 
 @lru_cache(maxsize=16384)
-def classify(word: int, wide: bool) -> Form:
+def classify(word: int, wide: bool, release: int, fr: int | None) -> Form:
     op, s, t, d = word >> 26, word >> 21 & 31, word >> 16 & 31, word >> 11 & 31
     sa, fn = word >> 6 & 31, word & 63
     rs, rt, rd = s, t, d
+    # Vol II Appendix A. Release 1 treats the rotate selector as a
+    # don't-care in the corresponding shift. EHB aliases SSNOP there.
+    fr1 = (op == 17 and (s in (21, 22) or s in (16, 17) and fn in (8, 9, 10, 11, 37, 38))
+           or op == 19 and fn in (5, 13, 30, 38, 46, 54, 62))
+    r2_fp = fr1 or op == 19 or op == 17 and s in (16, 17) and fn in (21, 22)
+    if release == 1 and (
+        op == 31 or op == 1 and t == 31 or op == 16 and s in (10, 11, 14)
+        or op in (17, 18) and s in (3, 7) or op == 0 and fn in (8, 9) and sa
+        or not wide and r2_fp
+    ):
+        raise ValueError(f"unsupported MIPS Release 1 instruction {word:#010x}")
+    if fr == 0 and fr1:
+        raise ValueError(f"MIPS instruction {word:#010x} requires FR=1")
     if exception_call(word):
         return Form((Operand.SYSTEM,), (Operand.SYSTEM,), fixed=True)
     if delayed(word):
@@ -49,7 +62,7 @@ def classify(word: int, wide: bool) -> Form:
             if fn == 9 and d:
                 return Form((rs, Operand.PC, Operand.ARGUMENTS), (rd, Operand.VOLATILE), fixed=True)
             # A non-linking JR or JALR reads its entire target from rs.
-            return Form((rs,), (Operand.PC,), fixed=bool(sa))
+            return Form((rs,), (Operand.PC,))
         if op == 17:  # BC1F, BC1T and their likely forms
             return Form((Operand.FCSR, Operand.PC), (Operand.PC,))
         if op == 18:  # BC2, including the branch-likely variants
@@ -66,16 +79,18 @@ def classify(word: int, wide: bool) -> Form:
     elif op == 0:
         if fn in (0, 2, 3) or wide and fn in (56, 58, 59, 60, 62, 63):
             if not s or s == 1 and fn in (2, 58, 62):
-                if word == 0x140:  # PAUSE may save PC + 4 to EPC and deschedule.
+                if word == 0x140 and release == 2:  # PAUSE may save PC + 4 to EPC and deschedule.
                     return Form((Operand.RESERVATION, Operand.PC), (Operand.CP0,), fixed=True)
                 if word in (0x40, 0xc0):  # SSNOP, EHB
-                    return Form((), fixed=True)
+                    return Form(())
                 return Form((rt,), (rd,), pure=True)
         elif fn in (4, 6, 7) or wide and fn in (20, 22, 23):
             if not sa or sa == 1 and fn in (6, 22):
                 return Form((rs, rt), (rd,), pure=True)
         elif fn == 15 and not (s or t or d):
-            return Form((Operand.MEMORY,), (Operand.MEMORY,), fixed=True)
+            # SYNC orders memory operations, independent of its address.
+            # Vendor and reserved stypes lack portable semantics.
+            return Form((Operand.MEMORY,), (Operand.MEMORY,), fixed=sa not in (0, 4, 16, 17, 18, 19))
         elif fn == 1 and not sa and not (t & 2):  # MOVF / MOVT
             return Form((rs, rd, Operand.FCSR), (rd,))
         elif fn in (10, 11) and not sa:
@@ -160,8 +175,17 @@ def classify(word: int, wide: bool) -> Form:
         if (fn == 4 and sa <= d) or wide and (fn == 5 or fn in (6, 7) and sa <= d):
             return Form((rs, rt), (rt,), pure=True)
     elif op in (17, 19, 49, 53, 57, 61):
-        reads, writes = _floating_point(wide, word, op, s, t, d, sa, fn)
-        return Form(reads, writes)
+        try:
+            reads, writes = _floating_point(wide, fr, word, op, s, t, d, sa, fn)
+        except _OddDouble:
+            if fr is not None:
+                raise
+            # One odd double selects single-register aliases for the entire word.
+            reads, writes = _floating_point(wide, 1, word, op, s, t, d, sa, fn)
+        # Vol II Fig. 2.23. Every CTC1 checks Cause.E unconditionally.
+        # Only zeroing FEXR or FCSR necessarily clears all causes.
+        trap = op == 17 and s == 6 and (t != 0 or d not in (26, 31))
+        return Form(reads, writes, fixed=trap)
     elif op in (32, 33, 35, 36, 37) or wide and op in (39, 55):
         return Form((rs, Operand.MEMORY), (rt,))
     elif op in (34, 38) or wide and op in (26, 27):
@@ -210,8 +234,8 @@ def _coprocessor_zero(word: int, wide: bool, s: int, rt: int, rd: int, fn: int) 
         # Previous and current sets may be the same. A write to a
         # different set preserves the current destination.
         if s == 10:
-            return Form((cp0, rt), (rd,), fixed=True)
-        return Form((cp0, rt, rd), (cp0, rd), fixed=True)
+            return Form((cp0, rt), (rd,), fixed=bool(rt and rd))
+        return Form((cp0, rt, rd), (cp0, rd), fixed=bool(rd))
     if word in (0x42000001, 0x42000002, 0x42000006, 0x42000008):  # TLB
         return Form((cp0, Operand.MEMORY), (cp0, Operand.MEMORY), fixed=True)
     if word == 0x42000018:  # ERET clears the LL bit.
@@ -223,13 +247,17 @@ def _coprocessor_zero(word: int, wide: bool, s: int, rt: int, rd: int, fn: int) 
     raise ValueError(f"invalid or unsupported MIPS instruction {word:#010x}")
 
 
+class _OddDouble(ValueError):
+    """Only FR=1 can name an odd double operand."""
+
+
 def _floating_point(
-    wide: bool, word: int, op: int, fmt: int, ft: int, fs: int, fd: int, fn: int,
+    wide: bool, fr: int | None, word: int, op: int, fmt: int, ft: int, fs: int, fd: int, fn: int,
 ) -> tuple[tuple[Field, ...], tuple[Field, ...]]:
     def fp(index: int, double: bool) -> tuple[int, ...]:
-        if double and not wide:
+        if double and fr != 1:
             if index & 1:
-                raise ValueError(f"odd MIPS O32 double register f{index}")
+                raise _OddDouble(f"odd MIPS O32 double register f{index}")
             return (32 + index, 33 + index)
         return (32 + index,)
 

@@ -16,7 +16,7 @@ from isa.isa import DecodedFlow, ISA
 from optimizers import outliner
 from test.gpu.flow_cases import mips_words, transfer_references, word_range
 from test.gpu.test_gpu_decode import _ImageBinary, _compare_builds
-from test.isa.mips_cases import MANUAL, cases, fp_cases
+from test.isa.mips_cases import MANUAL, available, cases, fp_cases
 from test.isa.test_mips_manual import _expected_flow
 from test.isa.test_mips_slots import EXCEPTIONS, TRANSFERS, exception_flow
 from test.mips_toolchain import TARGETS, assemble, compiler, run
@@ -45,9 +45,12 @@ def test_mips_vulkan_build(vulkan, firmware, mode, tmp_path, monkeypatch) -> Non
         assert run(name, output) == 26
 
 
-@pytest.mark.parametrize("name", TARGETS)
-def test_mips_vulkan_manual(vulkan, name: str) -> None:
-    isa = create_isa(name)
+@pytest.mark.parametrize("name,release,fr", [
+    (name, release, fr) for name in TARGETS for release, fr in ((1, None), (2, None), (2, 0), (2, 1))
+    if fr is None or "32" in name
+])
+def test_mips_vulkan_manual(vulkan, name: str, release: int, fr: int | None) -> None:
+    isa = create_isa(name, march=f"{name[:6]}r{release}", fr=fr)
     base = 0x400000
     bits = 64 if "64" in name else 32
     order = "little" if name.endswith("le") else "big"
@@ -56,7 +59,7 @@ def test_mips_vulkan_manual(vulkan, name: str) -> None:
     for i, row in enumerate(MANUAL):
         pc = base + i * 8
         data.extend(row.word.to_bytes(4, order) + bytes(4))
-        words.append(_expected_flow(row, pc) if row.supported(bits) else None)
+        words.append(_expected_flow(row, pc) if available(row, bits, release, fr) else None)
         # Vol II pp. 192 / 275. The zero slot is independently a NOP,
         # even when the preceding instruction is unsupported on O32.
         words.append(DecodedFlow(pc + 4, 4, InstructionType.NOP, (Address.absolute(pc + 8),)))
@@ -74,7 +77,8 @@ def test_mips_vulkan_manual(vulkan, name: str) -> None:
             pc = base + len(data)
             data.extend(transfer.word.to_bytes(4, order))
             data.extend((slot.word | 0x03ffffc0).to_bytes(4, order))
-            words.extend((exception_flow(transfer, pc), _expected_flow(slot, pc + 4)))
+            flow = exception_flow(transfer, pc) if available(transfer, bits, release, fr) else None
+            words.extend((flow, _expected_flow(slot, pc + 4)))
         # BNEL zero,zero annuls the slot but an independent entry still sees it.
         pc = base + len(data)
         data.extend((0x54000003).to_bytes(4, order) + slot.word.to_bytes(4, order))

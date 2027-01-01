@@ -26,6 +26,16 @@ class ELFError(ValueError):
     """Raised when a file cannot be parsed as an ELF binary."""
 
 
+def mips_fr_mode(elf: ELFFile) -> int | None:
+    """Return FR=0 for fixed O32 FP32. FPXX permits either model at run time."""
+    abi = elf.get_section_by_name(".MIPS.abiflags")
+    if abi is not None and elf.elfclass == 32:
+        data = abi.data()
+        if len(data) == 24 and data[7] == 1:
+            return 0
+    return None
+
+
 def riscv_arch(elf: ELFFile) -> str | None:
     """Return the file's RISC-V architecture attribute, if present."""
     attributes = elf.get_section_by_name(".riscv.attributes")
@@ -78,6 +88,10 @@ class ELF(Binary):
                 elf = ELFFile(stream)
                 self.position_independent = elf.header.e_type == "ET_DYN"
                 self.machine = elf.header.e_machine
+                if self.machine == "EM_MIPS":
+                    revision = "r2" if elf.header.e_flags >> 28 >= 7 else ""
+                    self.mips_march = f"mips{elf.elfclass}{revision}"
+                    self.mips_fr = mips_fr_mode(elf)
                 if self.machine == "EM_RISCV":
                     self.riscv_march = riscv_arch(elf)
                     if self.riscv_march and elf.header.e_flags & 1:

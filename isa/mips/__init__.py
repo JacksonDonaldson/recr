@@ -12,7 +12,7 @@ from ir import Address, AddressKind, Function, Instruction, InstructionType as K
 from isa.isa import DecodedFlow
 from isa.link_liveness import LinkRegisterISA, TailOperation
 from isa.mips import encoding as enc
-from isa.mips.forms import classify
+from isa.mips.memory import access_width, accessed_words
 from isa.mips.state import State
 from isa.word_scan import WordScanISA
 
@@ -28,10 +28,21 @@ class MIPS32ISA(WordScanISA, LinkRegisterISA):
     supports_outlining = True
     _mips = True
 
-    def __init__(self) -> None:
+    def __init__(self, *, march: str | None = None, fr: int | None = None) -> None:
         self.bits = self.pointer_size * 8
         self.mask = (1 << self.bits) - 1
-        self.state = State(self.pointer_size)
+        base = f"mips{self.bits}"
+        if march not in (None, "", base, base + "r1", base + "r2"):
+            raise ValueError(f"invalid {base} architecture {march!r}")
+        self.release = 1 if march in (base, base + "r1") else 2
+        if (fr not in (None, 0, 1) or self.bits == 64 and fr == 0
+                or self.bits == 32 and self.release == 1 and fr == 1):
+            raise ValueError(f"invalid FR={fr} for {base} Release {self.release}")
+        if self.bits == 64:
+            fr = 1
+        elif self.release == 1:
+            fr = 0
+        self.state = State(self.pointer_size, self.release, fr)
         self._reserved = frozenset(self.state.reg[26:32])
 
     def _word(self, item: Instruction) -> int:
@@ -62,7 +73,7 @@ class MIPS32ISA(WordScanISA, LinkRegisterISA):
         length = 8 if enc.delayed(word) else 4
         if len(data) != length or address + length > self.mask + 1:
             raise ValueError(f"truncated MIPS instruction or delay slot at {address:#x}")
-        classify(word, self.bits == 64)
+        self.state.form(word)
         following = Address.absolute((address + length) & self.mask)
         if length == 4:
             if word in (0x42000018, 0x4200001f):
@@ -74,9 +85,10 @@ class MIPS32ISA(WordScanISA, LinkRegisterISA):
         slot = int.from_bytes(data[4:], self.byteorder)
         # Nested branches, ERET, DERET, PAUSE and WAIT are forbidden even
         # when the condition would annul the slot. Validate both words.
-        if enc.delayed(slot) or slot in (0x42000018, 0x4200001f, 0x140) or slot & 0xfe00003f == 0x42000020:
+        if (enc.delayed(slot) or slot in (0x42000018, 0x4200001f)
+                or slot == 0x140 and self.release == 2 or slot & 0xfe00003f == 0x42000020):
             raise ValueError(f"unsupported MIPS delay slot at {address + 4:#x}")
-        classify(slot, self.bits == 64)
+        self.state.form(slot)
         # The handler can resume the delayed transfer. Keep its normal
         # targets first. An indirect call already has the nonlocal edge.
         handler = (Address.unknown_nonlocal(),) if enc.exception_call(slot) and not enc.annulled_slot(word) else ()
@@ -189,6 +201,13 @@ class MIPS32ISA(WordScanISA, LinkRegisterISA):
     def _constructions(
         self, words: Iterable[tuple[int, int]], binary: Binary | None = None,
     ) -> Iterator[tuple[int, int]]:
+        for source, value, _ in self._references(words, binary):
+            yield source, value
+
+    def _references(
+        self, words: Iterable[tuple[int, int]], binary: Binary | None,
+    ) -> Iterator[tuple[int, int, int]]:
+        """Yield the effective address and its access word, or zero for a computed value."""
         gp = binary.mips_gp if isinstance(binary, ELF) else None
         # Track alternative definitions at forward branch targets. Likely
         # branches annul the slot on the not-taken path, so the old register
@@ -210,7 +229,7 @@ class MIPS32ISA(WordScanISA, LinkRegisterISA):
             op, s, t, d = word >> 26, word >> 21 & 31, word >> 16 & 31, word >> 11 & 31
             dest, low = t, word & 0xffff
             indexed = op == 19 and word & 63 in (0, 1, 5, 8, 9, 13, 15)
-            offset_access = op >= 32 or op == 1 and t == 31
+            offset_access = op >= 32 or self.bits == 64 and op in (26, 27) or op == 1 and t == 31
             shadow_copy = op == 16 and s in (10, 14) and not (word & 0x7ff)
             conditional_copy = shadow_copy or not op and word & 63 in (1, 10, 11)
             copy_source = t if shadow_copy else s
@@ -259,7 +278,8 @@ class MIPS32ISA(WordScanISA, LinkRegisterISA):
             elif op == 3 or op == 1 and t in (16, 17, 18, 19):
                 values[31] = frozenset({address + 8})
                 if binary is not None and word == 0x04110001 + 3 * self.pointer_size // 4:
-                    yield from self._startup_literals(binary, address + 8)
+                    for source, value in self._startup_literals(binary, address + 8):
+                        yield source, value, 0
 
             # Kill stale definitions only on unconditional overwrites.
             # Retain partial loads, read-modify-write operations and likely
@@ -279,7 +299,11 @@ class MIPS32ISA(WordScanISA, LinkRegisterISA):
                     if retain_base and len(values[dest]) > _MAX_ADDRESS_COMBINATIONS:
                         raise ValueError(f"too many possible MIPS base addresses at {address:#x}")
                 for value in sorted(candidates):
-                    yield address, value
+                    yield address, value, word if indexed or offset_access else 0
+            if gp is not None and s == 28 and offset_access:
+                slot = (gp + enc.signed(low, 16)) & self.mask
+                if slot not in results:
+                    yield address, slot, word
             # A local GOT entry can supply just the rounded high part.
             # The low part arrives later in ADDIU or DADDIU.
             if binary is not None and gp is not None and s == 28 and t and op == (35 if self.bits == 32 else 55):
@@ -291,7 +315,7 @@ class MIPS32ISA(WordScanISA, LinkRegisterISA):
                 else:
                     written = t
                     values[t] = values.get(t, frozenset()) | {pointer}
-                    yield address, pointer
+                    yield address, pointer, 0
             if branch_target is not None and branch_target > address:
                 incoming = pending.setdefault(branch_target, {})
                 for reg, candidates in values.items():
@@ -308,7 +332,16 @@ class MIPS32ISA(WordScanISA, LinkRegisterISA):
 
     def iter_address_references(
         self, binary: Binary, start: int, end: int, targets: AbstractSet[int],
+        *, memory_references: set[tuple[int, int]] | None = None,
     ) -> Iterator[tuple[int, int]]:
+        for source, target, access in self.iter_data_references(binary, start, end, targets):
+            if access and memory_references is not None:
+                memory_references.add((source, target))
+            yield source, target
+
+    def iter_data_references(
+        self, binary: Binary, start: int, end: int, targets: AbstractSet[int],
+    ) -> Iterator[tuple[int, int, bool]]:
         # Only executable ELF segments contain instructions. Pointer scans
         # still cover every mapping, including large read-only data tables.
         if isinstance(binary, ELF) and not any(
@@ -317,9 +350,17 @@ class MIPS32ISA(WordScanISA, LinkRegisterISA):
             return
         # Include preceding words for a split N64 constant across adjacent mappings.
         words = self._scan_words(binary, start - 24, end, control_only=False)
-        for source, target in self._constructions(words, binary):
-            if source >= start and target in targets:
-                yield source, target
+        for source, target, access in self._references(words, binary):
+            if source < start:
+                continue
+            if access and access_width(access):
+                for pc in accessed_words(access, target, self.byteorder, self.mask):
+                    if pc in targets:
+                        yield source, pc, True
+                if target % 4 and target in targets:
+                    yield source, target, True
+            elif target in targets:
+                yield source, target, False
 
     def jump_displacement_range(self) -> JumpRange:
         return enc.JumpRegion(self.bits)
@@ -380,18 +421,29 @@ class MIPS32ISA(WordScanISA, LinkRegisterISA):
                 return TailOperation.STACK_ACCESS
         return None
 
+    def has_barrier(self, item: Instruction, *, include_sync: bool = True) -> bool:
+        """An in-order move need not tolerate an inserted call or hazard."""
+        word = self._word(item)
+        if word & 0xfc0007ff in (0x408, 0x409):  # JR.HB, JALR.HB
+            return True
+        if item.length == 8:
+            if enc.annulled_slot(word):
+                return False
+            word = int.from_bytes(item.original_data[4:], self.byteorder)
+        return word in (0x40, 0xc0) or include_sync and word & ~0x7c0 == 15
+
     def _valid_outline_context(self, function: Function, by_address: dict[int, Instruction]) -> bool:
         for item in by_address.values():
+            if self.has_barrier(item, include_sync=False):
+                return False
             if item.context_dependent:
                 word = self._word(item)
-                if word == 15:  # SYNC
-                    continue
                 if item.length != 8 or item.type not in (Kind.CALL, Kind.CALL_INDIRECT):
                     return False
                 # A fixed call alone can be skipped. In particular a
                 # reservation or hazard in its slot still bars outlining.
                 slot = int.from_bytes(item.original_data[4:], self.byteorder)
-                if not enc.annulled_slot(word) and classify(slot, self.bits == 64).fixed:
+                if not enc.annulled_slot(word) and self.state.form(slot).fixed:
                     return False
                 if item.type is Kind.CALL and item.flows_to[0].value in by_address:
                     if item.flows_to[0].value != function.start_address:

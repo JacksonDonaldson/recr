@@ -578,7 +578,7 @@ def run_pipeline(
             space.size,
             space.diagnostic,
         )
-    outline_entries = protected_entries
+    outline_entries = protected_entries | uplifter.self_accessed_entries
     outline_space = free_space
     unwind_space = []
     if unwind_ranges:

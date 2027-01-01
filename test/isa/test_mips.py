@@ -48,17 +48,28 @@ def isa(request: pytest.FixtureRequest) -> MIPS32ISA:
     return decoder
 
 
-def _states(names: set[str], width: int) -> set[StateSpace]:
-    sizes = {"reservation": 1, "memory": 0, "fcsr": 4, "fir": 4}
+def _states(names: set[str], width: int, access: int) -> set[StateSpace]:
+    sizes = {"reservation": 1, "memory": access, "fcsr": 4, "fir": 4}
     sizes.update({f"f{i}": 8 for i in range(32)})
     kinds = {"reservation": StateSpaceKind.FLAG, "fcsr": StateSpaceKind.FLAG, "memory": StateSpaceKind.MEMORY}
     return {StateSpace(kinds.get(name, StateSpaceKind.REGISTER), name, sizes.get(name, width)) for name in names}
 
 
+_ACCESS_BYTES = {
+    name: size for size, forms in (
+        (1, "lb lbu sb"), (2, "lh lhu sh"),
+        (4, "lw lwu lwl lwr sw swl swr ll sc lwc1 swc1 lwc2 swc2 lwxc1 swxc1"),
+        (8, "ld ldl ldr sd sdl sdr lld scd ldc1 sdc1 ldc2 sdc2 ldxc1 sdxc1 luxc1 suxc1"),
+    ) for name in forms.split()
+}
+
+
 def _check_state(isa: MIPS32ISA, item: Instruction, reads: set[str], writes: set[str], line: str) -> None:
+    # The subject mnemonic identifies the transfer, including a live slot.
+    size = _ACCESS_BYTES.get(line.split()[0], 0)
     for states, names in ((item.depends_on, reads), (item.modifies, writes)):
         assert len(set(states)) == len(states), line
-        assert set(states) == _states(names, isa.pointer_size), line
+        assert set(states) == _states(names, isa.pointer_size, size), line
 
 
 def _check_prefixes(isa: MIPS32ISA, data: bytes, pc: int = BASE) -> None:
@@ -276,6 +287,7 @@ def test_slot_entry_rejected(isa):
     ([0x0100f825, 0x04920003, 0x0000000c], False),
     ([0x0100f825, 0x04100003, 0x0000000c], False),
     ([0x50010001, 0x0100f825], False), ([0x0022f80a], False),
+    ([0xc0, 0x0100f825], False), ([0x40, 0x0100f825], False), ([15, 0x0100f825], True),
     ([0xc0820000, 0x0100f825], False), ([0x0100f825, 0xe0820000], False),
 ])
 def test_link_proof(isa, suffix, allowed):
@@ -509,7 +521,7 @@ def test_system_forms(isa, tmp_path):
         if op == "pause":
             reads, writes = {"reservation", "pc"}, {"cp0"}
         _check_encoding(isa, Image(data), DecodedFlow(pc, 4, kind, tuple(flows)),
-                        reads, writes, op, reason=FIXED_REASON[op], destination=pc + 4)
+                        reads, writes, op, reason=FIXED_REASON.get(op, ""), destination=pc + 4)
 
 
 def test_fp_slots(isa, tmp_path, monkeypatch):
@@ -521,7 +533,8 @@ def test_fp_slots(isa, tmp_path, monkeypatch):
     for i, (line, reads, writes) in enumerate(corpus):
         pc = BASE + 8 * i
         flow = DecodedFlow(pc, 8, Kind.RET, ())
-        _check_encoding(isa, image, flow, {"ra"} | reads, {"pc"} | writes, line, destination=pc + 128)
+        _check_encoding(isa, image, flow, {"ra"} | reads, {"pc"} | writes, line, destination=pc + 128,
+                        reason=FIXED_REASON.get(line.split()[0], ""))
         expected.append(flow)
 
     def unexpected_effects(word):

@@ -8,6 +8,7 @@ import random
 import pytest
 
 from ir import Address, InstructionType as Kind
+from isa import create_isa
 from isa.isa import DecodedFlow
 from isa.mips import MIPS32ISA
 from test.isa.mips_cases import FIXED_REASON, MANUAL, gprs, manual_effects
@@ -73,17 +74,22 @@ def _reserved_fields(wide: bool) -> Iterator[int]:
         for bit in range(11):
             yield 0x44000000 | fmt << 21 | (31 if fmt in (2, 6) else 2) << 11 | 1 << bit
     if not wide:
-        # Double operands must begin a register pair. Try every operand position.
-        for reg in range(1, 32, 2):
-            for base, shifts in (
-                (0x46200000, (16, 11, 6)), (0x4c000021, (21, 16, 11, 6)),
-                (0xd4000000, (16,)), (0xf4000000, (16,)), (0x4c000001, (6,)),
-                (0x4c000009, (11,)), (0x44600000, (11,)), (0x44e00000, (11,)),
-                (0x46000021, (6,)), (0x46200020, (11,)),
-            ):
-                for shift in shifts:
-                    yield base | reg << shift
         yield from (0x44220000, 0x44a20000, 0x7c0408a4, 0x7c040964)
+
+
+@pytest.mark.parametrize("name", ["mips32", "mips32le"])
+def test_fr_zero_pairs(name: str) -> None:
+    isa = create_isa(name, fr=0)
+    for reg in range(1, 32, 2):
+        # Double operands must begin a register pair. Try every operand position.
+        for base, shifts in (
+            (0x46200000, (16, 11, 6)), (0x4c000021, (21, 16, 11, 6)),
+            (0xd4000000, (16,)), (0xf4000000, (16,)), (0x4c000001, (6,)),
+            (0x4c000009, (11,)), (0x44620000, (11,)), (0x44e20000, (11,)),
+            (0x46000021, (6,)), (0x46200020, (11,)),
+        ):
+            for shift in shifts:
+                _reject(isa, base | reg << shift)
 
 
 def test_reserved_operands(isa):
@@ -101,6 +107,7 @@ def test_fp_opcode_matrix(isa: MIPS32ISA) -> None:
         }
 
     projections = {}
+    names = {}
     for row in MANUAL:
         opcode = row.word >> 26
         if opcode == 17 and (row.word >> 21 & 31) >= 16:
@@ -111,13 +118,14 @@ def test_fp_opcode_matrix(isa: MIPS32ISA) -> None:
             continue
         reads, writes = manual_effects(row, isa.bits == 64)
 
+        names[word] = row.mnemonic
         projected = project(reads), project(writes), FIXED_REASON.get(row.mnemonic, "")
         assert projections.setdefault(word, projected) == projected, row
 
     def check(word: int) -> None:
         reads, writes, reason = projections.pop(word)
         flow = DecodedFlow(BASE, 4, Kind.ARITHMETIC, (Address.absolute(BASE + 4),))
-        _check_encoding(isa, Image(_word(isa, word)), flow, reads, writes, hex(word), reason=reason)
+        _check_encoding(isa, Image(_word(isa, word)), flow, reads, writes, names[word], reason=reason)
 
     scalar = {*range(16), 17, 18, 19, 21, 22, 36, 37, *range(48, 64)}
     formats = {
@@ -204,7 +212,7 @@ def test_random_words_and_slots(isa: MIPS32ISA) -> None:
         data = _word(isa, word) + _word(isa, slot.word)
         relocated = _word(isa, prefix | ((offset + (BASE - pc) // 4) & 0xffff)) + data[4:]
         item = _check_encoding(isa, Image(data), expected, reads | inputs | {"pc"}, outputs | {"pc"},
-                               f"{word:#x} + {slot.assembly}", reason=reason, destination=pc, relocated=relocated)
+                               f"{slot.assembly} in {word:#x} slot", reason=reason, destination=pc, relocated=relocated)
         if not reason:
             beyond = BASE + (offset + 32769) * 4
             _refuse(isa, item, beyond, "A displacement of -32769 words cannot fit.")
