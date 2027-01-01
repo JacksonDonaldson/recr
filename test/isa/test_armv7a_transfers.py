@@ -6,7 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
-from capstone import arm
+from capstone import CS_ARCH_ARM, CS_MODE_MCLASS, CS_MODE_THUMB, Cs, arm
 import pytest
 
 from ir import Address, InstructionType as Kind
@@ -51,6 +51,7 @@ def test_thumb_single_writeback(name: str, op: int) -> None:
 
 @pytest.mark.parametrize("name", _THUMB)
 @pytest.mark.parametrize("raw", [
+    "0df1010f",  # ADD.W PC,SP,#1 must still honor Capstone's illegal flag.
     "4df804dd", "5df804db",  # STR/LDR SP with SP writeback, including the POP alias.
     "e2e90123", "e3e90123",  # STRD overlapping Rt or Rt2.
     "cfe90112", "c3e901d1",  # STRD base PC or source SP.
@@ -87,6 +88,32 @@ def test_thumb_pair_without_writeback(name: str) -> None:
     ):
         raw = bytes.fromhex(data)
         check_encoding(create_isa(name), data, raw, Expectation(raw, Kind.ARITHMETIC, "+", "=", reads, writes))
+
+
+@pytest.mark.parametrize("raw", ["6de90445", "ede90445"])
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Capstone 6.0.0a11 flags pre-indexed STRD through SP")
+def test_capstone_thumb_strd_sp(raw: str) -> None:
+    decoder = Cs(CS_ARCH_ARM, CS_MODE_THUMB | CS_MODE_MCLASS)
+    decoder.detail = True
+    insn = next(decoder.disasm(bytes.fromhex(raw), BASE, 1))
+    assert not insn.illegal
+
+
+@pytest.mark.parametrize("name", _THUMB)
+def test_thumb_strd_sp_writeback(tmp_path: Path, name: str) -> None:
+    """DDI 0406C.c A8.8.210 T1. SP is a valid base, including pre-indexed writeback."""
+    isa = create_isa(name)
+    for offset, encoding in ((-16, "6de90445"), (16, "ede90445"), (-1020, "6de9ff45"), (1020, "ede9ff45")):
+        source = f"strd r4,r5,[sp,#{offset}]!"
+        expected = Expectation(bytes.fromhex(encoding), Kind.ARITHMETIC, "+", "=", "r4,r5,sp", "mem,sp", move=2)
+        check_encoding(isa, source, _assemble(tmp_path, name, source), expected, rejected=(BASE + 1,))
+
+    for first in (0xE96D, 0xE9ED):
+        prefix = first.to_bytes(2, "little")
+        for pair in (0xD5, 0x4D, 0xF5, 0x4F):
+            _rejected(name, prefix + bytes((4, pair)))
+        raw = prefix + bytes.fromhex("0044")
+        check_encoding(isa, raw.hex(), raw, Expectation(raw, Kind.ARITHMETIC, "+", "=", "r4,sp", "mem,sp"))
 
 
 @pytest.mark.parametrize("name", _THUMB)

@@ -517,6 +517,17 @@ A8.8.72 and A8.8.210, SP is a valid writeback base for these operands.
 The [decoder tests](test/isa/test_arm_review.py) pin the stock decoder
 result and compare the backend with GNU as for both offset directions.
 
+GNU Arm assembler 2.45 emits `6d e9 04 45` for `strd r4,r5,[sp,#-16]!`
+and `ed e9 04 45` for `strd r4,r5,[sp,#16]!`. Capstone reports SP
+writeback correctly but sets `illegal` on both pre-indexed stores.
+It accepts the corresponding post-indexed stores.
+
+The negative offset occurs in newlib's `strcmp` in the Cortex-M4 and M7
+PCRE2 builds. Unicorn's M4 and M7 models both decremented SP by 16 and
+stored R4 and R5 at the new SP. The [transfer tests](test/isa/test_armv7a_transfers.py)
+check Capstone's flag separately from the backend's operand checks,
+state effects and relocation.
+
 ## Capstone 6.0.0 Alpha 11 ThumbEE transitions in Thumb state
 
 DDI 0406C.c A9.3.1 T1 defines ENTERX (`bf f3 1f 8f`) and LEAVEX

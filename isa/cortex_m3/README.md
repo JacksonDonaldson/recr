@@ -133,7 +133,9 @@ and POP aliases. Thumb byte and halfword transfers exclude SP and PC as
 data. A32 excludes PC as the register offset. Doubleword writeback excludes
 PC and both data registers. Thumb STRD can store the same register twice.
 LDRD requires distinct destinations. Thumb permits pre-indexed SP
-writeback in both directions. Neither Thumb data register may be SP or PC.
+writeback in both directions despite
+[Capstone's illegal flag](../../other_peoples_bugs.md#capstone-600-alpha-11-thumb-doubleword-sp-writeback).
+Neither Thumb data register may be SP or PC.
 For shifted-register ADD and SUB with both base and destination SP,
 only LSL #0 through #3 are defined. The [operand tests](../../test/isa/test_arm_review.py)
 also check that A32 SBFX and UBFX end at or below bit 31.
