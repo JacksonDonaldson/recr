@@ -331,6 +331,8 @@ def run_pipeline(
             if isinstance(binary, PE):
                 outline_skip_reason = "Codezip cannot update PE unwind and exception ranges"
                 binary.require_rewritable()
+                if binary.requires_new_sections:
+                    raise ValueError("compaction is unsupported for this PE image")
                 if isa_name != "x86_64":
                     raise ValueError(f"the PE image uses x86_64, but the export selects {isa_name!r}")
             if isinstance(binary, ELF) and binary.machine == "EM_ARM":

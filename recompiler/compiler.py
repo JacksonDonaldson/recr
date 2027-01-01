@@ -294,12 +294,12 @@ def _target_options(target: Target) -> list[str]:
 
 
 def _compile_options(target: Target) -> list[str]:
-    pe = target.pe_image_base is not None
+    windows_unwind = target.pe_image_base is not None and target.bits == 64
     # GCC -Os can emit calls to out-of-line ELFv1 register restore helpers.
     return [
         *_target_options(target), "-std=gnu17", "-O2" if target.elfv1 else "-Os",
         "-fno-builtin", "-fno-stack-protector",
-        *(("-fasynchronous-unwind-tables",) if pe else ("-fno-asynchronous-unwind-tables", "-fno-unwind-tables")),
+        *(("-fasynchronous-unwind-tables",) if windows_unwind else ("-fno-asynchronous-unwind-tables", "-fno-unwind-tables")),
         "-fno-jump-tables", "-ffunction-sections",
         "-fdata-sections", "-fno-lto", "-Werror=implicit-function-declaration",
     ]
@@ -471,11 +471,16 @@ def link_extension(
     """Keep hook entry points live and resolve inter-unit references before placement."""
     obj = directory / "extension.o"
     names = [*(HOOK_PREFIX + name for name in hooks), *handlers]
+    if target.pe_image_base is not None and target.bits == 32:
+        names = ["_" + name for name in names]
     roots = ["-Wl,--gc-sections", *(f"-Wl,-u,{name}" for name in names)] if names else []
     stages = _split_flags(flags, separate_linker=target.guard_cf)
     if fatal_warnings:
         stages.link.append("-Wl,--fatal-warnings")
-    linker = [target.compiler] if target.guard_cf else [*_driver(compiler, target), *target.compiler_flags, "-static"]
+    if target.guard_cf:
+        linker = [target.compiler, "-m32"] if target.bits == 32 else [target.compiler]
+    else:
+        linker = [*_driver(compiler, target), *target.compiler_flags, "-static"]
     link_command = [
         *linker, "-r", "-nostdlib", *roots, *map(str, objects), *stages.link, "-o", str(obj),
     ]

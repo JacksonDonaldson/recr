@@ -1,4 +1,4 @@
-"""Read MinGW's relocatable AMD64 COFF output and describe its fixups."""
+"""Read MinGW's relocatable x86 COFF output and describe its fixups."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ def relocation_format(kind: int) -> tuple[int, bool]:
     raise ValueError(f"unsupported {relocation_name(kind)}")
 
 
-def read(path: Path, *, guarded: bool = False) -> Object:
+def read(path: Path, *, guarded: bool = False, bits: int = 64) -> Object:
     # This back end builds the same placement model as the ELF object reader.
     from recompiler.placement import Object, Relocation, Section, Symbol
 
@@ -44,8 +44,9 @@ def read(path: Path, *, guarded: bool = False) -> Object:
         return data[offset:offset + size]
 
     machine, count, _, sym_offset, sym_count, optional_size, flags = unpack_from("<HHIIIHH", span(0, 20))
-    if machine != 0x8664 or optional_size or flags & 2:
-        raise ValueError(f"GCC must produce an AMD64 relocatable COFF object. Check --cc and flags after -- ({path})")
+    if machine != (0x14c if bits == 32 else 0x8664) or optional_size or flags & 2:
+        arch = "i386" if bits == 32 else "AMD64"
+        raise ValueError(f"GCC must produce an {arch} relocatable COFF object. Check --cc and flags after -- ({path})")
     if not sym_offset or not sym_count:
         raise ValueError(f"COFF object {path} has no symbol table")
     string_offset = sym_offset + sym_count * 18
@@ -93,10 +94,17 @@ def read(path: Path, *, guarded: bool = False) -> Object:
     by_index = {}
     symbols = {}
     functions = []
+    external_names: dict[str, str] = {}
     index = 0
     while index < sym_count:
         raw, value, section, type_, storage, aux = unpack_from("<8sIhHBB", span(sym_offset + index * 18, 18))
         name = name_at(unpack_from("<I", raw, 4)[0]) if raw[:4] == bytes(4) else raw.rstrip(b"\0").decode("ascii", "replace")
+        if bits == 32 and storage == 2:
+            # i386 COFF adds one underscore to C identifiers.
+            undecorated = "__imp_" + name[len("__imp__"):] if name.startswith("__imp__") else name.removeprefix("_")
+            if external_names.setdefault(undecorated, name) != name:
+                raise ValueError(f"ambiguous i386 COFF symbol {undecorated!r} in {path}")
+            name = undecorated
         if section == 0:
             selected = "SHN_UNDEF" if storage == 2 and not value else "COFF_UNSUPPORTED"
         else:
@@ -116,6 +124,11 @@ def read(path: Path, *, guarded: bool = False) -> Object:
         for offset, symbol_index, kind in RELOCATION.iter_unpack(relocs[index]):
             if not kind:
                 continue
+            if bits == 32:
+                # Normalize i386 DIR32, DIR32NB and REL32 to the shared fixup model.
+                if kind not in (6, 7, 20):
+                    raise ValueError(f"unsupported i386 COFF relocation {kind} in {section.name}")
+                kind = {6: ADDR32, 7: ADDR32NB, 20: REL32}[kind]
             symbol = by_index.get(symbol_index)
             if symbol is None:
                 raise ValueError(f"invalid COFF symbol index {symbol_index} in {section.name}")

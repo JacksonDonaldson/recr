@@ -1,4 +1,4 @@
-"""File mappings and loader metadata for AMD64 PE32+ images."""
+"""File mappings and loader metadata for i386 PE32 and AMD64 PE32+ images."""
 
 from __future__ import annotations
 
@@ -23,8 +23,10 @@ GUARD_TABLE_PRESENT = 0x400
 GUARD_EXPORT_INFO = 0x4000
 GUARD_EXPORT_ENABLE = 0x8000
 GUARD_LONGJUMP = 0x10000
+GUARD_RETPOLINE = 0x100000
+GUARD_EHCONT = 0x400000
 GUARD_STRIDE_SHIFT = 28
-_GUARD_SUPPORTED = 0x1FD00 | 0xF0000000
+_GUARD_SUPPORTED = 0x1FD00 | 0xF0000000 | GUARD_RETPOLINE | GUARD_EHCONT
 GUARD_FUNCTION_TABLE = 128
 GUARD_IAT_TABLE = 160
 
@@ -39,6 +41,8 @@ class GuardCF:
     iat_entries: dict[int, bytes]
     jump_entries: dict[int, bytes]
     ranges: tuple[tuple[int, int], ...]
+    continuations: frozenset[int]
+    has_dynamic_fixups: bool
 
     @property
     def extra_bytes(self) -> int:
@@ -83,22 +87,29 @@ class PE(Binary):
         optional = pe + 24
         first_section = optional + optional_size
         section_end = first_section + count * 40
-        if optional_size < 112 or section_end > len(data):
+        if optional_size < 96 or section_end > len(data):
             raise self._error("truncated optional header or section table")
         magic, = unpack_from("<H", data, optional)
-        if (machine, magic) != (0x8664, 0x20b):
-            raise self._error(f"only AMD64 PE32+ images are supported (machine {machine:#x}, magic {magic:#x})")
+        if (machine, magic) not in ((0x8664, 0x20b), (0x14c, 0x10b)):
+            raise self._error(
+                f"only AMD64 PE32+ and i386 PE32 images are supported (machine {machine:#x}, magic {magic:#x})"
+            )
         if not characteristics & 2:
             raise self._error("COFF header does not describe an executable image")
 
+        self.bits = 32 if magic == 0x10b else 64
+        self.pointer = Struct("<I" if self.bits == 32 else "<Q")
+        header_size = 96 if self.bits == 32 else 112
+        if optional_size < header_size:
+            raise self._error("truncated optional header")
         self.entry_rva, = unpack_from("<I", data, optional + 16)
-        self.image_base, = unpack_from("<Q", data, optional + 24)
+        self.image_base, = self.pointer.unpack_from(data, optional + 32 - self.pointer.size)
         self.image_size, headers_size = unpack_from("<II", data, optional + 56)
         self._checksum_offset = optional + 64
         self.subsystem, self.dll_flags = unpack_from("<HH", data, optional + 68)
-        directory_count, = unpack_from("<I", data, optional + 108)
-        self._directory_offset = optional + 112
-        if directory_count > (optional_size - 112) // 8:
+        self._directory_offset = optional + header_size
+        directory_count, = unpack_from("<I", data, self._directory_offset - 4)
+        if directory_count > (optional_size - header_size) // 8:
             raise self._error("data directories extend beyond the optional header")
         self._directories = tuple(
             unpack_from("<II", data, self._directory_offset + 8 * index)
@@ -106,16 +117,18 @@ class PE(Binary):
         )
         if not section_end <= headers_size <= min(self.image_size, len(data)):
             raise self._error("invalid SizeOfHeaders")
-        if self.image_base + self.image_size > 1 << 64:
-            raise self._error("image exceeds the 64-bit address space")
+        if self.image_base + self.image_size > 1 << self.bits:
+            raise self._error(f"image exceeds the {self.bits}-bit address space")
         self.position_independent = not characteristics & 1 and bool(self.dll_flags & 0x40 or self.directory(RELOC)[1])
 
+        self._section_headers = []
         sections = [Section("<headers>", self.image_base, 0, headers_size, headers_size, 4)]
         for index in range(count):
             offset = first_section + 40 * index
             name, size, rva, raw_size, raw_offset, _, _, _, _, flags = unpack_from("<8sIIIIIIHHI", data, offset)
             # VirtualSize excludes file-alignment padding. If zero, use SizeOfRawData.
             size = size or raw_size
+            self._section_headers.append((self.image_base + rva, min(size, raw_size)))
             if not size:
                 continue
             if rva < headers_size or rva + size > self.image_size:
@@ -134,13 +147,110 @@ class PE(Binary):
         if any(a.offset + a.file_size > b.offset for a, b in zip(backed, backed[1:])):
             raise self._error("file-backed sections overlap")
 
+    @property
+    def directory_count(self) -> int:
+        return len(self._directories)
+
+    @property
+    def requires_new_sections(self) -> bool:
+        """Keep original code out of the pool of space available for placement."""
+        return self.bits == 32 or self.subsystem == 1 or bool(
+            self.guard_cf and self.guard_cf.flags & (GUARD_RETPOLINE | GUARD_EHCONT)
+        )
+
     def require_rewritable(self) -> None:
         if self.directory(SECURITY) != (0, 0):
             raise ValueError(f"cannot rewrite signed PE image {self.path}")
-        if self.directory(CLR) != (0, 0) or self.subsystem not in (2, 3):
-            raise ValueError(f"cannot rewrite PE image {self.path} with CLR or a non-Windows subsystem")
+        if self.directory(CLR) != (0, 0):
+            raise ValueError(f"cannot rewrite PE image {self.path} with CLR")
+        if self.subsystem not in (1, 2, 3):
+            raise ValueError(f"cannot rewrite PE image {self.path} with unsupported subsystem {self.subsystem}")
         # Reject unsupported configurations before any compaction or hook placement.
         _ = self.guard_cf
+        if self.requires_new_sections:
+            _ = self.loader_metadata
+
+    def _guard_ranges(self, config: bytes, size: int, advanced: bool) -> tuple[list[tuple[int, int]], bool]:
+        """Validate loader fields following the long-jump table."""
+        width = self.pointer.size
+        ranges = []
+        has_dynamic_fixups = False
+        if advanced:
+            # Newer load configs carry a section-relative dynamic relocation
+            # table and loader function slots. Keep section numbers and bytes fixed.
+            if size < 280 or (size < 328 and size % 8):
+                raise self._error("truncated advanced load configuration")
+            if any(config[192:224]) or any(config[230:264]) or any(config[328:]):
+                raise self._error("unsupported advanced load configuration metadata")
+            offset, section = unpack_from("<IH", config, 224)
+            if section or offset:
+                if not 1 <= section <= len(self._section_headers):
+                    raise self._error("invalid dynamic relocation section")
+                address, available = self._section_headers[section - 1]
+                if offset + 8 > available:
+                    raise self._error("truncated dynamic relocation header")
+                address += offset
+                version, payload_size = unpack_from("<II", self._file_data(address, 8))
+                if version != 1 or offset + 8 + payload_size > available:
+                    raise self._error("invalid dynamic relocation table")
+                ranges.append((address, address + 8 + payload_size))
+                has_dynamic_fixups = bool(payload_size)
+            slots = range(280, min(size, 328), width)
+        elif self.bits == 32:
+            # The PE32 layout places five optional loader slots at 172..191.
+            if any(config[120:172]) or any(config[192:]) or (size < 192 and size % 4):
+                raise self._error("unsupported advanced PE32 load configuration metadata")
+            slots = range(172, min(size, 192), width)
+        else:
+            if any(config[192:]):
+                raise self._error("unsupported advanced load configuration metadata")
+            slots = ()
+        for field in slots:
+            slot, = self.pointer.unpack_from(config, field)
+            if slot:
+                self._file_data(slot, width)
+                ranges.append((slot, slot + width))
+        return ranges, has_dynamic_fixups
+
+    def _load_table(
+        self, config: bytes, offset: int, label: str, ranges: list[tuple[int, int]],
+        step: int, *, code: bool, metadata: bool = False,
+    ) -> dict[int, bytes]:
+        """Read a sorted RVA table referenced by the load configuration."""
+        size = len(config)
+        width = self.pointer.size
+        base = self.image_base
+        executable = self.executable_file_ranges()
+        if size <= offset:
+            return {}
+        if size < offset + 2 * width:
+            if any(config[offset:size]):
+                raise self._error(f"truncated {label} table fields")
+            return {}
+        address, = self.pointer.unpack_from(config, offset)
+        count, = self.pointer.unpack_from(config, offset + width)
+        if not count and not address:
+            return {}
+        if not count or not address or address % 4:
+            raise self._error(f"invalid {label} table pointer or count")
+        raw = self._file_data(address, count * step)
+        ranges.append((address, address + len(raw)))
+        entries = {}
+        previous = -1
+        for off in range(0, len(raw), step):
+            rva, = unpack_from("<I", raw, off)
+            extra = raw[off+4:off+step]
+            if rva <= previous or (extra and extra[0] & ~(3 if metadata else 0)):
+                raise self._error(f"unsorted, duplicate, or invalid {label} entry at RVA {rva:#x}")
+            if code:
+                if not any(lo <= base + rva < hi for lo, hi in executable):
+                    raise self._error(f"{label} target at RVA {rva:#x} is outside executable bytes")
+            else:
+                self._file_data(base + rva, width)
+                ranges.append((base + rva, base + rva + width))
+            entries[rva] = extra
+            previous = rva
+        return entries
 
     @cached_property
     def guard_cf(self) -> GuardCF | None:
@@ -153,85 +263,72 @@ class PE(Binary):
         size = int.from_bytes(config[:4], "little")
         if len(config) < 4 or not 4 <= size <= len(config):
             raise self._error("invalid load configuration size")
+        width = self.pointer.size
+        check_offset = 72 if self.bits == 32 else 112
         if not enabled:
-            if any(config[112:]):
+            if any(config[check_offset:]) or (self.bits == 32 and any(config[size:])):
                 raise self._error("unsupported advanced load configuration metadata")
             return None
-        if size < 148:
+        flags_offset = check_offset + 4 * width
+        iat_offset = flags_offset + 16
+        jump_offset = iat_offset + 2 * width
+        if size < flags_offset + 4:
             raise self._error("truncated Control Flow Guard configuration")
-        check, dispatch, _, _, flags = unpack_from("<QQQQI", config, 112)
+        check, = self.pointer.unpack_from(config, check_offset)
+        dispatch, = self.pointer.unpack_from(config, check_offset + width)
+        flags, = unpack_from("<I", config, flags_offset)
         required_flags = GUARD_INSTRUMENTED | GUARD_TABLE_PRESENT
         if flags & required_flags != required_flags:
             raise self._error("Control Flow Guard instrumentation or function table flag is missing")
         if flags & ~_GUARD_SUPPORTED or flags >> GUARD_STRIDE_SHIFT > 1:
             raise self._error(f"unsupported Control Flow Guard flags {flags:#x}")
-        if any(config[148:160]) or any(config[192:]) or any(config[size:]):
+        advanced = flags & (GUARD_EHCONT | GUARD_RETPOLINE)
+        if advanced and self.bits != 64:
+            raise self._error("unsupported advanced PE32 Guard flags")
+        end = jump_offset + 2 * width
+        if any(config[flags_offset + 4:iat_offset]) or any(config[size:]):
             raise self._error("unsupported advanced load configuration metadata")
         if not (check or dispatch):
             raise self._error("Control Flow Guard configuration has no check or dispatch slot")
         if flags & GUARD_EXPORT_ENABLE and not flags & GUARD_EXPORT_INFO:
             raise self._error("Control Flow Guard export suppression metadata is missing")
-        if (flags & GUARD_EXPORT_INFO and size < 176) or (flags & GUARD_LONGJUMP and size < 192):
+        if (flags & GUARD_EXPORT_INFO and size < jump_offset) or (flags & GUARD_LONGJUMP and size < end):
             raise self._error("truncated Control Flow Guard auxiliary tables")
 
         base = self.image_base
-        ranges = []
+        ranges, has_dynamic_fixups = self._guard_ranges(config, size, bool(advanced))
         stride = 4 + (flags >> GUARD_STRIDE_SHIFT)
-        executable = self.executable_file_ranges()
-
-        def table(offset: int, label: str, *, code: bool, metadata: bool = False) -> dict[int, bytes]:
-            if size <= offset:
-                return {}
-            if size < offset + 16:
-                if any(config[offset:size]):
-                    raise self._error(f"truncated {label} table fields")
-                return {}
-            address, count = unpack_from("<QQ", config, offset)
-            if not count and not address:
-                return {}
-            if not count or not address or address % 4:
-                raise self._error(f"invalid {label} table pointer or count")
-            raw = self._file_data(address, count * stride)
-            ranges.append((address, address + len(raw)))
-            entries = {}
-            previous = -1
-            for off in range(0, len(raw), stride):
-                rva, = unpack_from("<I", raw, off)
-                extra = raw[off+4:off+stride]
-                if rva <= previous or (extra and extra[0] & ~(3 if metadata else 0)):
-                    raise self._error(f"unsorted, duplicate, or invalid {label} entry at RVA {rva:#x}")
-                if code:
-                    if not any(lo <= base + rva < hi for lo, hi in executable):
-                        raise self._error(f"{label} target at RVA {rva:#x} is outside executable bytes")
-                else:
-                    self._file_data(base + rva, 8)
-                    ranges.append((base + rva, base + rva + 8))
-                entries[rva] = extra
-                previous = rva
-            return entries
-
+        config = config[:size]
         for slot in (check, dispatch):
             if slot:
-                self._file_data(slot, 8)
-                ranges.append((slot, slot + 8))
-        functions = table(GUARD_FUNCTION_TABLE, "CFG function", code=True, metadata=True)
-        iat = table(GUARD_IAT_TABLE, "CFG address-taken IAT", code=False)
-        jumps = table(176, "CFG long jump", code=True)
+                self._file_data(slot, width)
+                ranges.append((slot, slot + width))
+        functions = self._load_table(
+            config, check_offset + 2 * width, "CFG function", ranges, stride, code=True, metadata=True,
+        )
+        iat = self._load_table(config, iat_offset, "CFG address-taken IAT", ranges, stride, code=False)
+        jumps = self._load_table(config, jump_offset, "CFG long jump", ranges, stride, code=True)
         if (iat and not flags & GUARD_EXPORT_INFO) or (jumps and not flags & GUARD_LONGJUMP):
             raise self._error("Control Flow Guard auxiliary table flag is missing")
+        continuations = {}
+        if advanced:
+            continuations = self._load_table(config, 264, "EH continuation", ranges, stride, code=True)
+            if continuations and not flags & GUARD_EHCONT:
+                raise self._error("missing EH continuation table flag")
         config_rva, _ = self.directory(LOAD_CONFIG)
-        return GuardCF(base + config_rva, flags, check, dispatch, functions, iat, jumps, tuple(ranges))
+        return GuardCF(base + config_rva, flags, check, dispatch, functions, iat, jumps, tuple(ranges),
+                       frozenset(continuations), has_dynamic_fixups)
 
     @property
     def checksum_address(self) -> int:
         return self.image_base + self._checksum_offset
 
     def update_checksum(self, final_image: bytes | bytearray | None = None) -> bool:
-        """Refresh a nonzero checksum against the exact bytes to be written."""
+        """Refresh the checksum for native images and images with an existing checksum."""
         data = self._data if final_image is None else final_image
         offset = self._checksum_offset
         old = int.from_bytes(data[offset:offset + 4], "little")
-        if not old:
+        if not old and self.subsystem != 1:
             return False
         words = Struct("<H")
         even_end = len(data) & ~1
@@ -274,6 +371,8 @@ class PE(Binary):
     @cached_property
     def runtime_functions(self) -> tuple[tuple[int, int, int], ...]:
         data = self._directory_data(EXCEPTION)
+        if self.bits == 32 and data:
+            raise self._error("unexpected PE32 exception directory")
         if len(data) % RUNTIME_FUNCTION.size:
             raise self._error("truncated exception directory")
         entries = tuple(RUNTIME_FUNCTION.iter_unpack(data))
@@ -318,9 +417,9 @@ class PE(Binary):
                 kind, delta = divmod(item, 4096)
                 if kind == 0:
                     continue
-                if kind != 10 or page + delta in relocations:
+                if kind != (3 if self.bits == 32 else 10) or page + delta in relocations:
                     raise self._error(f"unsupported or duplicate base relocation type {kind} at RVA {page + delta:#x}")
-                self._file_data(self.image_base + page + delta, 8)
+                self._file_data(self.image_base + page + delta, self.pointer.size)
                 relocations[page + delta] = kind
             offset += size
         return relocations
@@ -354,18 +453,31 @@ class PE(Binary):
             lookup = lookup or iat
             while True:
                 slot = base + iat + cursor
-                self._file_data(slot, 8)
-                entry, = unpack_from("<Q", self._file_data(base + lookup + cursor, 8))
-                cursor += 8
+                self._file_data(slot, self.pointer.size)
+                entry, = self.pointer.unpack(self._file_data(base + lookup + cursor, self.pointer.size))
+                cursor += self.pointer.size
                 if not entry:
                     break
-                if entry >> 63 or (lookup == iat and timestamp):
+                if entry >> (self.bits - 1) or (lookup == iat and timestamp):
                     continue  # Ordinal-only or bound IAT without a separate lookup table.
                 name = self._file_string(entry + 2)
                 ranges.append((base + entry, base + entry + 3 + len(name)))
                 addresses[name.decode("ascii", "replace")].add(slot)
             ranges.extend(((base + iat, base + iat + cursor), (base + lookup, base + lookup + cursor)))
         raise self._error("unterminated import descriptor table")
+
+    def _lock_prefix_ranges(self, table: int) -> list[tuple[int, int]]:
+        section = self._section_at(table)
+        size = (section.address + section.file_size - table) // 4 * 4
+        ranges = []
+        # The loader can replace each listed prefix with a NOP.
+        for index, (address,) in enumerate(self.pointer.iter_unpack(self._file_data(table, size)), 1):
+            if not address:
+                ranges.append((table, table + 4 * index))
+                return ranges
+            self._file_data(address, 1)
+            ranges.append((address, address + 1))
+        raise self._error("unterminated LockPrefixTable")
 
     @cached_property
     def patch_metadata(self) -> LoaderMetadata:
@@ -380,10 +492,25 @@ class PE(Binary):
             ranges.extend(guard.ranges)
             targets.update(base + rva for rva in guard.function_entries)
             targets.update(base + rva for rva in guard.jump_entries)
+            targets.update(base + rva for rva in guard.continuations)
             for slot in (guard.check, guard.dispatch):
                 if slot:
-                    target, = unpack_from("<Q", self._file_data(slot, 8))
+                    target, = self.pointer.unpack(self._file_data(slot, self.pointer.size))
                     targets.add(target)
+        config = self._directory_data(LOAD_CONFIG)
+        config = config[:int.from_bytes(config[:4], "little")]
+        cookie_offset = 60 if self.bits == 32 else 88
+        if len(config) >= cookie_offset + self.pointer.size:
+            cookie, = self.pointer.unpack_from(config, cookie_offset)
+            if cookie:
+                ranges.append((cookie, cookie + self.pointer.size))
+        if self.bits == 32:
+            if len(config) >= 36:
+                table, = self.pointer.unpack_from(config, 32)
+                if table:
+                    ranges.extend(self._lock_prefix_ranges(table))
+            handlers = self._load_table(config, 64, "SafeSEH", ranges, 4, code=True)
+            targets.update(base + rva for rva in handlers)
         handler_data = {}
         for _, _, unwind in self.runtime_functions:
             address = base + unwind
@@ -406,8 +533,8 @@ class PE(Binary):
                            if any(lo <= base + rva < hi for lo, hi in executable))
         for rva in self.base_relocations:
             address = base + rva
-            ranges.append((address, address + 8))
-            targets.add(int.from_bytes(self._file_data(address, 8), "little"))
+            ranges.append((address, address + self.pointer.size))
+            targets.add(self.pointer.unpack(self._file_data(address, self.pointer.size))[0])
         exports = self._directory_data(EXPORT)
         if exports:
             if len(exports) < 40:
@@ -419,9 +546,9 @@ class PE(Binary):
                 targets.update(base + rva for (rva,) in Struct("<I").iter_unpack(addresses) if rva)
         tls = self._directory_data(TLS)
         if tls:
-            if len(tls) < 40:
+            if len(tls) < 4 * self.pointer.size + 8:
                 raise self._error("truncated TLS directory")
-            start, end, index, callbacks = unpack_from("<QQQQ", tls)
+            start, end, index, callbacks = unpack_from("<IIII" if self.bits == 32 else "<QQQQ", tls)
             if start < end:
                 ranges.append((start, end))
             if index:
@@ -429,8 +556,8 @@ class PE(Binary):
             if callbacks:
                 slot = callbacks
                 while True:
-                    target, = unpack_from("<Q", self._file_data(slot, 8))
-                    slot += 8
+                    target, = self.pointer.unpack(self._file_data(slot, self.pointer.size))
+                    slot += self.pointer.size
                     if not target:
                         break
                     targets.add(target)

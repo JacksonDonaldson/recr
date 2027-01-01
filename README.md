@@ -58,7 +58,7 @@ The CLI runs both optimizations before writing the modified binary.
 | `optimizers/outliner.py` | Repeated-region outlining |
 | `binary/binary.py` | Binary file interface and format routing |
 | `binary/elf.py` | ELF backend |
-| `binary/pe.py` | AMD64 PE32+ backend |
+| `binary/pe.py` | AMD64 PE32+ and i386 PE32 backend |
 | `binary/raw.py` | Explicit virtual-to-file mappings for raw images |
 | `test/` | Grouped pytest suites, sample C input, NASM fixtures, and Ghidra exports |
 | [`test/e2e/`](test/e2e/README.md#targets-by-architecture) | End-to-end targets for codezip and recr |
@@ -429,10 +429,14 @@ import address table slot.
 PE compaction reclaims unreferenced code outside existing Windows unwind and
 loader ranges. PE outlining is disabled. Recr needs contiguous space
 for each COFF section and for any rebuilt loader table. Mutable extension data
-requires writable space. The tools reject PE32, signed images, CLR
-images, and load configuration features outside classic Control Flow Guard.
+requires writable space. Both tools reject embedded signatures and CLR images.
 
-For CFG-enabled images, codezip preserves existing guard targets and metadata.
+Recr can also install C hooks in supported i386 PE32, native-subsystem
+and AMD64 images with exception continuation or retpoline metadata.
+Extension code, data and trampolines go in new sections. See the
+[Windows PE guide](recompiler/faq.md#windows-pe) for entry restrictions.
+
+For classic AMD64 CFG images, codezip preserves existing guard targets and metadata.
 Recr compiles the extension with Windows-targeted Clang
 (`clang --target=x86_64-w64-windows-gnu`) and links its COFF inputs using
 MinGW-w64. Use `--cc` or `RECR_CFG_CC` to select the Clang command. Indirect

@@ -142,8 +142,8 @@ class DatabaseTypes:
             supported = {"__cdecl"}
             if target.machine != "EM_386":
                 supported.add("__stdcall")
-            if target.pe_image_base is not None:
-                supported.add("__fastcall")
+                if target.pe_image_base is not None:
+                    supported.add("__fastcall")
             if spelling not in supported:
                 return False
         if target.bits == 32 and _WIDE_ATOMIC.fullmatch(name):

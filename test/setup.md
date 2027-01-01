@@ -85,7 +85,8 @@ in the available shells. The Zsh and Fish checks require those shells on PATH.
 | AArch64, MIPS and PowerPC | Zig with cross-target support. Set `MIPS_AS=mips64-linux-gnu-as` for the full MIPS manual assembler cross-check. The Power ISA inventory uses `powerpc64-linux-gnu-as` with Power10 support. The PPC64 dispatch test needs QEMU with `-cpu power10`. ELFv1 also uses `powerpc64-linux-gnu-ld`. The ELFv1 hook tests use cross GCC. Big-endian ELFv1 PCRE2 needs static glibc. The little-endian ELFv1 compaction and hook tests build a static musl runtime. |
 | Cross-execution and outlining audit | QEMU user mode for i386, x86_64, arm, aarch64, riscv32, riscv64, mips, mipsel, mips64, mips64el, ppc, ppc64 and ppc64le. The runners accept either `qemu-<cpu>-static` or `qemu-<cpu>`. |
 | PCRE2 end-to-end tests and audits | Git, Autoconf, Automake, Libtool, Perl, pkg-config and CMake. The first build fetches the pinned upstream source. |
-| Windows PE end-to-end tests | MinGW-w64 GCC and binutils for x86-64, Wine with 64-bit support, and Windows-targeted Clang for Control Flow Guard. |
+| Windows PE end-to-end tests | MinGW-w64 GCC and binutils for x86-64, Wine with 64-bit support, and Windows-targeted Clang for Control Flow Guard. The [marker tests](e2e/README.md#windows-pe-marker-hooks) also require headless Ghidra and Unicorn. |
+| Windows PE hooks using new sections | Windows-targeted Clang, MinGW-w64 GCC with i386 linker emulation, and Unicorn. See [the hook matrix](e2e/README.md#windows-pe-hooks-using-new-sections). |
 | [Usability smoke tests](../usability_testing/README.md) | Rootless Podman, pasta from passt, subordinate UID/GID ranges and cgroup resource limits. Run as a regular user. The runner fetches its pinned OpenCode client and Debian image on first use. The smoke suite uses a simulated model, with one live public web search. |
 | Installer | Bash, sudo, CA certificates, curl, sha256sum, tar, xz and unzip. |
 

@@ -27,7 +27,7 @@ from recompiler.c_scalars import TYPE_KEYWORDS
 from recompiler.c_types import CType, IDENTIFIER
 from recompiler.ghidra_types import GhidraTypes
 from recompiler.source_owners import SourceOwners
-from recompiler.target import X86_64, X86_MACHINES, Target, executable_target
+from recompiler.target import X86_32, X86_64, X86_MACHINES, Target, executable_target
 
 if TYPE_CHECKING:
     from recompiler.parameter_storage import ParameterStorage
@@ -452,7 +452,8 @@ def read_exports(
 ) -> Exports:
     if pe is not None:
         target = replace(
-            X86_64, position_independent=pe.position_independent, pe_image_base=pe.image_base,
+            X86_32 if pe.bits == 32 else X86_64,
+            position_independent=pe.position_independent, pe_image_base=pe.image_base,
             guard_cf=pe.guard_cf is not None,
         )
         segments = [Segment(s.address, s.file_size, s.size, s.flags) for s in pe.sections]

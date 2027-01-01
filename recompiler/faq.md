@@ -533,23 +533,24 @@ after the loader rebases it. Use `-Werror=raw-pie` to reject such builds.
 
 ## Windows PE
 
-Build AMD64 EXE and DLL extensions with MinGW or CFG-aware Clang.
+Build Windows extensions with MinGW or CFG-aware Clang.
 
-Use an unsigned native AMD64 PE32+ image and its saved program, GBF snapshot or typed XML export.
+Use an unsigned i386 PE32 or AMD64 PE32+ image and its saved program,
+GBF snapshot or typed XML export.
 
 ```sh
 recr app.exe app.gbf hooks.re.c -o app-patched.exe -r app.yaml
 ```
 
 Fixed and relocatable image bases are supported. Use preferred virtual
-addresses for receipts, patch streams and entry selection. PE32, signed
-images, CLR programs and load configurations beyond classic Control
-Flow Guard (CFG) are unsupported.
+addresses for receipts, patch streams and entry selection. Embedded signatures
+and CLR programs are unsupported. Recr does not check external catalogs,
+sign outputs or establish that Windows will load a modified driver.
 
 The default compiler is x86_64-w64-mingw32-gcc. Pass matching COFF objects
-and static archives after `--`. Calls can use Windows APIs present in the
-import address table (IAT). Leaf thunks that jump through an existing
-IAT slot can serve as hooks.
+and static archives after `--`. Calls can use Windows APIs with supported
+calling conventions and encodings through the import address table (IAT).
+AMD64 leaf thunks that jump through an existing IAT slot can serve as hooks.
 
 Recr installs unwind records and adds base relocations for linked
 absolute pointers in relocatable images. Compaction protects loader and
@@ -565,6 +566,37 @@ use the existing CFG dispatch slot or IAT via RIP-relative addressing.
 The same check applies to linked objects and archives. New guard tables
 need contiguous read-only space. Check available space for those tables
 as well as code when diagnosing a placement failure.
+
+### PE hooks that require new sections
+
+On i386 PE32, native-subsystem images and supported AMD64 images with
+EH continuation or retpoline flags, recr uses new sections for extension
+code, data and trampolines. Function entry addresses stay fixed. The hook
+can call the original through a trampoline. Compaction, fixed-size patch
+streams and additions to the CFG tables are unavailable for these images.
+On i386, hooks require the Windows C calling convention and a stack-neutral
+entry window. Recr preserves bytes listed in the x86 lock prefix table.
+It also protects existing EH continuation and CFG long-jump targets,
+including those at a function entry. Images with nonempty dynamic
+relocation tables are limited to standalone extensions because those
+fixups can modify code at load time.
+
+To add code without activating it, use a self-contained source file
+without hooks or imports and a matching XML export.
+
+```sh
+echo 'int probe(void) { return 42; }' > probe.re.c
+recr app.dll app.xml probe.re.c -o expanded.dll -r expanded.yaml
+```
+
+For CFG builds, the default Clang target is `i686-w64-windows-gnu` on
+PE32 and `x86_64-w64-windows-gnu` on PE32+. The MinGW-w64 driver must
+support `-m32` and the i386 PE linker emulation for 32-bit builds.
+Recr validates the CFG tables, including protected exception targets,
+and preserves the original loader slots. It checks the section and bounds
+of version 1 dynamic relocation tables and keeps their payloads opaque.
+Unsupported flags and unrecognized nonzero load configuration fields
+still stop the build.
 
 ## Raw firmware
 

@@ -241,10 +241,11 @@ def _hook_declaration(
     key = name, function.start_address
     convention = exports.unsupported_hook_conventions.get(key)
     if convention is not None:
+        abi = "the Windows i386 C ABI" if exports.target.pe_image_base is not None else "the System V i386 ABI"
         raise HookError(
             "unsupported-calling-convention",
             f"hook {function.name!r} at {function.start_address:#x} has unsupported i386 calling "
-            f"convention {convention!r}. Hooks require the System V i386 ABI.",
+            f"convention {convention!r}. Hooks require {abi}.",
         )
     declaration = exports.function_declarations.get(key)
     if declaration is not None:
@@ -369,6 +370,9 @@ def _hook(
         target = replace(target, isa=function.arm_state)
     entry = function.start_address
     label = f"hook {function.name!r} at {entry:#x}"
+    guard = binary.guard_cf if isinstance(binary, PE) else None
+    if guard and guard.has_dynamic_fixups:
+        raise HookError("loader-overlap", f"{label} cannot verify the targets of PE dynamic relocations")
     if isinstance(binary, ELF) and any(segment.contains(entry) for segment in binary.overlapping_loads):
         raise HookError(OVERLAPPING_SEGMENTS, f"{label} cannot patch a segment with overlapping PT_LOAD file ranges")
     limit = body_ranges[-1][1] if body_ranges else entry + function.length
@@ -515,6 +519,13 @@ def _hook(
     targets = chain(exports.references, exports.local_jumps)
     reference = min((address for address in targets if start < address < end), default=None)
     window = f"[{start:#x}, {end:#x})"
+    if guard:
+        # A loader continuation can resume with a live frame even when its
+        # address coincides with a function entry or an entry landing pad.
+        resume = min((binary.image_base + rva for rva in chain(guard.continuations, guard.jump_entries)
+                      if entry <= binary.image_base + rva < end), default=None)
+        if resume is not None:
+            raise HookError("entry-reference", f"{label} redirects a PE loader continuation at {resume:#x}")
     loader = None
     plt_slot = None
     plt = exports.plt_hooks.get((name, entry)) if force and isinstance(binary, ELF) else None
@@ -1982,8 +1993,10 @@ def _build(
     if args.template:
         _write_template(args, exports, diagnostics, raw)
         return
+    preserve_pe_sections = isinstance(image, PE) and image.requires_new_sections
+    arch = "i686" if target.bits == 32 else "x86_64"
     compiler = args.cc or (
-        os.environ.get("RECR_CFG_CC", "clang --target=x86_64-w64-windows-gnu") if target.guard_cf else target.compiler
+        os.environ.get("RECR_CFG_CC", f"clang --target={arch}-w64-windows-gnu") if target.guard_cf else target.compiler
     )
     units = []
     for index, path in enumerate(args.sources):
@@ -2131,6 +2144,8 @@ def _build(
 
     handlers = assembly.check_handlers(compiled, extension, bindings, site_targets) if bindings else []
     import_names = extension.imports() - {b.continuation for b in bindings}
+    if preserve_pe_sections and not hooks and import_names:
+        raise ValueError("standalone PE extensions cannot import symbols from the original image")
     shadowed_imports = _manual_imports(objects, overrides, import_names, exports, target)
     original_aliases = _thunk_imports(exports, exported_entries, import_names)
     imports = {}
@@ -2226,7 +2241,7 @@ def _build(
     if errors:
         raise ValueError("\n  ".join(errors))
     preserve_x87_pointer = False
-    if isinstance(isa, X86ISA):
+    if isinstance(isa, X86ISA) and (hooks or not preserve_pe_sections):
         preserve_x87_pointer = extension_saves_x87_pointer(isa, extension, target)
         if not preserve_x87_pointer and not isinstance(isa, X86_64ISA):
             # IA-32 extensions use implicit relocation addends. Without
@@ -2309,7 +2324,8 @@ def _build(
                 for address in continuations
             )
         }
-    if args.codezipless:
+    skip_compaction = args.codezipless or preserve_pe_sections
+    if skip_compaction:
         for warning in parsed.warnings:
             diagnostics.warn(*warning)
     preserved = _freed_overlaps(free, parsed.functions, protected, imports) if free else frozenset()
@@ -2360,7 +2376,7 @@ def _build(
     rewrites = []
     compaction_modified = []
     tails = {}
-    if not args.codezipless:
+    if not skip_compaction:
         if not mixed:
             tails = _replacement_tails(
                 hooks, selected, imports, parsed, exports, image, isa, diagnostics, verbose=args.verbose,

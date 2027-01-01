@@ -136,6 +136,9 @@ def test_database_rejects_unsupported_abi() -> None:
     assert _signature(convention=3).function(7, "f") is None
     windows = replace(X86_64, pe_image_base=0x140000000)
     assert _signature(target=windows, convention=3).function(7, "f") is not None
+    windows32 = replace(X86_32, pe_image_base=0x400000)
+    assert _signature((0, 1), target=windows32, convention=3).function(7, "f") is None
+    assert not _signature(flags=0x20, target=windows32, convention=3).missing_prototype(7, "f")
     assert _signature(convention=99).function(7, "f") is None
     assert _signature(target=X86_32).function(7, "__atomic_load_16") is None
     assert _signature(result=2).function(7, "__addtf3") is None

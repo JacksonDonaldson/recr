@@ -99,3 +99,21 @@ def test_coff_rejects_new_loader_import_sections(tmp_path) -> None:
     path.write_bytes(payload)
     with pytest.raises(ValueError, match="unsupported COFF extension loader section"):
         Object.read(path, PE_TARGET)
+
+
+def test_i386_coff_fixups(tmp_path):
+    from recompiler.target import X86_32
+
+    target = replace(X86_32, pe_image_base=0x10000000, position_independent=True)
+    path = tmp_path / "extension.o"
+    path.write_bytes(coff_object(6))
+    with pytest.raises(ValueError, match="i386 relocatable COFF"):
+        Object.read(path, target)
+    for kind, normalized in ((6, 2), (7, 3), (20, 4)):
+        path.write_bytes(b"\x4c\x01" + coff_object(kind)[2:])
+        obj = Object.read(path, target)
+        relocation, = obj.sections[1].relocations
+        assert relocation.kind == normalized
+    path.write_bytes(b"\x4c\x01" + coff_object(1)[2:])
+    with pytest.raises(ValueError, match="unsupported i386 COFF relocation 1"):
+        Object.read(path, target)

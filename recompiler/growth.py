@@ -78,7 +78,7 @@ class Growth:
                     or not 512 <= file_align <= min(alignment, 65536) or image.image_size % alignment):
                 raise ValueError("cannot add PE sections with invalid or unsupported image alignment")
             return _Layout(image.image_base + image.image_size, alignment,
-                           min(1 << 64, image.image_base + (1 << 32)), {s.name for s in image.sections}, len(data))
+                           min(1 << image.bits, image.image_base + (1 << 32)), {s.name for s in image.sections}, len(data))
 
         elf = ELFFile(BytesIO(data))
         end = max(address + size for address, size in image.mapped_ranges())
@@ -279,11 +279,16 @@ def _extend_pe(data: bytearray, image: PE, sections: list[Addition]) -> None:
     shift = new_headers - headers
     if count + len(sections) > 96 or any(s.address < image.image_base + new_headers for s in image.sections[1:]):
         raise ValueError("no room for additional PE section headers")
-    directories = (image.directory(i) for i in range(unpack_from("<I", data, optional + 108)[0]))
-    if any(data[start:min(end, headers)]) or any(rva < end and start < rva + length for rva, length in directories):
+    directories = (image.directory(i) for i in range(image.directory_count))
+    protected = image.requires_new_sections and image.loader_metadata.protects(
+        image.image_base + start, image.image_base + end,
+    )
+    if protected or any(data[start:min(end, headers)]) or any(
+        rva < end and start < rva + length for rva, length in directories
+    ):
         raise ValueError("new PE section headers would overwrite occupied header bytes")
     size = _align(sections[-1].end - image.image_base, alignment)
-    if size >= 1 << 32 or image.image_base + size > 1 << 64:
+    if size >= 1 << 32 or image.image_base + size > 1 << image.bits:
         raise ValueError("new PE SizeOfImage exceeds the image address space")
 
     # Preserve the overlay at EOF and fix file pointers (not RVAs) across both insertions.

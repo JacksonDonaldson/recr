@@ -156,7 +156,7 @@ class Object:
     @classmethod
     def read(cls, path: Path, target: Target = X86_64) -> Object:
         if target.pe_image_base is not None:
-            return coff.read(path, guarded=target.guard_cf)
+            return coff.read(path, guarded=target.guard_cf, bits=target.bits)
         sections = {}
         symbols = {}
         with path.open("rb") as stream:
@@ -304,7 +304,7 @@ def validate_relocations(object_: Object, imports: dict[str, int], target: Targe
                             raise ValueError("cannot encode an image RVA for a fixed absolute symbol")
                         if value is not None:
                             value -= target.pe_image_base
-                    elif target.position_independent and kind == coff.ADDR32 and symbol.section != "SHN_ABS":
+                    elif target.bits == 64 and target.position_independent and kind == coff.ADDR32 and symbol.section != "SHN_ABS":
                         raise ValueError("an image address in a relocatable PE requires a 64-bit base relocation")
                 elif target.machine == "EM_RISCV":
                     riscv.validate_relocation(object_, relocation, value, target.bits)

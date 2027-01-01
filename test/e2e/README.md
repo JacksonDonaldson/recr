@@ -44,7 +44,8 @@ Run `make -C test <target>` from the repository root. See the
 | AArch64 | `e2e-aarch64` | `e2e-recr ARCH=aarch64` |
 | [MIPS](#mips-pcre2) | `e2e-mips-pcre2`, `e2e-mips` | `e2e-recr-mips-pcre2`, `e2e-recr-mips` |
 | [PowerPC](#powerpc-pcre2) | `e2e-powerpc-pcre2`, `e2e-powerpc` | `e2e-recr-powerpc-pcre2`, `e2e-recr-powerpc` |
-| [AMD64 PE](#windows-pe-pcre2test) | Compaction runs as part of the hook workloads | `e2e-recr-pe`, `e2e-recr-pe-cfg` |
+| [AMD64 PE](#windows-pe-pcre2test) | Compaction runs as part of the hook workloads | `e2e-recr-pe`, `e2e-recr-pe-cfg`, [`e2e-recr-pe-marker`](#windows-pe-marker-hooks) |
+| [i386 and AMD64 PE using new sections](#windows-pe-hooks-using-new-sections) | No compaction | `e2e-recr-pe-hooks` |
 
 Use [`e2e-recr`](#recr-hooks-in-upstream-pcre2test) without `ARCH` for
 the default ELF set. The [CPU outlining audit](outline_audit.md) measures
@@ -380,6 +381,45 @@ Counts and percentages are printed and saved in
 also gets `results/hook-audit.json` with per-function diagnostics and hashes
 of the inputs. The prototype-committed XML is cached as
 `results/<binary>.prototypes.xml`.
+
+### Windows PE marker hooks
+
+```sh
+make -C test e2e-recr-pe-marker
+```
+
+This opt-in pytest target builds small AMD64 programs with MinGW-w64 and
+exports each fixture with headless Ghidra. It checks the recr plan, installs
+a marker hook through the CLI and verifies its receipt. The tests use the
+same Wine and compiler overrides as the PCRE2 checks below.
+
+- The EXE calls its own marker and passes the return value to `ExitProcess`.
+- The DLL host reserves the preferred base, loads the library and checks a
+  relocated function pointer against the exported marker before calling it.
+- The classic CFG variant repeats the DLL test and checks that the guard
+  table and its existing entry flags survive the rewrite.
+
+Each Wine case requires status 17 from the original and 173 from the hooked
+build. Only the disposable host calls `ExitProcess` to signal the result.
+A fourth test emulates a device callback in an AMD64 test DLL with Unicorn.
+It stops at the return address and checks the original and replacement
+messages. The fixture runs entirely in user space. These tests do not load
+a driver or establish hook support for PE32, native subsystem or EHCONT images.
+
+### Windows PE hooks using new sections
+
+```sh
+make -C test e2e-recr-pe-hooks
+```
+
+The target runs the recr plan and build commands on synthetic i386 PE32
+and AMD64 native-subsystem images with and without CFG, plus AMD64
+console images with EH continuation or retpoline metadata. It checks
+each receipt and verifies that the original sections retain their bytes
+outside the entry patch. Unicorn runs the original and rewritten callers
+with each image mapped at its preferred base. The test covers direct
+replacement and a hook that calls through a trampoline. A separate i386
+case rebases the image and calls a fixture function through its IAT slot.
 
 ### Windows PE pcre2test
 

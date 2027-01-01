@@ -6,7 +6,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from struct import pack
 
-from capstone import CS_ARCH_X86, CS_GRP_CALL, CS_GRP_JUMP, CS_MODE_64, Cs
+from capstone import CS_ARCH_X86, CS_GRP_CALL, CS_GRP_JUMP, CS_MODE_32, CS_MODE_64, Cs
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_REG_INVALID, X86_REG_RIP
 
 from binary.pe import (
@@ -20,7 +20,7 @@ from recompiler.placement import Fragment, Object, Space
 def import_tail_jump(image: PE, instruction: Instruction) -> bool:
     """Recognize a stack-neutral jump through a loader-managed IAT slot."""
     raw = instruction.original_data
-    if instruction.type is not InstructionType.BRANCH or len(raw) != 6 or raw[:2] != b"\xff\x25":
+    if image.bits != 64 or instruction.type is not InstructionType.BRANCH or len(raw) != 6 or raw[:2] != b"\xff\x25":
         return False
     slot = instruction.address + 6 + int.from_bytes(raw[2:], "little", signed=True)
     return any(slot in slots for slots in image.imports[0].values())
@@ -41,9 +41,11 @@ def trampoline_unwind(image: PE, entry: int, instructions: Sequence[Instruction]
             return b""
         raise ValueError("cannot move Windows control flow into a trampoline")
 
+    stack = "ESP" if image.bits == 32 else "RSP"
+
     def modifies_stack(after: int, frame: str = "") -> bool:
         return any(item.address >= after and any(
-            state.kind == StateSpaceKind.REGISTER and state.name in ("RSP", frame)
+            state.kind == StateSpaceKind.REGISTER and state.name in (stack, frame)
             for state in item.modifies
         ) for item in instructions)
 
@@ -131,7 +133,7 @@ def cfg_references(
             if entry is None or any(entry):
                 raise ValueError(f"extension takes the address of a missing or suppressed CFG target at {address:#x}")
 
-    decoder = Cs(CS_ARCH_X86, CS_MODE_64)
+    decoder = Cs(CS_ARCH_X86, CS_MODE_32 if image.bits == 32 else CS_MODE_64)
     decoder.detail = True
     instruction_entries = set(trampoline_addresses)
     for section in extension.sections.values():
@@ -223,6 +225,8 @@ def metadata_fragments(
     for section in extension.sections.values():
         if not section.name.startswith(".pdata"):
             continue
+        if image.bits == 32:
+            raise ValueError("unsupported PE32 extension runtime function table")
         data = section.fragments[0].data
         if len(data) % RUNTIME_FUNCTION.size:
             raise ValueError(f"invalid extension runtime function table {section.name}")
@@ -256,6 +260,9 @@ def metadata_fragments(
     cfg_slots = set()
     guard = image.guard_cf
     if guard is not None:
+        if image.requires_new_sections and (cfg_targets or cfg_imports):
+            raise ValueError("this PE image does not support adding CFG targets or IAT entries")
+
         def rewrite_guard_table(offset: int, existing: dict[int, bytes], additions: set[int], label: str) -> None:
             if not additions.difference(existing):
                 return
@@ -274,10 +281,11 @@ def metadata_fragments(
         sites = cfg_slots | {
             section.address(relocation.offset) - base
             for section in extension.sections.values() for relocation in section.relocations
-            if relocation.kind == coff.ADDR64 and relocation.symbol.section != "SHN_ABS"
+            if relocation.kind == (coff.ADDR32 if image.bits == 32 else coff.ADDR64)
+            and relocation.symbol.section != "SHN_ABS"
         }
         if sites:
-            relocations = image.base_relocations | dict.fromkeys(sites, 10)
+            relocations = image.base_relocations | dict.fromkeys(sites, 3 if image.bits == 32 else 10)
             pages = defaultdict(list)
             for rva, kind in sorted(relocations.items()):
                 page, offset = divmod(rva, 4096)

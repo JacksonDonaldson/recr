@@ -125,6 +125,14 @@ e2e-outline-audit:
 e2e-recr:
 	$(PYTHON) $(CURDIR)/e2e/run_recr_pcre2.py $(if $(ARCH),--arch $(ARCH)) $(GPU_FLAGS)
 
+.PHONY: e2e-recr-pe-marker
+e2e-recr-pe-marker:
+	cd .. && $(PYTHON) -m pytest -v test/e2e/pe_marker.py
+
+.PHONY: e2e-recr-pe-hooks
+e2e-recr-pe-hooks:
+	cd .. && $(PYTHON) -m pytest -v test/binary/test_pe.py -k pe_hook_e2e
+
 e2e-recr-pe:
 	$(PYTHON) $(CURDIR)/e2e/run_recr_pcre2.py --arch pe-x86_64 --arch pe-x86_64-aslr --arch pe-x86_64-dll $(GPU_FLAGS)
 
