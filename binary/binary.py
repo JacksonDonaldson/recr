@@ -76,6 +76,7 @@ class Binary(ABC):
     riscv_march: str | None = None
     mips_march: str | None = None
     mips_fr: int | None = None
+    fixed_load_address: bool = False
 
     def __new__(
         cls, path: str | Path, *args: object, **kwargs: object

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cache
 
 from ir import JumpRange
 
@@ -44,15 +45,16 @@ class Immediate:
     def target(self, word: int, address: int) -> int:
         return (self.base(address) + self.displacement(word)) & ADDRESS_MASK
 
+    def wrapped_offset(self, source: int, destination: int) -> int:
+        """Original operands add a signed offset to a bits(64) PC."""
+        sign = 1 << 63
+        return ((destination - self.base(source) + sign) & ADDRESS_MASK) - sign
+
     def encode(self, word: int, source: int, destination: int, *, wrap: bool = False) -> int:
         if not 0 <= destination <= ADDRESS_MASK:
             raise ValueError(f"AArch64 target {destination:#x} is outside the 64-bit address space")
-        displacement = destination - self.base(source)
-        if wrap:
-            # Original operands add a signed offset to a bits(64) PC.
-            # Generated transfers and ELF relocations use linear bounds.
-            sign = 1 << 63
-            displacement = ((displacement + sign) & ADDRESS_MASK) - sign
+        # Generated transfers and ELF relocations use linear bounds.
+        displacement = self.wrapped_offset(source, destination) if wrap else destination - self.base(source)
         bounds = self.displacement_range
         if displacement % self.scale or not bounds.minimum <= displacement <= bounds.maximum:
             raise ValueError(
@@ -77,7 +79,7 @@ LITERAL = Immediate(19)
 def branch_immediate(word: int) -> Immediate | None:
     if word & 0x7C000000 == 0x14000000:  # B, BL
         return BRANCH26
-    if word & 0xFF000000 == 0x54000000 or word & 0x7E000000 == 0x34000000:  # B.cond, BC.cond, CBZ, CBNZ
+    if word & 0xFF000010 == 0x54000000 or word & 0x7E000000 == 0x34000000:  # B.cond, CBZ, CBNZ
         return BRANCH19
     if word & 0x7E000000 == 0x36000000:  # TBZ, TBNZ
         return BRANCH14
@@ -90,6 +92,56 @@ def data_immediate(word: int) -> Immediate | None:
     # Integer/SIMD literal loads and PRFM. Vector opc=3 is reserved.
     if word & 0x3B000000 == 0x18000000 and word & 0xC4000000 != 0xC4000000:
         return LITERAL
+    return None
+
+
+def logical_move(word: int) -> int | None:
+    """Decode ORR (immediate) from ZR to a general register, per DecodeBitMasks."""
+    if word & 0x7F8003E0 != 0x320003E0 or word & 31 == 31:
+        return None
+    bits = 64 if word >> 31 else 32
+    imms = (word >> 10) & 63
+    length = (((word >> 16) & 64) | (imms ^ 63)).bit_length() - 1
+    if length < 1 or 1 << length > bits:
+        return None
+    size = 1 << length
+    ones = (imms & (size - 1)) + 1
+    if ones == size:
+        return None
+    rotation = (word >> 16) & (size - 1)
+    element = (1 << ones) - 1
+    mask = (1 << size) - 1
+    element = ((element >> rotation) | (element << (size - rotation))) & mask
+    return element * (((1 << bits) - 1) // mask)
+
+
+@cache
+def _logical_moves() -> dict[int, int]:
+    # Prefer Xd and the smallest immr when rotations have redundant high bits.
+    result = {}
+    for base in (0xB20003E0, 0x320003E0):
+        for field in range(8192):
+            word = base | field << 10
+            if (value := logical_move(word)) is not None:
+                result.setdefault(value, word)
+    return result
+
+
+def address_constant(word: int, target: int) -> int | None:
+    """Materialize an ADR or ADRP result with one non-flag-setting instruction."""
+    if data_immediate(word) not in (ADR, ADRP):
+        return None
+    # Writing Wd clears the top half. MOVN Wd therefore also covers
+    # 32-bit results such as 0xffff1234 that neither X form can encode.
+    for opcode, mask, lanes in ((0xD2800000, 0, 4), (0x92800000, ADDRESS_MASK, 4), (0x12800000, 0xFFFFFFFF, 2)):
+        immediate = target ^ mask
+        for lane in range(lanes):
+            shift = 16 * lane
+            if not immediate & ~(0xFFFF << shift):
+                return opcode | lane << 21 | (immediate >> shift) << 5 | (word & 31)
+    # Rd=31 is SP for ORR immediate, but XZR for ADR and the wide moves.
+    if word & 31 != 31 and (move := _logical_moves().get(target)) is not None:
+        return move | (word & 31)
     return None
 
 

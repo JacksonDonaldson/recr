@@ -98,7 +98,9 @@ uint3 thumbFlow(uint offset) {
     uint kind = 0;
     if (length == 2) {
         word = first;
-        if ((first & 0xf800) == 0xe000) {
+        if (first == 0x46ff) {
+            kind = THUMB_BRANCH;  // MOV PC,PC reads PC + 4.
+        } else if ((first & 0xf800) == 0xe000) {
             kind = THUMB_BRANCH;
             displacement = signExtend((first & 0x7ff) << 1, 12);
         } else if ((first & 0xf000) == 0xd000 && (first & 0xf00) < 0xe00) {

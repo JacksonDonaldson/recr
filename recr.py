@@ -40,13 +40,15 @@ from diagnostics import (
 from input_parser import ParseError, ParseResult, parse_re_file
 from ir import Address, AddressKind, FreeSpace, Function, Instruction, InstructionType
 from isa import AArch64ISA, ArmISA
-from isa.aarch64.encoding import branch_immediate as a64_branch_immediate, data_immediate as a64_data_immediate
-from isa.armv7a import literal_displacement_limit, pc_offset as arm_pc_offset
+from isa.aarch64.encoding import (
+    ADR, ADRP, address_constant, branch_immediate as a64_branch_immediate, data_immediate as a64_data_immediate,
+)
+from isa.armv7a import bx_pc, literal_displacement_limit, pc_offset as arm_pc_offset
 from isa.cortex_m3.armv7a_alu import (
     needs_copy_search, pc_alu_period, pc_alu_sites, pc_copy_offset, pc_write, pc_write_branch_target, pc_write_sites,
 )
 from isa.cortex_m3.encoding import (
-    branch_encoding as thumb_branch_encoding, it_mask, moves_pc, pc_data_displacement_range, pc_data_offset,
+    adr_constant, branch_encoding as thumb_branch_encoding, it_mask, moves_pc, pc_data_displacement_range, pc_data_offset,
     pc_move_adr, signed_delta as arm_signed_delta,
 )
 from isa.isa import ISA
@@ -471,7 +473,7 @@ def _hook(
         if target.thumb and (
             instruction.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT)
             or (branch and not direct)
-            or instruction.context_dependent
+            or instruction.context_dependent or instruction.thumb_ee
             or it_mask(int.from_bytes(instruction.original_data, "little"), instruction.length)
         ):
             raise HookError(
@@ -1014,6 +1016,9 @@ def _arm_window(
         if instruction.type not in (InstructionType.PC_RELATIVE, InstructionType.BRANCH):
             continue
         word = int.from_bytes(instruction.original_data, "little")
+        if bx_pc(word):
+            # BX PC and MOV PC,PC have identical A32 targets and sites.
+            word = (word & 0xF0000000) | 0x01A0F00F
         offset = arm_pc_offset(word)
         writes_pc = pc_write(word)
         if instruction.type is InstructionType.BRANCH and not writes_pc and offset is None:
@@ -1130,6 +1135,8 @@ def _trampoline_window(
             if offset is None:
                 continue
             destination = ((instruction.address + 4) & ~3) + offset
+            if adr_constant(word, instruction.length, destination & 0xFFFFFFFF) is not None:
+                continue
             lo, hi = pc_data_displacement_range(word, instruction.length)
             # The PC used for literal loads and ADR is word-aligned.
             lower = max(lower, ((destination - hi + 3) & ~3) - bias)
@@ -1170,6 +1177,11 @@ def _trampoline_window(
             # Keep the operand on the same side of a possible 64-bit wrap
             # as the original PC. The return jump limits the move to 128 MiB.
             destination = immediate.base(instruction.address) + immediate.displacement(word)
+            if (instruction.fixed_load_address and not target.position_independent
+                    and address_constant(word, immediate.target(word, instruction.address)) is not None):
+                continue
+            if immediate is ADR and not destination & 4095:
+                immediate = ADRP
             lo, hi = immediate.displacement_range.sources(destination)
             bias = instruction.address - hook.start
             lower = max(lower, lo - bias)
@@ -1554,6 +1566,8 @@ def _trampoline_at(hook: Hook, address: int, isa: ISA, target: Target) -> Fragme
     data = bytearray(hook.landing_pad)
     for instruction in hook.instructions:
         destination = address + len(data)
+        if instruction.fixed_load_address and target.position_independent:
+            instruction = replace(instruction, fixed_load_address=False)
         location = (
             f"entry instruction of {hook.name!r} from {instruction.address:#x} to {destination:#x} "
             f"({instruction.original_data.hex(' ')})"

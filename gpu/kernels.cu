@@ -1333,7 +1333,9 @@ __device__ ThumbFlow thumb_flow(const Env &env, int64_t address) {
     ThumbFlowKind kind = THUMB_DEFER;
     int32_t offset = 0;
     if (length == 2) {
-        if ((first & 0xf800) == 0xe000) {
+        if (first == 0x46ff) {
+            kind = THUMB_BRANCH;  // MOV PC,PC reads PC + 4.
+        } else if ((first & 0xf800) == 0xe000) {
             kind = THUMB_BRANCH;
             offset = sign_extend((first & 0x7ff) << 1, 12);
         } else if ((first & 0xf000) == 0xd000 && (first & 0xf00) < 0xe00) {

@@ -86,6 +86,7 @@ class ELF(Binary):
         try:
             with io.BytesIO(self._data) as stream:
                 elf = ELFFile(stream)
+                self.fixed_load_address = elf.header.e_type == "ET_EXEC"
                 self.position_independent = elf.header.e_type == "ET_DYN"
                 self.machine = elf.header.e_machine
                 if self.machine == "EM_MIPS":

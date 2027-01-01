@@ -74,3 +74,32 @@ _FIXED_WRITES = {
 # SVE selectors and implementation-specific spaces have no placement rule.
 MOVABLE_READS = _READ_WRITE | _READ_ONLY
 MOVABLE_WRITES = (_READ_WRITE | _WRITE_ONLY) - _FIXED_WRITES
+
+
+# Capstone decodes these Armv8.5-MemTag DC operations as generic SYS
+# without a feature group. DDI 0595 AArch64-dc-*.xml, CRn = 7.
+_TAG_CACHE_OPS = {
+    0xD5087000 | op1 << 16 | crm << 8 | op2 << 5
+    for op1, registers, operations in (
+        (0, (6,), (3, 4, 5, 6)), (0, (10, 14), (4, 6)),
+        (3, (4,), (3, 4)), (3, (10, 12, 13, 14), (3, 5)),
+    )
+    for crm in registers for op2 in operations
+}
+
+
+# DDI 0602 MSR (immediate). CRm is a four-bit operand even for a
+# single-bit field. Omit TCO, SME state, ALLINT and PM from this profile.
+SPSEL = 0xD50040BF
+DAIF = {0xD50340DF, 0xD50340FF}
+MOVABLE_PSTATE = DAIF | {0xD500407F, 0xD500409F, 0xD503403F, 0xD503405F}  # UAO, PAN, SSBS, DIT
+
+
+def valid_system_encoding(word: int) -> bool:
+    """Check system instructions for which feature groups are insufficient."""
+    if word & 0xFFF8F01F == 0xD500401F:
+        # CFINV, XAFLAG and AXFLAG share the table but reserve CRm.
+        selector = word & 0xFFFFF0FF
+        return (word in (0xD500401F, 0xD500403F, 0xD500405F)
+                or selector == SPSEL or selector in MOVABLE_PSTATE)
+    return word & ~31 not in _TAG_CACHE_OPS

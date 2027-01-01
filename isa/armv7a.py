@@ -58,7 +58,13 @@ def _branch(word: int) -> bool:
     return word >> 28 != 15 and word & 0x0E000000 == 0x0A000000
 
 
+def bx_pc(word: int) -> bool:
+    return word >> 28 != 15 and word & 0x0FFFFFFF == 0x012FFF1F
+
+
 def _branch_target(address: int, word: int) -> int | None:
+    if bx_pc(word):
+        return (address + 8) & _MASK
     if not _branch(word):
         return None
     return (address + 8 + sign_extend(word & 0xFFFFFF, 24) * 4) & _MASK
@@ -66,7 +72,7 @@ def _branch_target(address: int, word: int) -> int | None:
 
 def _branch_flow(address: int, word: int, target: int) -> DecodedFlow:
     following = Address.absolute((address + 4) & _MASK)
-    if word & 0x1000000 or word >> 28 == 15:
+    if word >> 28 == 15 or (word & 0x1000000 and not bx_pc(word)):
         return DecodedFlow(address, 4, InstructionType.CALL, (Address.absolute(target), following))
     fallback = (following,) if word >> 28 < 14 else ()
     return DecodedFlow(address, 4, InstructionType.BRANCH, (Address.absolute(target), *fallback))
@@ -103,6 +109,15 @@ def _write_target(word: int, address: int, value: int) -> bytes:
     if value & 1:
         raise ValueError("cannot encode the interworking ARM ALU target")
     return arm_jump(address, value, (word & 0xF0000000) | 0x0A000000, wrap=True)
+
+
+def _encode_bx_pc(word: int, address: int, target: int) -> bytes:
+    # PC + 8 is word aligned. Preserve ARM state and the condition,
+    # preferring B when possible, then a non-flag-setting ALUWritePC.
+    _check_address(target)
+    if _RANGE.minimum <= signed_delta(target - address) <= _RANGE.maximum:
+        return arm_jump(address, target, (word & 0xF0000000) | 0x0A000000, wrap=True)
+    return _write_target(word, address, target)
 
 
 def _move_pc_write(word: int, address: int, destination: int) -> bytes:
@@ -206,6 +221,10 @@ def _words(binary: Binary, start: int, end: int) -> Iterator[tuple[int, int]]:
 
 def _valid_a32_encoding(insn) -> bool:
     word = int.from_bytes(insn.bytes, "little")
+    if insn.id in (arm.ARM_INS_SBFX, arm.ARM_INS_UBFX):
+        lsb, width_minus_one = (word >> 7) & 31, (word >> 16) & 31
+        if lsb + width_minus_one >= 32:
+            return False
     if insn.id in (arm.ARM_INS_LDRD, arm.ARM_INS_STRD):
         # Capstone tests imm4L as Rm but can accept Rm = PC in the
         # register form. Check A8.8.72–74 and .210–211 directly.
@@ -354,7 +373,7 @@ class ARMv7AISA(ARMv7AThumbISA):
                 # scanA32 already reports ADR and exception returns. Other
                 # ALU writes to PC also need operand and carry resolution.
                 candidates = dict(hits)
-                candidates.update((pc, word) for pc, word in _words(binary, start, stop) if pc_write(word))
+                candidates.update((pc, word) for pc, word in _words(binary, start, stop) if pc_write(word) or bx_pc(word))
                 for address, word in sorted(candidates.items()):
                     yield address, word, _branch_target(address, word)
             else:
@@ -402,6 +421,8 @@ class ARMv7AISA(ARMv7AThumbISA):
                     if destination in targets:
                         yield address, destination
                 continue
+            if bx_pc(word):
+                target = _branch_target(address, word)
             if target in targets:
                 yield address, target
             if word >> 28 < 14 and (address + 4) & _MASK in targets:
@@ -607,7 +628,9 @@ class ARMv7AISA(ARMv7AThumbISA):
         if instruction.type is InstructionType.OUTLINE_RESULT_CALL:
             moved = replace(instruction, address=new_base_address, flows_from=[])
             return self.set_instruction_target(moved, moved.flows_to[0]) if moved.flows_to else moved
-        if _branch(word):
+        if bx_pc(word):
+            raw = _encode_bx_pc(word, new_base_address, instruction.flows_to[0].value)
+        elif _branch(word):
             raw = arm_jump(new_base_address, instruction.flows_to[0].value, word, wrap=True)
         elif alu_exception_return(word):
             raw = encode_return(word, instruction.address, new_base_address)
@@ -640,6 +663,9 @@ class ARMv7AISA(ARMv7AThumbISA):
             if not 0 <= address <= _MASK or address % (2 if state else 4):
                 raise ValueError("target cannot preserve the ARM ALU branch state")
             raw = _write_target(word, instruction.address, address | state)
+            return self._instruction(self._decode(raw, instruction.address))
+        if bx_pc(word):
+            raw = _encode_bx_pc(word, instruction.address, new_target_address.value)
             return self._instruction(self._decode(raw, instruction.address))
         if not _branch(word):
             raise ValueError("expected a direct ARM branch and an absolute target")

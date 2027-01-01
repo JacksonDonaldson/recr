@@ -733,7 +733,7 @@ def test_thumbee_entry(tmp_path: Path, capfd: pytest.CaptureFixture[str], listed
     assert saved[0] == path.read_bytes()
     path.write_bytes(bytes.fromhex("bff31f8f 7047"))  # ENTERX, ThumbEE stream
     assert recr.main(args) == 1
-    assert "ENTERX at 0x1000 enters an unsupported ThumbEE" in capfd.readouterr().err
+    assert "ThumbEE" in capfd.readouterr().err
     assert (output.read_bytes(), receipt.read_bytes()) == saved
     if not listed:
         # An instruction-sized bit pattern in padding has no execution state.
@@ -768,3 +768,145 @@ def test_raw_execution_roots_and_cached_warning(tmp_path: Path, monkeypatch, cap
     assert recr.main([*args, "-Werror=interior-control-flow"]) == 1
     assert "[-Werror=interior-control-flow]" in capsys.readouterr().err
     assert (output.read_bytes(), receipt.read_bytes()) == saved
+
+
+@pytest.mark.parametrize("listed", [False, True])
+def test_thumbee_round_trip(tmp_path: Path, capfd: pytest.CaptureFixture[str], listed: bool) -> None:
+    path, manifest, rec, output, receipt = (tmp_path / name for name in ("raw", "raw.yaml", "empty.re.c", "out", "receipt"))
+    rec.write_text("")
+    live = dict(start_address=0x1000, length=12) if listed else dict(start_address=0x100a, length=2)
+    doc = dict(binary=path.name, isa="armv7a_thumb", entry_points=[0x1001], functions=dict(live=live),
+               regions=[dict(start_address=0x1000, length=12, file_offset=0, permissions="rx")])
+    manifest.write_text(yaml.safe_dump(doc))
+    args = [str(manifest), str(rec), "--cold-cache", "-o", str(output), "-r", str(receipt)]
+    path.write_bytes(bytes.fromhex("bff31f8f d1ca bff30f8f 7047"))
+    assert recr.main(args) == 0, capfd.readouterr().err
+    saved = output.read_bytes(), receipt.read_bytes()
+    assert saved[0] == path.read_bytes()
+    path.write_bytes(bytes.fromhex("bff31f8f 01c1 bff30f8f 7047"))
+    assert recr.main(args) == 1
+    assert "ThumbEE" in capfd.readouterr().err
+    assert (output.read_bytes(), receipt.read_bytes()) == saved
+
+
+@pytest.mark.parametrize("body,entry,diagnostic", [
+    ("bff31f8f 7047", 6, "unresolved ThumbEE"),
+    ("bff31f8f 0121", 6, "leaves unlisted code"),
+    ("bff31f8f ffe7", 6, "leaves unlisted code"),
+    ("08bf bff31f8f bff30f8f", 10, "inside a Thumb IT block"),
+    ("01d0 bff31f8f 0121 bff30f8f", 12, "conflicting Thumb"),
+    ("bff31f8f 00c1 bff30f8f", 10, "undefined ThumbEE"),
+    ("bff31f8f 00f0", 6, "truncated"),
+])
+def test_thumbee_unlisted_paths(tmp_path: Path, body: str, entry: int, diagnostic: str) -> None:
+    path = tmp_path / "raw"
+    path.write_bytes(bytes.fromhex(body + " 7047"))
+    image = RawBinary(path, [Region(0x1000, 0, entry, 5), Region(0x2000, entry, 2, 5)])
+    image.entry_points = frozenset({0x1000})
+    up = Uplifter("armv7a_thumb", image)
+    up.uplift_function(Function("live", -1, 0x2000, 2))
+    with pytest.raises(ValueError, match=diagnostic):
+        up.build_xrefs()
+
+
+@pytest.mark.parametrize("root", [True, False])
+def test_thumbee_external_entry(tmp_path: Path, root: bool) -> None:
+    path = tmp_path / "raw"
+    path.write_bytes(bytes.fromhex("01e0 bff31f8f 0121 bff30f8f 7047"))
+    image = RawBinary(path, [Region(0x1000, 0, 14, 5)])
+    image.entry_points = frozenset({0x1006 if root else 0x1000})
+    up = Uplifter("armv7a_thumb", image)
+    up.uplift_function(Function("live", -1, 0x1002, 12))
+    with pytest.raises(ValueError, match="ThumbEE"):
+        up.build_xrefs()
+
+
+@pytest.mark.parametrize("root", [True, False])
+def test_thumbee_mixed_external_entry(tmp_path: Path, root: bool) -> None:
+    path = tmp_path / "raw"
+    # A32 BLX targets the Thumb entry, or the CHKA after ENTERX.
+    call = "000000fa" if root else "010000fa"
+    path.write_bytes(bytes.fromhex(call + " 1eff2fe1 bff31f8f d1ca bff30f8f 7047"))
+    image = RawBinary(path, [Region(0x1000, 0, 20, 5)])
+    image.entry_points = frozenset({0x100c if root else 0x1000})
+    a32, thumb = (Uplifter(name, image) for name in ("armv7a", "armv7a_thumb"))
+    thumb.function_map = a32.function_map
+    a32.uplift_function(Function("caller", -1, 0x1000, 8, arm_state="armv7a"))
+    thumb.uplift_function(Function("callee", -1, 0x1008, 12, arm_state="armv7a_thumb"))
+    with pytest.raises(ValueError, match="ThumbEE"):
+        a32.build_xrefs(arm_decoder=a32.isa)
+
+
+@pytest.mark.parametrize("transfer", ["ffc0", "ffc2", "ffc3", "ffc7"])
+def test_thumbee_unlisted_handler_it(tmp_path: Path, transfer: str) -> None:
+    path = tmp_path / "raw"
+    data = bytes.fromhex(f"ffe7 bff31f8f 04bf {transfer} 0121 bff30f8f 7047")
+    path.write_bytes(data)
+    image = RawBinary(path, [Region(0x1000, 0, len(data), 5)])
+    up = Uplifter("armv7a_thumb", image)
+    up.uplift_function(Function("entry", -1, 0x1000, 2))
+    with pytest.raises(ValueError, match="control transfer before"):
+        up.build_xrefs()
+
+
+@pytest.mark.parametrize("listed", [False, True])
+@pytest.mark.parametrize("arm", [False, True])
+def test_thumb_bx_pc_entry(tmp_path: Path, listed: bool, arm: bool) -> None:
+    path = tmp_path / "raw"
+    path.write_bytes(bytes.fromhex("7847 00bf " + ("1eff2fe1" if arm else "00bf 7047")))
+    binary = RawBinary(path, [Region(0x1000, 0, 8, 5)])
+    binary.entry_points = frozenset({0x1000})
+    thumb = Uplifter("armv7a_thumb", binary)
+    if listed:
+        thumb.uplift_function(Function("exchange", -1, 0x1000, 2, arm_state="armv7a_thumb"))
+    other = Uplifter("armv7a", binary) if arm else thumb
+    other.function_map = thumb.function_map
+    other.uplift_function(Function("callee", -1, 0x1004, 4, arm_state=other.isa.name))
+    if arm:
+        thumb.build_xrefs(arm_decoder=other.isa)
+    else:
+        with pytest.raises(ValueError, match="BX PC"):
+            thumb.build_xrefs()
+
+
+def test_thumb_bx_pc_inside_function(tmp_path: Path) -> None:
+    path = tmp_path / "raw"
+    path.write_bytes(bytes.fromhex("00bf 08bf 7847 0121 7047"))
+    up = Uplifter("armv7a_thumb", RawBinary(path, [Region(0x1000, 0, 10, 5)]))
+    with pytest.raises(ValueError, match="BX PC"):
+        up.uplift_function(Function("exchange", -1, 0x1000, 10))
+
+
+@pytest.mark.parametrize("listed", [True, False])
+@pytest.mark.parametrize("call", ["8047", "ffc3", "00df"])
+def test_thumbee_indirect_entry(tmp_path: Path, listed: bool, call: str) -> None:
+    path = tmp_path / "raw"
+    path.write_bytes(bytes.fromhex(f"bff31f8f 41f21100 {call} bff30f8f 7047 01c2 0121 7047"))
+    image = RawBinary(path, [Region(0x1000, 0, 22, 5)])
+    image.entry_points = frozenset({0x1000})
+    up = Uplifter("armv7a_thumb", image)
+    up.uplift_function(Function("callee", -1, 0x1010, 6))
+
+    def lift() -> None:
+        if listed:
+            up.uplift_function(Function("caller", -1, 0x1000, 16))
+        up.build_xrefs()
+
+    if call == "8047":  # BLX r0 must remain in ThumbEE. The target could be a listed Thumb function.
+        with pytest.raises(ValueError, match="unresolved ThumbEE"):
+            lift()
+    else:
+        lift()  # HBL and SVC have separate handler semantics.
+
+
+@pytest.mark.parametrize("name", ["cortex_m3", "cortex_m4", "cortex_m7", "cortex_m33", "armv7a_thumb"])
+def test_thumb_mov_pc_unlisted(tmp_path: Path, name: str) -> None:
+    path = tmp_path / "raw"
+    path.write_bytes(bytes.fromhex("ff46 00bf 7047"))
+    binary = RawBinary(path, [Region(0x1000, 0, 6, 5)])
+    binary.entry_points = frozenset({0x1000})
+    up = Uplifter(name, binary)
+    fn = Function("callee", 4, 0x1004, 2)
+    up.uplift_function(fn)
+    up.build_xrefs()
+    assert fn.incoming_references == [Reference(Address.absolute(0x1000), Address.absolute(0x1004))]

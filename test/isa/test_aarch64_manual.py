@@ -11,14 +11,15 @@ from capstone import CS_ARCH_AARCH64, CS_MODE_ARM, Cs
 import pytest
 from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM
 from unicorn.arm64_const import (
-    UC_ARM64_REG_FPCR, UC_ARM64_REG_FPSR, UC_ARM64_REG_Q2, UC_ARM64_REG_Q5,
+    UC_ARM64_REG_FPCR, UC_ARM64_REG_FPSR, UC_ARM64_REG_NZCV, UC_ARM64_REG_Q2, UC_ARM64_REG_Q5,
     UC_ARM64_REG_TPIDRRO_EL0, UC_ARM64_REG_X0, UC_ARM64_REG_X2, UC_ARM64_REG_X3, UC_ARM64_REG_X30,
 )
 
+from binary.raw import RawBinary, Region
 from ir import Address, InstructionType as Kind
 from isa import create_isa
 from isa.aarch64 import system
-from isa.aarch64.encoding import jump
+from isa.aarch64.encoding import address_constant, jump, logical_move
 from isa.isa import DecodedFlow
 from test.aarch64_toolchain import build, section
 from test.isa.aarch64_manual import INDEX, PAGE_COUNTS, ROLES, Encoding, expectation, system_registers
@@ -305,6 +306,9 @@ def test_a64_pc_relative_wrap(tmp_path: Path, direction: int) -> None:
             assert retargeted.original_data == data, form
         # A large, aligned displacement still fails after modular reduction.
         outside = (target - direction * ((1 << (bits - 1)) * scale + abs(delta))) % top
+        if form == "adr x4," and target % 4096 == 0:
+            assert isa.can_encode(item, outside)
+            outside = (target - direction * ((1 << 32) + 4096)) % top
         assert not isa.can_encode(item, outside), form
         with pytest.raises(ValueError, match="displacement"):
             isa.required_length(item, outside)
@@ -475,3 +479,254 @@ def test_a64_undefined_immediate_range(tmp_path: Path) -> None:
                 for pc in range(BASE, BASE + 4 * len(values), 4)]
     assert list(isa.decode_range(image, BASE, BASE + len(data)))[::4] == expected + [None]
     assert list(isa.decode_control_flow_range(image, BASE, BASE + len(data))) == expected
+
+
+@pytest.mark.parametrize("raw", ["011003d5", "211003d5", "50000054", "41008091", "620820d9"])
+def test_a64_profile_boundary(raw: str) -> None:
+    # WFET, WFIT, BC.EQ, ADDG and STG require WFxT, HBC or MTE.
+    isa = create_isa("aarch64")
+    image = Image(bytes.fromhex(raw), BASE)
+    for decode in (isa.disassemble, isa.decode_flows):
+        with pytest.raises(ValueError):
+            decode(image, BASE)
+    assert list(isa.decode_range(image, BASE, BASE + 1)) == [None]
+    assert not list(isa.iter_control_flow_references(image, BASE, BASE + 1, {BASE + 4, BASE + 8}))
+
+
+@pytest.mark.parametrize("site", [0x201000, 0x201ffc, 0x100001000, 0x100001ffc])
+def test_a64_page_adr(tmp_path: Path, site: int) -> None:
+    raw, expected = _assemble(tmp_path, ["adr x0, #0", f"adrp x0, #{0x1000 - (site & ~4095)}"])
+    data = raw.to_bytes(4, "little")
+    isa = create_isa("aarch64")
+    check_encoding(isa, "far ADR", data, Expectation(data, Kind.PC_RELATIVE, "+",
+                   expected.to_bytes(4, "little").hex(), "pc", "x0", move=site - 0x1000),
+                   origin=0x1000, rejected=(0x100002000, site + 2))
+    for pc, word in ((0x1000, raw), (site, expected)):
+        cpu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+        cpu.mem_map(pc & ~4095, 8192)
+        cpu.mem_write(pc, word.to_bytes(4, "little"))
+        cpu.emu_start(pc, 0, count=1)
+        assert cpu.reg_read(UC_ARM64_REG_X0) == 0x1000
+    unaligned = Image(data, 0x1004)
+    assert not isa.can_encode(isa.disassemble(unaligned, 0x1004), site)
+
+
+def test_a64_tag_system_aliases(tmp_path: Path) -> None:
+    # DDI 0595 (2019-06), AArch64-dc-*.xml with an Armv8.5-MemTag condition.
+    aliases = ("gva gzva igvac igsw igdvac igdsw cgsw cgdsw cigsw cigdsw "
+               "cgvac cgdvac cgvap cgdvap cgvadp cgdvadp cigvac cigdvac").split()
+    tags = [f"dc {op},x1" for op in aliases] + ["msr TCO,#0", "msr TCO,#1"]
+    controls = ["dc zva,x1", "dc ivac,x1", "dc isw,x1", "dc cvac,x1", "dc civac,x1", "msr PAN,#1"]
+    words = _assemble(tmp_path, [".arch_extension memtag\n" + tags[0], *tags[1:], *controls])
+    isa = create_isa("aarch64")
+    for i, word in enumerate(words):
+        image = Image(word.to_bytes(4, "little"), BASE)
+        if i < len(tags):
+            with pytest.raises(ValueError):
+                isa.disassemble(image, BASE)
+            assert list(isa.decode_range(image, BASE, BASE + 1)) == [None]
+        else:
+            assert isa.disassemble(image, BASE).type is Kind.ARITHMETIC
+
+
+@pytest.mark.parametrize("source,word,replacement", [
+    (0x1004, 0x10000002, "movz x2,#0x1004"),
+    (0x12340000, 0x90000002, "movz x2,#0x1234,lsl #16"),
+    (0x123400000000, 0x10000002, "movz x2,#0x1234,lsl #32"),
+    (0x1234000000000000, 0x90000002, "movz x2,#0x1234,lsl #48"),
+    (0xffffffffffff1234, 0x10000002, "movn x2,#0xedcb"),
+    (0xffff1234, 0x10000002, "movn w2,#0xedcb"),
+    (0x1234fffc, 0x70000002, "movn w2,#0xedcb,lsl #16"),
+    (0x1004, 0x1000001f, "movz xzr,#0x1004"),
+    (0x10001000, 0x90000002, "orr w2,wzr,#0x10001000"),
+    (0x1fffffffc, 0x70000002, "orr x2,xzr,#0x1ffffffff"),
+    (0xf00000000000000c, 0x70000002, "orr x2,xzr,#0xf00000000000000f"),
+])
+def test_a64_fixed_address(tmp_path: Path, source: int, word: int, replacement: str) -> None:
+    """Compare the assembler, decoded state and actual register value for each lane."""
+    isa = create_isa("aarch64")
+    raw = word.to_bytes(4, "little")
+    path = tmp_path / "address.bin"
+    path.write_bytes(raw)
+    binary = RawBinary(path, [Region(source, 0, 4, 5)])
+    item = isa.disassemble(binary, source)
+    site = 0x212345000
+    assert isa.can_encode(item, site) and isa.required_length(item, site) == 4
+    moved = isa.relocate_instruction(item, site)
+    assert moved.original_data == _assemble(tmp_path, [replacement])[0].to_bytes(4, "little")
+    assert moved == isa.disassemble(Image(moved.original_data, site), site)
+    assert moved.modifies == item.modifies and not moved.depends_on
+    assert isa.can_encode(item, source + 4)
+    near = isa.relocate_instruction(item, source + 4)
+    assert isa.can_encode(near, site)
+    assert isa.relocate_instruction(near, site) == moved
+    # The same ISA may also receive code with no fixed-address guarantee.
+    assert not isa.can_encode(isa.disassemble(Image(raw, source), source), site)
+    for pc, code in ((source, raw), (site, moved.original_data)):
+        if pc >= 1 << 48:  # Unicorn cannot fetch these virtual addresses.
+            continue
+        cpu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+        cpu.mem_map(pc & ~4095, 4096)
+        cpu.mem_write(pc, code)
+        cpu.reg_write(UC_ARM64_REG_X2, (1 << 64) - 1)
+        cpu.reg_write(UC_ARM64_REG_NZCV, 0xa0000000)
+        cpu.emu_start(pc, pc + 4, count=1)
+        expected = (1 << 64) - 1 if word & 31 == 31 else source + (word >> 29 & 3)
+        assert cpu.reg_read(UC_ARM64_REG_X2) == expected
+        assert cpu.reg_read(UC_ARM64_REG_NZCV) == 0xa0000000
+
+
+def test_a64_fixed_address_limits(tmp_path: Path) -> None:
+    isa = create_isa("aarch64")
+    path = tmp_path / "address.bin"
+    for pc, word in ((0x10004, 0x10000002), (0x1004, 0x58000002), (0x1004, 0x14000000),
+                     (0x100001234, 0x10000002), (0x10001000, 0x9000001f),
+                     (0x1fffffffc, 0x7000001f)):  # Lane 2 of MOVN W is invalid and ORR would write SP.
+        path.write_bytes(word.to_bytes(4, "little"))
+        item = isa.disassemble(RawBinary(path, [Region(pc, 0, 4, 5)]), pc)
+        assert not isa.can_encode(item, 0x212345000)
+        with pytest.raises(ValueError):
+            isa.relocate_instruction(item, 0x212345000)
+    # Check the encoder's opcode guard separately from decode-time permission.
+    for word in (0x58000002, 0x14000000):
+        assert address_constant(word, 0x1004) is None
+    pc = 0x1000
+    path.write_bytes(bytes.fromhex("00000010"))
+    item = isa.disassemble(RawBinary(path, [Region(pc, 0, 4, 5)]), pc)
+    assert isa.can_encode(item, 0x201000)
+    assert isa.relocate_instruction(item, 0x201000).original_data.hex() == "00f0ff90"
+
+
+def test_a64_move_wide_fields() -> None:
+    """DDI 0602 move wide immediate group. W forms admit only lanes 0 and 1."""
+    isa = create_isa("aarch64")
+    for sf in (0, 1):
+        for opc in range(4):
+            for lane in range(4):
+                for rd in (0, 30, 31):
+                    word = 0x12800000 | sf << 31 | opc << 29 | lane << 21 | 0xffff << 5 | rd
+                    image = Image(word.to_bytes(4, "little"), BASE)
+                    if opc == 1 or (not sf and lane >= 2):
+                        for decode in (isa.disassemble, isa.decode_flows):
+                            with pytest.raises(ValueError):
+                                decode(image, BASE)
+                    else:
+                        item = isa.disassemble(image, BASE)
+                        assert item.type is Kind.ARITHMETIC
+                        assert {state.name for state in item.modifies} == (set() if rd == 31 else {f"x{rd}"})
+                        assert item.depends_on == (item.modifies if opc == 3 else [])
+
+
+@pytest.mark.parametrize("selector", range(64))
+def test_a64_pstate_fields(selector: int) -> None:
+    """DDI 0602 PSTATE table for the v8.5-A profile, varying op1, op2 and CRm."""
+    isa = create_isa("aarch64")
+    flags = ("cfinv", "xaflag", "axflag")
+    fields = {3: "UAO", 4: "PAN", 5: "SPSel", 25: "SSBS", 26: "DIT", 30: "DAIFSet", 31: "DAIFClr"}
+    op1, op2 = divmod(selector, 8)
+    for imm in range(16):
+        word = 0xd500401f | op1 << 16 | imm << 8 | op2 << 5
+        raw = word.to_bytes(4, "little")
+        if selector < 3 and imm == 0:
+            check_encoding(isa, flags[selector], raw, Expectation(raw, Kind.ARITHMETIC, "+", "=", "nzcv", "nzcv"))
+        elif selector in fields:
+            label = f"msr {fields[selector]}, #{imm}"
+            stack = selector == 5
+            check_encoding(isa, label, raw, Expectation(
+                raw, Kind.ARITHMETIC, "+", "fixed" if stack else "=",
+                "system" if selector in (30, 31) else "-", "sp,system" if stack else "system",
+                "The stack bank can change" if stack else ""))
+        else:
+            image = Image(raw, BASE)
+            for decode in (isa.disassemble, isa.decode_flows):
+                with pytest.raises(ValueError):
+                    decode(image, BASE)
+            assert list(isa.decode_range(image, BASE, BASE + 1)) == [None]
+
+
+def test_a64_raw_header_boundary(tmp_path: Path) -> None:
+    """An MZ prefix can also be the low half of an ordinary ADR."""
+    isa = create_isa("aarch64")
+    path = tmp_path / "address.bin"
+    for header in (b"", bytes(84), bytes(56) + bytes.fromhex("40000000") + b"PE\x00\x00" + bytes(20)):
+        path.write_bytes(bytes.fromhex("4d5a0010") + header)
+        pc, site = 0x1000, 0x201000
+        item = isa.disassemble(RawBinary(path, [Region(pc, 0, 4, 5)]), pc)
+        if b"PE" in header:
+            assert not isa.can_encode(item, site)
+        else:
+            assert isa.can_encode(item, site)
+            assert isa.relocate_instruction(item, site).original_data.hex() == "0d6983d2"
+
+
+def test_a64_logical_address_references(tmp_path: Path) -> None:
+    isa = create_isa("aarch64")
+    words = _assemble(tmp_path, [
+        "orr w2,wzr,#0x10001000", "orr x2,xzr,#0x1ffffffff",
+        "orr x2,x1,#0x1ffffffff", "orr sp,xzr,#0x1ffffffff",
+    ])
+    assert words[:2] == [0x320483e2, 0xb24083e2]
+    for index, word in enumerate(words):
+        data = word.to_bytes(4, "little")
+        target = 0x10001000 if not index else 0x1ffffffff
+        refs = isa.iter_address_references(Image(data, BASE), BASE, BASE + 4, {target})
+        assert list(refs) == ([(BASE, target)] if index < 2 else [])
+
+
+@pytest.mark.parametrize("width,reg", [(32, "w"), (64, "x")])
+def test_a64_logical_masks(tmp_path: Path, width: int, reg: str) -> None:
+    """Assemble every nonempty, nonfull run of ones in each repeating element."""
+    masks = set()
+    for length in range(1, width.bit_length()):
+        size = 1 << length
+        for start in range(size):
+            mask = 0
+            for index in range(size - 1):
+                bit = (start + index) % size
+                mask |= sum(1 << i for i in range(bit, width, size))
+                masks.add(mask)
+    assert len(masks) == (1302 if width == 32 else 5334)
+    values = sorted(masks)
+    words = _assemble(tmp_path, [f"orr {reg}2,{reg}zr,#{v:#x}" for v in values])
+    for word, value in zip(words, values, strict=True):
+        assert logical_move(word) == value
+        moved = address_constant(0x10000002, value)
+        assert moved is not None and moved & 31 == 2
+        if moved & 0x1f800000 != 0x12800000:
+            assert logical_move(moved) == value
+    for word in (0x324003e2, 0x3200ffe2, 0x3200fbe2, 0xb240ffe2, 0xb24083ff, 0xb2408022):
+        assert logical_move(word) is None
+
+
+@pytest.mark.parametrize("page", [0x10001000, 0x12340000, 0xffffffffffffc000])
+def test_a64_constant_page_consumers(tmp_path: Path, page: int) -> None:
+    """Consumers must still identify the same addresses after ADRP becomes ORR, MOVZ or MOVN."""
+    words = _assemble(tmp_path, ["adrp x2,#0", "add x3,x2,#32", "sub x4,x2,#16", "ldr x5,[x2,#48]"])
+    data = b"".join(word.to_bytes(4, "little") for word in words)
+    path = tmp_path / "page.bin"
+    path.write_bytes(data)
+    isa = create_isa("aarch64")
+    item = isa.disassemble(RawBinary(path, [Region(page, 0, len(data), 5)]), page)
+    site = 0x212345000
+    assert isa.can_encode(item, site)
+    copy = isa.relocate_instruction(item, site)
+    targets = {page, page + 32, page - 16, page + 48}
+    for pc, code in ((page, data), (site, copy.original_data + data[4:])):
+        refs = isa.iter_address_references(Image(code, pc), pc, pc + len(code), targets | {page + 4})
+        assert sorted(refs) == sorted((pc, target) for target in targets)
+
+
+@pytest.mark.parametrize("asm,target", [
+    ("orr w2,wzr,#0x10001000", 0x10001000), ("movz x2,#0x1234", 0x1234),
+    ("movn x2,#3", 0xfffffffffffffffc), ("adrp x2,#0", BASE),
+])
+def test_a64_all_address_sources(tmp_path: Path, asm: str, target: int) -> None:
+    isa = create_isa("aarch64")
+    word, add = _assemble(tmp_path, [asm, "add x3,x2,#32"])
+    data = word.to_bytes(4, "little") * 3 + add.to_bytes(4, "little")
+    targets = {target}
+    if target % 4096 == 0:
+        targets.add(target + 32)
+    refs = isa.iter_address_references(Image(data, BASE), BASE, BASE + len(data), targets)
+    sources = (BASE, BASE + 4, BASE + 8)
+    assert sorted(refs) == sorted((pc, address) for pc in sources for address in targets)

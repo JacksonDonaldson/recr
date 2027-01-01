@@ -45,6 +45,8 @@ Types:
         list[Address] flows_from
         list[Address] flows_to
         bool context_dependent  # cannot relocate independently of its decode context
+        bool thumb_ee  # ThumbEE execution state for ARMv7-A
+        bool fixed_load_address  # A64 address materialization may use absolute constants
 
     class BasicBlock:
         list[Instruction] instructions
@@ -534,6 +536,11 @@ ISA contract:
         allow a new PC within the same context. Outlining, reordering and
         trampoline entry require their own checks.
 
+        For AArch64 ADR and ADRP, disassemble records fixed_load_address
+        only when the binary guarantees a fixed load address. Relative
+        rewrites retain this permission. Without it, relocation must
+        preserve the load bias and cannot substitute an absolute constant.
+
         AArch64 marks landing pads, pointer authentication, and exclusive
         accesses as context-dependent. These instructions cannot move into a
         hook trampoline. Data authentication with PC-independent operands
@@ -582,8 +589,19 @@ ISA contract:
         the predicate fallback last even when it repeats an explicit target.
         In ordinary Thumb state, ENTERX is a fixed BRANCH to PC + 4 in
         ThumbEE state, with no Thumb fallthrough. LEAVEX acts as a NOP.
-        Neither is legal in an IT block. Uplifting stops at an ENTERX
-        because the backend cannot decode the following ThumbEE stream.
+        Neither is legal in an IT block. Instruction.thumb_ee records
+        execution in ThumbEE, where LEAVEX switches back to Thumb and
+        ENTERX acts as a NOP. Relocate within the original execution state.
+        A check branches to UNK_NONLOCAL before its success edges. Its
+        handler sees PC + 4 with bit zero set in LR. An unlinked handler
+        branch has only UNK_NONLOCAL. A linked one is CALL_INDIRECT.
+        A32 BX PC targets PC + 8 and can become B or an immediate ALU
+        write to PC with the same predicate and no flag update.
+        A word-aligned Thumb BX PC switches to ARM at PC + 4 and stays fixed.
+        Thumb MOV PC,PC T1 stays in Thumb state and can become narrow B.
+        A wide Thumb ADR may drop its PC dependency by becoming MOVW,
+        MOV.W or MVN.W.
+        An A64 ADR may use ADRP for a page-aligned result.
 
         On both x86 targets, ENCLU has a possible UNK_LOCAL branch and
         fallthrough. EENTER can expose the next PC, so ENCLU stays fixed.

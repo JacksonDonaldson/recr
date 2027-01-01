@@ -14,8 +14,8 @@ import gpu
 from ir import Address, AddressKind, Instruction, InstructionType, JumpRange, StateSpace, StateSpaceKind
 from isa.aarch64 import system
 from isa.aarch64.encoding import (
-    ADDRESS_MASK, ADR, ADRP, BRANCH26, LITERAL, PAGE_MASK, branch_immediate, check_address,
-    data_immediate, jump, literal_span, load_store_scale,
+    ADDRESS_MASK, ADR, ADRP, BRANCH26, LITERAL, PAGE_MASK, address_constant, branch_immediate, check_address,
+    data_immediate, jump, literal_span, load_store_scale, logical_move,
 )
 from isa.isa import DecodedFlow
 from isa.link_liveness import LinkRegisterISA, TailOperation, arm_needs_outline_skip
@@ -50,10 +50,18 @@ _TRAPS = {
     aarch64.AARCH64_INS_DCPS2, aarch64.AARCH64_INS_DCPS3, aarch64.AARCH64_INS_SVC, aarch64.AARCH64_INS_HVC, aarch64.AARCH64_INS_SMC,
 }
 _EXCEPTION_RETURNS = {aarch64.AARCH64_INS_ERET, aarch64.AARCH64_INS_ERETAA, aarch64.AARCH64_INS_ERETAB, aarch64.AARCH64_INS_DRPS}
+# Capstone also decodes later architectures and optional extensions outside
+# the Armv8.5-A profile. HASNEONORSME includes ordinary Advanced SIMD.
+_PROFILE_FEATURES = frozenset("""
+    HASV8_0A HASV8_1A HASV8_2A HASV8_3A HASV8_4A HASV8_5A HASFPARMV8 HASNEON HASNEONORSME
+    HASAES HASALTNZCV HASBTI HASCCDP HASCCIDX HASCCPP HASCOMPLXNUM HASCRC HASDIT HASDOTPROD
+    HASEL2VMSA HASEL3 HASFLAGM HASFP16FML HASFRINT3264 HASFULLFP16 HASJS HASLOR HASLSE
+    HASPAN HASPAN_RWV HASPAUTH HASPREDRES HASPSUAO HASRAS HASRCPC HASRCPC_IMMO HASRDM HASSB
+    HASSEL2 HASSHA2 HASSHA3 HASSM4 HASSPE HASTLB_RMI HASTRACEV8_4 HASVH USENEGATIVEIMMEDIATES
+""".split())
 _UNSUPPORTED_GROUPS = {
     getattr(aarch64, name) for name in dir(aarch64)
-    if name.startswith("AARCH64_FEATURE_") and ("SVE" in name or "SME" in name)
-    and name != "AARCH64_FEATURE_HASNEONORSME"
+    if name.startswith("AARCH64_FEATURE_") and name.removeprefix("AARCH64_FEATURE_") not in _PROFILE_FEATURES
 }
 _PAUTH_HINTS = {
     getattr(aarch64, name) for name in dir(aarch64)
@@ -76,7 +84,6 @@ _SELECTS = {
     aarch64.AARCH64_INS_CSEL, aarch64.AARCH64_INS_CSINC, aarch64.AARCH64_INS_CSINV,
     aarch64.AARCH64_INS_CSNEG, aarch64.AARCH64_INS_FCSEL,
 }
-_DAIF = (0xD50340DF, 0xD50340FF)  # MSR DAIFSet/DAIFClr, #imm
 _BL = 0x94000000
 _RET = bytes.fromhex("c0035fd6")
 _CALLS = (InstructionType.CALL, InstructionType.CALL_INDIRECT)
@@ -92,17 +99,25 @@ def _may_have_control_flow(word: int) -> bool:
 
 
 class _WideMoves:
+    """Retain every source because different sites can have different owners."""
+
     def __init__(self) -> None:
-        self.seeds: dict[tuple[int, int], tuple[int, int]] = {}
+        self.seeds: dict[tuple[int | None, int], list[int]] = defaultdict(list)
         self.inserts: list[set[int]] = [set() for _ in range(4)]
 
-    def record(self, address: int, word: int, *, include_seed: bool = True) -> None:
-        if word & 0x1F800000 != 0x12800000 or word & 31 == 31:
-            return
+    def record(self, address: int, word: int, *, include_seed: bool = True) -> int | None:
+        """Return the complete value of a move that can also serve as a page base."""
+        if word & 31 == 31:
+            return None
+        if word & 0x1F800000 != 0x12800000:
+            if include_seed and (mask := logical_move(word)) is not None:
+                self.seeds[None, mask].append(address)
+                return mask
+            return None
         shift = (word >> 21) & 3
         wide = bool(word & 0x80000000)
         if not wide and shift > 1:
-            return
+            return None
         value = (word >> 5) & 0xFFFF
         opcode = (word >> 29) & 3
         if opcode == 3:
@@ -111,11 +126,16 @@ class _WideMoves:
             seed = value << (16 * shift)
             if opcode == 0:
                 seed ^= ADDRESS_MASK if wide else 0xFFFFFFFF
-            first, _ = self.seeds.get((shift, seed), (address, address))
-            self.seeds[shift, seed] = first, address
+            self.seeds[shift, seed].append(address)
+            return seed
+        return None
 
     def references(self, targets: AbstractSet[int]) -> Iterator[tuple[int, int]]:
-        if not self.seeds:
+        for (_, value), sources in self.seeds.items():
+            for target in {value, value & ~3} & targets:
+                for source in sources:
+                    yield source, target
+        if not self.seeds or not any(self.inserts):
             return
         for target in targets:
             chunks = tuple((target >> (16 * index)) & 0xFFFF for index in range(4))
@@ -123,15 +143,15 @@ class _WideMoves:
                 field = 0xFFFF << (16 * shift)
                 for fill in (0, 0xFFFFFFFF, ADDRESS_MASK):
                     seed = (fill & ~field) | (value << (16 * shift))
+                    if target == seed or target == seed & ~3:
+                        continue  # Already reported the direct move.
                     sources = self.seeds.get((shift, seed))
                     if sources is not None and all(
                         (seed >> (16 * index)) & 0xFFFF == chunk or chunk in self.inserts[index]
                         for index, chunk in enumerate(chunks)
                     ):
-                        first, last = sources
-                        yield first, target
-                        if first != last:
-                            yield last, target
+                        for source in sources:
+                            yield source, target
 
 
 def _state(name: str | None) -> StateSpace | None:
@@ -301,9 +321,9 @@ def _status_effects(insn: CsInsn, word: int, depends: set[StateSpace], modifies:
             if state is _FP:
                 # MSR replaces only one of FPCR and FPSR in their shared view.
                 depends.add(_FP)
-            elif word & 0xFFFFF0FF in _DAIF:
+            elif word & 0xFFFFF0FF in system.DAIF:
                 depends.add(_SYSTEM)
-            elif sysreg == 0xC210 or word & 0xFFFFFEFF == 0xD50040BF:  # SPSel
+            elif sysreg == 0xC210 or word & 0xFFFFF0FF == system.SPSEL:
                 modifies.add(_SP)
             modifies.add(state)
     if op in ("wfe", "wfi", "sev", "sevl", "esb", "psb", "tsb"):
@@ -335,8 +355,7 @@ def _movable_in_context(insn: CsInsn) -> bool:
     if insn.id == aarch64.AARCH64_INS_MSR:
         return (
             word & 0xFFF00000 == 0xD5100000 and (word >> 5) & 0xFFFF in system.MOVABLE_WRITES
-            or word & 0xFFFFF0FF in _DAIF
-            or word & 0xFFFFFEFF in (0xD500407F, 0xD500409F)  # UAO, PAN
+            or word & 0xFFFFF0FF in system.MOVABLE_PSTATE
         )
     # Signed transfers and the PACIASP/PACIBSP landing pads stay fixed.
     # PACIA/PACIB with an SP modifier can also use the PC with FEAT_PAuth_LR.
@@ -354,6 +373,8 @@ def _movable_in_context(insn: CsInsn) -> bool:
 def _valid_operands(insn: CsInsn) -> bool:
     word = int.from_bytes(insn.bytes, "little")
     first, base, second, status = word & 31, (word >> 5) & 31, (word >> 10) & 31, (word >> 16) & 31
+    if word >> 24 == 0xD5 and not system.valid_system_encoding(word):
+        return False
     if insn.id in _LOAD_PAIRS and first == second:
         return False
     if insn.mnemonic.startswith(_EXCLUSIVE_STORES):
@@ -425,7 +446,7 @@ class AArch64ISA(LinkRegisterISA):
     def decode_flows(self, binary: Binary, address: int) -> DecodedFlow:
         return self._flow(self._read(binary, address))
 
-    def _instruction(self, insn: CsInsn) -> Instruction:
+    def _instruction(self, insn: CsInsn, *, fixed_load_address: bool = False) -> Instruction:
         flow = self._flow(insn)
         reads, writes = insn.regs_access()
         depends = {state for reg in reads if (state := _state(insn.reg_name(reg))) is not None}
@@ -458,10 +479,12 @@ class AArch64ISA(LinkRegisterISA):
         return Instruction(
             bytes(insn.bytes), flow.type, 4, insn.address, modifies=sorted(modifies, key=order),
             depends_on=sorted(depends, key=order), flows_to=list(flow.flows_to), context_dependent=_unsafe_context(insn),
+            fixed_load_address=fixed_load_address and data_immediate(word) in (ADR, ADRP),
         )
 
     def disassemble(self, binary: Binary, address: int) -> Instruction:
-        return self._instruction(self._read(binary, address))
+        return self._instruction(self._read(binary, address),
+                                 fixed_load_address=getattr(binary, "fixed_load_address", False))
 
     def fallthrough_target(self, instruction: Instruction) -> int | None:
         if instruction.type is InstructionType.BRANCH and len(instruction.flows_to) == 1:
@@ -599,7 +622,19 @@ class AArch64ISA(LinkRegisterISA):
                 (instruction.address + 4) & ADDRESS_MASK, (address + 4) & ADDRESS_MASK,
             ):
                 raise ValueError("cannot move a BL to or from its continuation")
-            word = immediate.encode(word, address, target, wrap=instruction.type is not InstructionType.OUTLINE_RESULT_CALL)
+            if immediate is ADR and not target & 4095:
+                # Prefer ADRP to an absolute constant whenever ADR loses reach.
+                reach = ADR.displacement_range
+                if not reach.minimum <= ADR.wrapped_offset(address, target) <= reach.maximum:
+                    immediate = ADRP
+                    word |= 0x80000000
+            try:
+                word = immediate.encode(word, address, target,
+                                        wrap=instruction.type is not InstructionType.OUTLINE_RESULT_CALL)
+            except ValueError:
+                if not instruction.fixed_load_address or (constant := address_constant(word, target)) is None:
+                    raise
+                word = constant
         elif instruction.type is InstructionType.PC_RELATIVE:
             raise ValueError("unsupported AArch64 PC-relative instruction")
         return word.to_bytes(4, "little")
@@ -611,7 +646,8 @@ class AArch64ISA(LinkRegisterISA):
         if instruction.type is InstructionType.OUTLINE_RESULT_CALL:
             flows = list(self._flow(self._decode(raw, new_base_address)).flows_to) if instruction.flows_to else []
             return replace(instruction, original_data=raw, address=new_base_address, flows_from=[], flows_to=flows)
-        return self._instruction(self._decode(raw, new_base_address))
+        return self._instruction(self._decode(raw, new_base_address),
+                                 fixed_load_address=instruction.fixed_load_address)
 
     def set_instruction_target(self, instruction: Instruction, new_target_address: Address) -> Instruction:
         word = int.from_bytes(instruction.original_data, "little")
@@ -809,15 +845,16 @@ class AArch64ISA(LinkRegisterISA):
         # Associate page bases with low immediates independently of register
         # allocation and instruction order. A base can feed multiple consumers
         # or be copied across basic blocks.
-        page_sources: dict[int, tuple[int, int]] = {}
-        offsets = {(0, ADDRESS_MASK)}
+        page_sources: dict[int, list[int]] = defaultdict(list)
+        offsets = set()
         moves = _WideMoves()
         for address, word in chain(_words(binary, start, end), _words(binary, end, end + 4)):
             immediate = data_immediate(word)
             if immediate is ADRP and address < end and word & 31 != 31:
                 page = ADRP.target(word, address)
-                first, _ = page_sources.get(page, (address, address))
-                page_sources[page] = first, address
+                page_sources[page].append(address)
+                if page in targets:
+                    yield address, page
             elif immediate in (ADR, LITERAL) and address < end:
                 span = literal_span(word, address)
                 if span is not None:
@@ -840,20 +877,22 @@ class AArch64ISA(LinkRegisterISA):
                 offset = ((word >> 10) & 0xFFF) << scale
                 offsets.add((offset, ADDRESS_MASK))
             else:
-                moves.record(address, word, include_seed=address < end)
+                # A relocated ADRP can now be MOVZ, MOVN or ORR from ZR.
+                value = moves.record(address, word, include_seed=address < end)
+                if value is not None and not value & 4095:
+                    page_sources[value].append(address)
         # A scaled load/store or a shifted ADD/SUB can extend beyond one page.
         offsets_by_page = defaultdict(set)
         for offset, mask in offsets:
             offsets_by_page[offset & PAGE_MASK, mask].add(offset & ~PAGE_MASK)
-        for page, (first, last) in page_sources.items():
+        for page, sources in page_sources.items():
             # A W write zero-extends the 32-bit result, even on a page carry.
             # Both widths can produce the same address below 4 GiB.
-            matched = set()
+            matched = {page}  # The page itself is reported at its defining instruction.
             for (page_offset, mask), lows in offsets_by_page.items():
                 for target in pages.get((page + page_offset) & mask, ()):
                     if target & ~PAGE_MASK in lows and target not in matched:
                         matched.add(target)
-                        yield first, target
-                        if first != last:
-                            yield last, target
+                        for source in sources:
+                            yield source, target
         yield from moves.references(targets)

@@ -45,6 +45,7 @@ PROFILES = ("cortex_m4", "cortex_m7", "cortex_m33", "armv7a", "armv7a_thumb")
     ("cortex_m3", "mrs r1,primask", False),
     ("cortex_m33", "tt r1,r0", False),
     ("cortex_m33", "ttt r1,r0", False),
+    ("cortex_m33", "sg", True),
 ])
 def test_arm_trampoline_system_state(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], direct: bool, isa: str, operation: str, allowed: bool,

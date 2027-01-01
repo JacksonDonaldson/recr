@@ -329,7 +329,7 @@ def test_acquire_release_requires_m33_and_preserves_order(tmp_path, source):
         create_isa("cortex_m7").disassemble(Image(raw), 0x1000)
 
 
-@pytest.mark.parametrize("source", ["sg", "tta r0,r1", "ttat r0,r1", "bxns r1", "blxns r2"])
+@pytest.mark.parametrize("source", ["tta r0,r1", "ttat r0,r1", "bxns r1", "blxns r2"])
 def test_m33_security_transitions_excluded(tmp_path, source):
     raw = _assemble(tmp_path, "cortex_m33", source)
     with pytest.raises(ValueError):

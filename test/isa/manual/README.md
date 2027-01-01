@@ -459,8 +459,19 @@ exclusive and acquire/release register combinations against A7.7.52–54
 and 167–169, A8.8.75–78 and 212–215, and C2.4.42–47 and 175–180
 in the respective manuals above. No vendor coprocessor is selected.
 DDI 0406C.c A2.10 requires ThumbEE and A2.11 permits trivial Jazelle.
-The backend represents A32 and ordinary T32. It checks transitions and
-stops at ENTERX before decoding any ThumbEE stream.
+The [ThumbEE checks](../test_armv7a_transitions.py) cover both transition
+directions, the changed register transfers and handler instructions in
+A9.4–5. A [separate execution model](../test_thumbee_execution.py)
+checks 2,560 scaled transfers and all 4,096 halfwords in the reassigned
+LDM/STM space, including invalid encodings. The model does not run
+handler bodies or emulate memory faults. The
+[ARM operand and placement cases](../test_arm_review.py) include SP
+pair writeback, shifted-register aliases and reserved bits, modified
+immediates, extract widths, far BX PC, wide ADR and SG in Non-secure
+code memory on M33. [A64 tests](../test_aarch64_manual.py) check
+the width and lane fields of wide moves, and ADR and ADRP with and
+without a fixed load address. These additional operand
+and execution-state checks are separate from the inventory counts.
 
 Additional [A32 data](../test_arm_pc_alu.py) and
 [branch](../test_armv7a_pc_write.py) tests vary PC operands, immediate

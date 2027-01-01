@@ -168,7 +168,7 @@ def test_relocation_preserves_aligned_pc_data_address(tmp_path, source, moved, a
     relocated = isa.relocate_instruction(instruction, address)
     assert relocated.original_data == assemble(tmp_path, moved)
     assert relocated.length == instruction.length
-    assert not isa.can_encode(instruction, 0x3000)
+    assert isa.can_encode(instruction, 0x3000) == source.startswith("adr.w")
 
 
 def test_direct_jump_limit_includes_thumb_pc_bias(tmp_path: Path) -> None:

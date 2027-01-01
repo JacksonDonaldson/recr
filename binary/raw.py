@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import shutil
 
-from binary.binary import Binary
+from binary.binary import ELF_MAGIC, PE_MAGIC, Binary
 from binary.permissions import PermissionRange
 
 
@@ -38,6 +38,12 @@ class RawBinary(Binary):
     ) -> None:
         self.path = Path(path)
         self._data = bytearray(self.path.read_bytes())
+        # Raw regions specify absolute addresses. A manifest wrapping a
+        # loader-managed file can omit its header from the mapped regions.
+        pe = int.from_bytes(self._data[60:64], "little")
+        has_pe_header = (self._data.startswith(PE_MAGIC) and 64 <= pe <= len(self._data) - 24
+                         and self._data[pe:pe + 4] == b"PE\0\0")
+        self.fixed_load_address = not self._data.startswith(ELF_MAGIC) and not has_pe_header
         self._revision = 0
         self._symbols = dict(symbols or {})
         self.regions = tuple(sorted(regions, key=lambda region: region.start_address))

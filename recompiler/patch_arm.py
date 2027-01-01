@@ -94,6 +94,8 @@ def validate_window(
     image: Binary, function: Function, instructions: tuple[Instruction, ...], target: Target, isa: ISA,
 ) -> None:
     """Reject IT openers, system accesses, exclusive sequences and accesses to overwritten code."""
+    if any(item.thumb_ee for item in instructions):
+        raise ValueError("cannot enter an ordinary Thumb assembly patch from ThumbEE")
     if any(_it(instruction) for instruction in instructions):
         raise ValueError("cannot move a Thumb IT block into an assembly patch trampoline")
     if isinstance(isa, ArmISA) and any(isa.accesses_system_state(item) for item in instructions):
@@ -104,7 +106,11 @@ def validate_window(
         for instruction in block.instructions:
             # The reservation can span blocks. Calls model a clobber too,
             # but do not themselves establish an exclusive sequence.
-            if instruction.type in _STRAIGHT and any(state.name == "reservation" for state in instruction.modifies):
+            # A ThumbEE null check gives LDREX and STREX a handler edge.
+            checked = instruction.thumb_ee and instruction.type is InstructionType.BRANCH
+            if (checked or instruction.type in _STRAIGHT) and any(
+                state.name == "reservation" for state in instruction.modifies
+            ):
                 raise ValueError(
                     f"cannot patch {function.name!r} containing an exclusive sequence at {instruction.address:#x}"
                 )

@@ -16,10 +16,11 @@ import yaml
 
 from binary.binary import Binary
 from binary.permissions import PermissionRange
+from binary.raw import RawBinary, Region
 import codezip
 from input_parser import ParseError, parse_re_file
 from isa import create_isa
-from recr import Hook, _trampoline_window, main
+from recr import Hook, _trampoline_at, _trampoline_window, main
 from recompiler.aarch64 import plt_addresses
 from recompiler.exports import read_exports
 from recompiler.placement import Object, Space, place, validate_relocations
@@ -418,12 +419,39 @@ def test_a64_replacement_without_literal_read(tmp_path: Path, capsys, extra: str
 
 @pytest.mark.parametrize("extra_distance", (0, 4))
 def test_literal_load_trampoline_reach(firmware, tmp_path, capsys, extra_distance):
-    elf, _, raw, manifest, records, _, _ = firmware
+    elf, _, _, _, _, _, _ = firmware
     with elf.open("rb") as stream:
         literal, = ELFFile(stream).get_section_by_name(".symtab").get_symbol_by_name("literal")
         address = literal["st_value"]
     # A signed imm19 scaled by 4 reaches exactly -1 MiB.
     trampoline = address + 0x100000 + extra_distance
+    expected = None if extra_distance else bytes.fromhex("01008018")  # LDR W1, most negative imm19.
+    _check_raw_trampoline(firmware, tmp_path, capsys, trampoline, expected)
+
+
+@pytest.mark.parametrize("address", [0xffff, 0x10001, 0x10002])
+def test_adr_trampoline_reach(firmware, tmp_path, capsys, address):
+    _, _, raw, manifest, records, _, base = firmware
+    # Map the code at 0x10000. All targets exceed ADR reach from the
+    # trampoline. A 16-bit value fits MOVZ. Repeated bits can use ORR.
+    doc = yaml.safe_load(manifest.read_text())
+    doc["regions"][0]["start_address"] = 0x10000
+    for record in doc["functions"].values():
+        record["start_address"] += 0x10000 - base
+    doc["entry_points"] = [doc["functions"]["_start"]["start_address"]]
+    manifest.write_text(yaml.safe_dump(doc))
+    offset = records["transform"]["start_address"] - base
+    delta = (address - 0x10000 - offset) & 0x1fffff
+    word = 0x10000001 | ((delta & 3) << 29) | ((delta >> 2) << 5)
+    code = bytearray(raw.read_bytes())
+    code[offset:offset + 4] = word.to_bytes(4, "little")
+    raw.write_bytes(code)
+    expected = {0xffff: bytes.fromhex("e1ff9fd2"), 0x10001: bytes.fromhex("e1830032")}.get(address)
+    _check_raw_trampoline(firmware, tmp_path, capsys, 0x210000, expected)
+
+
+def _check_raw_trampoline(firmware, tmp_path, capsys, trampoline, expected):
+    _, _, raw, manifest, _, _, _ = firmware
     document = yaml.safe_load(manifest.read_text())
     raw_data = raw.read_bytes()
     raw.write_bytes(raw_data + b"\0" * 64)
@@ -438,7 +466,7 @@ def test_literal_load_trampoline_reach(firmware, tmp_path, capsys, extra_distanc
         str(manifest), str(source), "--codezipless", "--cc", shlex.join(compiler()),
         "-o", str(output), "-r", str(receipt),
     ])
-    if extra_distance:
+    if expected is None:
         assert status == 1
         assert "no encodable trampoline placement" in capsys.readouterr().err
         assert output.read_bytes() == b"previous binary"
@@ -446,9 +474,8 @@ def test_literal_load_trampoline_reach(firmware, tmp_path, capsys, extra_distanc
     else:
         assert status == 0
         assert len(output.read_bytes()) == raw.stat().st_size
-        # LDR W1 with the most negative imm19 value.
-        assert output.read_bytes()[len(raw_data):len(raw_data) + 4] == b"\x01\x00\x80\x18"
-        assert any(item["address"] == records["transform"]["start_address"]
+        assert output.read_bytes()[len(raw_data):len(raw_data) + 4] == expected
+        assert any(item["address"] == document["functions"]["transform"]["start_address"]
                    for item in yaml.safe_load(receipt.read_text())["modified"])
 
 
@@ -532,6 +559,8 @@ def test_aarch64_trampoline_with_wrapped_operand(tmp_path, form, scale, limit, d
     # The plain return jump keeps the source near the original site.
     # ADRP permits an entire page of sources at the upper limit.
     target = source + delta
+    if form == "adr x0," and target % 4096 == 0:
+        limit, scale = 1 << 32, 4096
     assert window.bounds == (
         max(start, target - limit + scale),
         min(end, target + limit + (4095 if scale == 4096 else 0)),
@@ -612,3 +641,71 @@ callback:
         assert callback["st_value"] in image.loader_metadata.targets
         plt, = addresses["imported"]
         assert image.loader_metadata.protects(plt, plt + 4)
+
+
+@pytest.mark.parametrize("pie", [False, True])
+def test_address_load_policy(tmp_path, pie):
+    program = _PROGRAM.replace("ldr w1, literal", "adr x1, .")
+    elf, _, _, _, records, offset, base = _firmware(tmp_path, pie=pie, program=program)
+    pc = records["transform"]["start_address"]
+    isa = create_isa("aarch64")
+    # ADR x1 to the previous 64 KiB boundary fits a single MOVZ lane.
+    shift = (-(pc & 0xffff)) & 0x1fffff
+    word = 0x10000001 | ((shift & 3) << 29) | ((shift >> 2) << 5)
+    image = Binary.open(elf)
+    image.write(pc, word.to_bytes(4, "little"))
+    instruction = isa.disassemble(image, pc)
+    assert isa.can_encode(instruction, 0x212345000) == (not pie)
+    if pie:
+        # A raw manifest can omit the ELF header from its virtual mappings.
+        wrapped = RawBinary(elf, [Region(pc, offset + pc - base, 4, 5)])
+        wrapped.write(pc, word.to_bytes(4, "little"))
+        assert not isa.can_encode(isa.disassemble(wrapped, pc), 0x212345000)
+
+
+def test_address_trampoline_policy(tmp_path):
+    path = tmp_path / "address.bin"
+    path.write_bytes(bytes.fromhex("00000010"))
+    isa = create_isa("aarch64")
+    pc, site = 0x1004, 0x201000
+    item = isa.disassemble(RawBinary(path, [Region(pc, 0, 4, 5)]), pc)
+    hook = Hook("entry", pc, (item,), b"")
+    for pie in (False, True):
+        target = replace(AARCH64, position_independent=pie)
+        window = _trampoline_window(hook, isa, target)
+        assert (window.bounds[0] <= site <= window.bounds[1]) == (not pie)
+        if pie:
+            with pytest.raises(ValueError, match="cannot relocate"):
+                _trampoline_at(hook, site, isa, target)
+        else:
+            assert _trampoline_at(hook, site, isa, target).data[:4].hex() == "800082d2"
+    # The final encoder would also reject this site. Check the plan itself.
+    pc = 0x10004
+    item = isa.disassemble(RawBinary(path, [Region(pc, 0, 4, 5)]), pc)
+    window = _trampoline_window(Hook("entry", pc, (item,), b""), isa, AARCH64)
+    assert window.bounds == (pc - 0xfffff, pc + 0x100000)
+
+
+def test_repeated_address_in_export(tmp_path, capsys):
+    # Only the middle of three identical address materializations belongs to a listed function.
+    instruction = "orr w2,wzr,#0x1fffc"
+    program = _PROGRAM.replace("function _start", f"{instruction}\nfunction _start\n    {instruction}")
+    program = program.replace("end _start", f"end _start\n{instruction}")
+    _, _, _, manifest, records, _, _ = _firmware(tmp_path, program=program)
+    doc = yaml.safe_load(manifest.read_text())
+    delta = 0x1fffc - records["transform"]["start_address"] - 4
+    doc["regions"][0]["start_address"] += delta
+    for record in doc["functions"].values():
+        record["start_address"] += delta
+    doc["entry_points"] = [doc["functions"]["_start"]["start_address"]]
+    manifest.write_text(yaml.safe_dump(doc))
+    source, output, receipt = (tmp_path / name for name in ("hook.re.c", "output", "receipt"))
+    source.write_text("int @transform(int value) { return 15; }")
+    output.write_bytes(b"previous binary")
+    receipt.write_bytes(b"previous receipt")
+    assert main([str(manifest), str(source), "--cc", shlex.join(compiler()),
+                 "-o", str(output), "-r", str(receipt)]) == 1
+    error = capsys.readouterr().err
+    assert "reference into replacement body" in error and "0x1fffc" in error
+    assert hex(doc["entry_points"][0]) in error
+    assert output.read_bytes() == b"previous binary" and receipt.read_bytes() == b"previous receipt"

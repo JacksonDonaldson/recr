@@ -509,6 +509,14 @@ The [profile tests](test/isa/test_arm_profile_boundaries.py) check
 the GNU mnemonic separately and assemble the instruction diagrams
 through `.inst.w` on M33.
 
+## Capstone 6.0.0 Alpha 11 Thumb doubleword SP writeback
+
+The Thumb detail decoder marks `strd r0,r1,[sp,#-8]!` (`6d e9 02 01`)
+and `ldrd r0,r1,[sp,#-8]!` (`7d e9 02 01`) illegal. In DDI 0406C.c
+A8.8.72 and A8.8.210, SP is a valid writeback base for these operands.
+The [decoder tests](test/isa/test_arm_review.py) pin the stock decoder
+result and compare the backend with GNU as for both offset directions.
+
 ## Capstone 6.0.0 Alpha 11 ThumbEE transitions in Thumb state
 
 DDI 0406C.c A9.3.1 T1 defines ENTERX (`bf f3 1f 8f`) and LEAVEX

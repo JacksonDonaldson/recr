@@ -16,17 +16,29 @@ conditions, FPCR and the cumulative saturation flag in FPSR.
 Writing either FPCR or FPSR reads the shared `fpstate` to preserve the
 other register. The [MSR tests](../../test/isa/test_aarch64_manual.py)
 check FPCR.FZ and FPSR.QC before and after relocation in Unicorn.
-Scalable vector and matrix instruction sets are excluded.
+The profile uses Armv8.5-A and the optional features in the manual
+inventory. Decoding checks Capstone feature groups against that profile.
+Excluded groups include SVE, SME, MTE, WFxT and HBC. In particular,
+BC.cond does not supply a B.cond reference. The backend also checks
+the 18 tag-cache SYS encodings and the
+[MSR immediate field table](https://www.scs.stanford.edu/~zyedidia/arm64/msr_imm.html)
+explicitly. It excludes TCO, SME state, ALLINT, PM and reserved fields.
+CFINV, XAFLAG and AXFLAG use the same table with CRm reserved as zero.
+Numeric MRS and MSR register transfers, including the TCO register,
+follow the separate system register inventory below.
 
 Pointer scans check every mapped byte for both 32-bit and 64-bit little-endian
 values. The direct-flow scanner considers 4-byte aligned instruction starts.
 The address scan recovers ADR and literal references, page addresses from ADRP
 with immediate ADD/SUB or unsigned-offset loads and stores, and constants from
-MOVZ/MOVN with optional MOVK. A W-register ADD/SUB wraps at 32 bits and
+MOVZ/MOVN with optional MOVK or an ORR immediate from the zero register.
+A W-register ADD/SUB wraps at 32 bits and
 zero-extends the result. X-register arithmetic and load/store addresses use
 all 64 bits. The scan associates page and wide-move parts
 conservatively across the scanned range and can recognize a consecutive
-consumer across a mapping boundary.
+consumer across a mapping boundary. It treats a page-aligned MOVZ, MOVN
+or ORR constant as a possible relocated ADRP. It reports each matching
+source because only some of the sites may belong to a listed function.
 
 An LDR or LDRSW literal can observe code as data. The scan protects
 every four-byte word it reads, even at a function entry. W, S and LDRSW
@@ -37,6 +49,21 @@ the site. ADR, ADRP and PRFM do not read a literal value.
 
 Direct branches, ADR, ADRP, and literal loads keep their width when relocated.
 The encoder checks alignment, displacement, and the original absolute target.
+If ADR cannot reach a page-aligned target, the encoder tries ADRP with
+the same register. The trampoline planner includes the full source pages
+in ADRP reach. The [placement tests](../../test/isa/test_aarch64_manual.py)
+check both ends of the last page and the next rejected page.
+When relative forms cannot reach, ADR and ADRP in a fixed-address
+image may become a single MOVZ, MOVN or ORR. MOVN Wd also covers a low
+32-bit result with one halfword of ones because the write clears
+the upper 32 bits. [ORR immediate](https://www.scs.stanford.edu/~zyedidia/arm64/orr_log_imm.html)
+can produce a repeated bitmask using ZR as its input. Register 31
+as a destination would write SP, so this alternative excludes it.
+ET_EXEC and headerless raw mappings supply the
+fixed-address guarantee. ET_DYN, raw images carrying an ELF or PE
+header, and inputs with unknown load policy retain relative addressing.
+The guarantee belongs to the decoded operand and survives a relative
+move. The trampoline planner also rules out absolute moves for PIE.
 Decoded references can wrap at the 64-bit address boundary. The planner
 keeps generated transfers and file placement within linear bounds.
 An original BL that calls PC + 4 can expose that address through X30
@@ -70,7 +97,9 @@ instruction executed, so a DBGBVR write stays fixed while a read can move.
 - Writes that can change instruction translation, debug matching or
   the active stack bank stay fixed. The same applies to reset requests
   and implementation-defined control writes. MSR SPSel changes the
-  visible SP. Immediate writes to UAO, PAN and DAIFSet/Clr can move.
+  visible SP. Immediate writes to UAO, PAN, SSBS, DIT and DAIFSet/Clr
+  can move in context. All four immediate bits are accepted, including
+  when the operation uses only bit zero.
 - DCC reads consume input and ICC_IAR reads acknowledge interrupts.
   Both modify system state. RNDR and RNDRRS report success through NZCV.
 - System transfers remain excluded from outlining. Only reads of

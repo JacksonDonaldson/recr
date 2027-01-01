@@ -373,3 +373,31 @@ def test_thumb_trailing_padding(tmp_path: Path) -> None:
     body = _handler("cortex_m3").replace("add.w r0, r0, #7", "movw r0, #7\n    nop")
     patch.write_text("@{transform} -> adjust\n" + body)
     assert main(["--plan", str(manifest), str(patch)]) == 0
+
+
+def test_thumbee_patch_window() -> None:
+    from recompiler.patch_sites import _window
+    from uplifter import Uplifter
+
+    raw = bytes.fromhex("bff31f8f 0121 0222 bff30f8f 0121 0222 7047")
+    image = Image(raw)
+    up = Uplifter("armv7a_thumb", image)
+    fn = Function("ee", 0, 0x1000, len(raw))
+    up.uplift_function(fn)
+    target = arm_target("armv7a_thumb")
+    assert [i.address for i in _window(image, fn, 0x100c, target, up)] == [0x100c, 0x100e]
+    with pytest.raises(ValueError, match="ThumbEE"):
+        _window(image, fn, 0x1004, target, up)
+
+
+def test_thumbee_exclusive_patch_window() -> None:
+    from recompiler.patch_sites import _window
+    from uplifter import Uplifter
+
+    raw = bytes.fromhex("bff31f8f 52e8001f bff30f8f 0131 00bf bff31f8f 42e80013 bff30f8f 7047")
+    image = Image(raw)
+    up = Uplifter("armv7a_thumb", image)
+    fn = Function("ee", 0, 0x1000, len(raw))
+    up.uplift_function(fn)
+    with pytest.raises(ValueError, match="exclusive sequence"):
+        _window(image, fn, 0x100c, arm_target("armv7a_thumb"), up)

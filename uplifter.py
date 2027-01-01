@@ -26,6 +26,7 @@ from isa import (
     ISA, AArch64ISA, ARMv7AThumbISA, ArmISA, MIPS32ISA, PPC32ISA, RISCV32ISA, RISCV64ISA, X86_32ISA, X86_64ISA,
     create_isa,
 )
+from isa.cortex_m3.thumbee import execution_modes, successor_mode
 from isa.riscv.call_targets import adjacent_jump_target, indirect_targets, jump_writes_link, linked_branch
 from isa.x86_64.isa import AmbiguousNearTransfer
 
@@ -136,6 +137,8 @@ class Uplifter:
         }
         if start not in instructions:
             raise FunctionExtentError(f"cannot uplift function {function.name}: missing entry at {start:#x}", end)
+        if instructions[start].thumb_ee:
+            raise ValueError(f"ordinary Thumb entry inside ThumbEE at {start:#x}")
         padding = self._alignment_padding(function, instructions) if function.alignment_gaps else set()
         if require_terminator:
             last = instructions[next(reversed(instructions))]
@@ -264,18 +267,33 @@ class Uplifter:
 
         # A Thumb transfer reached under IT has a different set of paths
         # from the same instruction reached directly by another caller.
-        pending: list[tuple[int, int]] = []
+        arm_thumb = isinstance(self.isa, ARMv7AThumbISA) and self.isa.thumb
+        listed_ee = {item.address for function in functions for block in function.basic_blocks
+                     for item in block.instructions if item.thumb_ee} if arm_thumb or mixed_arm else set()
+        pending: list[tuple[int, int, bool]] = []
         if isinstance(self.binary, (ELF, PE)):
-            pending.extend((pc, 0) for pc in sorted(self.binary.loader_metadata.entry_points))
+            pending.extend((pc, 0, False) for pc in sorted(self.binary.loader_metadata.entry_points))
         elif isinstance(self.binary, RawBinary):
-            pending.extend((pc, 0) for pc in sorted(self.binary.entry_points))
+            pending.extend((pc, 0, False) for pc in sorted(self.binary.entry_points))
+
+        if listed_ee:
+            for entry, _, _ in pending:
+                if entry in listed_ee:
+                    raise ValueError(f"ordinary Thumb entry inside ThumbEE at {entry:#x}")
 
         riscv = isinstance(self.isa, (RISCV32ISA, RISCV64ISA))
 
-        def follow(source: int, target: int, itstate: int = 0) -> None:
+        def follow(source: int, target: int, itstate: int = 0, ee: bool = False) -> None:
+            if target in listed_ee and not ee:
+                raise ValueError(f"Thumb execution enters a ThumbEE instruction at {target:#x}")
             callee = owner(target)
+            if arm_thumb and self.isa.enters_arm(self.binary, source, target):
+                if callee is None and (mixed_arm or not in_code(target)):
+                    return  # Only declared functions have known states in a mixed image.
+                if callee is None or callee.arm_state != "armv7a":
+                    raise ValueError(f"Thumb BX PC at {source:#x} requires an ARM target at {target:#x}")
             if callee is None:
-                pending.append((target, itstate))
+                pending.append((target, itstate, ee))
                 return
             start = callee.start_address
             if target == start or start <= source < start + callee.length:
@@ -363,22 +381,33 @@ class Uplifter:
         if mixed_arm:
             return
         visited: set[tuple[int, int]] = set()
+        modes: dict[int, bool] = {}
         while pending:
-            pc, itstate = pending.pop()
+            pc, itstate, ee = pending.pop()
+            if arm_thumb and modes.setdefault(pc, ee) != ee:
+                raise ValueError(f"conflicting Thumb and ThumbEE paths at {pc:#x}")
             if (pc, itstate) in visited or owner(pc) is not None or not in_code(pc):
                 continue
+            decoder = self.isa.thumbee if ee else self.isa
             try:
-                flow = self.isa.decode_flows(self.binary, pc)
+                flow = decoder.decode_flows(self.binary, pc)
             except AmbiguousNearTransfer:
                 # A reachable, omitted caller can enter code we would
                 # otherwise reclaim. Its instruction boundary is known.
                 raise
-            except ValueError:
+            except ValueError as exc:
+                if ee:
+                    raise ValueError(f"invalid or truncated ThumbEE instruction at {pc:#x}: {exc}") from exc
                 continue
             if not in_code(pc, flow.length):
+                if ee:
+                    raise ValueError(f"truncated ThumbEE instruction at {pc:#x}")
                 continue
-            if isinstance(self.isa, ARMv7AThumbISA):
-                self.isa.check_execution_state(self.binary, flow)
+            next_ee = False
+            if arm_thumb:
+                next_ee = successor_mode(self.binary.read(pc, flow.length), ee, itstate, pc)
+                if ee and (flow.type is InstructionType.RET or Address.unknown_local() in flow.flows_to):
+                    raise ValueError(f"unresolved ThumbEE successor at {pc:#x}")
             visited.add((pc, itstate))
             # An omitted instruction can consume a whole listed function
             # as operand bytes. Protect every entry it fetches, even when
@@ -391,7 +420,7 @@ class Uplifter:
                 ))
             next_itstate = 0
             if isinstance(self.isa, ArmISA) and self.isa.thumb:
-                flow, next_itstate = self.isa.apply_flow_context(self.binary, flow, itstate)
+                flow, next_itstate = decoder.apply_flow_context(self.binary, flow, itstate)
             if riscv:
                 riscv_pairs(pc, flow.length, flow.type)
             for index, target in enumerate(flow.flows_to):
@@ -409,13 +438,15 @@ class Uplifter:
                 # The sliding scan skips call continuations and ordinary
                 # fallthroughs. Here a known execution path reaches the
                 # entry, where the walk stops and the lifted CFG takes over.
+                if next_ee and (owner(target.value) is not None or not in_code(target.value)):
+                    raise ValueError(f"ThumbEE execution leaves unlisted code at {target.value:#x}")
                 if next_itstate and owner(target.value) is not None:
                     raise ValueError(f"execution enters a listed function inside a Thumb IT block at {target.value:#x}")
                 entry = self.function_map.get(target)
                 if entry is not None:
                     _append_unique(entry.incoming_references, Reference(Address.absolute(pc), target))
-                else:
-                    follow(pc, target.value, next_itstate)
+                if entry is None or arm_thumb:
+                    follow(pc, target.value, next_itstate, next_ee)
 
     def build_xrefs(
         self, *, include_interior: bool = False, include_interior_pointers: bool = False,
@@ -562,11 +593,13 @@ class Uplifter:
         instructions: dict[int, Instruction] = {}
         address = start
 
+        ee_addresses = set()
+        if isinstance(self.isa, ARMv7AThumbISA) and self.isa.thumb:
+            ee_addresses = execution_modes(self.isa, self.binary, start, end, function.alignment_gaps)
         while address < end:
             try:
-                instruction = self.isa.disassemble(self.binary, address)
-                if isinstance(self.isa, ARMv7AThumbISA):
-                    self.isa.check_execution_state(self.binary, instruction)
+                decoder = self.isa.thumbee if address in ee_addresses else self.isa
+                instruction = decoder.disassemble(self.binary, address)
             except ValueError as exc:
                 # A later decode error must not mask an earlier bad gap.
                 if function.alignment_gaps:
@@ -689,6 +722,14 @@ class Uplifter:
                         f"at {address:#x} flows to {target_address:#x}, which "
                         "is not an instruction boundary"
                     )
+
+                if (instruction.length == 2 and isinstance(self.isa, ARMv7AThumbISA) and self.isa.thumb
+                        and self.isa.enters_arm(self.binary, address, target_address)):
+                    raise ValueError(f"Thumb BX PC at {address:#x} enters ARM inside a Thumb function")
+                if body_ranges and instructions[target_address].thumb_ee and not successor_mode(
+                    instruction.original_data, instruction.thumb_ee, 0, address,
+                ):
+                    raise ValueError(f"ordinary Thumb path enters ThumbEE at {target_address:#x}")
 
                 # Sequential fallthrough does not start a new block.  A
                 # branch's fallthrough is handled by splitting after the

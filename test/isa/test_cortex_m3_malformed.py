@@ -21,7 +21,6 @@ from uplifter import FunctionExtentError, Uplifter
     ("f8bf", "IT with reserved condition"),
     ("8147", "nonzero reserved low bits of BLX register"),
     ("f847", "BLX PC"),
-    ("ff46", "MOV PC,PC"),
     ("ff44", "ADD PC,PC"),
     ("80ba", "unallocated REV-family encoding"),
     ("41f2342d", "MOVW SP"),

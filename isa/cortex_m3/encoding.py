@@ -53,7 +53,15 @@ class Branch:
         return word.to_bytes(4 if self.width >= 21 else 2, "little")
 
 
+class _MovePC(Branch):
+    """MOV PC,PC T1 reads PC+4 without interworking. B.n can retarget it."""
+
+    def encode(self, word: int, displacement: int) -> bytes:
+        return B16.encode(0xE000, displacement)
+
+
 B16 = Branch(12, ((0, 1, 11),))
+MOV_PC_PC = _MovePC(B16.width, ())  # No immediate field, hence zero displacement.
 BC16 = Branch(9, ((0, 1, 8),))
 CB = Branch(7, ((3, 1, 5), (9, 6, 1)), signed=False)
 BC32 = Branch(21, ((16, 1, 11), (0, 12, 6), (29, 18, 1), (27, 19, 1), (10, 20, 1)))
@@ -71,6 +79,8 @@ def it_mask(word: int, length: int) -> int:
 
 def branch_encoding(word: int, length: int) -> Branch | None:
     if length == 2:
+        if word == 0x46FF:
+            return MOV_PC_PC
         if word & 0xF800 == 0xE000:
             return B16
         if word & 0xF000 == 0xD000 and ((word >> 8) & 15) < 14:
@@ -102,7 +112,7 @@ def mov_immediate(word: int) -> int:
 
 
 def address_move(word: int, length: int) -> tuple[int, int] | None:
-    """Return the opcode and expanded immediate of MOV(S), MOVW or MOVT."""
+    """Return the opcode and value written by MOV(S), MVN(S), MOVW or shifted into MOVT."""
     if length == 2 and word & 0xF800 == 0x2000:
         return 0x2000, word & 0xFF
     if length != 4 or word & (1 << 31) or (word >> 24) & 15 in (13, 15):
@@ -111,16 +121,25 @@ def address_move(word: int, length: int) -> tuple[int, int] | None:
     if opcode in (MOVW, MOVT):
         return opcode, mov_immediate(word)
     opcode = word & 0xFBFF
-    if opcode not in (0xF04F, 0xF05F):
+    if opcode not in (0xF04F, 0xF05F, 0xF06F, 0xF07F):
         return None
-    # ThumbExpandImm either replicates imm8 or rotates a byte with bit 7 set.
-    imm12 = mov_immediate(word) & 0xFFF
+    immediate = _expand_imm(mov_immediate(word) & 0xFFF)
+    if immediate is None:
+        return None
+    return opcode, immediate ^ (0xFFFFFFFF if opcode & 0x20 else 0)
+
+
+def _expand_imm(imm12: int) -> int | None:
+    """ThumbExpandImm replicates imm8 or rotates a byte with bit 7 set."""
     if imm12 < 0x400:
         pattern, byte = divmod(imm12, 256)
         if pattern and not byte:
             return None
-        return opcode, byte * (1, 0x00010001, 0x01000100, 0x01010101)[pattern]
-    return opcode, (0x80 | (imm12 & 0x7F)) << (32 - (imm12 >> 7))
+        return byte * (1, 0x00010001, 0x01000100, 0x01010101)[pattern]
+    return (0x80 | (imm12 & 0x7F)) << (32 - (imm12 >> 7))
+
+
+_MODIFIED_IMMEDIATES = {v: i for i, v in enumerate(map(_expand_imm, range(4096))) if v is not None}
 
 
 def set_mov_immediate(word: int, value: int) -> int:
@@ -140,8 +159,22 @@ def adr_offset(word: int, length: int) -> int | None:
     return None
 
 
+def adr_constant(word: int, length: int, target: int) -> bytes | None:
+    """A wide ADR can materialize an address without reading PC or changing flags."""
+    rd = (word >> 24) & 15
+    if length != 4 or adr_offset(word, length) is None or rd in (13, 15):
+        return None
+    if 0 <= target <= 0xFFFF:
+        return set_mov_immediate(MOVW | rd << 24, target).to_bytes(4, "little")
+    for opcode, value in ((0xF04F, target), (0xF06F, target ^ 0xFFFFFFFF)):
+        if (imm12 := _MODIFIED_IMMEDIATES.get(value)) is not None:
+            # The MOVW imm4 field is Rn=1111 on MOV.W and MVN.W.
+            return (set_mov_immediate(opcode | rd << 24, imm12) | 15).to_bytes(4, "little")
+    return None
+
+
 def moves_pc(word: int, length: int) -> bool:
-    """MOV T1 with Rm = PC, excluding the invalid MOV PC,PC."""
+    """MOV T1 with Rm = PC and a data destination. MOV PC,PC is a branch."""
     return length == 2 and word & 0xFF78 == 0x4678 and word != 0x46FF
 
 

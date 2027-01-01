@@ -204,8 +204,9 @@ class Instruction:
     A branch target change must preserve the presence or absence of that
     marker. Reads of either marker can cross function boundaries.
     On ARM, moving a decoded Thumb or A64 BL must not remove or create
-    a call to its own continuation. Thumb MOV from PC can become narrow
-    ADR. An A32 ALU operation can materialize a constant PC-derived
+    a call to its own continuation. Thumb MOV from PC to a low register
+    can become narrow ADR. MOV PC,PC T1 can become a narrow B.
+    An A32 ALU operation can materialize a constant PC-derived
     result if width, predicate and observable flags are preserved.
     An A32 ALU branch preserves the target instruction state. Its
     unresolved edge, if present, precedes known addresses in carry
@@ -215,7 +216,12 @@ class Instruction:
     A32 ALU exception returns preserve raw results for each input carry.
     Known targets use restored alignment. Predicate failure follows the explicit
     targets. ENTERX branches to PC + 4 in ThumbEE state and stays fixed.
-    LEAVEX executed in ordinary Thumb state is a NOP.
+    In ThumbEE, LEAVEX switches back. A redundant transition is a NOP.
+    A ThumbEE check lists its UNK_NONLOCAL handler before the success
+    edges. Its LR result depends on PC. A32 BX PC branches to PC + 8.
+    Thumb BX PC branches to PC + 4 in ARM state and stays fixed.
+    A wide Thumb ADR may become MOVW, MOV.W or MVN.W. A64 ADR or
+    ADRP requires fixed_load_address to use an absolute constant.
     Thumb ITSTATE distinguishes paths that can skip a transfer from paths
     that must take it. IT AL always executes its members. An unlisted
     instruction that spans a function entry references those bytes.
@@ -241,6 +247,10 @@ class Instruction:
     # A new PC may be encodable within the original execution context.
     # Hooking, outlining and reordering have separate constraints.
     context_dependent: bool = False
+    # ThumbEE uses a different opcode map and load/store semantics.
+    thumb_ee: bool = False
+    # A64 ADR/ADRP may use absolute moves only for fixed-address images.
+    fixed_load_address: bool = False
 
 
 @dataclass

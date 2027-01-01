@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from itertools import product
+from pathlib import Path
 
 import pytest
 
 from binary.permissions import PermissionRange
+from binary.raw import RawBinary, Region
 from isa import ISA_REGISTRY, create_isa
 from recr import Hook, HookError, _trampoline, _trampoline_at, _trampoline_space_error
 from recompiler.placement import Space
@@ -27,6 +29,14 @@ _CASES = [
     # JMP rel32, ADR X0, MOV r1,PC (becomes MOVW), MOV.n r7,PC (becomes ADR.n).
     *((t, 0x1000, "e908000000", 0x1100, "e908ffffff", True) for t in (X86_32, X86_64)),
     (AARCH64, 0x1000, "00000010", 0x1100, "00f8ff10", True),
+    (AARCH64, 0x1000, "00000010", 0x201000, "00f0ff90", True),
+    (AARCH64, 0x1004, "00000010", 0x201000, "800082d2", True),
+    (arm_target("armv7a"), 0x1000, "1fff2fe1", 0x1020, "f8ffffea", True),
+    (arm_target("armv7a"), 0x2fffff8, "1fff2fe1", 0xfffff8, "02f48fe2", True),
+    *((arm_target(name), 0x1002, "ff4600bf", 0x1102, "80e700bf", True) for name in _THUMB),
+    *((arm_target(name), 0xfffc, "0ff20008", 0x18002, "4ff48038", True) for name in _THUMB),
+    *((arm_target(name), 0xfffffefc, "0ff20008", 0xfffe8002, "6ff0ff08", True) for name in _THUMB),
+    *((arm_target(name), 0x1000, "0ff20000", 0x8000, "41f20400", True) for name in _THUMB),
     (arm_target("armv7a"), 0x1000, "0f10a0e1", 0x2004, "081001e3", True),
     (arm_target("armv7a"), 0x1000, "1c000fe2", 0x2004, "0800a0e3", True),
     (arm_target("armv7a"), 0x1000, "1c001fe2", 0x2004, "0800b0e3", True),
@@ -65,17 +75,23 @@ def test_placements_cover_registry() -> None:
 @pytest.mark.parametrize("target,start,source,site,expected,neighbors", _CASES,
                          ids=[f"{t.isa}-{source}" for t, _, source, *_ in _CASES])
 def test_trampoline_placements(
-    target: Target, start: int, source: str, site: int, expected: str, neighbors: bool,
+    tmp_path: Path, target: Target, start: int, source: str, site: int, expected: str, neighbors: bool,
 ) -> None:
     isa = create_isa(target.isa, march=target.march)
-    image = Image(bytes.fromhex(source), start)
+    code = bytes.fromhex(source)
+    if target is AARCH64:
+        path = tmp_path / "address.bin"
+        path.write_bytes(code)
+        image = RawBinary(path, [Region(start, 0, len(code), 5)])
+    else:
+        image = Image(code, start)
     items = []
     pc = start
-    while pc < start + len(image.data):
+    while pc < start + len(code):
         items.append(isa.disassemble(image, pc))
         pc += items[-1].length
     hook = Hook("entry", start, tuple(items), b"")
-    size = len(image.data) + target.jump_size
+    size = len(code) + target.jump_size
     addresses = (site - target.alignment, site, site + target.alignment)
     legal = set(addresses) if neighbors else {site}
     for at in addresses:

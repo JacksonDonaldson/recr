@@ -15,6 +15,14 @@ must exercise an encodable move unless the rule identifies an observable
 PC or required execution context. This includes moving CBZ and CBNZ back
 to keep their targets within the forward-only encoding.
 
+The [operand tests](../../test/isa/test_arm_review.py) vary the reserved
+second-halfword bit across T32 shifted-register operations, including
+compare and move aliases. MOV.W without a shift permits one SP operand
+when S is clear. MOVS.W forbids SP. ThumbExpandImm_C rejects a zero
+byte in each of the three replicated patterns. The narrow MOVS T2
+encoding with zero shift cannot occur inside IT. See DDI 0406C.c A6.3,
+A8.8.103 and DDI 0553A.e C2.4.90.
+
 ## Cortex-M3 base instructions
 
 The backend decodes little-endian ARMv7-M Thumb instructions with Capstone.
@@ -48,7 +56,7 @@ References use even code addresses. Pointer reads consider every mapped byte
 offset for a little-endian 32-bit value and clear its Thumb bit. Direct flow
 scans consider halfword-aligned starts. Address construction recovery covers
 narrow and wide ADR, PC-relative literal and prefetch operands, and immediate
-moves. Narrow MOVS, wide MOV or MOVS, and MOVW supply both a complete value
+moves. Narrow MOVS, wide MOV(S) or MVN(S), and MOVW supply both a complete value
 and a possible low half for MOVT. For example, `movs r0,#129` followed by
 `movt r0,#2048` builds the Thumb pointer to `0x08000080`. The scanner
 normally matches both halves independently within a mapping and can read a
@@ -96,6 +104,13 @@ same-width ADR with a displacement of 0 through 1020 bytes in multiples
 of four. For example, moving `mov r0,pc` (`78 46`) from 0x1000 to
 0xffc produces `adr.n r0,.+8` (`01 a0`). A high destination, a result
 with bit one set or a displacement outside this range cannot use ADR.
+MOV PC,PC T1 is a direct branch to PC + 4 in the same state. It can
+use a narrow B when the destination stays in reach. Both CPU and
+device reference scans include this deprecated form.
+A wide ADR outside its signed-magnitude 12-bit reach can become
+MOVW if the 32-bit result fits in 16 unsigned bits. Otherwise MOV.W
+or MVN.W can supply a value or its complement encoded by ThumbExpandImm.
+All three preserve the destination and flags. Hook placement uses the same test.
 An instruction inside IT also retains its context.
 
 A32 ADR can use either ADD or SUB when its immediate is encodable
@@ -117,8 +132,13 @@ cannot be PC or the transferred register, including single-register PUSH
 and POP aliases. Thumb byte and halfword transfers exclude SP and PC as
 data. A32 excludes PC as the register offset. Doubleword writeback excludes
 PC and both data registers. Thumb STRD can store the same register twice.
-LDRD requires distinct destinations. A32 doubleword transfers require an
-even register followed by the next register, excluding PC.
+LDRD requires distinct destinations. Thumb permits pre-indexed SP
+writeback in both directions. Neither Thumb data register may be SP or PC.
+For shifted-register ADD and SUB with both base and destination SP,
+only LSL #0 through #3 are defined. The [operand tests](../../test/isa/test_arm_review.py)
+also check that A32 SBFX and UBFX end at or below bit 31.
+A32 doubleword transfers require an even register followed by the next
+register, excluding PC.
 
 The [synchronization tests](../../test/isa/test_arm_manual.py) check
 register restrictions for exclusive accesses and M33 acquire/release
@@ -207,6 +227,14 @@ instructions independently of the calling convention.
 - A32 handles integer data processing, register and immediate shifts,
   multiply, loads/stores, stack and multiple transfers, B, BL, BLX,
   BX and stack returns. A32 B uses PC + 8 and a signed 24-bit word offset.
+  A32 BX PC branches to PC + 8 and can move as B under the same
+  predicate. Beyond B reach, ADD or SUB from PC, MOV or MVN can
+  write the same word-aligned target to PC with S clear. The placement
+  search uses the same sites as MOV PC,PC.
+  Thumb BX PC requires a word-aligned site and enters ARM
+  state at PC + 4. A narrow Thumb B cannot select that state. Declare
+  the destination in ARM state when both sides are in the image. Both
+  reference scans retain the explicit targets, including wrapped ones.
   Register shifts read Rs, including LR, even if a disassembler reports
   it only as part of another operand. Long multiply requires distinct
   destination registers in both instruction states.
@@ -458,21 +486,46 @@ instruction states and hardware options.
   transitions. DDI 0553A.e C2.4.22–23, .95–96, .213 and .270–271
   require Secure state for BLXNS, BXNS, access to the Non-secure
   register bank through the special Secure aliases, TTA, TTAT, VLLDM
-  and VLSTM. The image does not establish whether an SG instruction
-  occupies a Secure gateway, so SG remains excluded even though the
-  instruction acts as a NOP without the Security Extension (.146).
+  and VLSTM. This profile assumes **Non-secure code memory only**.
+  The input has no security attribution. SG is an unconditional four-byte
+  NOP in this memory, even inside IT (.146). Secure code and Non-secure
+  Callable gateway regions are outside the profile. BX and BLX register
+  operands exclude SP and PC under C2.4.22–23.
   TT and TTT need no alternate domain. PLDW is defined by the Main
   Extension (.107–108). GNU as rejects its mnemonic on M33. Tests
   assemble the diagram words with each float ABI and compare the
   same T32 encodings assembled for ARMv7-A.
 - DDI 0406C.c A2.10 requires ThumbEE for ARMv7-A and deprecates its
-  use. The execution modes represented by this backend are A32 and
-  ordinary T32. A9.3.1 defines two [transition instructions](../../test/isa/test_armv7a_transitions.py)
-  in T32. LEAVEX acts as a movable NOP. ENTERX is a fixed transfer to
-  PC + 4 in ThumbEE state. Neither is permitted in IT. The uplifter
-  rejects ENTERX in a declared body or on a reachable unlisted Thumb
-  path before interpreting the next bytes. A9.4–5 change load/store
-  and handler semantics in the separate ThumbEE instruction stream.
+  use. In ordinary Thumb, ENTERX switches to [ThumbEE](thumbee.py)
+  at PC + 4. LEAVEX switches back. A redundant transition acts as a
+  movable NOP. An actual state change stays fixed. Both encodings
+  are prohibited in IT (A9.3.1). The uplifter follows direct successors
+  and IT skips. Alignment NOPs can be reached directly but skipped
+  padding does not start a new path. Function entries use ordinary
+  Thumb or A32. A ThumbEE
+  path must stay in its declared range or in unlisted code until LEAVEX.
+  Conflicting modes, unresolved local jumps, register calls and returns
+  in ThumbEE prevent lifting. A handler transfer has an unknown nonlocal target.
+  The profile assumes execution below PL2 and valid dynamic branch
+  targets and stack pointers (A9.1).
+- The [ThumbEE tests](../../test/isa/test_armv7a_transitions.py) use
+  the individual diagrams in A9.4–5. Narrow frame, literal and array
+  transfers replace the old LDM/STM space. Scaled register transfers
+  preserve their encoding and index register. Null and array checks
+  write PC + 4 with bit zero set to LR on failure, clear ITSTATE and
+  dispatch via TEEHBR. These checks and linked handler branches stay
+  fixed because the handler can read LR. HB and HBP can move unchanged.
+  SP and PC bases do not dispatch to the null handler. A literal must
+  preserve the addressed bytes and have a nonzero aligned PC at both
+  sites. Same-state relocation keeps the ThumbEE decoder. Ordinary
+  Thumb outlines, hook trampolines and interior assembly patches exclude
+  ThumbEE instructions. A patch after LEAVEX uses ordinary Thumb again.
+  The [execution tests](../../test/isa/test_thumbee_execution.py) compare
+  all A9.4 scaled transfers and A9.5 halfwords with a separate
+  [single-step model](../../test/isa/thumbee_machine.py). It assumes
+  successful little-endian memory accesses and models the two check
+  handlers up to dispatch. This is a software cross-check. Native
+  ThumbEE execution remains unverified.
 - DDI 0406C.c A2.11 permits a trivial Jazelle implementation in which
   BXJ acts as BX. The A32 and T32 forms of BXJ (A8.8.28) both model an
   indirect transfer and the system context. The T32 form excludes SP.

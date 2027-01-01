@@ -102,7 +102,7 @@ def test_thumb_pc_adr_range(name: str, start: int) -> None:
         for site in (-2, start | 1, 1 << 32):
             _reject(isa, item, site)
     with pytest.raises(ValueError):
-        isa.disassemble(Image(bytes.fromhex("ff46"), start), start)  # MOV PC,PC
+        isa.disassemble(Image(bytes.fromhex("ff44"), start), start)  # ADD PC,PC
     for code in ("ff46", "7046", "7844"):  # MOV PC,PC, MOV R0,LR and ADD R0,PC
         assert not list(isa.iter_address_references(Image(bytes.fromhex(code), start), start, start + 1, {result}))
 

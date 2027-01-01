@@ -148,6 +148,17 @@ function list. Reading any byte of an entry window blocks both `@` and
 also prevents reuse of the replacement body. In mixed ARM/Thumb images
 both instruction states can read either kind of entry. Verified state
 ranges and ELF mapping symbols distinguish code from inline data.
+An assembly patch cannot start in ThumbEE. A site after LEAVEX
+can use an ordinary Thumb handler, subject to the usual restrictions.
+The exclusive sequence check includes ThumbEE loads and stores with
+null-check handler edges.
+
+Trampolines can materialize a wide Thumb ADR with MOVW, MOV.W or
+MVN.W. A32 BX PC can use a predicated ALU write beyond B reach.
+For AArch64 ADR and ADRP, a single MOVZ, MOVN or ORR is available only
+when the original operand has a fixed load address and the target
+is position dependent. See the [AArch64 load policy](../isa/aarch64/README.md).
+
 On ARMv7-A an A32 exception return can resume at an exact entry
 without making a call. Recr checks each known return target, including
 the first byte of the window, for every possible incoming carry and
