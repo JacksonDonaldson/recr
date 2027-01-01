@@ -30,6 +30,7 @@ from test.isa import test_riscv_extensions as rv_ext
 from test.isa import test_x86_evex as evex
 from test.isa import test_x86_memory as memory
 from test.isa import test_x86_mmx as mmx
+from test.isa import test_x86_operand_regressions as x86_operands
 from test.isa import test_x86_system_moves as system
 from test.isa.manual_cases import BASE, Expectation
 
@@ -79,6 +80,25 @@ def _scan(isa: ISA, backend: str, data: bytearray, expected: list[tuple[str, Dec
 def test_intel_manual_range(gpu_backend: str, bits: int) -> None:
     isa = create_isa(intel_encodings.TARGETS[bits])
     _check(isa, gpu_backend, intel_manual.inventory(bits).items(), 16)
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+def test_intel_new_operands_on_device(gpu_backend: str, bits: int) -> None:
+    isa = create_isa(intel_encodings.TARGETS[bits])
+    rows = [(asm, case) for asm, case, _ in x86_operands.extension_cases(bits)]
+    for hex_bytes in ("c4e12858cb", "c4e3294acbcf", "c4e32d4ccbcf", "f20f38f803", "f30f38f803", "f30f1b00"):
+        data = bytes.fromhex(hex_bytes)
+        rows.append((hex_bytes, Expectation(data, Kind.ARITHMETIC, "+", "=", "-", "-")))
+    for raw in ("0f1ac3", "0f1bc3", "f30f1bc3"):
+        rows.append((raw, Expectation(bytes.fromhex(raw), Kind.NOP, "+", "=", "-", "-")))
+    _check(isa, gpu_backend, rows, 16)
+    invalid = [*x86_operands.INVALID_EXTENSION_FORMS, *x86_operands.invalid_mpx_forms(bits)]
+    if bits == 64:
+        invalid += [p + op + "0501000000" for p in ("", "67") for op in ("0f1a", "0f1b", "f30f1b")]
+    data = b"".join(bytes.fromhex(raw).ljust(16, b"\x90") for raw in invalid)
+    with gpu.require_backend(gpu_backend):
+        flows = list(isa.decode_range(_ImageBinary(data, BASE), BASE, BASE + len(data)))
+    assert flows[::16] == [None] * len(invalid)
 
 
 @pytest.mark.parametrize("bits", [32, 64])

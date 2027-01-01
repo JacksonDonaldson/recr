@@ -19,6 +19,8 @@ DEFAULT_SPEC_PATH = (
 RIP_MASK = (1 << 64) - 1
 _PREFIXES_64 = b"\x26\x2e\x36\x3e\x64\x65\x66\x67\xf0\xf2\xf3" + bytes(range(0x40, 0x50))
 _MXCSR = StateSpace(StateSpaceKind.REGISTER, "MXCSR", 4)
+_PASID = StateSpace(StateSpaceKind.REGISTER, "IA32_PASID", 8)
+_IWKEY = StateSpace(StateSpaceKind.REGISTER, "IWKey", 49)
 _FPU_CONTROL = StateSpace(StateSpaceKind.REGISTER, "FPUControlWord", 2)
 _FPU_STATUS = StateSpace(StateSpaceKind.REGISTER, "FPUStatusWord", 2)
 _FPU_TAG = StateSpace(StateSpaceKind.REGISTER, "FPUTagWord", 2)
@@ -196,6 +198,19 @@ class X86Spec(SlaSpec):
                 return None
         return resolved
 
+    def _implicit_state_spaces(self) -> tuple[StateSpace, ...]:
+        # These registers lack SLEIGH varnodes but participate in opaque
+        # effects and unknown transfer clobbers like other system state.
+        return (*super()._implicit_state_spaces(), _PASID, _IWKEY)
+
+    def _with_register_reads(self, reads: tuple[StateSpace, ...], *names: str) -> tuple[StateSpace, ...]:
+        for name in names:
+            state = self._register_state(self._varnodes_by_name[name])
+            assert state is not None
+            if state not in reads:
+                reads = (*reads, state)
+        return reads
+
     def _compute_state_effects(
         self, data: bytes, flow: DecodedFlow, resolved: ResolvedConstructor, address: int,
     ) -> tuple[tuple[StateSpace, ...], tuple[StateSpace, ...]]:
@@ -220,6 +235,41 @@ class X86Spec(SlaSpec):
                 # leave both the destination and mask partially updated.
                 return tuple(states[:2]), (*states, StateSpace(StateSpaceKind.MEMORY, self.default_space, 1))
         writes, reads = super()._compute_state_effects(data, flow, resolved, address)
+        if name == "BNDMK":
+            # Like LEA, BNDMK uses the effective address before segmentation.
+            reads = tuple(s for s in reads if s.name not in {
+                "ES", "CS", "SS", "DS", "FS", "GS", "FS_OFFSET", "GS_OFFSET",
+            })
+        elif name in {"BNDLDX", "BNDSTX"}:
+            # SDM vol. 2A. Both read a directory word, then transfer three
+            # words at a separate table address. Use the widest contiguous
+            # access per direction for the shared RAM alias.
+            word = 4 if self._ia32 else 8
+            load = name == "BNDLDX"
+            reads = tuple(s for s in reads if s.kind is not StateSpaceKind.MEMORY)
+            writes = tuple(s for s in writes if s.kind is not StateSpaceKind.MEMORY)
+            reads = self._with_register_reads(reads, "CS", "BNDCFGU", "BNDCFGS")
+            reads = (*reads, StateSpace(StateSpaceKind.MEMORY, self.default_space, 3 * word if load else word))
+            status = self._register_state(self._varnodes_by_name["BNDSTATUS"])
+            assert status is not None
+            writes = (*writes, status)
+            if not load:
+                writes = (*writes, StateSpace(StateSpaceKind.MEMORY, self.default_space, 3 * word))
+        elif name in {"ENQCMD", "ENQCMDS"}:
+            # An enqueue can write a 64-byte command to ES:[dest].
+            # Alias it with ordinary memory accesses to that address.
+            writes = (*writes, StateSpace(StateSpaceKind.MEMORY, self.default_space, 64))
+            # ENQCMDS takes the PASID from memory and requires CPL 0.
+            if name == "ENQCMD":
+                reads = (*reads, _PASID)
+            else:
+                reads = self._with_register_reads(reads, "CS")
+            if self._ia32:
+                reads = self._with_register_reads(reads, "ES")
+        elif name in {"AESENC128KL", "AESDEC128KL", "AESENC256KL", "AESDEC256KL"}:
+            # SDM vol. 2A. CR0 and CR4 gate execution. CS carries the
+            # current privilege level used to check a ring-0-only handle.
+            reads = (*self._with_register_reads(reads, "CR0", "CR4", "CS"), _IWKEY)
         if name == "VMFUNC":
             # SDM vol. 3C §26.5.6.3. Function 0 reads one eight-byte
             # EPTP-list entry selected by ECX, leaving registers intact.

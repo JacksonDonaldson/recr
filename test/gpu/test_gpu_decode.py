@@ -357,6 +357,8 @@ def test_x86_vsib_operand_validation_on_device(mode: str, gpu_backend: str) -> N
         ("62f27d09a20c9b", "62f27d08a20c9b"),
         ("62f2fd09a10cdb", "62f2fd08a10cdb"),
     ]
+    if mode == "x86":
+        pairs.append(("c4e221930c10", "c4e229930c10"))
     data = b"".join(bytes.fromhex(valid + invalid) for valid, invalid in pairs)
     image = _ImageBinary(data)
     with gpu.require_backend(gpu_backend):

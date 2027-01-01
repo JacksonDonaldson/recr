@@ -26,7 +26,7 @@ def native(bits: int, name: str) -> str:
 def tracked(bits: int) -> frozenset[str]:
     """Full IR vocabulary for opaque effects and ABI clobbers, independent of decoding.
 
-    Includes reserved slots and the debugger's separate bounds and descriptor
+    Includes reserved slots and the debugger's separate descriptor
     views (Ghidra 12.2 ia.sinc register declarations). Presence in this set
     does not imply the register is directly addressable in the selected mode.
     """
@@ -34,12 +34,12 @@ def tracked(bits: int) -> frozenset[str]:
     names = {
         "flags", "ram", "CS", "ES", "DS", "SS", "FS", "GS", "FS_OFFSET", "GS_OFFSET",
         "SSP", "IA32_PL0_SSP", "IA32_PL1_SSP", "IA32_PL2_SSP", "BNDCFGS", "BNDCFGU",
-        "BNDSTATUS", "XCR0", "MXCSR", "FPUControlWord", "FPUStatusWord", "FPUTagWord",
+        "BNDSTATUS", "XCR0", "MXCSR", "IA32_PASID", "IWKey", "FPUControlWord", "FPUStatusWord", "FPUTagWord",
         "FPUInstructionPointer", "FPUDataPointer", "FPUPointerSelector", "FPUDataSelector",
         "FPULastInstructionOpcode", *registers("ZMM", 32), *registers("MM", 8),
         *registers("K", 8), *registers("ST", 8),
         *(native(bits, n) for n in "AX BX CX DX SI DI SP BP IP".split()),
-        *(f"BND{i}{suffix}" for i in range(4) for suffix in ("", "_LB", "_UB")),
+        *registers("BND", 4),
         *(n + part for n in ("GDTR", "IDTR", "LDTR", "TR") for part in ("", "_Address", "_Limit")),
     }
     if bits == 64:
@@ -117,8 +117,6 @@ class Operands:
                 result.add(self.reg(arg[-2:]))
             elif re.fullmatch(r"[XYZ]MM\d+", arg):
                 result.add("ZMM" + arg[3:])
-            elif not self.wide and arg.startswith("BND") and "MEM" in self.args:
-                result.update({arg + "_LB", arg + "_UB"})
             elif arg in tracked(self.bits):
                 result.add(arg)
             elif not re.fullmatch(r"(?:\$\+)?(?:0X[0-9A-F]+|\d+)(?::0X[0-9A-F]+)?", arg):

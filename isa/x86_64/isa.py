@@ -827,7 +827,8 @@ class X86ISA(ISA):
         "LDMXCSR", "STMXCSR", "VLDMXCSR", "VSTMXCSR",
         # Direct stores are weakly ordered. Enclave transitions, shadow
         # stack operations and restartable AMX state need execution order.
-        "MOVDIRI", "ENCLS", "ENCLV", "SEAMOPS",
+        "MOVDIRI", "ENCLS", "ENCLV", "SEAMOPS", "ENQCMD", "ENQCMDS",
+        "AESENC128KL", "AESDEC128KL", "AESENC256KL", "AESDEC256KL",
         *_SHADOW_STACK, *AMX_MNEMONICS,
     })
 
@@ -1477,8 +1478,11 @@ class X86ISA(ISA):
         offset, byte = opcode[-2:]
         if byte == 0x62:
             return len(data) <= offset + 3 or bool(data[offset + 3] & 7)
-        # SDM vol. 3C VMREAD. VMfail reports status without storing.
-        if data[offset:offset + 2] == b"\x0f\x78":
+        # VMfail and a rejected enqueue report status without storing.
+        if data[offset:offset + 2] == b"\x0f\x78" or (
+            data[offset:offset + 3] == b"\x0f\x38\xf8"
+            and self._mnemonic(instruction) in {"ENQCMD", "ENQCMDS"}
+        ):
             return True
         return byte == 0xC4 and self._mnemonic(instruction) in {
             "VMASKMOVPS", "VMASKMOVPD", "VPMASKMOVD", "VPMASKMOVQ",
@@ -2620,6 +2624,48 @@ class X86_64ISA(X86ISA):
         # Keep the key longer than any ordinary x86 instruction (15 bytes).
         absolute = target.to_bytes(16, "little")
         return bytes((offset, size)) + data[:offset] + absolute + data[offset + size:]
+
+    @staticmethod
+    def _rip_intervals(first: int, last: int) -> tuple[tuple[int, int], ...]:
+        if last - first >= RIP_MASK:
+            return ((0, RIP_MASK),)
+        first, last = first & RIP_MASK, last & RIP_MASK
+        if first <= last:
+            return ((first, last),)
+        return ((0, last), (first, RIP_MASK))
+
+    def outline_call_target_intervals(self, first: int, last: int) -> tuple[tuple[int, int], ...]:
+        reach = self.jump_displacement_range()
+        return self._rip_intervals(first + reach.minimum, last + reach.maximum)
+
+    def outline_body_starts(
+        self, instructions: Sequence[Instruction], first: int, last: int, bounds: tuple[int, int] | None,
+    ) -> Iterator[int]:
+        if bounds is not None:
+            first, last = max(first, bounds[0]), min(last, bounds[1])
+        if first > last:
+            return
+        starts = ((first, last),)
+        offset = 0
+        spec = self._sleigher.spec
+        for item in instructions:
+            offset += item.length
+            resolved = self._resolve(item)
+            relative = spec.relative_target(resolved, item.original_data, item.address)
+            if relative is None or spec._relative_to_eip(resolved):
+                continue
+            target, _, width = relative
+            reach = 1 << (8 * width - 1)
+            # Solve target = start + offset + signed displacement for start.
+            intervals = self._rip_intervals(target - offset - reach + 1, target - offset + reach)
+            starts = tuple((max(lo, lower), min(hi, upper)) for lo, hi in starts for lower, upper in intervals
+                           if lo <= upper and lower <= hi)
+            if not starts:
+                return
+        for lo, hi in starts:
+            yield lo
+            if lo != hi:
+                yield hi
 
     def can_encode(self, instruction: Instruction, address: int) -> bool:
         # Shrinking a preceding block can move x87 even outside the match.

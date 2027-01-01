@@ -282,7 +282,6 @@ def test_ia32_added_constructors() -> None:
 @pytest.mark.parametrize("raw", [
     "660faef8",  # CLFLUSHOPT with register operand
     "c4e2e9930ccb", "c4e2e9930cd3", "c4e2f1930cdb",  # gather registers must be distinct
-    "c4e2a998cb", "c4e2a9930cdb",  # unavailable high vector registers
     "67c4e2e9930cdb", "6762f27d49c72cdb",  # VSIB requires a 32-bit effective address
     "c4e2e993cb", "c4e2e9930b",  # gather without VSIB
     "62f2fd09a1cb", "62f2fd09a10b",  # scatter without VSIB
@@ -337,7 +336,7 @@ def test_intel_mpx_and_selector_state(bits: int) -> None:
     store = isa.disassemble(Image(bytes.fromhex("660f1b13"), BASE), BASE)
     assert {s.name for s in store.modifies} == {"ram"}
     assert {s.name for s in store.depends_on} == (
-        {"BND2_LB", "BND2_UB", "EBX"} if bits == 32 else {"BND2", "RBX"}
+        {"BND2", "EBX"} if bits == 32 else {"BND2", "RBX"}
     )
     prefix = "E" if bits == 32 else "R"
     for selector in (4, 5):
@@ -381,7 +380,7 @@ def test_mpx_register_fields(bits: int) -> None:
             image = Image(data, BASE)
             register = modrm >= 0xc0
             if register and mnemonic in ("BNDLDX", "BNDSTX", "BNDMK"):
-                expected = "NOP" if bits == 64 else None
+                expected = "NOP"
             elif modrm & 0x20 or (register and mnemonic == "BNDMOV" and modrm & 4):
                 expected = None
             else:
@@ -405,10 +404,7 @@ def test_stock_mpx_register_fields(upstream: SlaSpec, raw: str) -> None:
 @pytest.mark.parametrize("bits", TARGETS)
 def test_register_nop_hints(bits: int) -> None:
     isa = create_isa(TARGETS[bits])
-    opcodes = ["0f18", "660f18"]
-    if bits == 64:
-        opcodes.extend(("0f1a", "0f1b", "f30f1b"))
-    for opcode in opcodes:
+    for opcode in ("0f18", "660f18", "0f1a", "0f1b", "f30f1b"):
         data = bytes.fromhex(opcode + "c0")
         item = isa.disassemble(Image(data, BASE), BASE)
         assert isa._mnemonic(item) == "NOP" and not item.depends_on and not item.modifies
@@ -667,7 +663,7 @@ def test_ia32_vsib_ignores_v_prime(raw: str, mnemonic: str) -> None:
 
 
 @pytest.mark.parametrize("ia32,raw", [
-    (True, "67c4e269920c9b"), (True, "c4e229920c9b"), (True, "62c27d09920c8b"),
+    (True, "67c4e269920c9b"), (True, "c4e221920c9b"), (True, "62c27d09920c8b"),
     (False, "62f27d09920b00"), (False, "62f27d0992cc00"),
     (False, "62f27d09920c"), (False, "62f27d08920c9b"),
     (False, "62f27509920c9b"), (False, "62f27d19920c9b"),

@@ -377,6 +377,7 @@ _EXTENDED_GPR = re.compile(r"^R([89]|1[0-5])(?:B|W|D)?$")
 _VECTOR_REGISTER = re.compile(r"^(?:XMM|YMM|ZMM)(\d+)(?:_[A-Za-z]+)?$")
 _MM_REGISTER = re.compile(r"^MM(\d+)(?:_[A-Za-z]+)?$")
 _X87_REGISTER = re.compile(r"^ST(\d+)h?$")
+_BOUND_REGISTER = re.compile(r"^(BND[0-3])_(?:LB|UB)$")
 
 
 def _canonical_register_parent(name: str) -> str | None:
@@ -400,6 +401,10 @@ def _canonical_register_parent(name: str) -> str | None:
     match = _X87_REGISTER.match(name)
     if match is not None:
         return f"ST{match.group(1)}"
+
+    match = _BOUND_REGISTER.match(name)
+    if match is not None:
+        return match.group(1)
 
     return None
 

@@ -178,6 +178,18 @@ checks the SGX, shadow-stack, MOVDIRI and AMX rows, including eight
 RIP-relative fixups assembled at both positions. The token cases track
 SSP, CR4, memory widths, flags and the IA-32 alignment hole.
 
+The [additional x86 operand cases](../test_x86_operand_regressions.py)
+cover the four scalar Key Locker operations in Intel SDM vol. 2A and
+all six AVX-VNNI-INT8 instructions in
+[Intel's extension reference](https://cdrdv2-public.intel.com/671368/architecture-instruction-set-extensions-programming-reference.pdf#page=94).
+NASM checks their register and memory forms and both positions of the
+RIP-relative forms. Both modes distinguish ENQCMD and ENQCMDS source
+reads from their possible device writes. The operand cases also distinguish
+the IA-32 and Intel 64 VEX.vvvv and /is4 blend mask rules, including
+the effect on instruction reordering. MPX cases cover legacy register
+NOPs, extended selectors, address size and rejection of PC-relative
+BNDMK, BNDLDX and BNDSTX.
+
 The [VMX and SMX supplement](../intel_extensions.py) adds the 13 VMX
 instructions in [SDM 326019-079US §§26.5.6 and 31](https://cdrdv2-public.intel.com/774497/326019-sdm-vol-3c.pdf#page=167)
 and GETSEC from volume 2. It distinguishes VMREAD conditional writes,

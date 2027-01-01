@@ -197,14 +197,15 @@ def _operation(op: Operands, data: bytes) -> tuple[set[str], set[str]]:
     if n in {"STC", "STD", "STI", "STAC", "CLC", "CLD", "CLI", "CLAC", "XTEST"}:
         return set(), {"flags"}
 
-    # Vol. 2A BND*, BOUND. The lower and upper halves of BNDi are
-    # represented separately in the IA-32 transfer forms.
+    # Vol. 2A BND*, BOUND. Both halves of BNDi alias the whole register.
     if n in {"BNDCL", "BNDCU", "BNDCN"}:
         return set(tracked(op.bits)), set(tracked(op.bits))
-    if n in {"BNDLDX", "BNDSTX", "BNDMOV"}:
+    if n in {"BNDLDX", "BNDSTX"}:
+        return sources | {"ram", "CS", "BNDCFGU", "BNDCFGS"}, dest | {"BNDSTATUS"}
+    if n == "BNDMOV":
         return sources, dest
     if n == "BNDMK":
-        return set(), {a[0] + "_LB", a[0] + "_UB"}
+        return set(), dest
     if n == "BOUND":
         return inputs, set()
     if n in {"PREFETCHT0", "PREFETCHT1", "PREFETCHT2", "PREFETCHNTA", "PREFETCHW", "PREFETCHWT1"}:

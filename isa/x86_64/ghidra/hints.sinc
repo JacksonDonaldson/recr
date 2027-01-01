@@ -2,10 +2,12 @@
 # rule where the more specific prefetch and MPX operations require memory.
 with : vexMode=0 & (opsize=0 | opsize=1) {
 :NOP is byte=0x0f; byte=0x18; mod=3 & reg_opcode_hb=0 {}
-@ifdef IA64
-:NOP is lockprefx=0 & $(LONGMODE_ON) & $(PRE_NO) & byte=0x0f; byte=0x1a; mod=3 {}
-:NOP is lockprefx=0 & $(LONGMODE_ON) & ($(PRE_NO) | $(PRE_F3)) & byte=0x0f; byte=0x1b; mod=3 {}
-@endif
+}
+
+# SDM BNDLDX, BNDSTX and BNDMK retain the register NOP in both modes.
+with : lockprefx=0 & vexMode=0 {
+:NOP is $(PRE_NO) & byte=0x0f; byte=0x1a; mod=3 {}
+:NOP is ($(PRE_NO) | $(PRE_F3)) & byte=0x0f; byte=0x1b; mod=3 {}
 }
 
 # Untracked cache and transaction state. The ISA keeps these ordered.

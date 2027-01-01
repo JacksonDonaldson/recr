@@ -1,0 +1,47 @@
+# Intel SDM vol. 2A, scalar Key Locker. Keep the old XMM destination
+# live on handle failure, and do not clear the upper vector lanes.
+define pcodeop key_locker_aes;
+define pcodeop key_locker_status;
+m384: "m384 ptr" Mem is Mem { export *:48 Mem; }
+
+macro key_locker(dest, handle, operation) {
+    local key_handle = handle;
+    ZF = key_locker_status(key_handle);
+    dest = key_locker_aes(dest, key_handle, operation);
+    OF = 0;
+    SF = 0;
+    AF = 0;
+    PF = 0;
+    CF = 0;
+}
+
+with : lockprefx=0 & vexMode=0 & mandover=2 {
+:AESENC128KL XmmReg1,m384 is byte=0x0f; byte=0x38; byte=0xdc; (mod!=3 & XmmReg1) ... & m384 { key_locker(XmmReg1, m384, 0:1); }
+:AESDEC128KL XmmReg1,m384 is byte=0x0f; byte=0x38; byte=0xdd; (mod!=3 & XmmReg1) ... & m384 { key_locker(XmmReg1, m384, 1:1); }
+:AESENC256KL XmmReg1,m512 is byte=0x0f; byte=0x38; byte=0xde; (mod!=3 & XmmReg1) ... & m512 { key_locker(XmmReg1, m512, 2:1); }
+:AESDEC256KL XmmReg1,m512 is byte=0x0f; byte=0x38; byte=0xdf; (mod!=3 & XmmReg1) ... & m512 { key_locker(XmmReg1, m512, 3:1); }
+}
+
+# Intel SDM vol. 2C, AVX-VNNI-INT8. The six operations accumulate
+# into the old destination. Both vector widths zero the upper lanes.
+define pcodeop vnni_int8_dot_product;
+macro vnni_int8(parent, accumulator, lhs, rhs, operation) {
+    local result = accumulator;
+    result = vnni_int8_dot_product(result, lhs, rhs, operation);
+    parent = zext(result);
+}
+
+with : lockprefx=0 & legacyMandatory=0 & $(VEX_NDS) & $(VEX_0F38) & $(VEX_W0) {
+:VPDPBSSD XmmReg1,vexVVVV_XmmReg,XmmReg2_m128 is vexL=0 & $(VEX_PRE_F2) & vexVVVV_XmmReg; byte=0x50; (XmmReg1 & ZmmReg1) ... & XmmReg2_m128 { vnni_int8(ZmmReg1, XmmReg1, vexVVVV_XmmReg, XmmReg2_m128, 0:1); }
+:VPDPBSSDS XmmReg1,vexVVVV_XmmReg,XmmReg2_m128 is vexL=0 & $(VEX_PRE_F2) & vexVVVV_XmmReg; byte=0x51; (XmmReg1 & ZmmReg1) ... & XmmReg2_m128 { vnni_int8(ZmmReg1, XmmReg1, vexVVVV_XmmReg, XmmReg2_m128, 1:1); }
+:VPDPBSUD XmmReg1,vexVVVV_XmmReg,XmmReg2_m128 is vexL=0 & $(VEX_PRE_F3) & vexVVVV_XmmReg; byte=0x50; (XmmReg1 & ZmmReg1) ... & XmmReg2_m128 { vnni_int8(ZmmReg1, XmmReg1, vexVVVV_XmmReg, XmmReg2_m128, 2:1); }
+:VPDPBSUDS XmmReg1,vexVVVV_XmmReg,XmmReg2_m128 is vexL=0 & $(VEX_PRE_F3) & vexVVVV_XmmReg; byte=0x51; (XmmReg1 & ZmmReg1) ... & XmmReg2_m128 { vnni_int8(ZmmReg1, XmmReg1, vexVVVV_XmmReg, XmmReg2_m128, 3:1); }
+:VPDPBUUD XmmReg1,vexVVVV_XmmReg,XmmReg2_m128 is vexL=0 & $(VEX_PRE_NONE) & vexVVVV_XmmReg; byte=0x50; (XmmReg1 & ZmmReg1) ... & XmmReg2_m128 { vnni_int8(ZmmReg1, XmmReg1, vexVVVV_XmmReg, XmmReg2_m128, 4:1); }
+:VPDPBUUDS XmmReg1,vexVVVV_XmmReg,XmmReg2_m128 is vexL=0 & $(VEX_PRE_NONE) & vexVVVV_XmmReg; byte=0x51; (XmmReg1 & ZmmReg1) ... & XmmReg2_m128 { vnni_int8(ZmmReg1, XmmReg1, vexVVVV_XmmReg, XmmReg2_m128, 5:1); }
+:VPDPBSSD YmmReg1,vexVVVV_YmmReg,YmmReg2_m256 is vexL=1 & $(VEX_PRE_F2) & vexVVVV_YmmReg; byte=0x50; (YmmReg1 & ZmmReg1) ... & YmmReg2_m256 { vnni_int8(ZmmReg1, YmmReg1, vexVVVV_YmmReg, YmmReg2_m256, 0:1); }
+:VPDPBSSDS YmmReg1,vexVVVV_YmmReg,YmmReg2_m256 is vexL=1 & $(VEX_PRE_F2) & vexVVVV_YmmReg; byte=0x51; (YmmReg1 & ZmmReg1) ... & YmmReg2_m256 { vnni_int8(ZmmReg1, YmmReg1, vexVVVV_YmmReg, YmmReg2_m256, 1:1); }
+:VPDPBSUD YmmReg1,vexVVVV_YmmReg,YmmReg2_m256 is vexL=1 & $(VEX_PRE_F3) & vexVVVV_YmmReg; byte=0x50; (YmmReg1 & ZmmReg1) ... & YmmReg2_m256 { vnni_int8(ZmmReg1, YmmReg1, vexVVVV_YmmReg, YmmReg2_m256, 2:1); }
+:VPDPBSUDS YmmReg1,vexVVVV_YmmReg,YmmReg2_m256 is vexL=1 & $(VEX_PRE_F3) & vexVVVV_YmmReg; byte=0x51; (YmmReg1 & ZmmReg1) ... & YmmReg2_m256 { vnni_int8(ZmmReg1, YmmReg1, vexVVVV_YmmReg, YmmReg2_m256, 3:1); }
+:VPDPBUUD YmmReg1,vexVVVV_YmmReg,YmmReg2_m256 is vexL=1 & $(VEX_PRE_NONE) & vexVVVV_YmmReg; byte=0x50; (YmmReg1 & ZmmReg1) ... & YmmReg2_m256 { vnni_int8(ZmmReg1, YmmReg1, vexVVVV_YmmReg, YmmReg2_m256, 4:1); }
+:VPDPBUUDS YmmReg1,vexVVVV_YmmReg,YmmReg2_m256 is vexL=1 & $(VEX_PRE_NONE) & vexVVVV_YmmReg; byte=0x51; (YmmReg1 & ZmmReg1) ... & YmmReg2_m256 { vnni_int8(ZmmReg1, YmmReg1, vexVVVV_YmmReg, YmmReg2_m256, 5:1); }
+}

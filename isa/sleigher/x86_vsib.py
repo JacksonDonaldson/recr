@@ -56,7 +56,9 @@ def decode_vsib(raw: bytes, ia32: bool) -> VSIB | None:
             return None
         mask_name = f"K{mask}"
     else:
-        if ia32 and vvvv >= 8 or len({index, dest, vvvv}) != 3:
+        if ia32:
+            vvvv &= 7
+        if len({index, dest, vvvv}) != 3:
             return None
         mask_name = f"ZMM{vvvv}"
 

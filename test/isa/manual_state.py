@@ -22,7 +22,13 @@ def _intel_width(name: str, native: int) -> int | None:
         return 64
     if re.fullmatch(r"ST[0-7]", name):
         return 10
-    if re.fullmatch(r"(?:MM|K)[0-7]", name) or name in {"XCR0", "SSP", "IA32_PL0_SSP"}:
+    if re.fullmatch(r"(?:MM|K)[0-7]", name) or name in {"XCR0", "SSP", "IA32_PL0_SSP", "IA32_PASID"}:
+        return 8
+    if name == "IWKey":
+        return 49
+    if re.fullmatch(r"BND[0-3]", name):
+        return 16
+    if name in {"BNDCFGS", "BNDCFGU", "BNDSTATUS"}:
         return 8
     if name == "MXCSR":
         return 4

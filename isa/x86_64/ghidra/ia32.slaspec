@@ -3,6 +3,7 @@
 
 @include "enclaves.sinc"
 @include "xeon_phi.sinc"
+@include "extensions.sinc"
 
 # SDM vol. 2A, JMP FF /4. Address size selects how to fetch a near
 # indirect destination. Operand size determines the width of the target.
@@ -10,8 +11,7 @@
     goto [rm32];
 }
 
-# Keep VEX register selectors within the eight IA-32 vector registers.
-with : lockprefx=0 & vexMode=1 & vexVVVV<8 {
+with : lockprefx=0 & vexMode=1 {
 @include "fma.sinc"
 }
 
@@ -21,27 +21,18 @@ with : lockprefx=0 {
 :CLFLUSHOPT m8 is vexMode=0 & $(PRE_66) & byte=0x0f; byte=0xae; m8 & reg_opcode=7 ... { opaque_memory(m8); }
 }
 
-# VEX gather requires distinct destination, mask and index registers.
-gatherRegs: is reg_opcode=0 & vexVVVV!=0; index!=0 & index!=vexVVVV {}
-gatherRegs: is reg_opcode=1 & vexVVVV!=1; index!=1 & index!=vexVVVV {}
-gatherRegs: is reg_opcode=2 & vexVVVV!=2; index!=2 & index!=vexVVVV {}
-gatherRegs: is reg_opcode=3 & vexVVVV!=3; index!=3 & index!=vexVVVV {}
-gatherRegs: is reg_opcode=4 & vexVVVV!=4; index!=4 & index!=vexVVVV {}
-gatherRegs: is reg_opcode=5 & vexVVVV!=5; index!=5 & index!=vexVVVV {}
-gatherRegs: is reg_opcode=6 & vexVVVV!=6; index!=6 & index!=vexVVVV {}
-gatherRegs: is reg_opcode=7 & vexVVVV!=7; index!=7 & index!=vexVVVV {}
-
 # VSIB element width and effective address size are independent. In IA-32
 # use the 32-bit base and displacement tables even for 64-bit indices.
-with : lockprefx=0 & vexMode=1 & vexVVVV<8 & $(VEX_PRE_66) & $(VEX_0F38) {
-:VGATHERQPS XmmReg1, vMem32x, vexVVVV_XmmReg is vexL=0 & $(VEX_W0) & vexVVVV_XmmReg; byte=0x93; XmmReg1 ... & gatherRegs ... & vMem32x { opaque_memory(vMem32x); }
-:VGATHERQPS XmmReg1, vMem32y, vexVVVV_XmmReg is vexL=1 & $(VEX_W0) & vexVVVV_XmmReg; byte=0x93; XmmReg1 ... & gatherRegs ... & vMem32y { opaque_memory(vMem32y); }
-:VGATHERQPD XmmReg1, vMem32x, vexVVVV_XmmReg is vexL=0 & $(VEX_W1) & vexVVVV_XmmReg; byte=0x93; XmmReg1 ... & gatherRegs ... & vMem32x { opaque_memory(vMem32x); }
-:VGATHERQPD YmmReg1, vMem32y, vexVVVV_YmmReg is vexL=1 & $(VEX_W1) & vexVVVV_YmmReg; byte=0x93; YmmReg1 ... & gatherRegs ... & vMem32y { opaque_memory(vMem32y); }
-:VPGATHERQD XmmReg1, vMem32x, vexVVVV_XmmReg is vexL=0 & $(VEX_W0) & vexVVVV_XmmReg; byte=0x91; XmmReg1 ... & gatherRegs ... & vMem32x { opaque_memory(vMem32x); }
-:VPGATHERQD XmmReg1, vMem32y, vexVVVV_XmmReg is vexL=1 & $(VEX_W0) & vexVVVV_XmmReg; byte=0x91; XmmReg1 ... & gatherRegs ... & vMem32y { opaque_memory(vMem32y); }
-:VPGATHERQQ XmmReg1, vMem32x, vexVVVV_XmmReg is vexL=0 & $(VEX_W1) & vexVVVV_XmmReg; byte=0x91; XmmReg1 ... & gatherRegs ... & vMem32x { opaque_memory(vMem32x); }
-:VPGATHERQQ YmmReg1, vMem32y, vexVVVV_YmmReg is vexL=1 & $(VEX_W1) & vexVVVV_YmmReg; byte=0x91; YmmReg1 ... & gatherRegs ... & vMem32y { opaque_memory(vMem32y); }
+# The shared VSIB validator checks destination, mask and index overlap.
+with : lockprefx=0 & vexMode=1 & $(VEX_PRE_66) & $(VEX_0F38) {
+:VGATHERQPS XmmReg1, vMem32x, vexVVVV_XmmReg is vexL=0 & $(VEX_W0) & vexVVVV_XmmReg; byte=0x93; XmmReg1 ... & vMem32x { opaque_memory(vMem32x); }
+:VGATHERQPS XmmReg1, vMem32y, vexVVVV_XmmReg is vexL=1 & $(VEX_W0) & vexVVVV_XmmReg; byte=0x93; XmmReg1 ... & vMem32y { opaque_memory(vMem32y); }
+:VGATHERQPD XmmReg1, vMem32x, vexVVVV_XmmReg is vexL=0 & $(VEX_W1) & vexVVVV_XmmReg; byte=0x93; XmmReg1 ... & vMem32x { opaque_memory(vMem32x); }
+:VGATHERQPD YmmReg1, vMem32y, vexVVVV_YmmReg is vexL=1 & $(VEX_W1) & vexVVVV_YmmReg; byte=0x93; YmmReg1 ... & vMem32y { opaque_memory(vMem32y); }
+:VPGATHERQD XmmReg1, vMem32x, vexVVVV_XmmReg is vexL=0 & $(VEX_W0) & vexVVVV_XmmReg; byte=0x91; XmmReg1 ... & vMem32x { opaque_memory(vMem32x); }
+:VPGATHERQD XmmReg1, vMem32y, vexVVVV_XmmReg is vexL=1 & $(VEX_W0) & vexVVVV_XmmReg; byte=0x91; XmmReg1 ... & vMem32y { opaque_memory(vMem32y); }
+:VPGATHERQQ XmmReg1, vMem32x, vexVVVV_XmmReg is vexL=0 & $(VEX_W1) & vexVVVV_XmmReg; byte=0x91; XmmReg1 ... & vMem32x { opaque_memory(vMem32x); }
+:VPGATHERQQ YmmReg1, vMem32y, vexVVVV_YmmReg is vexL=1 & $(VEX_W1) & vexVVVV_YmmReg; byte=0x91; YmmReg1 ... & vMem32y { opaque_memory(vMem32y); }
 }
 
 # SDM Table 2-39. EVEX.vvvv is reserved, but IA-32 ignores EVEX.V'.

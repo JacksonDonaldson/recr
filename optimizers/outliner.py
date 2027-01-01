@@ -585,6 +585,13 @@ def _retry_retained_tail(
     return None
 
 
+def _intersect_intervals(
+    left: tuple[tuple[int, int], ...], right: tuple[tuple[int, int], ...],
+) -> tuple[tuple[int, int], ...]:
+    return tuple((max(lo, first), min(hi, last)) for lo, hi in left for first, last in right
+                 if lo <= last and first <= hi)
+
+
 def _potential_call_targets(plan: _ReplacementPlan, isa: ISA) -> tuple[tuple[int, int], ...] | None:
     """Intersect target intervals that cover every possible source placement."""
     reachable = None
@@ -601,11 +608,7 @@ def _potential_call_targets(plan: _ReplacementPlan, isa: ISA) -> tuple[tuple[int
         if reachable is None:
             reachable = cover
         else:
-            reachable = tuple(
-                (max(lower, first), min(upper, last))
-                for lower, upper in reachable for first, last in cover
-                if lower <= last and first <= upper
-            )
+            reachable = _intersect_intervals(reachable, cover)
         if not reachable:
             break
     return reachable
@@ -1896,6 +1899,8 @@ def _try_place(
     free_space: list[FreeSpace],
     isa: "ISA",
 ) -> _Placement | None:
+    from isa import X86_64ISA
+
     if not call_sites:
         return None
 
@@ -1914,15 +1919,33 @@ def _try_place(
     needed = plan.target_size(isa)
     candidates: list[tuple[int, int, int]] = []
     anchor = plan.retained
+    reachable = None
+    # x86-64 JMP rel32 has the same reach as CALL rel32 and covers
+    # JMP rel8 as well. Other ISAs may encode tail branches differently.
+    if anchor is None and (not plan.match.is_tail or isinstance(isa, X86_64ISA)):
+        for _, _, transfer in checks:
+            cover = isa.outline_call_target_intervals(transfer.address, transfer.address)
+            if cover is None:
+                continue
+            reachable = cover if reachable is None else _intersect_intervals(reachable, cover)
+            if not reachable:
+                return None
     if anchor is not None:
         candidates.append((needed, anchor.instructions[-1 - len(plan.extracted_instructions)].address, -1))
+    body = plan.extracted_instructions
+    if plan.match.tail is not None:
+        body = [*body, plan.match.tail.exit]
     for index, free in enumerate(free_space if anchor is None else ()):
         if free.size < needed:
             continue
         start = free.start.value
         end_start = start + free.size - needed
-        for address in isa.outline_body_starts(plan.extracted_instructions, start, end_start, bounds):
-            candidates.append((free.size, address, index))
+        spans = ((start, end_start),)
+        if reachable is not None:
+            spans = _intersect_intervals(spans, reachable)
+        for lo, hi in spans:
+            for address in isa.outline_body_starts(body, lo, hi, bounds):
+                candidates.append((free.size, address, index))
     candidates.sort(key=lambda item: (item[0], item[1]))
 
     for _, address, index in candidates:

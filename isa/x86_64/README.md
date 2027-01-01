@@ -108,6 +108,13 @@ The [branch tests](../../test/optimizers/test_outliner.py) exercise both
 outcomes of a conditional jump in Unicorn, including a second shared
 sequence between the branch and its target.
 
+For a new x86-64 shared body, the outliner intersects the ranges reachable
+by its rel32 calls or tail jumps with the ranges allowed by the body's
+RIP-relative operands and any direct exit. Each range can wrap through
+zero. An EIP-relative disp32 reaches
+any 32-bit operand address. The outliner considers interior starts and
+validates the instructions at the chosen address before writing.
+
 ## Near transfers in long mode
 
 Direct transfers, continuations and RIP-relative operands use unsigned
@@ -264,6 +271,22 @@ saved tag word when EMMS separates two parts of a candidate outline.
 
 ## Intel extensions
 
+Both modes decode the scalar memory forms of AESENC128KL, AESDEC128KL,
+AESENC256KL and AESDEC256KL and the 128-bit and 256-bit register and memory
+forms of AVX-VNNI-INT8. The [operand fixtures](../../test/isa/test_x86_operand_regressions.py)
+check NASM bytes and moves. These instructions preserve their memory
+addresses when moved, including RIP-relative operands in 64-bit mode.
+The scalar Key Locker instructions read the internal wrapping key and
+stay ordered. The other Key Locker instructions remain outside this coverage.
+
+ENQCMD and ENQCMDS read a 64-byte command and can write 64 bytes to an MMIO
+address held in a register. ENQCMD takes the process identifier from
+IA32_PASID. ENQCMDS takes it from the source and requires CPL 0. The IR
+tracks this privilege check through CS. Both instructions can move in order
+but exclude reordering and outlining. Their conditional write cannot make
+an ordinary stack slot dead. The source alone can be RIP- or EIP-relative.
+Unknown transfers clobber IA32_PASID and IWKey along with other system state.
+
 In both modes the [vector and system cases](../../test/isa/test_x86_vector_system.py)
 check these additional forms.
 
@@ -366,6 +389,18 @@ Functions that use MPX are excluded from outlining. A new transfer
 without a BND prefix can clear bounds registers. BNDMK reads its base
 register directly for the lower bound, so adjusting the displacement
 cannot preserve both bounds when RSP changes.
+In 64-bit mode, BNDMK, BNDLDX and BNDSTX reject the ModR/M form with an
+instruction-pointer base. A base-free SIB encoding is still permitted.
+Only BND0 through BND3 exist. REX.B can extend a GPR or address base, but
+cannot extend a BNDMOV bounds register. Register encodings of BNDMK,
+BNDLDX and BNDSTX remain NOPs in both modes.
+
+Each bounds register is a single 16-byte state in both modes. BNDMK
+ignores segment bases like LEA. BNDLDX and BNDSTX read a directory
+entry using the configuration selected by privilege level. An invalid
+entry can update BNDSTATUS. The bounds table holds two bounds and a
+pointer. The RAM alias records the widest contiguous access in each
+direction, with no direct stack access inferred from the table selector.
 
 STI with IF initially clear and MOV to SS protect the next instruction
 ([Intel SDM vol. 3A §§7.8.1–7.8.3](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=205)).

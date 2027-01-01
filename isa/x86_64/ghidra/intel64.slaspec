@@ -4,6 +4,7 @@
 @include "amx.sinc"
 @include "enclaves.sinc"
 @include "xeon_phi.sinc"
+@include "extensions.sinc"
 
 # SDM vol. 2A Table 2-7. LEA uses addr32 directly, bypassing the
 # Addr32_64 table that already accounts for EIP-relative memory operands.

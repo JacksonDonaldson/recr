@@ -99,6 +99,26 @@ def vmx(source: str) -> str:
     return patch(source, r"vmfunc\(EAX\);", "local entry:8 = vmfunc(EAX, ECX);")
 
 
+def mpx(source: str) -> str:
+    """Intel SDM vol. 2A, BND* operand encoding and #UD conditions."""
+    # No 16-bit addressing. Only BND0 through BND3 exist. REX.B may
+    # extend a GPR, but never the second bounds register in BNDMOV.
+    source = patch(source, r"^(:BND.*?vexMode=0)", r"\1 & addrsize!=0 & rexRprefix=0", 26)
+    source = patch(source, r"^(:BND.*?byte=0x1[AB]; .*?)bnd1 ",
+                   r"\1(reg_opcode_hb=0 & bnd1) ", 26)
+    source = patch(source, r"^(:BNDMOV .*?)& bnd2 \{", r"\1& rexBprefix=0 & r_m<4 & bnd2 {", 4)
+    # Separate memory forms from the register NOP encodings. Only the
+    # unprefixed opcodes select the bounds table operations.
+    source = patch(source, r"^(:BND.*Mem.*?)reg_opcode_hb=0", r"\1mod!=3 & reg_opcode_hb=0", 12)
+    source = patch(source, r"^(:BND(?:LDX|STX).*?vexMode=0)", r"\1 & $(PRE_NO)", 4)
+    source = patch(source, r"^(:BND(?:LDX|STX).*LONGMODE_ON.*?mod!=3)", r"\1 & (mod!=0 | r_m!=5)", 2)
+    # Keep the non-SIB base separate from the SIB and RIP/EIP cases.
+    source = patch(source, r"^(bndmk_addr64: .*?is mod=0) & Rmr64", r"\1 & r_m!=4 & r_m!=5 & Rmr64")
+    # A zero disp8 must not select the indexed constructor for [base+0].
+    return patch(source, r"^bndmk_addr64: \[Base64 \+ simm8_64\].*", r"""\g<0>
+bndmk_addr64: [Base64] is mod=1 & r_m=4; rexXprefix=0 & index64=4 & Base64; simm8=0 { export Base64; }""")
+
+
 def scalar(source: str) -> str:
     # SDM vol. 2A §2.7. A preceding 66H, F2H or F3H causes #UD for
     # every EVEX.pp value. AMX and NP constructors exclude these bytes
@@ -106,6 +126,15 @@ def scalar(source: str) -> str:
     # toggles the operand-size bit on each 66H. REX already ends prefix
     # parsing. Segment and address-size overrides remain legal.
     source = patch(source, r"reservedHigh=\(48,63\)", "legacyMandatory=(48,48)\n  reservedHigh=(49,63)")
+    # SDM vol. 2A §2.3.5.6. IA-32 ignores bit 3 of a used VEX.vvvv
+    # selector in C4 encodings and imm8[7] for the /is4 blend mask.
+    # Keep all four bits in the context, since
+    # constructors with reserved vvvv must still check all of them.
+    def vex_vector_aliases(match: re.Match[str]) -> str:
+        fields, registers = match.groups()
+        low = " ".join(registers.split()[:8])
+        return f"@ifdef IA64\n{match[0]}\n@else\nattach variables [ {fields} ] [ {low} {low} ];\n@endif"
+
     source = patch(source, r"^(:\^instruction is .*over=0x(?:66|f[23])[^;]*; instruction +\[)",
                    r"\1 legacyMandatory=1;", 4)
     source = patch(source, r"mandover & byte=0x62;", "legacyMandatory=0 & byte=0x62;", 8)
@@ -131,6 +160,23 @@ def scalar(source: str) -> str:
 attach variables [ gfSource ] [ ZMM0 ZMM1 ZMM2 ZMM3 ZMM4 ZMM5 ZMM6 ZMM7 ];
 @endif
 \g<0>""")
+    source = patch(source, r"^attach variables \[ (vexVVVV_[XYZ]mmReg[^]]*) \] \[ ([^]]+) \];",
+                   vex_vector_aliases, 3)
+    source = patch(source, r"^(attach variables \[ vexVVVV_r32 \] \[ EAX +ECX +EDX +EBX +ESP +EBP +ESI +EDI) +(?:_ +){7}_ \];",
+                   r"\1 EAX ECX EDX EBX ESP EBP ESI EDI ];")
+    # ENQCMD/ENQCMDS use the address size for both operands. REX.W
+    # and the operand-size attribute do not select the destination width.
+    def enqueue(match: re.Match[str]) -> str:
+        line, name, size = match[0], *match.groups()
+        prefix = "mandover=4" if name == "ENQCMD" else "mandover=2"
+        line = line.replace("$(PRE_F2)" if name == "ENQCMD" else "$(PRE_F3)",
+                            f"lockprefx=0 & vexMode=0 & {prefix}")
+        line = line.replace("opsize=1", "addrsize=1").replace("opsize=2", "addrsize=2")
+        if size == "32":
+            return line + "\n" + line.replace("Reg32", "Reg16").replace("addrsize=1", "addrsize=0")
+        return line
+
+    source = patch(source, r"^:(ENQCMDS?) Reg(32|64), m512 .*", enqueue, 4)
     source = patch(source, r"^define token modrm \(8\)", r"\g<0>\n  tileD=(3,5) tileM=(0,2)")
     # SDM MOVDIRI. The default in both modes is m32, with REX.W
     # promoting the transfer to m64. No register destination exists.
@@ -351,7 +397,7 @@ def main(directory: Path) -> None:
                               r"\1 & vexVVVV=0", count))
     path = directory / "gfni.sinc"
     path.write_text(gfni(path.read_text()))
-    for file, transform in (("ia", scalar), ("cet", cet), ("avx", avx), ("avx2", str), ("avx512", evex)):
+    for file, transform in (("ia", scalar), ("mpx", mpx), ("cet", cet), ("avx", avx), ("avx2", str), ("avx512", evex)):
         path = directory / (file + ".sinc")
         source = transform(path.read_text())
         if file in {"ia", "avx"}:

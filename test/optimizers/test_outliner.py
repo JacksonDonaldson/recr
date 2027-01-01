@@ -863,17 +863,69 @@ def test_rip_relative_shared_body_reach(tmp_path, monkeypatch, extra: int) -> No
     monkeypatch.setattr(up.isa, "can_encode", checked)
     result = outliner.run_optimizer(binary, up, up.isa, space)
     assert len(result.matches) == 1
-    assert shared in checks
     if extra:
+        assert shared not in checks
         assert not result.selected_matches and not result.modified_ranges
         assert binary.image_bytes() == original
         assert space == [FreeSpace(Address.absolute(shared), 15)]
     else:
-        assert shared + 7 in checks
+        assert shared in checks and shared + 7 in checks
         assert binary.read(shared, 15) == bytes.fromhex("488b05 00000080 488b0d 01000080 c3")
         for site in sites:
             assert up.isa.decode_flows(binary, site).flows_to == (Address.absolute(shared), Address.absolute(site + 5))
             assert binary.read(site + 5, 1) == b"\xc3"
+
+
+@pytest.mark.parametrize("left,right", [(0, 0), (1, 1), (-1, 2), (2, -1)])
+@pytest.mark.parametrize("tail", [False, True], ids=["call", "tail"])
+@pytest.mark.parametrize("shared", [0x140000000, 0x100, 0xffffffffffffff00], ids=["ordinary", "low", "high"])
+def test_x86_64_outline_interior_rel32_placement(tmp_path, left: int, right: int, tail: bool, shared: int) -> None:
+    # Both transfers can reach just this address, at opposite signed rel32 limits.
+    mask = (1 << 64) - 1
+    sites = (shared - 0x80000004) & mask, (shared + 0x7ffffffb) & mask
+    body = bytes.fromhex("83c01f 4883c410 5b 5d 5a 59 58 5e 5f" if tail else "488b07 488b4f08 488b5710 488b7718")
+    path = tmp_path / "image"
+    path.write_bytes(bytes(0x300))
+    binary = RawBinary(path, [Region(pc, i * 0x100, 0x100, 5)
+                              for i, pc in enumerate((sites[0], shared - 16, sites[1]))])
+    up = Uplifter("x86_64", binary)
+    for site, ending in zip(sites, ("31c0c3", "31c9c3")):
+        code = body + bytes.fromhex("c3" if tail else ending)
+        binary.write(site, code)
+        up.uplift_function(Function(str(site), -1, site, len(code)))
+    original = binary.image_bytes()
+    size = len(body) + 1
+    space = [FreeSpace(Address.absolute(shared - left), size + left + right)]
+    result = outliner.run_optimizer(binary, up, up.isa, space)
+    assert len(result.matches) == 1
+    if left < 0 or right < 0:
+        assert not result.selected_matches
+        assert binary.image_bytes() == original
+    else:
+        assert len(result.selected_matches) == 1
+        assert binary.read(shared, size) == body + b"\xc3"
+        opcode = "e9" if tail else "e8"
+        assert [binary.read(site, 5).hex() for site in sites] == [opcode + "ffffff7f", opcode + "00000080"]
+
+
+@pytest.mark.parametrize("high_selector", [False, True])
+def test_ia32_outline_preserves_vex_source_order(tmp_path, high_selector: bool) -> None:
+    path = tmp_path / "image"
+    path.write_bytes(bytes(0x600))
+    binary = RawBinary(path, [Region(0x1000, 0, 0x600, 5)])
+    up = Uplifter("x86", binary)
+    add = bytes.fromhex("c4e12858cb" if high_selector else "c4e16858cb")
+    for i in range(4):
+        site = 0x1000 + i * 0x100
+        source = bytes((0xc5, 0xf8, 0x28, 0xd4 + i))  # VMOVAPS XMM2, XMM[4+i]
+        raw = bytes.fromhex("b811223344 b988776655") + source + add + bytes((0x89, 0x0f, 0x83, 0xc0, i + 1, 0xc3))
+        binary.write(site, raw)
+        up.uplift_function(Function(str(site), -1, site, len(raw)))
+    result = outliner.run_optimizer(binary, up, up.isa, [FreeSpace(Address.absolute(0x1500), 0x100)])
+    assert result.selected_matches
+    assert all(item.original_data != add for block in result.extracted_instructions for item in block.instructions)
+    for site in range(0x1000, 0x1400, 0x100):
+        assert binary.read(site + 9, len(add)) == add
 
 
 @pytest.mark.usefixtures("call_outlining")
