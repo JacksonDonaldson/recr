@@ -115,14 +115,12 @@ def test_relative_call_next(x86_64_isa: X86_64ISA, prefix: str, displacement: in
     raw = bytes.fromhex(prefix + "e8") + displacement.to_bytes(4, "little")
     assembly = f"CALL $+{len(raw) + displacement}"
     case = expectation(64, "CALL rel32", assembly, raw)
-    assert (case.relocation == "fixed") is (displacement == 0)
-    assert case.move != displacement
+    assert case.relocation == "fixed"
     check_encoding(x86_64_isa, assembly, raw, case)
     check_prefixes(x86_64_isa, assembly, raw)
     item = x86_64_isa.disassemble(Image(raw, BASE), BASE)
     assert not x86_64_isa.is_outlinable(item)
-    if not displacement:
-        assert not x86_64_isa.can_reorder_across(item)
+    assert not x86_64_isa.can_reorder_across(item)
 
 
 @pytest.mark.parametrize("prefix", ["", "6748"])
@@ -134,17 +132,12 @@ def test_relocation_cannot_create_call_next(x86_64_isa: X86_64ISA, prefix: str, 
     item = x86_64_isa.disassemble(Image(raw, BASE), BASE)
     destination = BASE + delta
     assert item.flows_to[0] == Address.absolute(destination + len(raw))
-    assert not x86_64_isa.can_encode(item, destination)
-    with pytest.raises(ValueError, match="CALL"):
-        x86_64_isa.required_length(item, destination)
-    with pytest.raises(ValueError, match="CALL"):
-        x86_64_isa.relocate_instruction(item, destination)
-    for pc, disp in ((destination - 1, "01000000"), (destination + 1, "ffffffff")):
-        assert x86_64_isa.can_encode(item, pc)
-        assert x86_64_isa.required_length(item, pc) == len(raw)
-        moved = x86_64_isa.relocate_instruction(item, pc)
-        assert moved == x86_64_isa.disassemble(Image(op + bytes.fromhex(disp), pc), pc)
-        assert moved.flows_to == [item.flows_to[0], Address.absolute(pc + len(raw))]
+    for pc in (destination - 1, destination, destination + 1):
+        assert not x86_64_isa.can_encode(item, pc)
+        with pytest.raises(ValueError, match="CALL"):
+            x86_64_isa.required_length(item, pc)
+        with pytest.raises(ValueError, match="CALL"):
+            x86_64_isa.relocate_instruction(item, pc)
 
 
 RIP_SPACE = 1 << 64
@@ -193,13 +186,18 @@ def test_rip_wrap(
     encodings = [head + value.to_bytes(width, "little", signed=True) + end for value in displacements]
     assert binary.read_bytes() == b"".join(encodings)
     original = isa.disassemble(Image(encodings[0], source), source)
+    # Only generated calls may move. Exercise their rel32 limits as well.
+    if kind is InstructionType.CALL:
+        original = isa.set_instruction_target(replace(isa.make_call_instruction(), address=source),
+                                              Address.absolute(target))
     for distance, data in zip(displacements, encodings, strict=True):
         pc = (target - length - distance) % RIP_SPACE
         assert isa.can_encode(original, pc)
         assert isa.required_length(original, pc) == length
         moved = isa.relocate_instruction(original, pc)
         image = Image(data, pc)
-        assert moved == isa.disassemble(image, pc)
+        assert replace(moved, type=kind) == isa.disassemble(image, pc)
+        assert moved.type is original.type
         assert moved.modifies == original.modifies and moved.depends_on == original.depends_on
         flows = (Address.absolute(target),) if controls else ()
         if not assembly.startswith("jmp"):
@@ -277,8 +275,7 @@ def test_wrapped_call_next_and_66h(x86_64_isa: X86_64ISA) -> None:
             x86_64_isa.required_length(item, dest)
         with pytest.raises(ValueError, match="CALL"):
             x86_64_isa.relocate_instruction(item, dest)
-        assert x86_64_isa.can_encode(item, dest + 1)
-        assert x86_64_isa.relocate_instruction(item, dest + 1).original_data == bytes.fromhex("e8ffffffff")
+        assert not x86_64_isa.can_encode(item, dest + 1)
     # Intel and AMD agree exactly when the wrapped taken target fits IP.
     pc = RIP_SPACE - 16
     data = bytes.fromhex("66eb0d")
@@ -289,6 +286,21 @@ def test_wrapped_call_next_and_66h(x86_64_isa: X86_64ISA) -> None:
             x86_64_isa.set_instruction_target(item, Address.absolute(invalid))
     with pytest.raises(ValueError, match="66H"):
         x86_64_isa.decode_flows(Image(data, pc - 1), pc - 1)
+
+
+def test_outline_skip_above_4g(x86_64_isa: X86_64ISA) -> None:
+    pc = RIP_SPACE - 16
+    call = x86_64_isa.disassemble(Image(bytes.fromhex("ffd7"), pc), pc)
+    function = Function("site", 0, pc - 12, 14)
+    function.basic_blocks = [BasicBlock(Address.absolute(pc), function, [call])]
+    jump = x86_64_isa.make_outline_skip(function, pc - 7, pc)
+    assert jump is not None and jump.original_data == bytes.fromhex("eb05")
+    assert jump.flows_to == [Address.absolute(pc)]
+    assert x86_64_isa.make_outline_skip(function, pc + 2, pc + 6) is None
+    with pytest.raises(ValueError, match="no room"):
+        x86_64_isa.make_outline_skip(function, pc - 2, pc)
+    with pytest.raises(ValueError, match="signed 32-bit"):
+        x86_64_isa.make_outline_skip(function, pc - 5 - (1 << 31), pc)
 
 
 def test_outline_call_next_placeholder(x86_64_isa: X86_64ISA) -> None:
@@ -303,15 +315,23 @@ def test_outline_call_next_placeholder(x86_64_isa: X86_64ISA) -> None:
     assert patched.flows_to == [Address.absolute(BASE + 6), Address.absolute(BASE + 5)]
 
 
-def test_indirect_call_with_call_next_bytes(x86_64_isa: X86_64ISA) -> None:
-    # FF /2 [RAX + RBP*8 + disp32]. The SIB and offset resemble CALL rel32.
-    raw = bytes.fromhex("ff94 e800000000")
+@pytest.mark.parametrize("encoding", [
+    "ffd7", "41ffd7", "ff1550000000", "67ff1550000000",
+    "ff94 e800000000",  # FF /2 with SIB and offset resembling CALL rel32.
+])
+def test_indirect_call_pins_return_rip(x86_64_isa: X86_64ISA, encoding: str) -> None:
+    raw = bytes.fromhex(encoding)
     item = x86_64_isa.disassemble(Image(raw, BASE), BASE)
     assert item.type is InstructionType.CALL and item.flows_to[0] == Address.unknown_nonlocal()
-    assert x86_64_isa.can_encode(item, BASE + 64)
-    assert x86_64_isa.required_length(item, BASE + 64) == len(raw)
-    moved = x86_64_isa.relocate_instruction(item, BASE + 64)
-    assert moved == x86_64_isa.disassemble(Image(raw, BASE + 64), BASE + 64)
+    assert not x86_64_isa.can_reorder_across(item)
+    assert x86_64_isa.can_encode(item, BASE)
+    assert x86_64_isa.required_length(item, BASE) == len(raw)
+    assert x86_64_isa.relocate_instruction(item, BASE) == item
+    assert not x86_64_isa.can_encode(item, BASE + 64)
+    with pytest.raises(ValueError, match="CALL"):
+        x86_64_isa.required_length(item, BASE + 64)
+    with pytest.raises(ValueError, match="CALL"):
+        x86_64_isa.relocate_instruction(item, BASE + 64)
 
 
 @pytest.mark.parametrize("prefix,extended", [

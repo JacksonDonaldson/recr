@@ -230,6 +230,15 @@ class X86ISA(ISA):
         self._stack_operation_cache: dict[tuple[bytes, bool], tuple[_StackOp, int]] = {}
         self._near_returns: dict[bytes, bool] = {}
 
+        self._env_image: Binary | None = None
+        self._env_revision: int | None = None
+        self._env_functions: Sequence[Function] = ()
+        self._embedded_env_opcodes: set[int] = set()
+        self._has_env_store: bool | None = None
+        # An observer from another input remains relevant while the
+        # decoder switches between the original image and object sections.
+        self.preserve_x87_pointer = False
+
     def _decode_error(self, data: bytes, address: int) -> ValueError:
         message = f"cannot decode instruction at {address:#x} as {self.display_name}"
         if self.pointer_size == 8 and ambiguous_near_transfer(data, address):
@@ -237,10 +246,14 @@ class X86ISA(ISA):
         return ValueError(f"{message}. Available bytes are {data.hex(' ') or '<none>'}")
 
     def disassemble(self, binary: "Binary", address: int) -> Instruction:
+        self._sync_env_image(binary)
         data = self._read_instruction_bytes(binary, address)
         instruction = self._sleigher.parse(data, address)
         if instruction is None:
             raise self._decode_error(data, address)
+        if (not self._has_env_store and self._ENV_STORE_PREFIX.search(instruction.original_data)
+                and self._stores_x87_environment(instruction.original_data)):
+            self._has_env_store = True
         return instruction
 
     def decode_flows(self, binary: "Binary", address: int) -> DecodedFlow:
@@ -638,6 +651,28 @@ class X86ISA(ISA):
         adjusted = bytes(data)
         self._verify_adjustment(instruction, adjusted)
         return self._copy_instruction(instruction, original_data=adjusted)
+
+    @staticmethod
+    def _original_call(instruction: Instruction) -> bool:
+        # A generated OUTLINE_RESULT_CALL has no existing return PC to preserve.
+        return instruction.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT)
+
+    def _needs_outline_skip(self, function: Function, resume: int) -> bool:
+        # Layout is linear across blocks. Even a call on another path can
+        # observe its return address, so leave every later call in place.
+        return any(
+            item.address >= resume and self._original_call(item)
+            for block in reversed(function.basic_blocks) for item in reversed(block.instructions)
+        )
+
+    def _encode_outline_skip(self, address: int, resume: int) -> Instruction:
+        if not 0 <= address < address + 2 < resume < 1 << (8 * self.pointer_size):
+            raise ValueError("no room for an x86 outline jump")
+        template = b"\xeb\x00" if resume - (address + 2) <= 127 else b"\xe9\x00\x00\x00\x00"
+        jump = self._sleigher.parse(template, address)
+        if jump is None:
+            raise ValueError("cannot decode the x86 outline jump")
+        return self.set_instruction_target(jump, Address.absolute(resume))
 
     def make_call_instruction(self) -> Instruction:
         """Return a zero-displacement ``call rel32`` placeholder."""
@@ -2354,11 +2389,8 @@ class X86ISA(ISA):
 
         return walk(resolved, False)
 
+    # ------------------------------------------ saved x87 instruction pointer
 
-class X86_64ISA(X86ISA):
-    """x86-64 long mode."""
-
-    name = "x86_64"
     # SDM vol. 1 §13.5.1. All four XSAVE variants can save component 0
     # (x87). Resolve their ModR/M bytes separately, even in zero-fill.
     _ENV_STORE_PREFIX = re.compile(rb"[\xd9\xdd][\x30-\x37\x70-\x77\xb0-\xb7]|\x0f[\xae\xc7]")
@@ -2368,21 +2400,20 @@ class X86_64ISA(X86ISA):
         "XSAVEC", "XSAVEC64", "XSAVES", "XSAVES64",
     })
 
-    def __init__(self) -> None:
-        super().__init__()
-        self._env_image: Binary | None = None
-        self._env_functions: Sequence[Function] = ()
-        self._embedded_env_opcodes: set[int] = set()
-        self._has_env_store: bool | None = None
-        # An observer from another input remains relevant while the
-        # decoder switches between the original image and object sections.
-        self.preserve_x87_pointer = False
-
     def prepare_disassembly(self, binary: Binary, functions: Sequence["Function"]) -> None:
         self._env_image = binary
+        self._env_revision = binary.image_revision() if isinstance(binary, Binary) else None
         self._env_functions = functions
         self._embedded_env_opcodes.clear()
         self._has_env_store = None
+
+    def _sync_env_image(self, binary: Binary) -> None:
+        # A write can add or remove a save, or invalidate the boundaries
+        # used to dismiss a save encoding inside an operand.
+        if binary is not self._env_image or (
+            self._env_revision is not None and binary.image_revision() != self._env_revision
+        ):
+            self.prepare_disassembly(binary, ())
 
     def _stores_x87_environment(self, data: bytes) -> bool:
         spec = self._sleigher.spec
@@ -2390,21 +2421,25 @@ class X86_64ISA(X86ISA):
         return (resolved is not None and resolved.length <= len(data)
                 and spec.mnemonic(resolved).upper() in self._ENV_MNEMONICS)
 
+    def _possible_env_store(self, data: bytes, offset: int, raw: bytes) -> bool:
+        # Scans start at the opcode, after any 67H prefix. IA-32 addr16
+        # can omit a SIB or use a shorter displacement at the mapping end.
+        if self._stores_x87_environment(raw):
+            return True
+        if self.pointer_size == 4:
+            for start in range(offset - 1, max(-1, offset - self._MAX_INSTRUCTION_LENGTH), -1):
+                if data[start] not in self._LEGACY_PREFIXES:
+                    break
+                if data[start] == 0x67:
+                    return self._stores_x87_environment(b"\x67" + raw)
+        return False
+
     def contains_possible_x87_save(self, data: bytes) -> bool:
         """Check for environment saves even at starts inside another instruction."""
         return any(
-            self._stores_x87_environment(data[match.start():match.start() + self._MAX_INSTRUCTION_LENGTH])
+            self._possible_env_store(data, match.start(), data[match.start():match.start() + self._MAX_INSTRUCTION_LENGTH])
             for match in self._ENV_STORE_PREFIX.finditer(data)
         )
-
-    def disassemble(self, binary: Binary, address: int) -> Instruction:
-        if binary is not self._env_image:
-            self.prepare_disassembly(binary, ())
-        instruction = super().disassemble(binary, address)
-        if (not self._has_env_store and self._ENV_STORE_PREFIX.search(instruction.original_data)
-                and self._stores_x87_environment(instruction.original_data)):
-            self._has_env_store = True
-        return instruction
 
     @staticmethod
     def _env_opcode_addresses(instructions: Sequence[Instruction]) -> Iterator[int]:
@@ -2455,7 +2490,7 @@ class X86_64ISA(X86ISA):
             for match in self._ENV_STORE_PREFIX.finditer(data):
                 address = start + match.start()
                 raw = self._read_instruction_bytes(binary, address)
-                if self._stores_x87_environment(raw):
+                if self._possible_env_store(data, match.start(), raw):
                     candidates.add(address)
         if not candidates:
             return False
@@ -2469,9 +2504,9 @@ class X86_64ISA(X86ISA):
             if function.has_unk_local_reference():
                 continue
             for block in function.basic_blocks:
-                # A verification lift can use a separate decoder. Check for
-                # actual saves before discarding opcode bytes in its operands.
-                if verify is not None and any(
+                # Supplied functions and verification lifts can both come
+                # from another decoder that saw an actual save.
+                if any(
                     self._ENV_STORE_PREFIX.search(item.original_data)
                     and self._stores_x87_environment(item.original_data)
                     for item in block.instructions
@@ -2500,7 +2535,8 @@ class X86_64ISA(X86ISA):
             for source, _ in self.iter_control_flow_references(binary, start, end, entries):
                 if source not in entries:
                     return True
-            if any(self.iter_rip_references(binary, start, end, entries)):
+            addresses = self.iter_rip_references if self.pointer_size == 8 else self.iter_address_references
+            if any(addresses(binary, start, end, entries)):
                 return True
         return False
 
@@ -2509,38 +2545,40 @@ class X86_64ISA(X86ISA):
         verify: Callable[[AbstractSet[int]], Iterator[Function]] | None = None,
     ) -> bool:
         """Determine whether the original image itself can save the x87 pointer."""
-        if binary is not self._env_image:
-            self.prepare_disassembly(binary, ())
+        self._sync_env_image(binary)
         if not self._has_env_store:
             self._has_env_store = self._unlisted_env_store(known_entries=known_entries, verify=verify)
         return self._has_env_store
 
     def _local_x87_observer(self) -> bool:
+        if self._env_image is not None:
+            self._sync_env_image(self._env_image)
         if self._has_env_store is None:
             self._has_env_store = self._unlisted_env_store()
         return self._has_env_store
 
     def _x87_barrier(self, instruction: Instruction) -> bool:
-        if not self.preserve_x87_pointer and self._has_env_store is False:
-            return False
         return self._is_x87(instruction) and (self.preserve_x87_pointer or self._local_x87_observer())
 
     def x87_requires_original_pc(self, instruction: Instruction) -> bool:
         """Whether another instruction can observe the PC this operation records."""
         return self._x87_barrier(instruction) and self._mnemonic(instruction) not in self._X87_CONTROLS
 
-    def _calls_next(self, instruction: Instruction, destination: int | None = None) -> bool:
-        """Does a decoded CALL target its continuation here or after relocation?"""
+
+class X86_64ISA(X86ISA):
+    """x86-64 long mode."""
+
+    name = "x86_64"
+
+    def _calls_next(self, instruction: Instruction) -> bool:
+        """Does a decoded CALL target its continuation?"""
         if instruction.type is not InstructionType.CALL:
             return False
         data = instruction.original_data
         info = self._opcode_info(data)
         if info is None or info[-1] != 0xe8:
             return False
-        # SDM vol. 2A CALL. A zero rel32 pushes the next RIP as data and
-        # skips the CET shadow-stack push. A move must not create one either.
-        displacement = int.from_bytes(data[-4:], "little", signed=True)
-        return displacement == 0 or (instruction.address + displacement) & RIP_MASK == destination
+        return data[-4:] == bytes(4)
 
     def _stack_operation(self, instruction: Instruction) -> tuple[_StackOp, int]:
         if self._calls_next(instruction):
@@ -2550,7 +2588,7 @@ class X86_64ISA(X86ISA):
 
     def can_reorder_across(self, instruction: Instruction) -> bool:
         if (self._x87_barrier(instruction) or self._fixed_system_instruction(instruction)
-                or self._ordering_barrier(instruction) or self._calls_next(instruction)):
+                or self._ordering_barrier(instruction) or self._original_call(instruction)):
             return False
         data = instruction.original_data
         if b"\xc6" in data and self._mnemonic(instruction) == "XABORT":
@@ -2587,7 +2625,7 @@ class X86_64ISA(X86ISA):
         # Shrinking a preceding block can move x87 even outside the match.
         if address != instruction.address and (
             self.x87_requires_original_pc(instruction) or self._fixed_system_instruction(instruction)
-            or self._calls_next(instruction, address)
+            or self._original_call(instruction)
         ):
             return False
         return super().can_encode(instruction, address)
@@ -2599,8 +2637,8 @@ class X86_64ISA(X86ISA):
             raise ValueError(f"an FPU state save can observe the x87 instruction at {instruction.address:#x}")
         if self._fixed_system_instruction(instruction):
             raise ValueError(f"cannot move {self._mnemonic(instruction)} at {instruction.address:#x}")
-        if self._calls_next(instruction, address):
-            raise ValueError(f"cannot move CALL at {instruction.address:#x} to or from a zero displacement")
+        if self._original_call(instruction):
+            raise ValueError(f"cannot move CALL at {instruction.address:#x} because the callee can read the return address")
 
     def required_length(self, instruction: Instruction, address: int) -> int:
         self._check_address(instruction, address)

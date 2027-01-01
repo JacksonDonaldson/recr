@@ -1004,6 +1004,15 @@ def test_split_call_ignores_other_operands(op: str) -> None:
     assert first.data[:-5] == opcode + bytes.fromhex("2a000000")
 
 
+def test_split_indirect_call_first_placement() -> None:
+    # The section offset is not a previously linked return address.
+    code = bytes.fromhex("ffd7")
+    first, _ = _split_call(code, [], X86_64ISA()).fragments
+    assert first.data[:-5] == code
+    with pytest.raises(ValueError, match="cannot split|cannot encode"):
+        _split_call(bytes.fromhex("ff1500000000"), [], X86_64ISA())
+
+
 def test_split_call_next_with_growth(sample_elf: Path) -> None:
     code = bytes.fromhex("e800000000")
     growth = Growth(ELF(sample_elf))

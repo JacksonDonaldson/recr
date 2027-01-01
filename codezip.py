@@ -38,7 +38,7 @@ from ir import Address, FreeSpace, Function
 from isa import ISA_REGISTRY, MIPS32ISA
 from isa.powerpc import PPC32ISA, PPC64ISA
 from isa.powerpc.encoding import toc_prologue
-from isa.x86_64 import X86_64ISA
+from isa.x86_64 import X86ISA
 from optimizers import function_remover, outliner
 from parsers.alignment import join_alignment_gaps
 from parsers.base import ParseResult
@@ -428,7 +428,7 @@ def run_pipeline(
         states = A_PROFILE if parsed.arm_mixed else (isa_name,)
         lifters = {state: Uplifter(state, binary, noreturn_entries=parsed.noreturn_entries) for state in states}
         uplifter = lifters[isa_name]
-        if isinstance(uplifter.isa, X86_64ISA):
+        if isinstance(uplifter.isa, X86ISA):
             uplifter.isa.preserve_x87_pointer = preserve_x87_pointer
         # Both scans must see every destination, including opposite-state interiors.
         for decoder in lifters.values():

@@ -213,7 +213,7 @@ def test_x86_replacement_landing_pad(
 
 
 @pytest.mark.parametrize("prefix", ["", "67", "6648"])
-def test_x64_call_next_trampoline(
+def test_x64_call_trampoline(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], prefix: str,
 ) -> None:
     """SDM vol. 2A CALL. POP RAX can return the original next RIP verbatim."""
@@ -246,22 +246,25 @@ def test_x64_call_next_trampoline(
         assert cpu.reg_read(x86.UC_X86_REG_RSP) == base + 2048
         return cpu.reg_read(x86.UC_X86_REG_RAX)
 
-    # CALL helper / RET, with the helper just one byte past the continuation.
-    normal = op + bytes.fromhex("01000000 c3 b82a000000 c3")
-    write_image(normal, following - base + 1)
-    assert execute(normal) == 42
+    # A five-byte prefix lets the trampoline resume right at the original call.
+    normal = op + bytes.fromhex("01000000 c3 488b0424 c3")
+    padded = b"\x90" * 5 + normal
+    write_image(padded, following - base + 6)
+    assert execute(padded) == following + 5
     assert main(args) == 0
     previous = output.read_bytes(), receipt.read_bytes()
-    assert execute(previous[0]) == 44
+    assert execute(previous[0]) == following + 7
     capsys.readouterr()
 
     get_pc = op + bytes.fromhex("00000000 58 c3")
-    write_image(get_pc, len(get_pc))
-    assert execute(get_pc) == following
-    assert main(args) == 1
-    error = capsys.readouterr().err
-    assert "cannot relocate entry instruction" in error and "CALL" in error
-    assert (output.read_bytes(), receipt.read_bytes()) == previous
+    assert execute(get_pc) == execute(normal) == following
+    indirect = bytes.fromhex("ffd7 909090 c3")
+    for code, size in ((get_pc, len(get_pc)), (normal, following - base + 1), (indirect, len(indirect))):
+        write_image(code, size)
+        assert main(args) == 1
+        error = capsys.readouterr().err
+        assert "cannot relocate entry instruction" in error and "CALL" in error
+        assert (output.read_bytes(), receipt.read_bytes()) == previous
 
 
 @pytest.mark.parametrize("opcode", [

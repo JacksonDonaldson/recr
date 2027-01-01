@@ -85,10 +85,13 @@ reported these values in RAX on return from the first caller.
 | `call rel32` | `0x1017` | `0x100a` |
 | `call rdi` with RDI set to `0x2000` | `0x1014` | `0x1007` |
 
-Both calls still reach the helper and resume at the caller's RET.
-The [call-to-next check](isa/x86_64/isa.py#L2532) covers a direct call
-to its own continuation. Here a separate callee consumes the numeric
-return address as data, just as in the [AArch64 case](#a-callee-reports-the-numeric-return-address).
+**Fixed.** Both x86 modes now keep original calls in place. The
+[regression test](test/optimizers/test_x86_barriers.py) runs both forms
+before and after outlining. A short jump at `0x1005` skips 11 reclaimed
+bytes to reach the original call at `0x1012`. RAX still holds `0x1017`
+or `0x1014`, respectively. The three callers save 14 bytes after paying
+for the jumps and the shared routine. See also the
+[AArch64 case](#a-callee-reports-the-numeric-return-address).
 
 ## Alternate Thumb entries
 

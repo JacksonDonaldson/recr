@@ -127,7 +127,7 @@ def test_intel_ordering_barrier(bits: int, operation: str) -> None:
         "0107", "86d8", "87d8", "f390", "b8f00faef0", "b8000f22da", "b800000f30", "0f21c0",
         "0f57c1", "f30f58c1",
     )
-] + [(64, "440f22c0"), (64, "440f20c0"), (64, "d8c1")])
+] + [(64, "440f22c0"), (64, "440f20c0"), (32, "d8c1"), (64, "d8c1")])
 def test_nearby_instructions_can_still_move(bits: int, raw: str) -> None:
     """Vol. 2 XCHG, MOV CR* note 1 (CR8), PAUSE and SSE data operations."""
     isa = create_isa(TARGETS[bits])
@@ -272,10 +272,8 @@ def test_x87_saved_pointers(bits: int, raw: str, assembly: str, action: str) -> 
         writes = {"FPUInstructionPointer"}
     assert fields.intersection(case.reads.split(",")) == reads
     assert fields.intersection(case.writes.split(",")) == writes
-    # IA-32 preserves every self-FIP. The isolated Intel 64 case has no
-    # later instruction that saves the environment.
-    fixed = bits == 32 and action in {"record", "fip"}
-    assert case.relocation == ("fixed" if fixed else "=")
+    # Neither isolated image has a later instruction saving the environment.
+    assert case.relocation == "="
     isa = create_isa(TARGETS[bits])
     check_encoding(isa, assembly, data, case)
     if data[0] != 0x9b:

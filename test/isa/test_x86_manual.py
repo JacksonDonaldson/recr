@@ -17,6 +17,7 @@ from isa.sleigher.x86_sleigher import DEFAULT_SPEC_PATH
 from test.isa.intel_encodings import INDEX, TARGETS, Row, assemble, pins, rows_for
 from test.isa.intel_manual import expectation, inventory
 from test.isa.intel_operands import CALLEE_SAVED, tracked, typed
+from test.isa.intel_x87 import CONTROL
 from test.isa.manual_cases import BASE, Image, check_encoding, check_names, check_placements
 from test.isa.test_intel_manual import FORMS
 from test.isa.test_x86_memory import check_intel_prefixes
@@ -190,7 +191,7 @@ def test_intel_manual_encodings(bits: int, tmp_path: Path) -> None:
     isa = create_isa(TARGETS[bits])
     inputs, expected = assemble(bits, tmp_path), inventory(bits)
     check_names(set(expected), set(inputs))
-    check_placements(expected.values(), (8554, 100, 157) if bits == 32 else (9335, 70, 16))
+    check_placements(expected.values(), (8687, 100, 24) if bits == 32 else (9330, 69, 22))
     by_line = {row.number: row for row in rows_for(bits)}
     alternatives = {}
     for key, raw in inputs.items():
@@ -204,6 +205,30 @@ def test_intel_manual_encodings(bits: int, tmp_path: Path) -> None:
         check_encoding(isa, label, raw, expected[key])
         check_intel_prefixes(isa, label, raw)
     _verify_operands(tmp_path / "alternatives.bin", bits, alternatives)
+
+
+@pytest.mark.parametrize("bits", TARGETS)
+def test_x87_observable_fip_inventory(bits: int) -> None:
+    """SDM vol. 1 §8.1.8. FNSTENV exposes the preceding non-control x87 PC."""
+    isa = create_isa(TARGETS[bits])
+    names = {row.number: row.form.split()[0] for row in rows_for(bits)}
+    writers = {n for n, name in names.items() if name.startswith("F")
+               and name not in CONTROL | {"FXRSTOR", "FXSAVE", "FXRSTOR64", "FXSAVE64"}}
+    count = 0
+    for key, raw in pins(bits).items():
+        if int(key.split("/")[0]) not in writers:
+            continue
+        count += 1
+        image = Image(raw + bytes.fromhex("d933"), BASE)
+        item = isa.disassemble(image, BASE)
+        isa.disassemble(image, BASE + len(raw))
+        assert isa.can_encode(item, BASE) and isa.required_length(item, BASE) == len(raw), key
+        assert not isa.can_encode(item, BASE + 32), key
+        assert not isa.can_reorder_across(item) and not isa.is_outlinable(item), key
+        for encode in (isa.required_length, isa.relocate_instruction):
+            with pytest.raises(ValueError):
+                encode(item, BASE + 32)
+    assert count == 133
 
 
 # All constructors added to stock Ghidra 12.2 by ia32.slaspec.

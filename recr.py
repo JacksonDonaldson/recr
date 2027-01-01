@@ -2206,9 +2206,14 @@ def _build(
     if errors:
         raise ValueError("\n  ".join(errors))
     preserve_x87_pointer = False
-    if isinstance(isa, X86_64ISA):
+    if isinstance(isa, X86ISA):
         preserve_x87_pointer = extension_saves_x87_pointer(isa, extension, target)
-        if not preserve_x87_pointer:
+        if not preserve_x87_pointer and not isinstance(isa, X86_64ISA):
+            # IA-32 extensions use implicit relocation addends. Without
+            # verified alternate entries, retain all original save candidates.
+            isa.prepare_disassembly(image, ())
+            preserve_x87_pointer = isa.image_saves_x87_pointer(image)
+        elif not preserve_x87_pointer:
             # Imports of hooked originals still name their original entries
             # here. A relocation can select an alternate entry in bytes
             # that will later be copied into the trampoline.

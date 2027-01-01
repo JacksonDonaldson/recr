@@ -316,6 +316,17 @@ def test_x87_alternate_entry(tmp_path: Path, prepare: bool, source: str, offset:
     up.build_xrefs()
     item = functions[0].basic_blocks[0].instructions[7]
     assert item.address == 0x100e and item.original_data == bytes.fromhex("d9e0")
+    # The original instruction boundaries are valid until the first write.
+    assert up.isa.can_encode(item, SHARED) is not saved
+    if saved:
+        with pytest.raises(ValueError):
+            up.isa.required_length(item, SHARED)
+        with pytest.raises(ValueError):
+            up.isa.relocate_instruction(item, SHARED)
+    else:
+        assert up.isa.required_length(item, SHARED) == 2
+        assert up.isa.relocate_instruction(item, SHARED).original_data == item.original_data
+
     result = outliner.run_optimizer(binary, up, up.isa, [FreeSpace(Address.absolute(SHARED), 256)])
     entry = 0x1400 if caller else 0x1300 if source == "indirect" else target
     for image in (original, binary.image_bytes()):
@@ -330,17 +341,83 @@ def test_x87_alternate_entry(tmp_path: Path, prepare: bool, source: str, offset:
                 cpu.emu_start(start, 0x4f00, count=24)
                 assert cpu.reg_read(ip) == 0x4f00 and cpu.reg_read(sp) == 0x4ff0 + width
             assert int.from_bytes(cpu.mem_read(0x410c, 4), "little") == (pc + 14 if saved else 0)
-    assert up.isa.can_encode(item, SHARED) is not saved
     assert bool(result.selected_matches) is not saved
     if saved:
-        with pytest.raises(ValueError):
-            up.isa.required_length(item, SHARED)
-        with pytest.raises(ValueError):
-            up.isa.relocate_instruction(item, SHARED)
         assert binary.image_bytes() == original
-    else:
-        assert up.isa.required_length(item, SHARED) == 2
-        assert up.isa.relocate_instruction(item, SHARED).original_data == item.original_data
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_ia32_x87_adjacent_elf_segments(tmp_path: Path, split: bool) -> None:
+    """CALL and POP still form an entry address when a LOAD segment ends between them."""
+    source, obj = tmp_path / "entry.s", tmp_path / "entry.o"
+    script, path = tmp_path / "entry.ld", tmp_path / "image"
+    source.write_text("""
+        .text
+        fld1
+        ret
+        .org 0x300
+        mov $0x90c337d9,%eax
+        ret
+        .org 0xffb
+        call next
+        .section .next,"ax"
+    next:
+        pop %eax
+        add $-0xcff,%eax
+        jmp *%eax
+    """)
+    second = "next PT_LOAD FLAGS(5);" if split else ""
+    script.write_text(f"""
+        PHDRS {{ code PT_LOAD FLAGS(5); {second} }}
+        SECTIONS {{
+            /DISCARD/ : {{ *(.note*) }}
+            . = 0x8048000;
+            .text : {{ *(.text) }} :code
+            .next : {{ *(.next) }} :{"next" if split else "code"}
+        }}
+    """)
+    subprocess.run(["as", "--32", source, "-o", obj], check=True)
+    subprocess.run(["ld", "-m", "elf_i386", "--build-id=none", "-e", "0x8048ffb",
+                    "-T", script, obj, "-o", path], check=True)
+    image = ELF(path)
+    assert len(image.executable_file_ranges()) == (2 if split else 1)
+    assert image.read(0x8048ffb, 13) == bytes.fromhex("e800000000 58 0501f3ffff ffe0")
+    up = Uplifter("x86", image)
+    up.uplift_function(Function("observer", -1, 0x8048300, 6))
+    fld = up.isa.disassemble(image, 0x8048000)
+    assert not up.isa.can_encode(fld, 0x8048100)
+
+
+@pytest.mark.parametrize("offset", [1, 3])
+def test_ia32_x87_pc_relative_entry(tmp_path: Path, offset: int) -> None:
+    """CALL/POP forms a pointer to FNSTENV or to the RET inside a MOV immediate."""
+    body = bytes.fromhex("d9e8" + "d9e0" * 7 + "c3")
+    observer = bytes.fromhex("b8 d937c390 c3")
+    target = 0x1300 + offset
+    caller = bytes.fromhex("e800000000 58 05") + (target - 0x1405).to_bytes(4, "little", signed=True) + b"\xff\xe0"
+    path = tmp_path / "entry.bin"
+    programs = [body] * 3 + [observer, caller]
+    path.write_bytes(b"".join(p.ljust(256, b"\0") for p in programs).ljust(0x2100, b"\0"))
+    binary = RawBinary(path, [Region(0x1000, 0, 0x2100, 5)])
+    up = Uplifter("x86", binary)
+    for pc in SITES:
+        up.uplift_function(Function(str(pc), pc - 0x1000, pc, len(body)))
+    up.uplift_function(Function("observer", 0x300, 0x1300, len(observer)))
+    up.build_xrefs()
+    original = binary.image_bytes()
+    result = outliner.run_optimizer(binary, up, up.isa, [FreeSpace(Address.absolute(SHARED), 256)])
+    assert bool(result.selected_matches) == (offset == 3)
+    if offset == 1:
+        assert binary.image_bytes() == original
+    for image in (original, binary.image_bytes()):
+        for pc in SITES:
+            cpu, sp, ip, width = _machine("x86", image)
+            cpu.reg_write(x86.UC_X86_REG_EDI, 0x4100)
+            for start in (pc, 0x1400):
+                cpu.reg_write(sp, 0x4ff0)
+                cpu.emu_start(start, 0x4f00, count=24)
+                assert cpu.reg_read(ip) == 0x4f00 and cpu.reg_read(sp) == 0x4ff0 + width
+            assert int.from_bytes(cpu.mem_read(0x410c, 4), "little") == (pc + 14 if offset == 1 else 0)
 
 
 @pytest.mark.parametrize("name", ["x86", "x86_64"])
@@ -358,7 +435,7 @@ def test_x87_shared_arithmetic(
     tmp_path: Path, name: str, opcode: str, older: int, top: int, round_up: bool,
     expected: int, condition: int | None,
 ) -> None:
-    """Observe control and status across a real outline call, with IA-32 fixed."""
+    """Observe control and status across a real outline call in both modes."""
     prefix = bytes.fromhex("dbe3 d92a")  # FNINIT, FLDCW [EDX/RDX]
     body = bytes.fromhex("d98700010000 d98600010000 " + opcode)  # FLD twice
     suffix = bytes.fromhex("dfe0 d91f")  # FNSTSW AX, FSTP dword [EDI/RDI]
@@ -366,14 +443,11 @@ def test_x87_shared_arithmetic(
     binary, up = _lift(tmp_path, name, [prefix + body + end for end in ends])
     original = binary.image_bytes()
     result = outliner.run_optimizer(binary, up, up.isa, [FreeSpace(Address.absolute(SHARED), 256)])
-    if name == "x86":
-        assert not result.selected_matches and binary.image_bytes() == original
-    else:
-        match, = result.selected_matches
-        assert not match.is_tail and binary.read(SHARED, len(body) + 1) == body + b"\xc3"
-        for pc, end in zip(SITES, ends, strict=True):
-            call = b"\xe8" + (SHARED - pc - len(prefix) - 5).to_bytes(4, "little")
-            assert binary.read(pc, len(prefix) + 5 + len(end)) == prefix + call + end
+    match, = result.selected_matches
+    assert not match.is_tail and binary.read(SHARED, len(body) + 1) == body + b"\xc3"
+    for pc, end in zip(SITES, ends, strict=True):
+        call = b"\xe8" + (SHARED - pc - len(prefix) - 5).to_bytes(4, "little")
+        assert binary.read(pc, len(prefix) + 5 + len(end)) == prefix + call + end
 
     for image in (original, binary.image_bytes()):
         for pc in SITES:
@@ -530,8 +604,43 @@ def _execute_slot(image: bytes, start: int, rsp: int, segment: int) -> unicorn.U
     return cpu
 
 
+@pytest.mark.parametrize("opcode,target", [
+    ("e8", 0x2000), ("ffd7", None), ("ff15", 0x2010),
+], ids=["direct", "indirect", "rip-memory"])
+def test_original_call_observes_return_rip(tmp_path: Path, opcode: str, target: int | None) -> None:
+    """SDM vol. 2A CALL. An ordinary returning callee may read [RSP] as data."""
+    body = bytes.fromhex("83c101 83c202 83c603 83c104 83c205 83c606")
+    helper = 0x2000
+    op = bytes.fromhex(opcode)
+    calls = []
+    for start in SITES:
+        following = start + len(body) + len(op) + 4
+        calls.append(op if target is None else op + (target - following).to_bytes(4, "little"))
+    binary, up = _lift(tmp_path, "x86_64", [body + call + b"\xc3" for call in calls])
+    binary.write(helper, bytes.fromhex("488b0424 c3"))
+    binary.write(0x2010, helper.to_bytes(8, "little"))
+    original = binary.image_bytes()
+    space = [FreeSpace(Address.absolute(SHARED), 256)]
+    result = outliner.run_optimizer(binary, up, up.isa, space)
+    for image in (original, binary.image_bytes()):
+        for start, call in zip(SITES, calls, strict=True):
+            cpu, sp, ip, width = _machine("x86_64", image)
+            cpu.reg_write(x86.UC_X86_REG_RDI, helper)
+            cpu.emu_start(start, 0x4f00, count=24)
+            assert cpu.reg_read(ip) == 0x4f00 and cpu.reg_read(sp) == 0x4ff0 + width
+            assert cpu.reg_read(x86.UC_X86_REG_RAX) == start + len(body) + len(call)
+
+    match, = result.selected_matches
+    assert match.estimated_savings == sum(s.size for s in space) - 256 == 14
+    assert binary.read(SHARED, len(body) + 1) == body + b"\xc3"
+    for start, call in zip(SITES, calls, strict=True):
+        assert binary.read(start, 5) == b"\xe8" + (SHARED - start - 5).to_bytes(4, "little")
+        assert binary.read(start + 5, 2) == bytes.fromhex("eb0b")
+        assert binary.read(start + len(body), len(call) + 1) == call + b"\xc3"
+
+
 def _check_call_window(
-    tmp_path: Path, before: bytes, ends: list[bytes], returns: list[int], safe: bool,
+    tmp_path: Path, before: bytes, ends: list[bytes], returns: list[int], safe: bool, *, skip: bool = False,
 ) -> None:
     body = ADDITIONS + bytes.fromhex("83c004 83c005")
     binary, up = _lift(tmp_path, "x86_64", [before + body + end for end in ends])
@@ -551,7 +660,11 @@ def _check_call_window(
     assert not match.is_tail and binary.read(SHARED, len(body) + 1) == body + b"\xc3"
     for start, end in zip(SITES, ends, strict=True):
         call = b"\xe8" + (SHARED - start - len(before) - 5).to_bytes(4, "little")
-        assert binary.read(start, len(before) + 5 + len(end)) == before + call + end
+        if skip:
+            assert binary.read(start, len(before) + 7) == before + call + bytes.fromhex("eb08")
+            assert binary.read(start + len(before) + len(body), len(end)) == end
+        else:
+            assert binary.read(start, len(before) + 5 + len(end)) == before + call + end
 
 
 @pytest.mark.parametrize("prefix", ["", "67"])
@@ -568,12 +681,15 @@ def test_call_next_saved_rip(tmp_path: Path, prefix: str, pop: bool) -> None:
 
 @pytest.mark.parametrize("helper", [False, True])
 def test_call_next_after_outline_window(tmp_path: Path, helper: bool) -> None:
-    """An earlier outline can shift CALL helper / RET, but must preserve CALL next / POP."""
-    tail = "e801000000 c3 b82a000000 c3" if helper else "e800000000 58 c3"
-    ends = [bytes.fromhex(f"83c20{i} " + tail) for i in (1, 2, 3)]
-    # Five common ADDs, a distinct ADD and CALL precede the POP.
-    returns = [42 if helper else start + 6 * 3 + 5 for start in SITES]
-    _check_call_window(tmp_path, b"", ends, returns, helper)
+    """An earlier outline must preserve both CALL helper / RET and CALL next / POP."""
+    # Distinct helper bodies keep the tail merger out of this test.
+    ends = []
+    returns = []
+    for i, start in enumerate(SITES, 1):
+        tail = f"e801000000 c3 b82{i}000000 c3" if helper else "e800000000 58 c3"
+        ends.append(bytes.fromhex(f"83c20{i} " + tail))
+        returns.append(0x20 + i if helper else start + 6 * 3 + 5)
+    _check_call_window(tmp_path, b"", ends, returns, True, skip=True)
 
 
 @pytest.mark.parametrize("before", ["e800000000 58", "6a2a 58"], ids=["call-next", "push"])

@@ -79,7 +79,7 @@ backends. Cortex-M images run Thumb code in QEMU user mode.
   must reach its assigned body and continuation. A tail branch must have
   a single target containing the exact original suffix. The runner checks fixed
   instructions, file size, and output words from three inputs under QEMU.
-  Fixed instructions include original x86-32, RISC-V, MIPS and PowerPC calls, PowerPC
+  Fixed instructions include original x86-32, x86-64, RISC-V, MIPS and PowerPC calls, PowerPC
   barriers and TOC setup, recursive ARM calls and ARM PC-relative data.
 - **C rewrites** count functions with any extraction out of nine C
   functions per target. Each set of three uses `-O2`, `-Os` or `-Os -fPIC`.

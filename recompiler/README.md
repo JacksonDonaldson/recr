@@ -179,6 +179,11 @@ previously tried starts before choosing the nearest address and range
 endpoints. A span can still contain a usable interior start after both
 ends have been tried. The same exclusion applies to new sections.
 
+An x86 entry trampoline cannot replay an original direct or indirect
+call at a new address. The callee could observe a different return PC.
+An indirect call in an unlinked x86-64 object has no original PC. Recr
+checks its encoding at its first assigned address.
+
 When splitting x86-64 ELF code, recr treats a direct `CALL` as unlinked only
 if one `R_X86_64_PC32` or `R_X86_64_PLT32` relocation covers the entire
 displacement and no other relocation touches the instruction. The final
@@ -187,10 +192,14 @@ displacement must be nonzero and fit a signed 32-bit field. A local
 the original target using the addend and the same-section symbol,
 including relocations against the section itself.
 
-On x86-64 an x87 environment save in either input can observe an
+In both x86 modes an x87 environment save in either input can observe an
 instruction address recorded by the other. Recr checks the original binary
 and the extension before compaction, trampoline placement or section
-splitting. Exported reference targets, manifest entries and resolved extension
+splitting. IA-32 uses contiguous extension sections and conservatively
+keeps possible save encodings in executable bytes of either input, including
+operands that an extension might enter through a relocation.
+
+On x86-64, exported reference targets, manifest entries and resolved extension
 relocations can identify alternate entries into the original image. For a
 possible save inside an ELF operand, the extension scan
 follows alternate entries from control flow, symbols, hooks, relocations

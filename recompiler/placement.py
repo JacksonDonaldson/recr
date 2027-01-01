@@ -677,10 +677,10 @@ def _x86_saves_fip(
     return False
 
 
-def extension_saves_x87_pointer(isa: X86_64ISA, extension: Object, target: Target) -> bool:
+def extension_saves_x87_pointer(isa: X86ISA, extension: Object, target: Target) -> bool:
     """Check all executable input sections before rewriting the original image."""
-    if target.pe_image_base is not None:
-        # COFF entry fixups use different offsets from ELF RELA. Retain
+    if not isinstance(isa, X86_64ISA) or target.pe_image_base is not None:
+        # IA-32 REL and COFF entry fixups differ from x86-64 ELF RELA. Retain
         # candidates until their instruction boundaries can be established.
         return any(isa.contains_possible_x87_save(section.data)
                    for section in extension.sections.values() if section.flags & 4)
@@ -812,6 +812,11 @@ def _split(
                 # RELA supplies the target later. Check the template at its
                 # actual PC without treating the object offset as a target.
                 original = Instruction(raw, InstructionType.OUTLINE_RESULT_CALL, len(raw), address)
+            elif (isinstance(isa, X86_64ISA) and original.type is InstructionType.CALL
+                  and original.flows_to[0].kind is not AddressKind.ABSOLUTE):
+                # An indirect call in an unlinked object has no previous PC.
+                # Check its first placement, including any address operand.
+                original = Instruction(raw, original.type, len(raw), address)
             if item.branch is not None:
                 destination = section.address(item.branch)
                 if (target.machine == "EM_X86_64" and original.type is InstructionType.CALL

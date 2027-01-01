@@ -46,23 +46,6 @@ class X86_32ISA(X86ISA):
         maximum = (1 << 32) - 1
         return JumpRange(-maximum, maximum)
 
-    def _needs_outline_skip(self, function: Function, resume: int) -> bool:
-        # Layout is linear across blocks. Even a call on another path can
-        # observe its pushed EIP, so leave every later call in place.
-        return any(
-            item.address >= resume and item.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT)
-            for block in reversed(function.basic_blocks) for item in reversed(block.instructions)
-        )
-
-    def _encode_outline_skip(self, address: int, resume: int) -> Instruction:
-        if not 0 <= address < address + 2 < resume < 1 << 32:
-            raise ValueError("no room for an x86-32 outline jump")
-        template = b"\xeb\x00" if resume - (address + 2) <= 127 else b"\xe9\x00\x00\x00\x00"
-        jump = self._sleigher.parse(template, address)
-        if jump is None:
-            raise ValueError("cannot decode the x86-32 outline jump")
-        return self.set_instruction_target(jump, Address.absolute(resume))
-
     def iter_address_references(
         self, binary: "Binary", start: int, end: int, targets: AbstractSet[int],
     ) -> Iterator[tuple[int, int]]:
@@ -78,7 +61,8 @@ class X86_32ISA(X86ISA):
                     yield address, target
             return
 
-        ranges = binary.executable_file_ranges() if isinstance(binary, ELF) else [(start, end)]
+        # CALL, POP and the address calculation can span adjacent PT_LOADs.
+        ranges = self._executable_ranges(binary) if isinstance(binary, ELF) else [(start, end)]
         for first, last in ranges:
             base, limit = max(first, start), min(last, end)
             if base < limit:
@@ -223,7 +207,7 @@ class X86_32ISA(X86ISA):
         return info is not None and not info[3] and super()._is_near_return(instruction)
 
     def _stack_operation(self, instruction: Instruction) -> tuple[_StackOp, int]:
-        if instruction.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT):
+        if self._original_call(instruction):
             if instruction.original_data == _CALL_NEXT:
                 # _block_entry_states requires the matching POP. There is
                 # no callee to restore ESP before that instruction executes.
@@ -266,10 +250,12 @@ class X86_32ISA(X86ISA):
         return super()._block_entry_states(function)
 
     def can_reorder_across(self, instruction: Instruction) -> bool:
+        if self._is_lss(instruction) or self._ordering_barrier(instruction):
+            return False
+        if self._is_x87(instruction):
+            return not self._x87_barrier(instruction)
         # Opaque operations clobber all state, including FIP. That makes
         # them order-sensitive, independently of whether they record EIP.
-        if self._is_x87(instruction) or self._is_lss(instruction) or self._ordering_barrier(instruction):
-            return False
         if (instruction.type is InstructionType.ARITHMETIC
                 and any(s.name == "FPUInstructionPointer" for s in instruction.modifies)):
             return False
@@ -279,11 +265,11 @@ class X86_32ISA(X86ISA):
         return self.can_reorder_across(instruction) and super().is_call_outlinable(instruction)
 
     def _position_sensitive(self, instruction: Instruction) -> bool:
-        if instruction.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT):
+        if self._original_call(instruction):
             # A call/pop sequence or a PC thunk consumes the pushed EIP.
             return True
         if self._is_x87(instruction):
-            return self._mnemonic(instruction) not in self._X87_CONTROLS
+            return self.x87_requires_original_pc(instruction)
         # Trap and interrupt handlers can inspect the saved EIP. Keep
         # opaque transfers pinned even if the IR omits their effects.
         return self._fixed_system_instruction(instruction)
@@ -303,6 +289,8 @@ class X86_32ISA(X86ISA):
 
     def required_length(self, instruction: Instruction, address: int) -> int:
         if not self._can_move_to(instruction, address):
+            if address != instruction.address and self.x87_requires_original_pc(instruction):
+                raise ValueError(f"an FPU state save can observe the x87 instruction at {instruction.address:#x}")
             raise ValueError(f"cannot move x86-32 instruction from {instruction.address:#x} to {address:#x}")
         return super().required_length(instruction, address)
 

@@ -149,6 +149,7 @@ def _load_red_zone_functions(
 @pytest.fixture(scope="module")
 def red_zone_case(x86_64_isa, red_zone_object):
     binary, functions = _load_red_zone_functions(x86_64_isa, red_zone_object)
+    original = bytes(binary.data)
     uplifter = SimpleNamespace(
         function_map={
             Address.absolute(function.start_address): function
@@ -162,7 +163,7 @@ def red_zone_case(x86_64_isa, red_zone_object):
         binary, uplifter, x86_64_isa, free_space
     )
     assert result is not None
-    return x86_64_isa, binary, functions, uplifter, free_space, result
+    return binary, original, functions, result
 
 
 def _selected_function_names(result) -> set[str]:
@@ -173,36 +174,40 @@ def _selected_function_names(result) -> set[str]:
     }
 
 
-@pytest.mark.parametrize(("observer", "listed", "executable", "blocked"), [
-    ("d937", True, True, True),
-    ("66d97704", False, True, True),
-    ("9bd9b700010000", True, True, True),
-    ("d937", False, False, False),
-    ("b8d9370000", True, True, False),  # MOV immediate
-    ("d9f7", True, True, False),  # FINCSTP, register form
-    ("d92f", True, True, False),  # FLDCW
-    ("dd37", True, True, True),  # FNSAVE
-    ("66dd7704", False, True, True),
-    ("9bddb700010000", True, True, True),  # FSAVE
-    ("dd37", False, False, False),
-    ("dd27", False, True, False),  # FRSTOR
-    ("0fae07", True, True, True),  # FXSAVE
-    ("0fae4704", False, True, True),
-    ("490fae8700010000", True, True, True),  # FXSAVE64
-    ("480fae0424", False, True, True),
-    ("0fae07", False, False, False),
-    ("0fae0f", False, True, False),  # FXRSTOR
-    ("f30faec0", True, True, False),  # RDFSBASE, register form
-    # SDM vol. 1 §13.5.1. Set EDX:EAX=1 to include the x87 component.
-    *((f"b80100000031d2{rex}{op}", listed, True, True)
-      for op in ("0fae27", "0fae37", "0fc727", "0fc72f")  # XSAVE, XSAVEOPT, XSAVEC, XSAVES
-      for rex in ("", "48") for listed in (False, True)),
-    ("480fc727", False, False, False),  # Data outside executable ranges
-    ("480fae2f", True, True, False),    # XRSTOR64
-    ("0fc71f", False, True, False),     # XRSTORS
-    ("0fc7f0", True, True, False),      # RDRAND EAX
+@pytest.mark.parametrize("name,observer,listed,executable,blocked", [
+    (name, *case) for name in ("x86", "x86_64") for case in (
+        ("d937", True, True, True),
+        ("66d97704", False, True, True),
+        ("9bd9b700010000", True, True, True),
+        ("d937", False, False, False),
+        ("b8d9370000", True, True, False),  # MOV immediate
+        ("d9f7", True, True, False),  # FINCSTP, register form
+        ("d92f", True, True, False),  # FLDCW
+        ("dd37", True, True, True),  # FNSAVE
+        ("66dd7704", False, True, True),
+        ("9bddb700010000", True, True, True),  # FSAVE
+        ("dd37", False, False, False),
+        ("dd27", False, True, False),  # FRSTOR
+        ("0fae07", True, True, True),  # FXSAVE
+        ("0fae4704", False, True, True),
+        ("0fae07", False, False, False),
+        ("0fae0f", False, True, False),  # FXRSTOR
+        # SDM vol. 1 §13.5.1. Set EDX:EAX=1 to include the x87 component.
+        *((f"b80100000031d2{rex}{op}", listed, True, True)
+          for op in ("0fae27", "0fae37", "0fc727", "0fc72f")  # XSAVE, XSAVEOPT, XSAVEC, XSAVES
+          for rex in (("", "48") if name == "x86_64" else ("",)) for listed in (False, True)),
+        ("0fc71f", False, True, False),     # XRSTORS
+        ("0fc7f0", True, True, False),      # RDRAND EAX
+        ("0faee8", True, True, False),  # LFENCE, register form
+    )
+] + [
+    ("x86_64", "490fae8700010000", True, True, True),  # FXSAVE64
+    ("x86_64", "480fae0424", False, True, True),
+    ("x86_64", "f30faec0", True, True, False),  # RDFSBASE, register form
+    ("x86_64", "480fc727", False, False, False),  # Data outside executable ranges
+    ("x86_64", "480fae2f", True, True, False),    # XRSTOR64
 ])
-def test_x87_outlining_depends_on_environment_store(tmp_path, observer, listed, executable, blocked):
+def test_x87_outlining_depends_on_environment_store(tmp_path, name, observer, listed, executable, blocked):
     code = bytes.fromhex("d9e8 d9eb d9e0 d9e1 d9fa d9e5 ddd8 ddd8 c3")
     data = bytearray(0x3000)
     functions = []
@@ -221,7 +226,7 @@ def test_x87_outlining_depends_on_environment_store(tmp_path, observer, listed, 
         Region(0x2000, 0x1000, 0x1000, 5 if executable else 4),
         Region(0x3000, 0x2000, 0x1000, 5),
     ])
-    up = Uplifter("x86_64", binary)
+    up = Uplifter(name, binary)
     up.isa.prepare_disassembly(binary, functions)
     for function in functions:
         up.uplift_function(function)
@@ -245,15 +250,16 @@ def test_x87_outlining_depends_on_environment_store(tmp_path, observer, listed, 
         assert binary.read(0x1000, 1) == b"\xe9"
 
 
+@pytest.mark.parametrize("name", ["x86", "x86_64"])
 @pytest.mark.parametrize("prepare", [True, False])
 @pytest.mark.parametrize("complete", [True, False])
 @pytest.mark.parametrize("immediate", ["d937c390", "dd37c390", "0fae0790", "0fae3790", "0fc72790"])
-def test_unlisted_x87_store_requires_verified_boundaries(tmp_path, prepare, complete, immediate):
+def test_unlisted_x87_store_requires_verified_boundaries(tmp_path, name, prepare, complete, immediate):
     path = tmp_path / "image"
     # Split the apparent save inside MOV's immediate across executable mappings.
     path.write_bytes(bytes.fromhex(f"b8 {immediate} c3 d9e8 c3"))
     image = RawBinary(path, [Region(0x1000, 0, 2, 5), Region(0x1002, 2, 1, 5), Region(0x1003, 3, 6, 5)])
-    up = Uplifter("x86_64", image)
+    up = Uplifter(name, image)
     prefix = Function("prefix", -1, 0x1000, 6 if complete else 1)
     good = Function("valid", -1, 0x1006, 3)
     if prepare:
@@ -267,8 +273,72 @@ def test_unlisted_x87_store_requires_verified_boundaries(tmp_path, prepare, comp
     assert up.isa.is_outlinable(good.basic_blocks[0].instructions[0]) is complete
 
 
-def test_x87_waiting_forms_and_image_scope():
-    isa = create_isa("x86_64")
+@pytest.mark.parametrize("tail,saved", [
+    ("67d934", True), ("6766d934", True), ("67d92c", False), ("d934", False), ("6790d934", False),
+])
+def test_ia32_x87_save_at_mapping_end(tmp_path: Path, tail: str, saved: bool) -> None:
+    # 67 D9 34 is FNSTENV [SI]. Without 67, the SIB would be missing.
+    path = tmp_path / "image"
+    data = bytes.fromhex("d9e8 c3" + tail)
+    path.write_bytes(data)
+    image = RawBinary(path, [Region(0x1000, 0, 4, 5), Region(0x1004, 4, len(data) - 4, 5)])
+    isa = create_isa("x86")
+    item = isa.disassemble(image, 0x1000)
+    assert isa.can_encode(item, 0x1100) is not saved
+    assert isa.contains_possible_x87_save(data) is saved
+
+
+@pytest.mark.parametrize("name", ["x86", "x86_64"])
+@pytest.mark.parametrize("observer,saves", [("d937c3", True), ("b8d937c390c3", False)])
+def test_x87_previously_lifted_observer(tmp_path: Path, name: str, observer: str, saves: bool) -> None:
+    path = tmp_path / "image"
+    code = bytes.fromhex(observer)
+    path.write_bytes(bytes.fromhex("d9e8 c3") + code)
+    image = RawBinary(path, [Region(0x1000, 0, 3 + len(code), 5)])
+    function = Function("observer", -1, 0x1003, len(code))
+    Uplifter(name, image).uplift_function(function)
+    isa = create_isa(name)
+    isa.prepare_disassembly(image, [function])
+    item = isa.disassemble(image, 0x1000)
+    assert isa.image_saves_x87_pointer(image) is saves
+    assert isa.can_encode(item, 0x1100) is not saves
+
+
+@pytest.mark.parametrize("name", ["x86", "x86_64"])
+def test_x87_image_revision(tmp_path: Path, name: str) -> None:
+    path = tmp_path / "image"
+    path.write_bytes(bytes.fromhex("d9e8 c3 9090 c3"))
+    image = RawBinary(path, [Region(0x1000, 0, 6, 5)])
+    isa = create_isa(name)
+    item = isa.disassemble(image, 0x1000)
+    assert isa.can_encode(item, 0x1100)
+    image.write(0x1003, bytes.fromhex("d937"))
+    assert not isa.can_encode(item, 0x1100)
+    assert isa.image_saves_x87_pointer(image)
+    image.write(0x1003, bytes.fromhex("9090"))
+    assert not isa.image_saves_x87_pointer(image)
+    assert isa.can_encode(isa.disassemble(image, 0x1000), 0x1100)
+
+
+@pytest.mark.parametrize("name", ["x86", "x86_64"])
+def test_x87_edited_instruction_boundaries(tmp_path: Path, name: str) -> None:
+    path = tmp_path / "image"
+    path.write_bytes(bytes.fromhex("90 d937 9090 c3 d9e8 c3"))
+    image = RawBinary(path, [Region(0x1000, 0, 9, 5)])
+    up = Uplifter(name, image)
+    assert up.isa.image_saves_x87_pointer(image)
+    # Replacing NOP with MOV EAX,imm32 turns the save into operand bytes.
+    image.write(0x1000, b"\xb8")
+    up.uplift_function(Function("prefix", -1, 0x1000, 6))
+    item = up.isa.disassemble(image, 0x1006)
+    assert up.isa.can_encode(item, 0x1100)
+    image.write(0x1000, b"\x90")
+    assert not up.isa.can_encode(item, 0x1100)
+
+
+@pytest.mark.parametrize("name", ["x86", "x86_64"])
+def test_x87_waiting_forms_and_image_scope(name):
+    isa = create_isa(name)
     first, second = _MemoryBinary(), _MemoryBinary()
     first.write(0x1000, bytes.fromhex("9bd937 9bdbe3 d9e8"))
     second.write(0x1000, bytes.fromhex("d9e8"))
@@ -567,7 +637,7 @@ def test_red_zone_alias_cache_distinguishes_functions_at_same_address() -> None:
 
 
 def test_red_zone_outliner_keeps_only_dead_slot_sites(red_zone_case) -> None:
-    _, _, _, _, _, result = red_zone_case
+    _, _, _, result = red_zone_case
     selected = _selected_function_names(result)
 
     assert selected == {
@@ -579,10 +649,18 @@ def test_red_zone_outliner_keeps_only_dead_slot_sites(red_zone_case) -> None:
         "leaf_over_b",
         "leaf_call_a",
         "leaf_call_b",
+        "leaf_read_a",
+        "leaf_read_b",
         "mixed_safe_a",
         "mixed_safe_b",
     }
-    assert {"leaf_read_a", "leaf_read_b"}.isdisjoint(selected)
+    # A jump to a retained load and RET does not overwrite the live slot.
+    for suffix in ("a", "b"):
+        reader = "leaf_read_" + suffix
+        tail, = [m for m in result.selected_matches
+                 if any(b.containing_function.name == reader for b in m.blocks)]
+        assert tail.is_tail and tail.common_length == 5
+        assert {b.containing_function.name for b in tail.blocks} == {reader, "leaf_call_" + suffix}
     assert {"leaf_winread_a", "leaf_winread_b"}.isdisjoint(selected)
     assert {"leaf_alias_a", "leaf_alias_b"}.isdisjoint(selected)
     assert "mixed_unsafe" not in selected
@@ -591,7 +669,7 @@ def test_red_zone_outliner_keeps_only_dead_slot_sites(red_zone_case) -> None:
 def test_red_zone_outliner_drops_only_the_unsafe_mixed_site(
     red_zone_case,
 ) -> None:
-    _, _, _, _, _, result = red_zone_case
+    _, _, _, result = red_zone_case
     mixed = [
         match
         for match in result.selected_matches
@@ -611,7 +689,7 @@ def test_red_zone_outliner_drops_only_the_unsafe_mixed_site(
 def test_red_zone_outliner_leaves_unsafe_sites_unchanged(
     red_zone_case,
 ) -> None:
-    _, _, functions, _, _, _ = red_zone_case
+    binary, original, functions, _ = red_zone_case
 
     for name in (
         "leaf_read_a",
@@ -623,9 +701,8 @@ def test_red_zone_outliner_leaves_unsafe_sites_unchanged(
         "mixed_unsafe",
     ):
         function = functions[name]
-        assert not any(
-            block.used_for_outlining for block in function.basic_blocks
-        )
+        start = function.start_address
+        assert binary.read(start, function.length) == original[start:start + function.length]
         assert not any(
             instruction.type is InstructionType.OUTLINE_RESULT_CALL
             for block in function.basic_blocks
@@ -1003,6 +1080,32 @@ def test_short_branch_retry_keeps_only_profitable_sites(count: int) -> None:
             assert binary.read(start + 5, 2) == b"\xeb\x7f"
 
 
+@pytest.mark.parametrize("count", [3, 4])
+def test_short_branch_retry_charges_remaining_skips(count: int) -> None:
+    binary = _MemoryBinary()
+    up = Uplifter("x86_64", binary)
+    body = bytes.fromhex("b801000000 b902000000")
+    starts = [0x1000 + 0x100 * i for i in range(count + 1)]
+    for index, start in enumerate(starts):
+        # Shrinking the first site would require rel8 = 128. Every
+        # remaining site needs a two-byte jump to preserve the call.
+        code = body + (b"\xeb\x7b" if not index else bytes.fromhex("ffd7 c3"))
+        binary.write(start, code)
+        up.uplift_function(Function(f"f{index}", -1, start, len(code)))
+    before = bytes(binary.data)
+    space = [FreeSpace(Address.absolute(0x3000), 256)]
+    result = outliner.run_optimizer(binary, up, up.isa, space)
+    if count == 3:
+        assert not result.selected_matches and bytes(binary.data) == before
+    else:
+        match, = result.selected_matches
+        assert match.estimated_savings == sum(s.size for s in space) - 256 == 1
+        assert binary.read(starts[0], 12) == body + b"\xeb\x7b"
+        for start in starts[1:]:
+            assert binary.read(start + 5, 2) == bytes.fromhex("eb03")
+            assert binary.read(start + 10, 3) == bytes.fromhex("ffd7 c3")
+
+
 def test_short_branch_out_of_range_drops_plan(caplog) -> None:
     # The shared window shrinks by four bytes.  The short jump at 0x1009
     # targets 0x1089, so its displacement grows from 0x7e to 0x82 and no
@@ -1094,9 +1197,13 @@ def test_sample_outliner_selects_the_shared_mix_expression(
         "mix_c",
     }
     assert match.common_length == 0xD
-    assert {(s.start.value, s.size) for s in result.free_space if s.size == 8} == {
-        (block.containing_function.start_address + block.containing_function.length - 8, 8)
-        for block in match.blocks
+    # Each five-byte outline call and two-byte jump leave a six-byte
+    # gap before MOV ESI,imm32 and the original call.
+    assert match.estimated_savings == 4
+    calls = [i for block in match.blocks for i in block.instructions if i.type is InstructionType.CALL]
+    assert len(calls) == 3
+    assert {(s.start.value, s.size) for s in result.free_space if s.size == 6} == {
+        (call.address - 11, 6) for call in calls
     }
 
 
@@ -1238,11 +1345,12 @@ def test_subset_requires_same_order_and_physical_adjacency(x86_64_isa):
     (134, "eb7f"),
     (135, "e97d000000"),
 ])
-def test_x86_outline_before_indirect_call_accounts_for_jump(size, jump):
+@pytest.mark.parametrize("arch", ["x86", "x86_64"])
+def test_x86_outline_before_indirect_call_accounts_for_jump(arch, size, jump):
     binary = _MemoryBinary()
-    up = Uplifter("x86", binary)
+    up = Uplifter(arch, binary)
     body = b"".join(b"\xb8" + n.to_bytes(4, "little") for n in range(size // 5))
-    body += {0: b"", 1: b"\x40", 2: b"\x89\xf9", 4: b"\x89\xf9\x89\xf3"}[size % 5]
+    body += {0: b"", 1: b"\x99", 2: b"\x89\xf9", 4: b"\x89\xf9\x89\xf3"}[size % 5]
     code = body + bytes.fromhex("ffd2 c3")
     for start in (0x1000, 0x1100, 0x1200):
         binary.write(start, code)
@@ -1273,12 +1381,13 @@ def test_x86_outline_before_indirect_call_accounts_for_jump(size, jump):
                    for s in result.modified_ranges)
 
 
-@pytest.mark.parametrize("isa,read_slot", [("x86", False), ("x86", True), ("x86_64", True)])
+@pytest.mark.parametrize("isa", ["x86", "x86_64"])
+@pytest.mark.parametrize("read_slot", [False, True])
 def test_x86_skip_to_existing_block_checks_stack_and_preserves_branch(isa, read_slot):
     binary = _MemoryBinary()
     up = Uplifter(isa, binary)
     body = bytes.fromhex("b801000000 b902000000 bb03000000")
-    # JZ and the fallthrough path both reach the same block containing CALL EDX.
+    # JZ and the fallthrough path both reach the same block containing CALL EDX or RDX.
     load = bytes.fromhex("8b4424fc" if isa == "x86" else "8b4424f8")
     suffix = (load if read_slot else b"") + bytes.fromhex("ffd2 c3")
     code = b"\x74\x0f" + body + suffix

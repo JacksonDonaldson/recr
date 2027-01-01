@@ -109,7 +109,7 @@ def test_assembled_corpus_state_truncation_and_relocation(isa: X86_32ISA, assemb
         assert isa.relocate_instruction(original, start) == original
         if asm.startswith("fnstsw"):
             assert not isa.is_outlinable(original), asm
-        if asm.startswith(("fadd", "endbr32")):
+        if asm.startswith("endbr32"):
             assert not isa.is_outlinable(original), asm
             assert not isa.can_encode(original, destination), asm
             for encode in (isa.required_length, isa.relocate_instruction):

@@ -13,7 +13,6 @@ from ir import Address, InstructionType
 from test.isa.intel_encodings import pins, rows_for
 from test.isa.intel_operands import Operands, operands
 from test.isa.intel_scalar import BRANCHES, RETURNS, TRAPS, effects
-from test.isa.intel_x87 import CONTROL
 from test.isa.manual_cases import BASE, MOVE, Expectation
 
 
@@ -72,7 +71,7 @@ def _relative_delta(op: Operands) -> int:
     return int(op.args[0][2:], 0)
 
 
-def _position(op: Operands, length: int) -> str:
+def _position(op: Operands) -> str:
     if op.name == "MOV" and ("DR4" in op.args or "DR5" in op.args):
         return "SDM vol. 2B p. 4-44, #UD can expose the original PC when CR4.DE is set"
     if op.name == "MOV" and op.args[0] in {"CR0", "CR3", "CR4"}:
@@ -85,15 +84,8 @@ def _position(op: Operands, length: int) -> str:
         return "SDM vol. 3A §7.8.1, with IF initially clear STI protects the following instruction"
     if op.name in {"MOV", "POP"} and op.args[0] == "SS":
         return "SDM vol. 3A §7.8.3, MOV or POP to SS protects the following instruction"
-    if op.wide and op.form == "CALL rel32" and _relative_delta(op) == length:
-        return "SDM vol. 2A CALL, the following instruction can consume the pushed RIP"
-    # In this test each encoding is an entire image. There is no second
-    # instruction saving FIP. The IA-32 backend always assumes one can.
-    if not op.wide:
-        if op.name == "CALL":
-            return "ir.md, an IA-32 PC thunk may consume the pushed EIP"
-        if op.name.startswith("F") and op.name not in CONTROL and op.name not in {"FXRSTOR", "FXSAVE"}:
-            return "SDM vol. 1 §8.1.8, x87 updates the saved instruction pointer"
+    if op.name == "CALL":
+        return "SDM vol. 2A CALL, the callee can read the pushed return address"
     return ""
 
 
@@ -151,14 +143,10 @@ def inventory(bits: int) -> dict[str, Expectation]:
 def expectation_for_operands(op: Operands, data: bytes) -> Expectation:
     """Apply the same SDM operation after substituting an addressing mode."""
     reads, writes = effects(op, data)
-    move = MOVE
-    if op.wide and op.form == "CALL rel32" and _relative_delta(op) == len(data) + move:
-        # SDM vol. 2A CALL. A zero rel32 would suppress the CET shadow-stack push.
-        move += 1
-    targets, moved = _flow(op, op.form, data, move)
-    reason = _position(op, len(data))
+    targets, moved = _flow(op, op.form, data, MOVE)
+    reason = _position(op)
     return Expectation(
         data, kind(op), targets, "fixed" if reason else moved,
         ",".join(sorted([*reads, *_extra_memory(op, op.form)])) or "-",
-        ",".join(sorted(writes)) or "-", reason, move=move, unique_targets=True,
+        ",".join(sorted(writes)) or "-", reason, move=MOVE, unique_targets=True,
     )

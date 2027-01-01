@@ -30,14 +30,14 @@ FIP_OFFSET = 12
 
 def _raw_build(
     tmp_path: Path, code: bytes, functions: dict[str, dict[str, int | str]],
-    freed: dict[int, int], *, compact: bool = False, symbols: dict[str, int] | None = None,
+    freed: dict[int, int], *, isa: str = "x86_64", compact: bool = False, symbols: dict[str, int] | None = None,
 ) -> tuple[list[str], Path, Path, Path]:
     image, manifest, extension = (tmp_path / name for name in ("image.bin", "raw.yaml", "hook.re.c"))
     output, receipt = tmp_path / "output", tmp_path / "receipt"
     image.write_bytes(code)
     manifest.write_text(yaml.safe_dump({
         "binary": image.name,
-        "isa": "x86_64",
+        "isa": isa,
         "regions": [dict(start_address=BASE, file_offset=0, length=len(code), permissions="rx")],
         "functions": functions,
         "symbols": {name: dict(address=address) for name, address in (symbols or {}).items()},
@@ -49,18 +49,25 @@ def _raw_build(
     return arguments, extension, output, receipt
 
 
-def _environment_pointer(code: bytes, *entries: int) -> int:
-    cpu = unicorn.Uc(unicorn.UC_ARCH_X86, unicorn.UC_MODE_64)
+def _environment_pointer(code: bytes, *entries: int, isa: str = "x86_64") -> int:
+    if isa == "x86":
+        mode, ip, sp, width = unicorn.UC_MODE_32, x86.UC_X86_REG_EIP, x86.UC_X86_REG_ESP, 4
+    else:
+        mode, ip, sp, width = unicorn.UC_MODE_64, x86.UC_X86_REG_RIP, x86.UC_X86_REG_RSP, 8
+    cpu = unicorn.Uc(unicorn.UC_ARCH_X86, mode)
     cpu.mem_map(BASE, 0x1000)
     cpu.mem_map(RETURN, 0x1000)
     cpu.mem_write(BASE, code)
-    cpu.mem_write(STACK, RETURN.to_bytes(8, "little"))
+    cpu.mem_write(STACK, RETURN.to_bytes(width, "little"))
+    if width == 4:
+        cpu.mem_write(STACK + width, ENVIRONMENT.to_bytes(width, "little"))
     for address in entries:
-        cpu.reg_write(x86.UC_X86_REG_RDI, ENVIRONMENT)
-        cpu.reg_write(x86.UC_X86_REG_RSP, STACK)
+        if width == 8:
+            cpu.reg_write(x86.UC_X86_REG_RDI, ENVIRONMENT)
+        cpu.reg_write(sp, STACK)
         cpu.emu_start(address, RETURN, count=128)
-        assert cpu.reg_read(x86.UC_X86_REG_RIP) == RETURN
-        assert cpu.reg_read(x86.UC_X86_REG_RSP) == STACK + 8
+        assert cpu.reg_read(ip) == RETURN
+        assert cpu.reg_read(sp) == STACK + width
     return int.from_bytes(cpu.mem_read(ENVIRONMENT + FIP_OFFSET, 4), "little")
 
 
@@ -249,16 +256,17 @@ def test_original_x87_save_uses_intact_elf_growth(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("isa", ["x86", "x86_64"])
 @pytest.mark.parametrize("save", ["fnstcw", "fnstenv"])
 def test_extension_x87_save_pins_original_hook_window(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], save: str,
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], save: str, isa: str,
 ) -> None:
     """A returning trampoline would shift the FIP recorded by original FLD1."""
     writer = bytes.fromhex("d9e8 909090 b807000000 c3")
     functions = {"writer": dict(start_address=BASE, length=len(writer),
                                 declaration="long writer(unsigned char *env);")}
     arguments, extension, output, receipt = _raw_build(
-        tmp_path, writer.ljust(0x300, b"\x00"), functions, {0x100: 512},
+        tmp_path, writer.ljust(0x300, b"\x00"), functions, {0x100: 512}, isa=isa,
     )
     extension.write_text(f'''
         long @writer(unsigned char *env) {{
@@ -273,15 +281,45 @@ def test_extension_x87_save_pins_original_hook_window(
     diagnostic = capsys.readouterr().err
     if save == "fnstcw":
         assert result == 0, diagnostic
-        assert _environment_pointer(output.read_bytes(), BASE) == 0
+        assert _environment_pointer(output.read_bytes(), BASE, isa=isa) == 0
     else:
         if result == 0:
-            saved = _environment_pointer(output.read_bytes(), BASE)
+            saved = _environment_pointer(output.read_bytes(), BASE, isa=isa)
             assert saved == BASE, f"FNSTENV saved the trampoline address {saved:#x}"
         assert result == 1
         assert "FPU state save can observe" in diagnostic
         assert output.read_bytes() == b"old output"
         assert receipt.read_bytes() == b"old receipt"
+
+
+def test_ia32_x87_observer_in_original_operand(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """An i386 REL addend can enter FNSTENV [EDI] inside an original MOV immediate."""
+    writer = bytes.fromhex("d9e8 909090 b8d937c300 c3")
+    functions = {"writer": dict(start_address=BASE, length=len(writer),
+                                declaration="long writer(unsigned char *env);")}
+    arguments, extension, output, receipt = _raw_build(
+        tmp_path, writer.ljust(0x300, b"\x00"), functions, {0x100: 512},
+        isa="x86", symbols={"observe": BASE + 5},
+    )
+    extension.write_text("""
+        extern unsigned char observe[];
+        long @writer(unsigned char *env) {
+            long value = writer(env);
+            __asm__ volatile("call observe+1" : : "D"(env) : "memory");
+            return value + 1;
+        }
+    """)
+    output.write_bytes(b"old output")
+    receipt.write_bytes(b"old receipt")
+    result = main(arguments)
+    diagnostic = capsys.readouterr().err
+    if result == 0:
+        saved = _environment_pointer(output.read_bytes(), BASE, isa="x86")
+        assert saved == BASE, f"FNSTENV reached through the import saved {saved:#x}"
+    assert result == 1
+    assert "FPU state save can observe" in diagnostic
+    assert output.read_bytes() == b"old output"
+    assert receipt.read_bytes() == b"old receipt"
 
 
 @pytest.mark.parametrize("addend", [0, 1, "table"])
@@ -400,9 +438,10 @@ def test_x87_observer_reached_through_original_trampoline(
     assert receipt.read_bytes() == b"old receipt"
 
 
+@pytest.mark.parametrize("isa", ["x86", "x86_64"])
 @pytest.mark.parametrize("warm_cache", [False, True], ids=["cold", "warm"])
 def test_extension_x87_save_pins_original_outlining(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, warm_cache: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, warm_cache: bool, isa: str,
 ) -> None:
     """An extension observer also constrains compaction before placement."""
     cache_path = tmp_path / "compaction-cache"
@@ -420,7 +459,7 @@ def test_extension_x87_save_pins_original_outlining(
         call = 0x400 + index * 5
         original[call:call + 5] = b"\xe8" + (offset - call - 5).to_bytes(4, "little", signed=True)
     original[0x40F] = 0xC3
-    arguments, extension, output, _ = _raw_build(tmp_path, bytes(original), functions, {0x600: 512}, compact=True)
+    arguments, extension, output, _ = _raw_build(tmp_path, bytes(original), functions, {0x600: 512}, compact=True, isa=isa)
 
     def write_extension(op: str) -> None:
         extension.write_text(f'''
@@ -439,5 +478,5 @@ def test_extension_x87_save_pins_original_outlining(
     assert main(arguments) == 0
     patched = output.read_bytes()
     for offset in sites:
-        assert _environment_pointer(patched, BASE + offset, BASE) == BASE + offset + 14
+        assert _environment_pointer(patched, BASE + offset, BASE, isa=isa) == BASE + offset + 14
         assert patched[offset:offset + len(writer)] == writer

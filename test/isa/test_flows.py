@@ -406,6 +406,23 @@ def _check_transfer(
     return item
 
 
+def _check_transfer_move(isa: X86_64ISA, item: Instruction, expected: Instruction) -> None:
+    dest = expected.address
+    if item.type is InstructionType.CALL:
+        # Preserve the prefix and displacement checks at the encoding layer.
+        # The ISA must still refuse to change the pushed return address.
+        assert isa._sleigher.reassemble(item, dest) == expected
+        assert not isa.can_encode(item, dest)
+        with pytest.raises(ValueError, match="CALL"):
+            isa.required_length(item, dest)
+        with pytest.raises(ValueError, match="CALL"):
+            isa.relocate_instruction(item, dest)
+    else:
+        assert isa.can_encode(item, dest)
+        assert isa.required_length(item, dest) == expected.length
+        assert isa.relocate_instruction(item, dest) == expected
+
+
 @pytest.mark.parametrize("opcode", [*_NEAR, *_SHORT])
 def test_rex_w_overrides_66h_on_relative_transfers(x86_64_isa: X86_64ISA, opcode: str) -> None:
     # SDM §2.2.1.2, AMD APM vol. 3 §1.2.2. 67H selects ECX on LOOP
@@ -442,9 +459,7 @@ def test_rex_w_overrides_66h_on_relative_transfers(x86_64_isa: X86_64ISA, opcode
     limit = 1 << (8 * size - 1)
     for displacement in (-limit, -20, limit - 1):
         dest = target - following - displacement
-        assert x86_64_isa.can_encode(original, dest)
-        assert x86_64_isa.required_length(original, dest) == following
-        assert x86_64_isa.relocate_instruction(original, dest) == check(dest, displacement)
+        _check_transfer_move(x86_64_isa, original, check(dest, displacement))
     for displacement in (-limit - 1, limit):
         dest = target - following - displacement
         assert not x86_64_isa.can_encode(original, dest)
@@ -481,9 +496,7 @@ def test_rex_w_overrides_66h_on_indirect_transfers(x86_64_isa: X86_64ISA, encodi
     item = check(_HIGH, data)
     dest = _HIGH + 64
     expected = data[:-4] + bytes.fromhex("e0ffffff") if rip else data
-    assert x86_64_isa.can_encode(item, dest)
-    assert x86_64_isa.required_length(item, dest) == len(data)
-    assert x86_64_isa.relocate_instruction(item, dest) == check(dest, expected)
+    _check_transfer_move(x86_64_isa, item, check(dest, expected))
 
 
 @pytest.mark.parametrize("opcode", _SHORT)

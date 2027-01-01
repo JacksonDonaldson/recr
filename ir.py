@@ -85,6 +85,8 @@ class StateSpace:
     Non-control x87 operations can change the saved instruction pointer,
     data pointer and last opcode. The latter two effects include undefined
     values and updates conditional on processor features and exceptions.
+    In both x86 modes, instructions recording their own x87 PC stay fixed
+    when an environment save can expose that address.
     On PowerPC, floating-point and vector views alias their
     full VSX registers, accumulators overlap four VSX registers, and all
     condition fields share CR. Partial CR updates depend on the old CR.
@@ -174,8 +176,10 @@ class Instruction:
     when no-return metadata permits the call to end a function. On x86-64,
     direct and indirect calls both depend on and clobber R10, which can
     carry the static chain of a nested function.
-    A decoded x86-64 CALL rel32 to the next instruction stays fixed and
-    pushes eight bytes. Relocating another call must not create this form.
+    Both x86 modes pin original direct and indirect calls because the
+    callee can observe the pushed return address. Synthesized outline
+    calls can move. A zero-displacement x86-64 CALL rel32 pushes eight
+    bytes for the following instruction to consume.
     RIP-relative targets and continuations wrap modulo 2**64. A 67H
     memory operand uses EIP and wraps modulo 2**32.
     A stack adjustment or frame restore can expose an earlier return

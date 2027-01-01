@@ -418,7 +418,7 @@ def _drop_failed_function(
             sites = [r for r in plan.replacements if r.original.containing_function is not failed_function]
             savings = _outline_savings(
                 plan.match.common_length, len(sites), isa.call_instruction_length(), isa.ret_instruction_length(),
-            )
+            ) - sum(r.skip.length for r in sites if r.skip is not None)
             if savings > 0:
                 match = replace(plan.match, blocks=tuple(r.original for r in sites), estimated_savings=savings)
                 remaining.append(replace(plan, match=match, replacements=sites))

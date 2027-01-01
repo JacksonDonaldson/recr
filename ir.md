@@ -329,15 +329,20 @@ ISA contract:
         and opcode compatibility mode. Without a memory operand the
         data pointer is undefined. Of these fields FNOP, FINCSTP,
         FDECSTP and FFREE write only the instruction pointer.
+        In both x86 modes, instructions recording their own x87 PC stay
+        fixed when an environment save can expose that address. Otherwise
+        they can move subject to the usual encoding and ordering checks.
         MOV with DR4 or DR5 reads CR4 and aliases DR6 or DR7 when CR4.DE
         is clear. It must keep its address because CR4.DE can cause #UD.
 
-        On x86-64, a decoded CALL rel32 with zero displacement stays fixed.
-        Its successor can consume the pushed RIP. The stack walk accounts
-        for an eight-byte push. With CET shadow stacks enabled, the CPU
-        pushes a shadow-stack entry only for a nonzero displacement.
-        Relocating an ordinary direct call must retain that distinction.
-        A synthesized outline call can still move before it has a target.
+        Both x86 modes preserve the address of every original direct and
+        indirect call. A callee can read the return address as data. An
+        earlier outline uses make_outline_skip to keep later calls in
+        place. A synthesized outline call has no original PC to preserve.
+
+        On x86-64 the stack walk counts a zero-displacement CALL rel32
+        as an eight-byte push. With CET shadow stacks enabled, only a
+        nonzero displacement also pushes a shadow-stack entry.
         Both register encodings of POP RSP replace the stack pointer
         with an unknown value. POP RBP clears the known frame offset.
         POP reads the old stack top before using the incremented stack
@@ -351,8 +356,7 @@ ISA contract:
         relocate. In 32-bit mode it can change both the stack base and the
         choice of ESP or SP for implicit stack accesses. It therefore blocks
         reordering and excludes its function from outlining in that mode.
-        Original calls keep their addresses so callees and inline code
-        observe the same pushed EIP. The stack walk models an unprefixed
+        The stack walk models an unprefixed
         CALL rel32 with zero displacement followed in the same block by a
         one-byte POP to a register other than ESP as a push and pop.
 
@@ -690,9 +694,9 @@ ISA contract:
         relocate_instruction preserves the instruction's absolute target(s):
             a moved call still calls the same address, and a moved rip-relative
             load still reads the same location.  It may return a different length.
-            The x86-32 backend keeps call sites fixed because the callee
-            can consume the pushed EIP. A relative rel32 reaches any
-            32-bit address through wrapping EIP arithmetic.
+            Both x86 modes keep original call sites fixed because the
+            callee can read the pushed return address. On x86-32 a rel32
+            reaches any 32-bit address through wrapping EIP arithmetic.
             On x86-64, RIP-relative operands, direct targets and
             continuations wrap at 64 bits. The signed displacement must
             still fit after wrapping. A 67H relative memory operand uses

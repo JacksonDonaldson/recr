@@ -145,7 +145,8 @@ def audit_family(
     fixed = [
         i for fn in functions for b in fn.basic_blocks for i in b.instructions
         if i.context_dependent
-        or isa.name in ("armv7a", "x86", "riscv32", "riscv64") and i.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT)
+        or isa.name in ("armv7a", "x86", "x86_64", "riscv32", "riscv64")
+        and i.type in (InstructionType.CALL, InstructionType.CALL_INDIRECT)
         or (isinstance(isa, ArmISA) or isa.name == "aarch64") and (
             i.type is InstructionType.PC_RELATIVE
             or i.type is InstructionType.CALL and i.flows_to[0].value == fn.start_address

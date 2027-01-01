@@ -41,12 +41,15 @@ def sample_ranges(sample_xml: Path) -> tuple[list[tuple[int, int]], list[tuple[i
     modified = [(unused.start_address, shared_size)]
     freed.append((unused.start_address + shared_size, unused.length - shared_size))
 
-    # A five-byte call replaces the expression, excluding the shared ret.
-    saved = shared_size - 1 - 5
+    # The five-byte outline call returns to a short jump. Its target is
+    # the reordered MOV ESI,imm32 just before the pinned helper call.
+    gap = 0xC + 5 + 2
+    resume = 0xC + shared_size - 1
     for name in MIX_CALLERS:
         caller = functions[name]
-        modified.append((caller.start_address, caller.length - saved))
-        freed.append((caller.start_address + caller.length - saved, saved))
+        modified.append((caller.start_address, gap))
+        freed.append((caller.start_address + gap, resume - gap))
+        modified.append((caller.start_address + resume, caller.length - resume))
     # A short jump replaces the five-byte return sequence at each second site.
     for name, _ in TAIL_PAIRS:
         caller = functions[name]
@@ -153,6 +156,9 @@ def test_pipeline_writes_binary_with_free_space_filled(
         call = actual[offset + 0xC : offset + 0x11]
         assert call[0] == 0xE8
         assert address + 0x11 + int.from_bytes(call[1:], "little", signed=True) == unused_address
+        assert actual[offset + 0x11:offset + 0x13] == bytes.fromhex("eb06")
+        assert actual[offset + 0x19:offset + 0x1E] == original[offset + 0x17:offset + 0x1C]
+        assert actual[offset + 0x1E:offset + 0x25] == original[offset + 0x1E:offset + 0x25]
 
     functions = {f.name: f for f in parse_re_file(str(sample_xml)).functions}
     for source, retained in TAIL_PAIRS:

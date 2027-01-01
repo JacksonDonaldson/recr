@@ -37,8 +37,8 @@ convention without repeating the decoder checks does not add a run.
 
 | Target | Runs | Entries | Cases | Copy | Fixup | Fixed | Test |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| IA-32 | 1 | 1,290 | 8,811 | 8,554 | 100 | 157 | [Intel](../test_x86_manual.py) |
-| Intel 64 | 1 | 1,304 | 9,421 | 9,335 | 70 | 16 | [Intel](../test_x86_manual.py) |
+| IA-32 | 1 | 1,290 | 8,811 | 8,687 | 100 | 24 | [Intel](../test_x86_manual.py) |
+| Intel 64 | 1 | 1,304 | 9,421 | 9,330 | 69 | 22 | [Intel](../test_x86_manual.py) |
 | IA-32 supplement | 1 | 13 | 13 | 11 | 0 | 2 | [Extensions](../test_x86_extensions.py) |
 | Intel 64 supplement | 1 | 33 | 42 | 30 | 8 | 4 | [Extensions](../test_x86_extensions.py) |
 | IA-32 VMX and SMX | 1 | 14 | 16 | 11 | 0 | 5 | [VMX](../test_x86_extensions.py) |
@@ -83,7 +83,7 @@ convention without repeating the decoder checks does not add a run.
 | Classic PPC32 operands | 1 | 165 | 331 | 278 | 10 | 43 | [PowerPC](../test_powerpc_manual.py) |
 | Classic PPC64 operands, each ABI and byte order above | 4 | 209 | 404 | 346 | 10 | 48 | [PowerPC](../test_powerpc_manual.py) |
 | Power ISA special-register selectors, all five configurations | 5 | 1,024 | 3,072 | 210 | 0 | 2,862 | [SPR](../test_powerpc_manual_31.py) |
-| **Total** | — | — | 70,584 | 49,838 | 1,328 | 19,418 | [Totals](../test_manual_cases.py) |
+| **Total** | — | — | 70,584 | 49,966 | 1,327 | 19,291 | [Totals](../test_manual_cases.py) |
 
 The counts exclude other operand sweeps, range and alignment boundaries,
 malformed inputs and repeat checks on the device.
@@ -154,8 +154,9 @@ use a complete instruction carrying that prefix.
 combine the SDM's explicit [operands](../intel_operands.py) with the
 [scalar](../intel_scalar.py), [vector](../intel_vector.py) and
 [x87](../intel_x87.py) operations. Relative transfers preserve the absolute
-destination. IA-32 preserves calls that may supply EIP as data. The Intel
-64 counts use a context with no x87 environment save.
+destination. Both modes pin calls because the callee can read the
+return address as data. Each encoding is tested in isolation, with no
+later x87 environment save.
 
 The [extension inventory](../intel_extensions.py) follows the
 [Intel SDM 325462-090US](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf)
@@ -223,8 +224,8 @@ The [MMX transition cases](../test_x86_ordering.py) derive the x87 tag
 and TOP effects from [vol. 3A §§14.2, 14.5.1 and table 14-2](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=483).
 The [register selector cases](../test_x86_mmx.py) vary MMX and XMM
 independently to expose reversed source and destination fields.
-The [near CALL tests](../test_x86_64_isa.py) apply vol. 2A CALL to both
-the pushed RIP and the shadow stack when a move changes the displacement.
+The [near CALL tests](../test_x86_64_isa.py) apply vol. 2A CALL to
+the pushed RIP, including moves that would change CET shadow-stack behavior.
 The [stack tests](../../optimizers/test_x86_barriers.py) exercise POP
 with both register encodings and a memory destination. The
 [device tests](../../gpu/test_gpu_decode.py) check the red-zone examples

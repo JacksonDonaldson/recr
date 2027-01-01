@@ -138,13 +138,18 @@ LOOPcc and JECXZ/JRCXZ keep their rel8 and can move when the taken
 destination is already in `0..0xffff`. Only then does truncating RIP to
 16 bits preserve that address.
 
-A decoded `CALL rel32` with zero displacement pushes the next RIP for
-the following instruction to consume. It stays fixed, including with
-legal prefixes, and counts as an eight-byte push during the stack walk.
-Moving another direct call must keep a nonzero displacement. With CET
-shadow stacks enabled, only the nonzero form also pushes a shadow-stack
-entry ([Intel SDM vol. 2A, CALL](https://github.com/intel/SDM/blob/main/data/sdm/CALL.docbook)).
-The outliner's placeholder can still move before it has a target.
+Original direct and indirect calls stay at their original addresses.
+A callee can copy the return RIP from `[rsp]` and still return normally.
+When an outline would shift a later call anywhere in the function, the
+outliner jumps over the reclaimed bytes to the unchanged suffix. It
+charges the two-byte or five-byte jump against savings at each site,
+including when it retries a smaller set of sites. A new outline call
+has no original return address to preserve.
+
+A zero-displacement `CALL rel32` counts as an eight-byte push in the
+stack walk because its successor can consume the saved RIP directly.
+With CET shadow stacks enabled, only the nonzero form also pushes a
+shadow-stack entry ([Intel SDM vol. 2A, CALL](https://github.com/intel/SDM/blob/main/data/sdm/CALL.docbook)).
 
 An effective REX.W takes precedence over `66H` (SDM vol. 2A §2.2.1.2 and
 [AMD64 APM vol. 3, rev. 3.37, §1.2.2](https://docs.amd.com/api/khub/documents/j44LvPXzuuXgM0WyHKQfeQ/content#page=47)).
@@ -387,15 +392,19 @@ placement. XABORT retains the ordering restriction but gets its fallback
 PC from XBEGIN.
 
 F[N]STENV, F[N]SAVE, FXSAVE, XSAVE, XSAVEOPT, XSAVEC and XSAVES in
-executable code can expose the last x87 instruction address. This includes
-the REX.W forms. When such a save is possible, x87 operations recording
-their PC stay fixed throughout the image. The control instructions listed
+executable code can expose the last x87 instruction address in both modes.
+This includes the REX.W forms in long mode. When such a save is possible,
+x87 operations recording their PC stay fixed throughout the image.
+Otherwise they can relocate and participate in outlining. The controls listed
 in Intel SDM vol. 1 §8.1.8 can move while retaining the ordering and
 outlining restrictions. XSAVE component 0 is described in §13.5.1.
 The image scan checks alternate entry paths before dismissing a possible
 save inside an instruction operand. It considers loader and raw-image
-entries, direct transfers, pointers and RIP-relative references, including
-instructions spanning adjacent executable mappings.
+entries, direct transfers and pointers, including instructions spanning
+adjacent executable mappings. It also checks RIP-relative references in
+long mode and [call/pop and PC thunk references](../x86_32.md) in IA-32.
+The IA-32 scan accounts for a 67H prefix that shortens a memory operand
+at the end of a mapping.
 
 An escaped or indexed stack address blocks outlining in its block and
 downstream blocks. A local or unresolved call in such a function excludes

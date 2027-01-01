@@ -8,7 +8,7 @@ architecture](test/e2e/README.md#targets-by-architecture) to exercise a backend.
 | Architecture and image | Codezip constraints | recr hooks and placement |
 | --- | --- | --- |
 | [x86-32](isa/x86_32.md), non-PIE ELF | Preserves call addresses and ENCLU. Tracks eight-byte CET shadow-stack tokens. Explicit shadow-stack operations exclude call-based outlines. Functions with STI, MOV to SS, POP SS or LSS cannot be outlined. XBEGIN uses the full EIP for its fallback. | System V i386, contiguous sections, existing absolute PLT stubs. Entry trampolines cannot relocate STI, MOV to SS or POP SS. |
-| [x86-64](isa/x86_64/README.md), ELF | Checks stack aliases and the return slot for outline calls. Supports AMX palette 1 and CET shadow-stack tokens. Explicit shadow-stack operations exclude call-based outlines. Functions with STI or MOV to SS cannot be outlined. | Fixed-width entry jumps and trampolines. Original RIP-relative references wrap at 64 bits. C hooks check relative memory overlap and tile configuration reach, including ENDBR padding. STI, MOV to SS and ENCLU stay fixed. Dynamic calls use existing PLT entries. Verified import stubs accept `@@`. |
+| [x86-64](isa/x86_64/README.md), ELF | Preserves original call addresses. Checks stack aliases and the return slot for outline calls. Supports AMX palette 1 and CET shadow-stack tokens. Explicit shadow-stack operations exclude call-based outlines. Functions with STI or MOV to SS cannot be outlined. | Entry trampolines cannot relocate calls. Original RIP-relative references wrap at 64 bits. C hooks check relative memory overlap and tile configuration reach, including ENDBR padding. STI, MOV to SS and ENCLU stay fixed. Dynamic calls use existing PLT entries. Verified import stubs accept `@@`. |
 | [RV32 and RV64](isa/riscv/README.md), little-endian ELF | Checks vector width pairs and enabled Zv profiles, including composite extensions. Calls that expose the continuation as data stay fixed. NTL hints prevent outlining. Each shared call body needs one dead link register across all sites. All registers are live at returns. | Fixed-width jumps must reach. Writes that can clear `misa.C` must preserve PC modulo four. Compressed entry windows can span a conditional branch and fallthrough. Raw manifests declare ISA and ABI. |
 | [Cortex-M3](isa/cortex_m3/README.md), soft-float ELF | Thumb outlining preserves live LR values. MOV from PC to a low register can use a same-width ADR within range. | Thumb B.W hooks need contiguous sections. Entry windows allow direct branches and returns but exclude calls, indirect branches and IT blocks. |
 | [Cortex-M4/M4F, M7 and M33](isa/cortex_m3/README.md#additional-profiles), non-PIE ELF | Thumb-2 with the same LR checks as M3. M33 includes TT, TTT and PLDW in Non-secure state. | Soft, softfp or hard float where supported. M33 excludes TrustZone transitions. |
@@ -62,6 +62,10 @@ cache hits. Neither option works with `--codezipless`. See the
 The [manual inventories](test/isa/manual/README.md) give sources, profile
 limits and counts of byte-preserving moves, fixups and required refusals.
 Each case checks control flow and state against the manual and the IR.
+
+Both x86 modes allow x87 arithmetic to move when no environment save
+can expose its instruction address. [Recr checks both inputs](recompiler/README.md)
+before moving original instructions into trampolines or shared code.
 
 On both x86 targets MOV with DR4 or DR5 stays fixed because CR4.DE can
 cause an invalid-opcode exception. MOV to CR0, CR3 or CR4, WRMSR,
