@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 from struct import Struct, pack, unpack_from
 
+from binary import pe_dvrt
 from binary.binary import Binary, LoaderMetadata
 from binary.permissions import PermissionRange
 from parsers.base import ParseResult
@@ -42,7 +43,6 @@ class GuardCF:
     jump_entries: dict[int, bytes]
     ranges: tuple[tuple[int, int], ...]
     continuations: frozenset[int]
-    has_dynamic_fixups: bool
 
     @property
     def extra_bytes(self) -> int:
@@ -155,6 +155,8 @@ class PE(Binary):
     def requires_new_sections(self) -> bool:
         """Keep original code out of the pool of space available for placement."""
         return self.bits == 32 or self.subsystem == 1 or bool(
+            self.dynamic_relocations.sites or self.dynamic_relocations.targets or self.dynamic_relocations.unsupported
+        ) or bool(
             self.guard_cf and self.guard_cf.flags & (GUARD_RETPOLINE | GUARD_EHCONT)
         )
 
@@ -170,31 +172,16 @@ class PE(Binary):
         if self.requires_new_sections:
             _ = self.loader_metadata
 
-    def _guard_ranges(self, config: bytes, size: int, advanced: bool) -> tuple[list[tuple[int, int]], bool]:
+    def _guard_ranges(self, config: bytes, size: int, advanced: bool) -> list[tuple[int, int]]:
         """Validate loader fields following the long-jump table."""
         width = self.pointer.size
         ranges = []
-        has_dynamic_fixups = False
         if advanced:
-            # Newer load configs carry a section-relative dynamic relocation
-            # table and loader function slots. Keep section numbers and bytes fixed.
+            # The DVRT fields were consumed separately from the loader slots.
             if size < 280 or (size < 328 and size % 8):
                 raise self._error("truncated advanced load configuration")
             if any(config[192:224]) or any(config[230:264]) or any(config[328:]):
                 raise self._error("unsupported advanced load configuration metadata")
-            offset, section = unpack_from("<IH", config, 224)
-            if section or offset:
-                if not 1 <= section <= len(self._section_headers):
-                    raise self._error("invalid dynamic relocation section")
-                address, available = self._section_headers[section - 1]
-                if offset + 8 > available:
-                    raise self._error("truncated dynamic relocation header")
-                address += offset
-                version, payload_size = unpack_from("<II", self._file_data(address, 8))
-                if version != 1 or offset + 8 + payload_size > available:
-                    raise self._error("invalid dynamic relocation table")
-                ranges.append((address, address + 8 + payload_size))
-                has_dynamic_fixups = bool(payload_size)
             slots = range(280, min(size, 328), width)
         elif self.bits == 32:
             # The PE32 layout places five optional loader slots at 172..191.
@@ -210,7 +197,7 @@ class PE(Binary):
             if slot:
                 self._file_data(slot, width)
                 ranges.append((slot, slot + width))
-        return ranges, has_dynamic_fixups
+        return ranges
 
     def _load_table(
         self, config: bytes, offset: int, label: str, ranges: list[tuple[int, int]],
@@ -253,16 +240,30 @@ class PE(Binary):
         return entries
 
     @cached_property
-    def guard_cf(self) -> GuardCF | None:
+    def _load_configuration(self) -> tuple[bytes, pe_dvrt.DynamicRelocations]:
         config = self._directory_data(LOAD_CONFIG)
+        if not config:
+            return b"", pe_dvrt.DynamicRelocations()
+        size = int.from_bytes(config[:4], "little")
+        if len(config) < 4 or not 4 <= size <= len(config):
+            raise self._error("invalid load configuration size")
+        fields = bytearray(config[:size])
+        relocations = pe_dvrt.parse(self, fields)
+        return bytes(fields) + config[size:], relocations
+
+    @property
+    def dynamic_relocations(self) -> pe_dvrt.DynamicRelocations:
+        return self._load_configuration[1]
+
+    @cached_property
+    def guard_cf(self) -> GuardCF | None:
+        config, dynamic = self._load_configuration
         enabled = bool(self.dll_flags & GUARD_CF)
         if not config:
             if enabled:
                 raise self._error("Control Flow Guard image has no load configuration")
             return None
         size = int.from_bytes(config[:4], "little")
-        if len(config) < 4 or not 4 <= size <= len(config):
-            raise self._error("invalid load configuration size")
         width = self.pointer.size
         check_offset = 72 if self.bits == 32 else 112
         if not enabled:
@@ -296,7 +297,9 @@ class PE(Binary):
             raise self._error("truncated Control Flow Guard auxiliary tables")
 
         base = self.image_base
-        ranges, has_dynamic_fixups = self._guard_ranges(config, size, bool(advanced))
+        ranges = self._guard_ranges(config, size, bool(advanced))
+        if dynamic.table:
+            ranges.append(dynamic.table)
         stride = 4 + (flags >> GUARD_STRIDE_SHIFT)
         config = config[:size]
         for slot in (check, dispatch):
@@ -317,7 +320,7 @@ class PE(Binary):
                 raise self._error("missing EH continuation table flag")
         config_rva, _ = self.directory(LOAD_CONFIG)
         return GuardCF(base + config_rva, flags, check, dispatch, functions, iat, jumps, tuple(ranges),
-                       frozenset(continuations), has_dynamic_fixups)
+                       frozenset(continuations))
 
     @property
     def checksum_address(self) -> int:
@@ -531,8 +534,12 @@ class PE(Binary):
             data = self._file_data(start, (end - start) // 4 * 4)
             targets.update(base + rva for (rva,) in Struct("<I").iter_unpack(data)
                            if any(lo <= base + rva < hi for lo, hi in executable))
+        dynamic = self.dynamic_relocations
         for rva in self.base_relocations:
             address = base + rva
+            if ((dynamic.rf_records or dynamic.targets) and dynamic.table and address < dynamic.table[1]
+                    and dynamic.table[0] < address + self.pointer.size):
+                raise self._error("base relocation overlaps DVRT records")
             ranges.append((address, address + self.pointer.size))
             targets.add(self.pointer.unpack(self._file_data(address, self.pointer.size))[0])
         exports = self._directory_data(EXPORT)
@@ -563,6 +570,16 @@ class PE(Binary):
                     targets.add(target)
                     entries.add(target)
                 ranges.append((callbacks, slot))
+        if dynamic.rf_records or dynamic.targets:
+            # A second loader write could invalidate the decoded variants.
+            if dynamic.table:
+                ranges.append(dynamic.table)
+            other = LoaderMetadata(frozenset(), tuple(ranges))
+            if any(other.protects(lo, hi) for lo, hi in dynamic.sites):
+                raise self._error("DVRT site overlaps other loader bytes")
+        targets.update(dynamic.targets)
+        ranges.extend(dynamic.accesses)
+        ranges.extend(dynamic.ranges)
         return LoaderMetadata(frozenset(targets), tuple(sorted(set(ranges))), frozenset(entries))
 
     @cached_property

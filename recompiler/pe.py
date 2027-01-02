@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Sequence
 from struct import pack
@@ -9,12 +10,89 @@ from struct import pack
 from capstone import CS_ARCH_X86, CS_GRP_CALL, CS_GRP_JUMP, CS_MODE_32, CS_MODE_64, Cs
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_REG_INVALID, X86_REG_RIP
 
+from binary.elf import reference_ranges
 from binary.pe import (
     EXCEPTION, GUARD_EXPORT_INFO, GUARD_FUNCTION_TABLE, GUARD_IAT_TABLE, RELOC, RUNTIME_FUNCTION, PE,
 )
-from ir import Instruction, InstructionType, StateSpaceKind
-from recompiler import coff
+from ir import Function, Instruction, InstructionType, StateSpaceKind
+from isa.x86_64 import X86ISA, X86_64ISA
+from recompiler import coff, patch_x86
+from recompiler.exports import Exports
 from recompiler.placement import Fragment, Object, Space
+
+
+def rf_interior_reference(
+    image: PE, isa: X86ISA, exports: Exports, switch_cases: Sequence[tuple[int, int]],
+) -> int | None:
+    """A second instruction stream through a substitution would invalidate its scan."""
+    interiors = image.dynamic_relocations.interiors
+    if not interiors:
+        return None
+    if switch_cases:
+        ordered = sorted(interiors)
+        for lo, hi in switch_cases:
+            index = bisect_left(ordered, lo)
+            if index < len(ordered) and ordered[index] < hi:
+                return ordered[index]
+    for known in (image.patch_metadata.targets, exports.references, exports.local_jumps, *exports.addresses.values()):
+        if not interiors.isdisjoint(known):
+            return min(interiors.intersection(known))
+    for lo, hi in reference_ranges(image, image.executable_file_ranges()):
+        for scan in (isa.iter_control_flow_references, isa.iter_address_references):
+            for _, dest in scan(image, lo, hi, interiors):
+                return dest
+    guard = image.guard_cf
+    flags = guard.address + (88 if image.bits == 32 else 144) if guard else None
+    for lo, hi in reference_ranges(image):
+        for source, dest in isa.iter_pointer_references(image, lo, hi, interiors):
+            # The upper half of GuardFlags can look like a small code RVA.
+            if flags is None or not flags <= source < flags + 4:
+                return dest
+    return None
+
+
+def relay_bounds(start: int) -> tuple[int, int]:
+    return start + 2 - 128, start + 2 + 127
+
+
+def allocate_relay(
+    image: PE, function: Function, start: int, space: Space, exports: Exports, isa: X86ISA, imports: dict[str, int],
+) -> int:
+    """Reserve a rel32 jump within rel8 reach before placing any longer-range code."""
+    bounds = relay_bounds(start)
+    region = space.allocate(5, 1, 5, bounds=bounds, near=start)
+    if region is not None:
+        return region.start
+
+    # Start at the first NOP. An external branch into earlier padding
+    # could otherwise fall through to the relay. Never infer unused space
+    # from a run of NOPs outside a verified rejoined function.
+    predecessors = {
+        insn.address + insn.length: insn.address
+        for block in function.basic_blocks for insn in block.instructions
+    }
+    candidates = [
+        lo for lo, hi in function.alignment_gaps
+        if not function.has_unk_local_reference() and hi - lo >= 5 and bounds[0] <= lo <= bounds[1]
+        and lo in predecessors and not image.loader_metadata.protects(lo, lo + 5)
+        and not any(a < lo and predecessors[lo] < b for a, b in image.patch_metadata.ranges)
+    ]
+    if candidates:
+        targets = {byte for at in candidates for byte in range(at, at + 5)}
+        used = exports.references.union(exports.local_jumps, imports.values())
+        for labels in exports.addresses.values():
+            used.update(labels)
+        for lo, hi in reference_ranges(image):
+            for scan in (isa.iter_pointer_references, isa.iter_control_flow_references, isa.iter_address_references):
+                used.update(dest for _, dest in scan(image, lo, hi, targets))
+        if isinstance(isa, X86_64ISA):
+            used.update(dest for _, dest, _ in patch_x86.rip_accesses(image, isa, targets))
+        for at in candidates:
+            if used.isdisjoint(range(at, at + 5)):
+                return at
+    if space.growth and image.image_base + image.image_size <= bounds[1]:
+        return space.growth.allocate(5, 1, 5, bounds=bounds).start
+    raise ValueError(f"no safe five-byte PE relay for {function.name!r} in [{bounds[0]:#x}, {bounds[1]:#x}]")
 
 
 def import_tail_jump(image: PE, instruction: Instruction) -> bool:
@@ -26,7 +104,9 @@ def import_tail_jump(image: PE, instruction: Instruction) -> bool:
     return any(slot in slots for slots in image.imports[0].values())
 
 
-def trampoline_unwind(image: PE, entry: int, instructions: Sequence[Instruction]) -> bytes:
+def trampoline_unwind(
+    image: PE, entry: int, instructions: Sequence[Instruction], *, replay: bool = True,
+) -> bytes:
     """Describe the prefix of the original prologue that runs in a trampoline."""
     base = image.image_base
     start = instructions[0].address
@@ -35,6 +115,10 @@ def trampoline_unwind(image: PE, entry: int, instructions: Sequence[Instruction]
         (begin, finish, unwind) for begin, finish, unwind in image.runtime_functions
         if base + begin < end and entry < base + finish
     ]
+    if any(base + begin != entry or end > base + finish for begin, finish, _ in runtime):
+        raise ValueError("entry window overlaps a different Windows runtime function")
+    if not replay:
+        return b""
     if any(item.type in (InstructionType.BRANCH, InstructionType.CALL, InstructionType.CALL_INDIRECT)
            for item in instructions):
         if not runtime and len(instructions) == 1 and import_tail_jump(image, instructions[0]):
@@ -49,9 +133,7 @@ def trampoline_unwind(image: PE, entry: int, instructions: Sequence[Instruction]
             for state in item.modifies
         ) for item in instructions)
 
-    for begin, finish, unwind in runtime:
-        if base + begin != entry or end > base + finish:
-            raise ValueError("entry window overlaps a different Windows runtime function")
+    for _, _, unwind in runtime:
         version_flags, prolog, count, frame = image.read(base + unwind, 4)
         if version_flags & 7 != 1 or version_flags >> 3 & ~3:
             raise ValueError("cannot relocate a Windows prologue with unsupported or chained unwind metadata")
@@ -88,6 +170,8 @@ def trampoline_unwind(image: PE, entry: int, instructions: Sequence[Instruction]
             return b""
         # Include the jump to the original body in the synthetic prologue.
         # The unwinder must apply these slots when RIP is on that jump.
+        if end - entry + 5 > 255:
+            raise ValueError("Windows trampoline prologue exceeds 255 bytes")
         header = bytes((1, end - entry + 5, len(slots) // 2, frame if has_frame else 0))
         return header + slots + bytes(-len(slots) % 4)
 

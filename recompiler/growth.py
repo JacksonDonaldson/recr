@@ -303,6 +303,10 @@ def _extend_pe(data: bytearray, image: PE, sections: list[Addition]) -> None:
     if debug_size:
         if debug_size % 28:
             raise ValueError("invalid PE debug directory size")
+        debug_address = image.image_base + debug
+        if any(lo < debug_address + debug_size and debug_address < hi
+               for lo, hi in image.dynamic_relocations.ranges):
+            raise ValueError("debug directory overlaps PE dynamic relocations")
         offset = image.virtual_to_file(image.image_base + debug)
         if not any(s.address <= image.image_base + debug and
                    image.image_base + debug + debug_size <= s.address + s.file_size for s in image.sections):

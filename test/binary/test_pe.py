@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import shutil
-from struct import pack_into, unpack_from
+from struct import pack, pack_into, unpack_from
 import subprocess
 
 import pytest
@@ -1279,3 +1279,889 @@ def test_pe_rejects_malformed_cfg_table_sizes(tmp_path, cfg_bytes, size, flags, 
     cfg_bytes[0x4c0+size:0x580] = bytes(192 - size)
     with pytest.raises(ValueError, match=message):
         PE(write_image(tmp_path, cfg_bytes)).require_rewritable()
+
+
+def install_dvrt(modern_pe, *, symbol: int, offset: int, prologue: bytes = b"", va: bool = False) -> None:
+    """One page block with one site and a trailing alignment word."""
+    data, bits, base = modern_pe
+    field = "I" if bits == 32 else "Q"
+    config_size = 196 if bits == 32 else 328
+    directories = OPTIONAL + (96 if bits == 32 else 112)
+    if not unpack_from("<I", data, directories + 80)[0]:
+        data[0x400:0x400 + config_size] = bytes(config_size)
+    pack_into("<II", data, directories + 80, 0x2000, config_size)
+    pack_into("<I", data, 0x400, config_size)
+    if va:
+        pack_into("<" + field, data, 0x400 + (120 if bits == 32 else 192), base + 0x2150)
+        pack_into("<IH", data, 0x400 + (136 if bits == 32 else 224), 0, 0)
+    else:
+        pack_into("<IH", data, 0x400 + (136 if bits == 32 else 224), 0x150, 2)
+    if prologue:
+        header = 16 + bits // 8 + 1 + len(prologue)
+        pack_into("<IIII" + field + "IIB", data, 0x550, 2, header + 12, header, 12, symbol, 0, 0, len(prologue))
+        data[0x558 + header - len(prologue):0x558 + header] = prologue
+    else:
+        header = 4 + bits // 8
+        pack_into("<II" + field + "I", data, 0x550, 1, header + 12, symbol, 12)
+    pack_into("<IIHH", data, 0x558 + header, 0x1000, 12, offset, 0)
+
+
+@pytest.mark.parametrize("modern_pe", ["i386", "native-plain", "retpoline"], indirect=True)
+@pytest.mark.parametrize("original", [True, False])
+def test_dvrt_short_relay(tmp_path: Path, modern_pe, original: bool, capsys) -> None:
+    require_pe_hook_compilers()
+    data, bits, base = modern_pe
+    entry = base + 0x1070
+    # xor eax,eax; call [slot]; jmp done; alignment gap; done: ret
+    slot = base + 0x3080
+    data[0x270:0x281] = bytes.fromhex("31 c0 ff 15 00 00 00 00 90 eb 05 90 90 90 90 90 c3")
+    pack_into("<I", data, 0x274, slot if bits == 32 else slot - entry - 8)
+    pack_into("<Q", data, 0x880, base + 0x10a0)
+    data[0x2a0:0x2a6] = bytes.fromhex("b8 11 00 00 00 c3")
+    install_dvrt(modern_pe, symbol=4, offset=0x5072, va=bits == 32)
+    path, xml, source = standalone_inputs(tmp_path, modern_pe)
+    xml.write_text(xml.read_text().replace(f'{entry+5:x}"/>', f'{entry+10:x}"/>'
+                   f'<ADDRESS_RANGE START="{entry+16:x}" END="{entry+16:x}"/>'))
+    source.write_text("int @spare(void) { return " + ("spare()+156;" if original else "173;") + " }")
+    args = [str(path), str(xml), str(source)]
+    assert main([*args, "--requirements"]) == 0
+    req = json.loads(capsys.readouterr().out)
+    assert req["hooks"][0]["relay_bounds"] == [entry - 126, entry + 129]
+    assert main([*args, "--plan"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["hooks"][0]["relay_address"] == entry + 11
+    output = tmp_path / "hook.exe"
+    assert main([*args, "-o", str(output)]) == 0
+    result = PE(output)
+    assert result.read(entry, 2) == b"\xeb\x09"
+    assert result.read(entry + 2, 9) == data[0x272:0x27b]
+    assert result.read(entry + 11, 1) == b"\xe9"
+    assert result.read(base + 0x2150, 32) == data[0x550:0x570]
+    cpu = unicorn.Uc(unicorn.UC_ARCH_X86, unicorn.UC_MODE_32 if bits == 32 else unicorn.UC_MODE_64)
+    cpu.mem_map(base, result.image_size)
+    for address, size in result.mapped_ranges():
+        cpu.mem_write(address, result.read(address, size))
+    cpu.mem_map(0x10000, 4096)
+    cpu.mem_write(0x10808, (0x10000).to_bytes(bits // 8, "little"))
+    cpu.reg_write(unicorn.x86_const.UC_X86_REG_ESP if bits == 32 else UC_X86_REG_RSP, 0x10808)
+    cpu.emu_start(entry, 0x10000, count=64)
+    assert cpu.reg_read(UC_X86_REG_EAX) == 173
+
+
+@pytest.mark.parametrize("modern_pe", ["i386-plain", "ehcont"], indirect=True)
+@pytest.mark.parametrize("original", [True, False])
+def test_dvrt_inert_prefix(tmp_path: Path, modern_pe, original: bool, capsys) -> None:
+    require_pe_hook_compilers()
+    data, bits, base = modern_pe
+    entry = base + 0x1070
+    data[0x270:0x279] = bytes.fromhex("90 90 90 b8 11 00 00 00 c3")
+    install_dvrt(modern_pe, symbol=1, offset=0x70, prologue=b"\x90"*3)
+    path, xml, source = standalone_inputs(tmp_path, modern_pe)
+    xml.write_text(xml.read_text().replace(f"{entry+5:x}", f"{entry+8:x}"))
+    source.write_text("int @spare(void) { return " + ("spare()+156;" if original else "173;") + " }")
+    args = [str(path), str(xml), str(source)]
+    assert main(["--inspect", str(path), str(xml), "spare", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["entries"][0]["window"] == [entry + 3, entry + 8]
+    output = tmp_path / "hook.exe"
+    assert main([*args, "-o", str(output)]) == 0
+    assert PE(output).read(entry, 4) == bytes.fromhex("90 90 90 e9")
+
+
+@pytest.mark.parametrize("modern_pe", ["native-plain", "i386"], indirect=True)
+def test_pe_replacement_without_replay(tmp_path: Path, modern_pe, capsys) -> None:
+    require_pe_hook_compilers()
+    data, _, base = modern_pe
+    data[0x270:0x276] = bytes.fromhex("e8 9b ff ff ff c3")
+    path, xml, source = standalone_inputs(tmp_path, modern_pe)
+    args = [str(path), str(xml), str(source)]
+    source.write_text("int @spare(void) { return 42; }")
+    assert main([*args, "--plan"]) == 0
+    assert not json.loads(capsys.readouterr().out)["trampolines"]
+    source.write_text("int @spare(void) { return spare()+1; }")
+    assert main([*args, "--requirements"]) == 1
+    assert "cannot move Windows control flow" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("modern_pe", ["native-plain", "i386-plain"], indirect=True)
+@pytest.mark.parametrize("symbol,width", [(3, 12), (4, 7), (5, 5)])
+def test_dvrt_window_edges(tmp_path: Path, modern_pe, symbol: int, width: int, capsys) -> None:
+    require_pe_hook_compilers()
+    data, bits, base = modern_pe
+    entry = base + 0x1070
+    data[0x270:0x276] = bytes.fromhex("b8 11 00 00 00 c3")
+    output, receipt = tmp_path / "out.exe", tmp_path / "out.yaml"
+    for offset in (0x70 - width, 0x71 - width):
+        install_dvrt(modern_pe, symbol=symbol, offset=offset, va=bits == 64)
+        path, xml, source = standalone_inputs(tmp_path, modern_pe)
+        source.write_text("int @@spare(void) { return 173; }")
+        args = [str(path), str(xml), str(source), "-o", str(output), "-r", str(receipt)]
+        fixup = base + 0x1000 + offset
+        image = PE(path)
+        assert (fixup, fixup + width) in image.patch_metadata.ranges
+        if fixup + width == entry:
+            assert main(args) == 0
+            assert PE(output).read(entry, 1) == b"\xe9"
+        else:
+            for file in (output, receipt):
+                file.write_bytes(b"previous")
+            assert main(args) == 1
+            assert "overlaps PE loader bytes" in capsys.readouterr().err
+            assert output.read_bytes() == receipt.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize("modern_pe", ["retpoline"], indirect=True)
+@pytest.mark.parametrize("hazard", [
+    "pointer", "branch", "rip", "fixup", "short", "unknown", "predecessor", "substitution", "rf-target", "rf-read",
+    "override-target", "override-site",
+])
+def test_pe_relay_protection(tmp_path: Path, modern_pe, hazard: str, capsys) -> None:
+    require_pe_hook_compilers()
+    data, _, base = modern_pe
+    entry = base + 0x1070
+    # A two-byte conditional branch terminates the first block after xor.
+    data[0x270:0x27c] = bytes.fromhex("31 c0 74 07 eb 05 90 90 90 90 90 c3")
+    install_dvrt(modern_pe, symbol=5, offset=0x76 if hazard == "fixup" else 0x120)
+    if hazard == "override-target":
+        install_override(modern_pe, override_entry(0x1040, (0x107a,), 0x1091))
+    elif hazard == "override-site":
+        install_override(modern_pe, override_entry(0x1040, (0x1060,), 0x107a))
+    elif hazard in ("rf-target", "rf-read"):
+        code = bytes.fromhex("eb 38" if hazard == "rf-target" else "8b 05 2d 00 00 00")
+        data[0x240:0x246] = b"\x90" * 6
+        install_dvrt(modern_pe, symbol=1, offset=0x40, prologue=code)
+    elif hazard == "substitution":
+        install_dvrt(modern_pe, symbol=1, offset=0x74, prologue=b"\x90\x90")
+    elif hazard == "predecessor":
+        install_dvrt(modern_pe, symbol=5, offset=0x74)
+        data[0x274:0x279] = bytes.fromhex("e9 05 00 00 00")
+        data[0x273] = 10
+        data[0x27b:0x27f] = bytes.fromhex("90 90 90 c3")
+    elif hazard == "pointer":
+        pack_into("<I", data, 0x890, 0x107a)
+    elif hazard == "branch":
+        data[0x260:0x262] = bytes.fromhex("eb 14")
+    elif hazard == "rip":
+        data[0x260:0x266] = bytes.fromhex("8b 05 0e 00 00 00")
+    elif hazard == "short":
+        data[0x274:0x277] = bytes.fromhex("90 eb 04")
+    elif hazard == "unknown":
+        data[0x274:0x276] = bytes.fromhex("ff e0")
+    path, xml, source = standalone_inputs(tmp_path, modern_pe)
+    last = entry + (14 if hazard == "predecessor" else 11)
+    gap = entry + {"short": 7, "predecessor": 9}.get(hazard, 6)
+    if hazard in ("override-target", "override-site"):
+        # The raw RVA scan can independently reject a relay. Verify that
+        # the loader metadata itself protects the bytes before scanning.
+        assert PE(path).loader_metadata.protects(gap, gap + 5)
+    xml.write_text(xml.read_text().replace(f'{entry+5:x}"/>', f'{gap-1:x}"/>'
+                   f'<ADDRESS_RANGE START="{last:x}" END="{last:x}"/>'))
+    source.write_text("int @@spare(void) { return 173; }")
+    output, receipt = tmp_path / "out.exe", tmp_path / "out.yaml"
+    for file in (output, receipt):
+        file.write_bytes(b"previous")
+    assert main([str(path), str(xml), str(source), "-o", str(output), "-r", str(receipt)]) == 1
+    assert "no safe five-byte PE relay" in capsys.readouterr().err
+    assert output.read_bytes() == receipt.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize("modern_pe", ["ehcont"], indirect=True)
+@pytest.mark.parametrize("hazard", ["original", "selected", "group", "size", "landing", "other-loader"])
+def test_dvrt_rejects_unsafe_prefix(tmp_path: Path, modern_pe, hazard: str, capsys) -> None:
+    data, _, base = modern_pe
+    entry = base + 0x1070
+    data[0x270:0x27a] = bytes.fromhex("90 90 90 90 b8 11 00 00 00 c3")
+    install_dvrt(modern_pe, symbol=1, offset=0x70, prologue=b"\x90" * 4)
+    if hazard == "original":
+        data[0x270] = 0x50
+    elif hazard == "selected":
+        data[0x571] = 0x50
+    elif hazard == "group":
+        data[0x568] = 1
+    elif hazard == "size":
+        data[0x570] = 3
+    elif hazard == "landing":
+        data[0x270:0x274] = bytes.fromhex("f3 0f 1e fa")
+        install_dvrt(modern_pe, symbol=5, offset=0x6f)
+    else:
+        pack_into("<Q", data, 0x400 + 280, entry)
+    path, xml, _ = standalone_inputs(tmp_path, modern_pe)
+    xml.write_text(xml.read_text().replace(f"{entry+5:x}", f"{entry+9:x}"))
+    result = main(["--inspect", str(path), str(xml), "spare", "--json"])
+    captured = capsys.readouterr()
+    if hazard in ("group", "size", "other-loader"):
+        assert result == 1
+        assert "DVRT" in captured.err
+    else:
+        assert result == 0
+        row, = json.loads(captured.out)["entries"]
+        assert row["hook"] is None and row["forced_error"]["reason"] == "loader-overlap"
+
+
+@pytest.mark.parametrize("modern_pe", ["retpoline"], indirect=True)
+@pytest.mark.parametrize("delta", [-129, -128, 127, 128])
+def test_pe_relay_reach(tmp_path: Path, modern_pe, delta: int) -> None:
+    from binary.permissions import PermissionRange
+    from recompiler.pe import allocate_relay
+    from recompiler.placement import Space
+
+    data, _, base = modern_pe
+    pack_into("<I", data, 0x584, 0)
+    path, xml, _ = standalone_inputs(tmp_path, modern_pe)
+    image = PE(path)
+    exports = read_exports(path, xml, [], pe=image)
+    start = base + 0x1090
+    dest = start + 2 + delta
+    space = Space([PermissionRange(dest, dest + 5, 5)])
+    args = (image, Function("short", -1, start, 3), start, space, exports, Uplifter("x86_64", image).isa, {})
+    if -128 <= delta <= 127:
+        assert allocate_relay(*args) == dest
+        assert not space.ranges
+    else:
+        with pytest.raises(ValueError, match="no safe five-byte PE relay"):
+            allocate_relay(*args)
+
+
+@pytest.mark.parametrize("modern_pe", ["retpoline"], indirect=True)
+@pytest.mark.parametrize("field,fmt,value,reason", [
+    (0x558, "Q", 0x99, "unsupported DVRT symbol"),
+    (0x560, "I", 16, "invalid DVRT record length"),
+    (0x560, "I", 4, "truncated DVRT page"),
+    (0x564, "I", 0x1001, "invalid DVRT page"),
+    (0x568, "I", 16, "invalid DVRT page"),
+    (0x56c, "H", 0x8070, "unsupported DVRT fixup flags"),
+    (0x564, "I", 0x2000, "outside executable code"),
+    (0x56c, "H", 0x17a, "outside one file-backed section"),
+])
+def test_dvrt_invalid_record(tmp_path: Path, modern_pe, field: int, fmt: str, value: int, reason: str, capsys) -> None:
+    data, _, _ = modern_pe
+    install_dvrt(modern_pe, symbol=4, offset=0x120)
+    pack_into("<" + fmt, data, field, value)
+    path, xml, _ = standalone_inputs(tmp_path, modern_pe)
+    assert main(["--inspect", str(path), str(xml), "spare", "--json"]) == 0
+    row, = json.loads(capsys.readouterr().out)["entries"]
+    assert row["hook"] is None
+    assert reason in row["forced_error"]["diagnostic"]
+
+
+@pytest.mark.parametrize("modern_pe", ["native-plain"], indirect=True)
+@pytest.mark.parametrize("cause", ["scan", "replay", "endbr"])
+def test_pe_retry_shorter_window(tmp_path: Path, modern_pe, cause: str, capsys) -> None:
+    require_pe_hook_compilers()
+    data, _, base = modern_pe
+    entry = base + 0x1070
+    data[0x270:0x27c] = bytes.fromhex("31 c0 90 90 90 e9 05 00 00 00 90 90")
+    data[0x27c:0x280] = bytes.fromhex("90 90 90 c3")
+    if cause == "scan":
+        pack_into("<I", data, 0x890, 0x1073)
+    elif cause == "endbr":
+        data[0x272:0x27a] = bytes.fromhex("f3 0f 1e fa 90 90 eb 05")
+    else:
+        data[0x272:0x275] = bytes.fromhex("50 58 90")
+    path, xml, source = standalone_inputs(tmp_path, modern_pe)
+    xml.write_text(xml.read_text().replace(f'{entry+5:x}"/>', f'{entry+9:x}"/>'
+                   f'<ADDRESS_RANGE START="{entry+15:x}" END="{entry+15:x}"/>'))
+    source.write_text("int @spare(void) { return spare()+1; }")
+    args = [str(path), str(xml), str(source)]
+    assert main([*args, "--plan"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["hooks"][0]["relay_address"] == entry + 10
+    assert plan["trampolines"]["spare"]["size"] == 7
+    if cause == "replay":
+        source.write_text("int @spare(void) { return 1; }")
+        assert main([*args, "--plan"]) == 0
+        assert "relay_address" not in json.loads(capsys.readouterr().out)["hooks"][0]
+
+
+@pytest.mark.parametrize("modern_pe", ["native-plain"], indirect=True)
+@pytest.mark.parametrize("condition", ["unknown", "short"])
+def test_pe_relay_gap_eligibility(tmp_path: Path, modern_pe, condition: str) -> None:
+    from recompiler.pe import allocate_relay
+    from recompiler.placement import Space
+
+    data, _, base = modern_pe
+    entry = base + 0x1070
+    data[0x270:0x27c] = bytes.fromhex("31 c0 74 07 eb 05 90 90 90 90 90 c3")
+    path, xml, _ = standalone_inputs(tmp_path, modern_pe)
+    image = PE(path)
+    exports = read_exports(path, xml, [], pe=image)
+    function = Function("spare", -1, entry, 12, alignment_gaps=((entry + 6, entry + 11),))
+    lifter = Uplifter("x86_64", image)
+    lifter.uplift_function(function)
+    args = (image, function, entry, Space([]), exports, lifter.isa, {})
+    assert allocate_relay(*args) == entry + 6
+    # Vary just one piece of the verified IR without introducing a second
+    # disqualifying pointer or branch into the candidate.
+    if condition == "unknown":
+        function.outgoing_references.append(Reference(Address.absolute(entry + 4), Address.unknown_local()))
+    else:
+        function.alignment_gaps = ((entry + 6, entry + 10),)
+    with pytest.raises(ValueError, match="no safe five-byte PE relay"):
+        allocate_relay(*args)
+
+
+@pytest.mark.parametrize("modern_pe", ["native"], indirect=True)
+def test_dvrt_growth_preserves_table(tmp_path: Path, modern_pe) -> None:
+    data, _, _ = modern_pe
+    install_dvrt(modern_pe, symbol=3, offset=4)
+    # The final field of a malformed debug record aliases the DVRT block.
+    # A header expansion would shift this apparent file pointer (0x400).
+    pack_into("<II", data, DIRECTORIES + 6 * 8, 0x216b - 24, 28)
+    original = PE(write_image(tmp_path, data))
+    growth = Growth(original)
+    growth.allocate(16, 16, 5)
+    growth.allocate(16, 16, 4)
+    with pytest.raises(ValueError, match="overlaps PE dynamic relocations"):
+        growth.materialize(tmp_path / "expanded")
+
+
+def rf_record(bits: int, symbol: int, header: bytes, *offsets: int) -> bytes:
+    """Pack a v2 RF record with a single page of ordered fixups."""
+    words = (*offsets, 0) if len(offsets) % 2 else offsets
+    block = pack("<II" + "H" * len(words), 0x1000, 8 + 2 * len(words), *words)
+    fmt = "<II" + ("I" if bits == 32 else "Q") + "II"
+    return pack(fmt, 16 + bits // 8 + len(header), len(block), symbol, 0, 0) + header + block
+
+
+def install_records(modern_pe, version: int, *records: bytes) -> None:
+    data, bits, _ = modern_pe
+    install_dvrt(modern_pe, symbol=1, offset=0x40, prologue=b"\x90", va=bits == 32)
+    payload = b"".join(records)
+    # Keep clear of the existing i386 base relocations.
+    if bits == 32 and unpack_from("<I", data, OPTIONAL + 96 + 5 * 8)[0] == 0x2180:
+        data[0x5e0:0x5ec] = data[0x580:0x58c]
+        pack_into("<I", data, OPTIONAL + 96 + 5 * 8, 0x21e0)
+    assert len(payload) <= 0x88
+    pack_into("<II", data, 0x550, version, len(payload))
+    data[0x558:0x558 + len(payload)] = payload
+
+
+def install_rf(modern_pe, *records: bytes) -> None:
+    install_records(modern_pe, 2, *records)
+
+
+@pytest.mark.parametrize("modern_pe", ["i386-plain", "ehcont"], indirect=True)
+@pytest.mark.parametrize("original", [True, False])
+def test_rf_unrelated_hook(tmp_path: Path, modern_pe, original: bool, capsys) -> None:
+    require_pe_hook_compilers()
+    data, bits, base = modern_pe
+    # Stateful substitution on a different function, followed by two
+    # epilogue sites. The zero at the end of the first block is padding.
+    prefix = bytes.fromhex("8b 04 24") if bits == 32 else bytes.fromhex("48 8b 04 24")
+    data[0x240:0x244] = b"\x90" * 4
+    data[0x290:0x294] = bytes.fromhex("c3 90 90 90")
+    data[0x2a0:0x2a4] = bytes.fromhex("c3 90 90 90")
+    data[0x270:0x276] = bytes.fromhex("b8 11 00 00 00 c3")
+    install_rf(modern_pe, rf_record(bits, 1, bytes([len(prefix)]) + prefix, 0x40),
+               rf_record(bits, 2, pack("<IBBHHBB", 2, 4, 3, 1, 1, 0xc3, 3), 0x90, 0xa0))
+    path, xml, source = standalone_inputs(tmp_path, modern_pe)
+    source.write_text("int @spare(void) { return " + ("spare()+156;" if original else "173;") + " }")
+    args = [str(path), str(xml), str(source)]
+    assert main(["--inspect", str(path), str(xml), "spare", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["entries"][0]["hook"] == "@"
+    assert main([*args, "--plan"]) == 0
+    assert json.loads(capsys.readouterr().out)["hooks"][0]["calls_original"] is original
+    output = tmp_path / "hooked.exe"
+    assert main([*args, "-o", str(output)]) == 0
+    after = PE(output)
+    assert after.read(base + 0x1070, 1) == b"\xe9"
+    dynamic = after.dynamic_relocations
+    assert dynamic.sites == ((base + 0x1040, base + 0x1040 + len(prefix)),
+                             (base + 0x1090, base + 0x1094), (base + 0x10a0, base + 0x10a4))
+    for start, end in dynamic.ranges:
+        assert PE(path).read(start, end - start) == after.read(start, end - start)
+
+
+@pytest.mark.parametrize("modern_pe", ["i386", "native-plain"], indirect=True)
+@pytest.mark.parametrize("form", ["original", "selected", "read", "epilogue"])
+def test_rf_variant_boundary(tmp_path: Path, modern_pe, form: str, capsys) -> None:
+    require_pe_hook_compilers()
+    data, bits, base = modern_pe
+    entry = base + 0x1070
+    data[0x270:0x276] = bytes.fromhex("b8 11 00 00 00 c3")
+    output, receipt = tmp_path / "hooked.exe", tmp_path / "hooked.yaml"
+    for overlap in (False, True):
+        destination = entry - 4 + overlap if form == "read" else entry + 5 - overlap
+        if form == "read":
+            operand = destination if bits == 32 else destination - (base + 0x1046)
+            code = b"\x8b\x05" + pack("<I", operand)
+        else:
+            code = b"\xe9" + pack("<i", destination - (base + 0x1045))
+        nops = b"\x90" * len(code)
+        data[0x240:0x240 + len(code)] = code if form == "original" else nops
+        if form == "epilogue":
+            record = rf_record(bits, 2, pack("<IBBHH", 1, 5, 7, 1, 0x415) + code + b"\x01", 0x40)
+        else:
+            record = rf_record(bits, 1, bytes([len(code)]) + (nops if form == "original" else code), 0x40)
+        install_rf(modern_pe, record)
+        path, xml, source = standalone_inputs(tmp_path, modern_pe)
+        image = PE(path)
+        dynamic = image.dynamic_relocations
+        if form == "read":
+            assert dynamic.accesses == ((destination, destination + 4),)
+            assert dynamic.accesses[0] in image.patch_metadata.ranges
+        else:
+            assert destination in dynamic.targets
+        source.write_text("int @@spare(void) { return 1; }")
+        args = [str(path), str(xml), str(source), "-o", str(output), "-r", str(receipt)]
+        if not overlap:
+            assert main(args) == 0
+            assert PE(output).read(entry, 1) == b"\xe9"
+        else:
+            for file in (output, receipt):
+                file.write_bytes(b"previous")
+            assert main(args) == 1
+            assert "DVRT" in capsys.readouterr().err
+            assert output.read_bytes() == receipt.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize("modern_pe", ["i386", "native-plain"], indirect=True)
+def test_rf_execute_variants(tmp_path: Path, modern_pe) -> None:
+    require_pe_hook_compilers()
+    data, bits, base = modern_pe
+    entry = base + 0x1070
+    # Both variants start just beyond the five stolen bytes. Calling the
+    # original must continue at the live site in the image.
+    data[0x270:0x27b] = b"\x90" * 5 + bytes.fromhex("b8 11 00 00 00 c3")
+    selected = bytes.fromhex("b8 22 00 00 00")
+    install_rf(modern_pe, rf_record(bits, 1, b"\x05" + selected, 0x75))
+    path, xml, source = standalone_inputs(tmp_path, modern_pe)
+    xml.write_text(xml.read_text().replace(f"{entry+5:x}", f"{entry+10:x}"))
+    source.write_text("int @spare(void) { return spare()+1; }")
+    output = tmp_path / "hooked.exe"
+    assert main([str(path), str(xml), str(source), "-o", str(output)]) == 0
+    image = PE(output)
+    record, = image.dynamic_relocations.rf_records
+    assert record.prologue == selected and record.sites == (entry + 5,)
+    for enabled in (False, True):
+        cpu = unicorn.Uc(unicorn.UC_ARCH_X86, unicorn.UC_MODE_32 if bits == 32 else unicorn.UC_MODE_64)
+        cpu.mem_map(base, image.image_size)
+        for address, size in image.mapped_ranges():
+            cpu.mem_write(address, image.read(address, size))
+        if enabled:
+            cpu.mem_write(record.sites[0], record.prologue)
+        cpu.mem_map(0x10000, 4096)
+        cpu.mem_write(0x10808, (0x10000).to_bytes(bits // 8, "little"))
+        cpu.reg_write(unicorn.x86_const.UC_X86_REG_ESP if bits == 32 else UC_X86_REG_RSP, 0x10808)
+        cpu.emu_start(entry, 0x10000, count=64)
+        assert cpu.reg_read(UC_X86_REG_EAX) == (35 if enabled else 18)
+
+
+@pytest.mark.parametrize("modern_pe", ["i386-plain", "native"], indirect=True)
+def test_rf_selectors(tmp_path: Path, modern_pe) -> None:
+    data, bits, base = modern_pe
+    offsets = (0, 0x40, 0x50, 0x60, 0x90)
+    for offset in offsets:
+        data[0x200 + offset:0x204 + offset] = b"\x90" * 4
+    # Three bits per site. Selector 4 straddles the byte boundary.
+    header = (pack("<IBBHHHHH", 5, 4, 4, 4, 0x112, 1, 1, 0x112)
+              + bytes.fromhex("eb 20 c3 00 c3 00 eb 30") + pack("<H", 0 | 2 << 3 | 4 << 6 | 1 << 9 | 3 << 12))
+    install_rf(modern_pe, rf_record(bits, 2, header, *offsets))
+    image = PE(write_image(tmp_path, data))
+    image.require_rewritable()
+    dynamic = image.dynamic_relocations
+    record, = dynamic.rf_records
+    assert not dynamic.unsupported
+    assert record.sites == tuple(base + 0x1000 + i for i in offsets)
+    assert record.selectors == (0, 2, 4, 1, 3)
+    assert [b.value for b in record.branches] == [b"\xeb ", b"\xc3\0", b"\xc3\0", b"\xeb0"]
+    assert dynamic.targets == {base + 0x1000 + i for i in (
+        4, 0x44, 0x54, 0x64, 0x94, 0x22, 0x23, 0x24, 0x82, 0x83, 0x84, 0xc2, 0xc3, 0xc4,
+    )}
+    assert dynamic.targets <= image.patch_metadata.targets
+
+
+@pytest.mark.parametrize("modern_pe", ["native-plain"], indirect=True)
+@pytest.mark.parametrize("header,offsets,reason", [
+    (b"\0", (0x40,), "truncated DVRT v2"),
+    (pack("<IBBH", 2, 1, 0, 0), (0x40,), "epilogue count"),
+    (pack("<IBBH", 1, 0, 0, 0), (0x40,), "byte length"),
+    (pack("<IBBH", 1, 1, 1, 1) + b"\x01\x00", (0x40,), "descriptor stride"),
+    (pack("<IBBHH", 1, 1, 2, 1, 1), (0x40,), "bitmap length"),
+    (pack("<IBBHHB", 1, 1, 2, 1, 0x1001, 1), (0x40,), "descriptor fields"),
+    (pack("<IBBHHB", 1, 1, 2, 1, 0, 1), (0x40,), "descriptor fields"),
+    (pack("<IBBHHB", 1, 1, 2, 1, 2, 1), (0x40,), "descriptor fields"),
+    (pack("<IBBHHB", 1, 2, 2, 1, 0x122, 1), (0x40,), "descriptor fields"),
+    (pack("<IBBHHB", 1, 4, 2, 1, 0x314, 1), (0x40,), "descriptor fields"),
+    (pack("<IBBHHB", 1, 1, 2, 1, 0x11, 1), (0x40,), "descriptor fields"),
+    (pack("<IBBHHHB", 1, 1, 2, 2, 1, 1, 3), (0x40,), "branch selector"),
+    (pack("<IBBHHB", 1, 1, 2, 1, 1, 2), (0x40,), "bitmap padding"),
+    (pack("<IBBH", 2, 4, 0, 0), (0x40, 0x43), "overlapping DVRT RF"),
+    (pack("<IBBH", 1, 1, 0, 0), (0x1040,), "RF fixup flags"),
+    (pack("<IBBH", 2, 1, 0, 0), (0x40, 0, 0x50), "alignment word"),
+])
+def test_rf_malformed(tmp_path: Path, modern_pe, header: bytes, offsets: tuple[int, ...], reason: str) -> None:
+    data, bits, _ = modern_pe
+    install_rf(modern_pe, rf_record(bits, 2, header, *offsets))
+    with pytest.raises(ValueError, match=reason):
+        PE(write_image(tmp_path, data)).require_rewritable()
+
+
+@pytest.mark.parametrize("modern_pe", ["i386"], indirect=True)
+def test_rf_relocated_record(tmp_path: Path, modern_pe) -> None:
+    data, bits, _ = modern_pe
+    install_rf(modern_pe, rf_record(bits, 1, b"\x01\x90", 0x40))
+    pack_into("<IIHH", data, 0x5e0, 0x2000, 12, 0x3150, 0)
+    with pytest.raises(ValueError, match="base relocation overlaps DVRT"):
+        PE(write_image(tmp_path, data)).require_rewritable()
+
+
+@pytest.mark.parametrize("modern_pe", ["native-plain"], indirect=True)
+@pytest.mark.parametrize("symbol,header,reason", [
+    (1, b"\x02\xff\xe0", "unresolved DVRT transfer"),
+    (1, b"\x02\x8b\x00", "unbounded DVRT memory"),
+    (1, bytes.fromhex("03 8b 04 04"), "unbounded DVRT memory"),
+    (1, bytes.fromhex("07 64 8b 05 00 00 00 00"), "unbounded DVRT memory"),
+    (1, bytes.fromhex("01 d7"), "unbounded DVRT memory"),
+    (1, bytes.fromhex("04 65 8b 04 24"), "unbounded DVRT memory"),
+    (1, b"\x01\xe9", "incomplete DVRT instruction"),
+    (2, pack("<IBBHHBB", 1, 2, 3, 1, 0x112, 0xeb, 1), "unsupported DVRT branch value"),
+    (2, pack("<IBBHHBBB", 1, 2, 4, 1, 1, 0xc3, 0x90, 1), "unsupported DVRT branch value"),
+    (2, pack("<IBBHHBB", 1, 2, 3, 1, 1, 0xeb, 1), "undecodable DVRT branch"),
+    (2, pack("<IBBHHBBB", 1, 2, 4, 1, 2, 0xeb, 0, 1), "unverified DVRT branch displacement"),
+    (2, pack("<IBBHHB", 1, 2, 2, 1, 1, 1), "unverified DVRT branch displacement"),
+])
+def test_rf_unverified(tmp_path: Path, modern_pe, symbol: int, header: bytes, reason: str, capsys) -> None:
+    require_pe_hook_compilers()
+    data, bits, _ = modern_pe
+    data[0x240:0x247] = b"\x90" * 7
+    install_rf(modern_pe, rf_record(bits, symbol, header, 0x40))
+    path, xml, source = standalone_inputs(tmp_path, modern_pe)
+    source.write_text("int @@spare(void) { return 1; }")
+    output, receipt = tmp_path / "out.exe", tmp_path / "out.yaml"
+    for file in (output, receipt):
+        file.write_bytes(b"previous")
+    assert main([str(path), str(xml), str(source), "-o", str(output), "-r", str(receipt)]) == 1
+    assert reason in capsys.readouterr().err
+    assert output.read_bytes() == receipt.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize("modern_pe", ["native-plain"], indirect=True)
+@pytest.mark.parametrize("kind", ["entry", "fallthrough", "lea", "descriptor", "no-branches"])
+def test_rf_entry_target(tmp_path: Path, modern_pe, kind: str, capsys) -> None:
+    data, bits, base = modern_pe
+    data[0x240:0x246] = b"\x90" * 6
+    data[0x26e:0x270] = b"\x90\x90"
+    data[0x270:0x276] = bytes.fromhex("b8 11 00 00 00 c3")
+    if kind == "entry":
+        record = rf_record(bits, 1, b"\x02\xeb\x2e", 0x40)
+    elif kind == "fallthrough":
+        record = rf_record(bits, 1, b"\x02\x31\xc0", 0x6e)
+    elif kind == "lea":
+        record = rf_record(bits, 1, bytes.fromhex("06 8d 05 2a 00 00 00"), 0x40)
+    elif kind == "descriptor":
+        data[0x240:0x242] = b"\xeb\x2c"
+        record = rf_record(bits, 2, pack("<IBBHHB", 1, 4, 2, 1, 0x112, 1), 0x40)
+    else:
+        record = rf_record(bits, 2, pack("<IBBH", 1, 2, 0, 0), 0x6e)
+    install_rf(modern_pe, record)
+    path, xml, _ = standalone_inputs(tmp_path, modern_pe)
+    assert base + 0x1070 in PE(path).dynamic_relocations.targets
+    assert main(["--inspect", str(path), str(xml), "spare", "--json"]) == 0
+    row, = json.loads(capsys.readouterr().out)["entries"]
+    assert row["hook"] is None and row["forced_error"]["reason"] == "entry-reference"
+
+
+@pytest.mark.parametrize("modern_pe", ["native-plain"], indirect=True)
+@pytest.mark.parametrize("kind", ["bit-index", "internal", "external", "pointer", "epilogue", "switch"])
+def test_rf_ambiguous_reference(tmp_path: Path, modern_pe, kind: str, capsys) -> None:
+    require_pe_hook_compilers()
+    data, bits, base = modern_pe
+    data[0x240:0x247] = b"\x90" * 7
+    data[0x270:0x276] = bytes.fromhex("b8 11 00 00 00 c3")
+    if kind == "bit-index":
+        # A register bit index can select a later word than the encoded base.
+        selected = bytes.fromhex("0f a3 05 25 00 00 00")
+    else:
+        # The branch enters the immediate of a MOV in the selected form.
+        selected = bytes.fromhex("90 90 b8 eb 2c 00 00")
+        if kind == "internal":
+            selected = b"\xeb\x01" + selected[2:]
+        elif kind == "pointer":
+            pack_into("<I", data, 0x890, 0x1043)
+        elif kind != "switch":
+            data[0x230:0x232] = bytes.fromhex("eb 11")
+    if kind == "epilogue":
+        record = rf_record(bits, 2, pack("<IBBH", 1, 7, 0, 0), 0x40)
+    else:
+        record = rf_record(bits, 1, b"\x07" + selected, 0x40)
+    install_rf(modern_pe, record)
+    path, xml, source = standalone_inputs(tmp_path, modern_pe)
+    if kind == "switch":
+        address = base + 0x1043
+        xml.write_text(xml.read_text().replace("</FUNCTIONS>",
+            f'<FUNCTION NAME="caseD_0" ENTRY_POINT="{address:x}">'
+            f'<ADDRESS_RANGE START="{address:x}" END="{address:x}"/></FUNCTION></FUNCTIONS>'))
+    if kind != "bit-index":
+        assert base + 0x1043 in PE(path).dynamic_relocations.interiors
+    source.write_text("int @@spare(void) { return 1; }")
+    output, receipt = tmp_path / "hooked.exe", tmp_path / "hooked.yaml"
+    for file in (output, receipt):
+        file.write_bytes(b"previous")
+    assert main([str(path), str(xml), str(source), "-o", str(output), "-r", str(receipt)]) == 1
+    reason = "unbounded DVRT memory" if kind == "bit-index" else "DVRT instruction interior"
+    assert reason in capsys.readouterr().err
+    assert output.read_bytes() == receipt.read_bytes() == b"previous"
+
+
+def override_entry(original: int, alternatives: tuple[int, ...], *fixups: int, bdd: int = 0) -> bytes:
+    words = (*fixups, 0) if len(fixups) % 2 else fixups
+    block = pack("<II" + "H" * len(words), 0x1000, 8 + len(words) * 2, *words) if words else b""
+    return pack("<IIII" + "I" * len(alternatives), original, bdd, 4 * len(alternatives), len(block),
+                *alternatives) + block
+
+
+def install_override(modern_pe, entries: bytes, *, version: int = 1, diagrams: int = 1) -> None:
+    _, bits, _ = modern_pe
+    # Model the version-one decision graph in Windows 10.0.28000.3779 kernelbase.dll.
+    diagram = pack("<IIHHIHHIHHI", 1, 24, 2, 1, 322, 1, 1, 0, 0, 0, 0)
+    payload = pack("<I", len(entries)) + entries + diagram * diagrams
+    symbol = "I" if bits == 32 else "Q"
+    if version == 1:
+        record = pack("<" + symbol + "I", 7, len(payload))
+    else:
+        record = pack("<II" + symbol + "II", 16 + bits // 8, len(payload), 7, 0, 0)
+    install_records(modern_pe, version, record + payload)
+
+
+@pytest.mark.parametrize("modern_pe", ["i386-plain", "native", "ehcont", "retpoline"], indirect=True)
+@pytest.mark.parametrize("version", [1, 2])
+def test_dvrt_override_hook(tmp_path: Path, modern_pe, version: int, capsys) -> None:
+    require_pe_hook_compilers()
+    data, _, base = modern_pe
+    data[0x270:0x276] = bytes.fromhex("b8 11 00 00 00 c3")
+    data[0x290:0x295] = b"\xe9" + pack("<i", 0x1040 - 0x1095)
+    install_override(modern_pe, override_entry(0x1040, (0x1040, 0x1060), 0x1091), version=version)
+    path, xml, source = standalone_inputs(tmp_path, modern_pe)
+    source.write_text("int @spare(void) { return spare() + 1; }")
+    assert main(["--inspect", str(path), str(xml), "spare", "--json"]) == 0
+    row, = json.loads(capsys.readouterr().out)["entries"]
+    assert row["hook"] == "@"
+    image = PE(path)
+    dynamic = image.dynamic_relocations
+    assert dynamic.targets == {base + 0x1040, base + 0x1060}
+    assert dynamic.sites == ((base + 0x1091, base + 0x1095),)
+    assert dynamic.targets <= image.patch_metadata.targets
+    output = tmp_path / "hook.exe"
+    assert main([str(path), str(xml), str(source), "-o", str(output)]) == 0
+    result = PE(output)
+    assert result.read(base + 0x1070, 1) == b"\xe9"
+    assert result.dynamic_relocations == dynamic
+    for lo, hi in dynamic.ranges:
+        assert image.read(lo, hi - lo) == result.read(lo, hi - lo)
+
+
+@pytest.mark.parametrize("modern_pe", ["i386", "native-plain"], indirect=True)
+@pytest.mark.parametrize("kind", ["original", "alternative", "rel32"])
+def test_dvrt_override_boundary(tmp_path: Path, modern_pe, kind: str, capsys) -> None:
+    require_pe_hook_compilers()
+    data, _, base = modern_pe
+    entry = base + 0x1070
+    data[0x270:0x276] = bytes.fromhex("b8 11 00 00 00 c3")
+    output, receipt = tmp_path / "out.exe", tmp_path / "out.yaml"
+    for overlap in (False, True):
+        original = 0x1075 - overlap if kind == "original" else 0x1040
+        alternative = 0x1075 - overlap if kind == "alternative" else 0x1060
+        site = 0x106c + overlap if kind == "rel32" else 0x1091
+        install_override(modern_pe, override_entry(original, (0x1050, alternative), site))
+        path, xml, source = standalone_inputs(tmp_path, modern_pe)
+        source.write_text("int @@spare(void) { return 1; }")
+        args = [str(path), str(xml), str(source), "-o", str(output), "-r", str(receipt)]
+        if not overlap:
+            assert main(args) == 0
+            assert PE(output).read(entry, 1) == b"\xe9"
+        else:
+            output.write_bytes(b"previous binary")
+            receipt.write_bytes(b"previous receipt")
+            assert main(args) == 1
+            reason = "overlaps PE loader bytes" if kind == "rel32" else "DVRT reference"
+            assert reason in capsys.readouterr().err
+            assert output.read_bytes() == b"previous binary"
+            assert receipt.read_bytes() == b"previous receipt"
+
+
+@pytest.mark.parametrize("modern_pe", ["native-plain"], indirect=True)
+def test_dvrt_override_multiple(tmp_path: Path, modern_pe) -> None:
+    data, _, base = modern_pe
+    entries = (override_entry(0x1040, (0x1040,), 0x1000, 0x1091)
+               + override_entry(0x1050, (0x1060,), bdd=32))
+    install_override(modern_pe, entries, diagrams=2)
+    dynamic = PE(write_image(tmp_path, data)).dynamic_relocations
+    assert not dynamic.unsupported
+    assert dynamic.targets == {base + rva for rva in (0x1040, 0x1050, 0x1060)}
+    assert dynamic.sites == ((base + 0x1000, base + 0x1004), (base + 0x1091, base + 0x1095))
+
+
+@pytest.mark.parametrize("modern_pe", ["native-plain"], indirect=True)
+@pytest.mark.parametrize("version", [1, 2])
+def test_dvrt_override_mixed(tmp_path: Path, modern_pe, version: int) -> None:
+    data, bits, base = modern_pe
+    install_override(modern_pe, override_entry(0x1040, (0x1050,), 0x1091), version=version)
+    size, = unpack_from("<I", data, 0x554)
+    record = bytes(data[0x558:0x558 + size])
+    if version == 1:
+        extra = pack("<QIIIHH", 5, 12, 0x1000, 12, 0x120, 0x130)
+        additional = ((base + 0x1120, base + 0x1125), (base + 0x1130, base + 0x1135))
+    else:
+        extra = rf_record(bits, 1, b"\x02\xeb\x0e", 0x60)
+        additional = ((base + 0x1060, base + 0x1062),)
+    install_records(modern_pe, version, record, extra)
+    dynamic = PE(write_image(tmp_path, data)).dynamic_relocations
+    assert not dynamic.unsupported
+    assert dynamic.sites == tuple(sorted((*additional, (base + 0x1091, base + 0x1095))))
+    expected = {base + 0x1040, base + 0x1050}
+    if version == 2:
+        expected.update((base + 0x1062, base + 0x1070))
+    assert dynamic.targets == expected
+
+
+@pytest.mark.parametrize("modern_pe", ["retpoline"], indirect=True)
+@pytest.mark.parametrize("field,value,reason", [
+    ("outer-length", 2, "truncated DVRT function override header"),
+    ("size", 0, "function override size"),
+    ("size", 68, "function override size"),
+    ("size", 4, "function override entry"),
+    ("original", 0x2000, "override target outside executable code"),
+    ("alternative", 0x2000, "override target outside executable code"),
+    ("offset", 8, "BDD offset"),
+    ("rvas", 0, "override RVA"),
+    ("rvas", 3, "override RVA"),
+    ("blocks", 16, "override RVA"),
+    ("blocks", 4, "truncated DVRT override page"),
+    ("page", 0x1001, "invalid DVRT override page"),
+    ("page-size", 8, "invalid DVRT override page"),
+    ("page-size", 10, "invalid DVRT override page"),
+    ("page-size", 16, "invalid DVRT override page"),
+    ("type", 0x2091, "unsupported DVRT override relocation type"),
+    ("type", 0x117d, "outside one file-backed section"),
+    ("outer-length", 40, "truncated DVRT override BDD header"),
+    ("bdd-version", 2, "BDD version or size"),
+    ("bdd-size", 0, "BDD version or size"),
+    ("bdd-size", 23, "BDD version or size"),
+    ("bdd-size", 32, "BDD version or size"),
+])
+def test_dvrt_override_invalid(tmp_path: Path, modern_pe, field: str, value: int, reason: str, capsys) -> None:
+    data, _, _ = modern_pe
+    install_override(modern_pe, override_entry(0x1040, (0x1060,), 0x1091))
+    fields = {"outer-length": -4, "size": 0, "original": 4, "offset": 8, "rvas": 12, "blocks": 16,
+              "alternative": 20, "page": 24, "page-size": 28, "type": 32, "bdd-version": 36, "bdd-size": 40}
+    pack_into("<I", data, 0x564 + fields[field], value)
+    if field == "bdd-size" and not value:
+        # End the record at the empty graph. Extra bytes would look like
+        # another invalid header even if zero-sized graphs were accepted.
+        pack_into("<I", data, 0x554, 12 + 44)
+        pack_into("<I", data, 0x560, 44)
+    path, xml, _ = standalone_inputs(tmp_path, modern_pe)
+    assert main(["--inspect", str(path), str(xml), "spare", "--json"]) == 0
+    row, = json.loads(capsys.readouterr().out)["entries"]
+    assert row["hook"] is None
+    assert reason in row["forced_error"]["diagnostic"]
+
+
+@pytest.mark.parametrize("modern_pe", ["i386-plain", "ehcont"], indirect=True)
+def test_dvrt_override_execute(tmp_path: Path, modern_pe) -> None:
+    require_pe_hook_compilers()
+    data, bits, base = modern_pe
+    entry = base + 0x1070
+    data[0x240:0x246] = bytes.fromhex("b8 11 00 00 00 c3")
+    data[0x260:0x266] = bytes.fromhex("b8 22 00 00 00 c3")
+    # The trampoline must return to the original tail jump, whose REL32
+    # operand Windows can update after mapping the image.
+    data[0x275:0x27a] = b"\xe9" + pack("<i", 0x1040 - 0x107a)
+    install_override(modern_pe, override_entry(0x1040, (0x1060,), 0x1076))
+    path, xml, source = standalone_inputs(tmp_path, modern_pe)
+    xml.write_text(xml.read_text().replace(f"{entry+5:x}", f"{entry+9:x}"))
+    source.write_text("int @spare(void) { return spare()+1; }")
+    output = tmp_path / "hooked.exe"
+    assert main([str(path), str(xml), str(source), "-o", str(output)]) == 0
+    result = PE(output)
+    assert result.read(entry + 5, 5) == data[0x275:0x27a]
+    (start, end), = result.dynamic_relocations.sites
+    for selected, expected in ((False, 18), (True, 35)):
+        cpu = unicorn.Uc(unicorn.UC_ARCH_X86, unicorn.UC_MODE_32 if bits == 32 else unicorn.UC_MODE_64)
+        cpu.mem_map(base, result.image_size)
+        for address, length in result.mapped_ranges():
+            cpu.mem_write(address, result.read(address, length))
+        if selected:
+            cpu.mem_write(start, pack("<i", base + 0x1060 - end))
+        cpu.mem_map(0x10000, 4096)
+        cpu.mem_write(0x10808, (0x10000).to_bytes(bits // 8, "little"))
+        cpu.reg_write(unicorn.x86_const.UC_X86_REG_ESP if bits == 32 else UC_X86_REG_RSP, 0x10808)
+        cpu.emu_start(entry, 0x10000, count=64)
+        assert cpu.reg_read(UC_X86_REG_EAX) == expected
+
+
+@pytest.mark.parametrize("modern_pe", ["native-plain"], indirect=True)
+def test_dvrt_override_targets_only(tmp_path: Path, modern_pe, capsys) -> None:
+    data, _, base = modern_pe
+    pack_into("<H", data, OPTIONAL + 68, 3)
+    install_override(modern_pe, override_entry(0x1040, (0x1070,)))
+    path, xml, _ = standalone_inputs(tmp_path, modern_pe)
+    image = PE(path)
+    assert not image.dynamic_relocations.sites
+    assert image.dynamic_relocations.targets == {base + 0x1040, base + 0x1070}
+    assert image.requires_new_sections
+    assert main(["--inspect", str(path), str(xml), "spare", "--json"]) == 0
+    row, = json.loads(capsys.readouterr().out)["entries"]
+    assert row["hook"] is None and "DVRT reference" in row["forced_error"]["diagnostic"]
+
+
+@pytest.mark.parametrize("modern_pe", ["i386"], indirect=True)
+def test_dvrt_override_relocated_table(tmp_path: Path, modern_pe) -> None:
+    data, _, _ = modern_pe
+    install_override(modern_pe, override_entry(0x1040, (0x1060,), 0x1091))
+    pack_into("<IIHH", data, 0x5e0, 0x2000, 12, 0x3150, 0)
+    with pytest.raises(ValueError, match="base relocation overlaps DVRT"):
+        PE(write_image(tmp_path, data)).require_rewritable()
+
+
+@pytest.mark.parametrize("modern_pe", ["ehcont"], indirect=True)
+def test_dvrt_override_virtual_target(tmp_path: Path, modern_pe) -> None:
+    data, _, _ = modern_pe
+    pack_into("<I", data, SECTIONS + 8, 0x300)
+    install_override(modern_pe, override_entry(0x1040, (0x1200,), 0x1091))
+    assert "outside one file-backed section" in PE(write_image(tmp_path, data)).dynamic_relocations.unsupported
+
+
+@pytest.mark.parametrize("modern_pe", ["native-plain"], indirect=True)
+def test_dvrt_override_extended_header(tmp_path: Path, modern_pe) -> None:
+    data, _, _ = modern_pe
+    install_override(modern_pe, override_entry(0x1040, (0x1060,), 0x1091), version=2)
+    size, = unpack_from("<I", data, 0x554)
+    record = bytes(data[0x558:0x558 + size])
+    install_records(modern_pe, 2, pack("<I", 28) + record[4:24] + bytes(4) + record[24:])
+    with pytest.raises(ValueError, match="unsupported DVRT v2 header"):
+        PE(write_image(tmp_path, data)).require_rewritable()
+
+
+@pytest.mark.parametrize("modern_pe", ["native-plain"], indirect=True)
+def test_dvrt_override_misaligned_page(tmp_path: Path, modern_pe) -> None:
+    data, _, _ = modern_pe
+    entries = pack("<IIIII", 0x1040, 0, 4, 14, 0x1060) + pack("<IIHHH", 0x1000, 14, 0x1091, 0x1095, 0x1099)
+    install_override(modern_pe, entries)
+    assert "invalid DVRT override page" in PE(write_image(tmp_path, data)).dynamic_relocations.unsupported
+
+
+@pytest.mark.parametrize("modern_pe", ["i386-plain"], indirect=True)
+@pytest.mark.parametrize("rva", [OPTIONAL + 56, 0x2150, 0x3000])
+def test_dvrt_override_loader_overlap(tmp_path: Path, modern_pe, rva: int, capsys) -> None:
+    require_pe_hook_compilers()
+    data, _, _ = modern_pe
+    install_override(modern_pe, override_entry(0x1040, (0x1060,), 0x1000 | (rva & 0xfff)))
+    pack_into("<I", data, 0x560 + 24, rva & ~0xfff)
+    path, xml, source = standalone_inputs(tmp_path, modern_pe)
+    source.write_text("int @@spare(void) { return 1; }")
+    output, receipt = tmp_path / "output.exe", tmp_path / "output.yaml"
+    for file in (output, receipt):
+        file.write_bytes(b"previous")
+    assert main([str(path), str(xml), str(source), "-o", str(output), "-r", str(receipt)]) == 1
+    assert "DVRT" in capsys.readouterr().err
+    assert output.read_bytes() == receipt.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize("modern_pe", ["native-plain"], indirect=True)
+def test_dvrt_override_overlapping_fields(tmp_path: Path, modern_pe) -> None:
+    data, _, _ = modern_pe
+    for gap in (4, 3):
+        install_override(modern_pe, override_entry(0x1040, (0x1060,), 0x1091, 0x1091 + gap))
+        reason = PE(write_image(tmp_path, data)).dynamic_relocations.unsupported
+        assert ("overlapping DVRT override" in reason) == (gap < 4)

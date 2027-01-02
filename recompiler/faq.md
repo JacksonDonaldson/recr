@@ -569,17 +569,65 @@ as well as code when diagnosing a placement failure.
 
 ### PE hooks that require new sections
 
-On i386 PE32, native-subsystem images and supported AMD64 images with
-EH continuation or retpoline flags, recr uses new sections for extension
+On i386 PE32, native-subsystem images, images with a nonempty dynamic
+value relocation table (DVRT) and supported AMD64 images with EH
+continuation or retpoline flags, recr uses new sections for extension
 code, data and trampolines. Function entry addresses stay fixed. The hook
 can call the original through a trampoline. Compaction, fixed-size patch
 streams and additions to the CFG tables are unavailable for these images.
-On i386, hooks require the Windows C calling convention and a stack-neutral
-entry window. Recr preserves bytes listed in the x86 lock prefix table.
-It also protects existing EH continuation and CFG long-jump targets,
-including those at a function entry. Images with nonempty dynamic
-relocation tables are limited to standalone extensions because those
-fixups can modify code at load time.
+On i386, hooks require the Windows C calling convention. Calling the
+original also requires a stack-neutral entry window. Recr preserves bytes
+listed in the x86 lock prefix table, EH continuations and CFG long-jump
+targets, including continuations at the function entry.
+
+PE C hooks prefer a five-byte jump. If only two to four bytes can be
+displaced safely, recr needs a five-byte executable relay within -128
+to +127 bytes of the end of the two-byte jump. A verified alignment gap
+inside the same function can supply this space if loader metadata and
+references leave it unused. Arbitrary padding is ineligible.
+`--inspect` checks replacement entry windows. After linking, recr checks
+trampoline eligibility for each imported original. `--requirements` reports
+`relay_size` and inclusive `relay_bounds` when needed. Use `--plan` to
+verify placement and see `relay_address`.
+
+Recr locates the DVRT by VA or by section number and offset, with or
+without CFG. For version 1 it reserves the import, indirect and switch
+transfer sequences (symbols 3, 4 and 5), including loader padding. The
+reservation is conservative at page offset zero and for indirect transfers.
+
+Recr also reads [function overrides (symbol 7)](https://github.com/microsoft/win32metadata/blob/main/generation/WinSDK/RecompiledIdlHeaders/um/winnt.h#L21208-L21243)
+in version 1 records and in ungrouped, unflagged version 2 records with
+the fixed header. It reserves each four-byte REL32 field and protects
+the original entry and every alternative, including shared targets.
+Windows still chooses the implementation. Recr checks the boundaries
+of the decision graphs and leaves their contents intact. An unrelated
+hook can proceed without knowing which implementation Windows will use.
+An unknown relocation type or malformed record prevents hooks even with
+`@@`. The signed-image restriction still applies.
+
+For version 2, recr reads ungrouped, unflagged Return Flow Guard records
+on both i386 and AMD64. An unrelated hook can coexist with a state-changing
+substitution. The hook and any relay must leave the table, fixups and
+referenced bytes intact.
+
+- For prologues (symbol 1), recr decodes the original and replacement
+  instructions at each fixup address. The entry jump can follow a
+  protected prefix only if both forms consist entirely of verified NOPs.
+- For epilogues (symbol 2), recr reads the branch descriptors, values
+  and packed selectors. It reserves the entire site and its continuation.
+  For a return or direct branch it checks the declared operand layout.
+  The [Windows header](https://github.com/microsoft/win32metadata/blob/main/generation/WinSDK/RecompiledIdlHeaders/um/winnt.h#L21096-L21151)
+  does not specify the verifier code or selector numbering. Recr considers
+  both zero-based and one-based selectors and all positions of the transfer
+  within the site. It never emits a verifier.
+
+An unresolved transfer, unbounded memory access or possible alternate
+instruction stream prevents hooks even with `@@`. For example, recr
+rejects segmented memory operands and checks Ghidra switch labels
+against instruction boundaries in both forms. The existing load
+configuration restrictions still apply, including unsupported RF guard
+flags and failure-routine fields.
+Standalone extensions can still preserve opaque version 1 payloads.
 
 To add code without activating it, use a self-contained source file
 without hooks or imports and a matching XML export.
@@ -593,10 +641,8 @@ For CFG builds, the default Clang target is `i686-w64-windows-gnu` on
 PE32 and `x86_64-w64-windows-gnu` on PE32+. The MinGW-w64 driver must
 support `-m32` and the i386 PE linker emulation for 32-bit builds.
 Recr validates the CFG tables, including protected exception targets,
-and preserves the original loader slots. It checks the section and bounds
-of version 1 dynamic relocation tables and keeps their payloads opaque.
-Unsupported flags and unrecognized nonzero load configuration fields
-still stop the build.
+and preserves the original loader slots. Unsupported flags and unrecognized
+nonzero load configuration fields still stop the build.
 
 ## Raw firmware
 

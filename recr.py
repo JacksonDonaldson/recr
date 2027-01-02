@@ -130,6 +130,7 @@ class Hook:
     preserved_ranges: tuple[tuple[int, int], ...] = ()
     direct: bool = False
     word_fetch: bool = False
+    short: bool = False
 
     @property
     def resume(self) -> int:
@@ -363,7 +364,34 @@ def _split_preservation(
 def _hook(
     name: str, function: Function, binary: Binary, uplifter: Uplifter, exports: Exports,
     switch_case_ranges: list[tuple[int, int]], *, force: bool,
-    body_ranges: tuple[tuple[int, int], ...] = (),
+    body_ranges: tuple[tuple[int, int], ...] = (), replay: bool = True,
+) -> Hook:
+    """Prefer a direct jump. Retry PE entries using a complete rel8 window."""
+    def candidate(size: int) -> Hook:
+        return _hook_window(name, function, binary, uplifter, exports, switch_case_ranges,
+                            force=force, body_ranges=body_ranges, jump_size=size, replay=replay)
+
+    try:
+        return candidate(exports.target.jump_size)
+    except HookError as error:
+        if not isinstance(binary, PE) or error.reason not in {
+            "short-entry-window", "entry-reference", "entry-symbol", "loader-overlap", "entry-control-flow",
+            "entry-local-control-flow", "switch-case-overlap", "unwind",
+        }:
+            raise
+        try:
+            short = candidate(2)
+        except HookError:
+            raise error from None
+        if short.size >= exports.target.jump_size:
+            raise
+        return replace(short, short=True)
+
+
+def _hook_window(
+    name: str, function: Function, binary: Binary, uplifter: Uplifter, exports: Exports,
+    switch_case_ranges: list[tuple[int, int]], *, force: bool,
+    body_ranges: tuple[tuple[int, int], ...], jump_size: int, replay: bool,
 ) -> Hook:
     target = exports.target
     if target.arm_mixed and function.arm_state:
@@ -371,8 +399,8 @@ def _hook(
     entry = function.start_address
     label = f"hook {function.name!r} at {entry:#x}"
     guard = binary.guard_cf if isinstance(binary, PE) else None
-    if guard and guard.has_dynamic_fixups:
-        raise HookError("loader-overlap", f"{label} cannot verify the targets of PE dynamic relocations")
+    if isinstance(binary, PE) and (reason := binary.dynamic_relocations.unsupported):
+        raise HookError("loader-overlap", f"{label} cannot verify the targets of PE dynamic relocations. {reason}")
     if isinstance(binary, ELF) and any(segment.contains(entry) for segment in binary.overlapping_loads):
         raise HookError(OVERLAPPING_SEGMENTS, f"{label} cannot patch a segment with overlapping PT_LOAD file ranges")
     limit = body_ranges[-1][1] if body_ranges else entry + function.length
@@ -419,10 +447,10 @@ def _hook(
             start += 8
         elif local or int.from_bytes(prefix[:4], target.byteorder) >> 16 == 0x3C4C:
             raise HookError("entry-control-flow", f"{label} has an unsupported PowerPC64 global entry")
-    if body_ranges and entry_limit - start < target.jump_size:
+    if body_ranges and entry_limit - start < jump_size:
         raise HookError(
             "short-entry-window",
-            f"{label} needs a {target.jump_size}-byte entry window within its entry range "
+            f"{label} needs a {jump_size}-byte entry window within its entry range "
             f"[{entry:#x}, {entry_limit:#x})",
         )
     try:
@@ -437,6 +465,15 @@ def _hook(
     if not pad and isinstance(uplifter.isa, X86ISA) and uplifter.isa.is_landing_pad(first_block[0]):
         pad = first_block[0].original_data
         start = entry + len(pad)
+    if isinstance(binary, PE):
+        if pad and any(lo < start and entry < hi for lo, hi in binary.dynamic_relocations.ranges):
+            raise HookError("loader-overlap", f"{label} has a DVRT fixup on its entry landing pad")
+        # Keep verified NOPs in place and retain their length in the
+        # trampoline so the unwind offsets remain relative to the entry.
+        for lo, hi in sorted(binary.dynamic_relocations.inert_prefixes):
+            if lo == start and hi <= entry_limit:
+                pad += binary.read(lo, hi - lo)
+                start = hi
     end = start
     stolen = []
     if not force and function.has_unk_local_reference():
@@ -507,14 +544,14 @@ def _hook(
             )
         stolen.append(instruction)
         end += instruction.length
-        if end - start >= target.jump_size:
+        if end - start >= jump_size:
             break
         if across_fallthrough and uplifter.isa.fallthrough_target(instruction) != end:
             break
-    if end - start < target.jump_size:
+    if end - start < jump_size:
         raise HookError(
             "short-entry-window",
-            f"{label} has no {target.jump_size}-byte entry window. Only {end - start} usable bytes from {start:#x}",
+            f"{label} has no {jump_size}-byte entry window. Only {end - start} usable bytes from {start:#x}",
         )
     targets = chain(exports.references, exports.local_jumps)
     reference = min((address for address in targets if start < address < end), default=None)
@@ -538,6 +575,13 @@ def _hook(
     if isinstance(binary, (ELF, PE)):
         if isinstance(binary, PE):
             loader = binary.patch_metadata
+            dynamic = binary.dynamic_relocations
+            if dynamic.rf_records and any(lo < end and start < hi for lo, hi in dynamic.sites):
+                raise HookError("loader-overlap", f"{label} overlaps PE loader bytes at a DVRT site in {window}")
+            if any(entry <= address < end for address in dynamic.targets) or any(
+                lo < end and start < hi for lo, hi in dynamic.accesses
+            ):
+                raise HookError("entry-reference", f"{label} intersects a DVRT reference in {window}")
         elif plt_slot is not None:
             loader = binary.loader_fixup_metadata
         else:
@@ -603,7 +647,9 @@ def _hook(
                         f"from instruction {instruction.address:#x} to {destination:#x} ({instruction.type.name.lower()})"
                     )
     try:
-        unwind = pe_link.trampoline_unwind(binary, entry, stolen) if isinstance(binary, PE) else b""
+        unwind = b""
+        if isinstance(binary, PE):
+            unwind = pe_link.trampoline_unwind(binary, entry, stolen, replay=replay)
     except ValueError as exc:
         raise HookError("unwind", f"{label}. {exc}") from exc
     return Hook(name, start, tuple(stolen), pad, unwind, body_ranges, plt_slot,
@@ -791,6 +837,12 @@ def _hook_reference_errors(
     scan_interior = (target.position_independent or isinstance(image, PE)
                      or target.machine in ("EM_386", "EM_MIPS", *PPC_MACHINES))
     scan_extra = any(hook.body_ranges or hook.plt_slot is not None for hooks in interior.values() for hook in hooks)
+    if interior and isinstance(image, PE) and isinstance(isa, X86ISA):
+        destination = pe_link.rf_interior_reference(image, isa, exports, parsed.switch_case_ranges)
+        if destination is not None:
+            for name in {hook.name for group in interior.values() for hook in group}:
+                yield name, HookError("entry-reference", f"reference to DVRT instruction interior at {destination:#x}")
+            return
     if interior and isinstance(isa, X86_64ISA):
         # Scan the displaced instructions and all potential callers, even
         # in fixed-address images. A speculative start can drop a 67H
@@ -977,6 +1029,43 @@ def _resolved_hook_errors(
         yield from _hook_reference_errors(
             image, decoder.isa, current, interior, selected, forced, parsed, exports, mapping=mapping,
         )
+
+
+def _check_entry_references(
+    image: Binary, hooks: list[Hook], lifters: Mapping[str, Uplifter], selected: dict[str, Function],
+    forced: frozenset[str], parsed: ParseResult, exports: Exports, mapping: ArmMapping | None,
+) -> Iterator[tuple[str, HookError]]:
+    """Retry PE windows rejected by the image-wide scan in one more batch."""
+    errors = _resolved_hook_errors(image, hooks, lifters, selected, forced, parsed, exports, mapping)
+    if not isinstance(image, PE):
+        yield from errors
+        return
+    failures = {}
+    for name, error in errors:
+        failures.setdefault(name, error)
+    retry = {}
+    for index, hook in enumerate(hooks):
+        if hook.short or hook.name not in failures:
+            continue
+        try:
+            short = _hook_window(
+                hook.name, selected[hook.name], image, lifters[exports.target.isa], exports,
+                parsed.switch_case_ranges, force=hook.name in forced, body_ranges=hook.body_ranges,
+                jump_size=2, replay=False,
+            )
+        except HookError:
+            continue
+        if short.resume < hook.resume:
+            retry[index] = replace(short, short=True)
+    if retry:
+        rejected = {name for name, _ in _resolved_hook_errors(
+            image, list(retry.values()), lifters, selected, forced, parsed, exports, mapping,
+        )}
+        for index, hook in retry.items():
+            if hook.name not in rejected:
+                hooks[index] = hook
+                del failures[hook.name]
+    yield from failures.items()
 
 
 def _arm_alu_candidates(
@@ -1422,7 +1511,7 @@ def _replacement_tails(
     elif isinstance(isa, (RISCV32ISA, RISCV64ISA)):
         marker = isa.is_semihosting_marker
     for hook in hooks:
-        if hook.name in imports or hook.body_ranges or hook.plt_slot is not None:
+        if hook.short or hook.name in imports or hook.body_ranges or hook.plt_slot is not None:
             continue
         function = selected[hook.name]
         # A debugger can read across a function boundary. An indirect
@@ -1890,7 +1979,7 @@ def _inspect(args: argparse.Namespace, raw: RawInput | None, diagnostics: Diagno
                         raise HookError("isa", f"--isa {args.isa} disagrees with the hook instruction state {state}")
                     hook = _hook(
                         row.name, function, image, lifters[state], exports, parsed.switch_case_ranges,
-                        force=force, body_ranges=split.hook_ranges if split else (),
+                        force=force, body_ranges=split.hook_ranges if split else (), replay=False,
                     )
                 except HookError as exc:
                     if force:
@@ -1902,11 +1991,13 @@ def _inspect(args: argparse.Namespace, raw: RawInput | None, diagnostics: Diagno
                 hooks[key] = replace(hook, name=key)
             rows[key].append(row)
         failures = {}
-        for key, error in _resolved_hook_errors(
-            image, list(hooks.values()), lifters, selected, frozenset(hooks) if force else frozenset(), parsed, exports,
+        checked = list(hooks.values())
+        for key, error in _check_entry_references(
+            image, checked, lifters, selected, frozenset(hooks) if force else frozenset(), parsed, exports,
             mapping,
         ):
             failures.setdefault(key, Rejection(error.reason, str(error)))
+        hooks.update((hook.name, hook) for hook in checked)
         for key, matches in rows.items():
             for row in matches:
                 if key not in failures:
@@ -2076,7 +2167,7 @@ def _build(
         try:
             hook = _hook(
                 name, function, image, lifters[hook_targets[name].isa], exports, parsed.switch_case_ranges,
-                force=name in forced, body_ranges=split.hook_ranges if split is not None else (),
+                force=name in forced, body_ranges=split.hook_ranges if split is not None else (), replay=False,
             )
         except ValueError as exc:
             hook_errors[name] = str(exc)
@@ -2093,7 +2184,7 @@ def _build(
     if mixed and len(hooks) > 1:
         _check_arm_hook_literals(hooks, selected, lifters)
     literal_mapping = _arm_literal_mapping(image, mapping) if hooks else None
-    reference_error = next(_resolved_hook_errors(
+    reference_error = next(_check_entry_references(
         image, hooks, lifters, selected, forced, parsed, exports, literal_mapping,
     ), None)
     if reference_error is not None:
@@ -2193,6 +2284,33 @@ def _build(
     # Imports of hooked functions resolve to trampolines placed after compaction.
     for hook_name in original_aliases.values():
         imports[hook_name] = selected[hook_name].start_address
+
+    if isinstance(image, PE):
+        # Only linked imports (including thunk aliases) need replay. Recheck
+        # those entries with the Windows unwind and relocation constraints.
+        shortened = []
+        for index, hook in enumerate(hooks):
+            if hook.name not in imports:
+                continue
+            function = selected[hook.name]
+            try:
+                unwind = pe_link.trampoline_unwind(image, function.start_address, hook.instructions)
+            except ValueError as exc:
+                if hook.short or hook.instructions[0].length >= target.jump_size:
+                    raise HookError("unwind", f"hook {hook.name!r} at {hook.start:#x}. {exc}") from exc
+                hooks[index] = _hook(
+                    hook.name, selected[hook.name], image, lifters[target.isa], exports,
+                    parsed.switch_case_ranges, force=hook.name in forced, body_ranges=hook.body_ranges,
+                )
+                shortened.append(hooks[index])
+            else:
+                hooks[index] = replace(hook, unwind=unwind)
+        if shortened:
+            error = next(_resolved_hook_errors(
+                image, shortened, lifters, selected, forced, parsed, exports, literal_mapping,
+            ), None)
+            if error is not None:
+                raise error[1]
 
     word_sections: set[int] = set()
     word_entries: set[int] = set()
@@ -2344,6 +2462,10 @@ def _build(
                 section=extension.sections[symbol.section].name, offset=symbol.offset,
                 destination_bounds=address_bounds(decoder.jump_displacement_range().destinations(hook.start), current.bits),
             ))
+            if hook.short:
+                plan.hooks[-1].update(relay_size=5, relay_bounds=address_bounds(
+                    pe_link.relay_bounds(hook.start), current.bits, 5,
+                ))
             if len(units) > 1 and hook.name in defined:
                 plan.hooks[-1]["source"] = str(defined[hook.name])
         for hook in originals:
@@ -2446,6 +2568,18 @@ def _build(
             if blocked := excluded.get(source):
                 destinations = extension.sections[symbol.section].excluded_entries
                 destinations[symbol.offset] = destinations.get(symbol.offset, frozenset()) | blocked
+        relays = {}
+        for index, hook in enumerate(hooks):
+            if hook.short:
+                relay = pe_link.allocate_relay(
+                    image, selected[hook.name], hook.start, space, exports, isa, imports,
+                )
+                relays[hook.name] = relay
+                entries[extension.symbols[HOOK_PREFIX + hook.name]] = relay
+                if plan is not None:
+                    plan.hooks[index].update(relay_address=relay, destination_bounds=address_bounds(
+                        isa.jump_displacement_range().destinations(relay), target.bits,
+                    ))
         trampolines = []
         trampoline_errors: list[str] = []
         for hook in originals:
@@ -2486,8 +2620,13 @@ def _build(
             destination = extension.sections[symbol.section].address(symbol.offset)
             try:
                 current = hook_targets[hook.name]
-                entry_jump = current.jump(hook.start, destination)
-                padding = b"" if hook.name in tails else current.padding(hook.size - current.jump_size)
+                if hook.short:
+                    relay = relays[hook.name]
+                    patches.append(Fragment(relay, bytearray(current.jump(relay, destination))))
+                    entry_jump = b"\xeb" + (relay - hook.start - 2).to_bytes(1, "little", signed=True)
+                else:
+                    entry_jump = current.jump(hook.start, destination)
+                padding = b"" if hook.name in tails else current.padding(hook.size - len(entry_jump))
             except ValueError as exc:
                 raise ValueError(f"entry jump for hook {hook.name!r} failed. {exc}") from exc
             patches.append(Fragment(hook.start, bytearray(entry_jump + padding)))

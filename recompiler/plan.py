@@ -44,6 +44,9 @@ class BuildPlan:
 
         for section in self.sections:
             include(section["permissions"], section["size"], section["placement_alignment"])
+        for hook in self.hooks:
+            if "relay_size" in hook:
+                include("rx", hook["relay_size"], 1)
         for trampoline in self.trampolines.values():
             include("rx", trampoline["size"], trampoline["alignment"])
         for patch in self.assembly_patches:

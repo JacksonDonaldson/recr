@@ -421,6 +421,25 @@ with each image mapped at its preferred base. The test covers direct
 replacement and a hook that calls through a trampoline. A separate i386
 case rebases the image and calls a fixture function through its IAT slot.
 
+### Windows PE function override metadata
+
+The optional [read-only test](pe_dvrt.py) checks three AMD64 Windows
+10.0.28000.3779 images. It verifies the file hashes, DVRT extents,
+REL32 fields and all candidate addresses in loader metadata. It also
+checks that signed images remain ineligible for rewriting.
+
+Place [kernelbase.dll](https://msdl.microsoft.com/download/symbols/kernelbase.dll/F6CEFC5C410000/kernelbase.dll),
+[combase.dll](https://msdl.microsoft.com/download/symbols/combase.dll/6C903DA537f000/combase.dll)
+and [ntdll.dll](https://msdl.microsoft.com/download/symbols/ntdll.dll/35703DBF25f000/ntdll.dll)
+in a local directory, then run from the repository root.
+
+```sh
+RECR_DVRT_SAMPLES=/path/to/samples python -m pytest -q test/e2e/pe_dvrt.py
+```
+
+This test never loads the DLLs or downloads files. The regular PE tests
+use synthetic unsigned inputs for hook builds and rejection checks.
+
 ### Windows PE pcre2test
 
 ```sh

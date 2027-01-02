@@ -95,11 +95,29 @@ hooks can discard scan hits proven to start inside another instruction.
 
 On x86, C hooks and direct assembly patches preserve the complete
 mode-matching ENDBR instruction at an entry, including extra prefixes.
-The five-byte jump must fit after the pad. When a C hook imports the
+The jump must fit after the pad. When a C hook imports the
 original, its trampoline starts with a copy of the pad. A second ENDBR
 inside the jump window blocks the hook, even with `@@`. A later pad
 prevents reuse of the replacement body because its callers may branch
 back to earlier instructions.
+
+PE C hooks try a five-byte jump first. When only a shorter window is safe,
+recr checks whole instructions for a two-byte jump and reserves a five-byte
+relay within signed eight-bit reach. It scans the smaller window again when
+reference or replay checks change the choice. Relays use cleared executable
+space, a verified alignment gap in the same function or reachable new
+executable space. Recr keeps the rest of a short-jump replacement out of
+the placement pool.
+
+`binary/pe_dvrt.py` resolves the dynamic relocation table and reserves its
+fixup sites. For function overrides, it adds all original and candidate
+entry addresses to loader metadata and reserves the REL32 fields.
+For v2 Return Flow Guard records, `binary/pe_rf.py` collects
+the targets and memory ranges of both forms at their execution addresses.
+The entry and relay checks use their union. A reference into the middle
+of an instruction in either form invalidates the analysis. See
+[PE entry restrictions](faq.md#pe-hooks-that-require-new-sections)
+for the supported layouts and the distinction between replacement and replay.
 
 On RISC-V, a debugger recognizes a semihosting call by reading the
 words on both sides of EBREAK. The hook must preserve an existing
